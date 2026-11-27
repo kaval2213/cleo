@@ -1,3 +1,4 @@
+use crate::midi;
 use crate::strip::{Band, StripControl};
 use crate::track::Cues;
 use crate::transport::{BARS, Tick};
@@ -65,12 +66,14 @@ impl StripChange {
 struct Slot {
     lane: Option<Box<Lane>>,
     held: bool,
-    /// Frames after a release that still skip the lane.
+    /// Frames after a release or a learned CC that still skip the lane.
     window_left: usize,
+    /// The window is a learned CC's, which records while it lasts.
+    by_midi: bool,
 }
 
-/// Control lanes and their touches: a held control skips its lane, and a released one for the
-/// touch window.
+/// Control lanes and their touches: a held control skips its lane, and a released one or one a
+/// learned CC moved for the touch window.
 #[derive(Debug)]
 pub(crate) struct Lanes {
     slots: Box<[Slot]>,
@@ -93,16 +96,35 @@ impl Lanes {
         }
     }
 
-    /// From the next block's first frame.
+    /// The mouse's, from the next block's first frame.
     pub(crate) fn touch(&mut self, index: usize, held: bool) {
         if let Some(slot) = self.slots.get_mut(index) {
             slot.held = held;
             slot.window_left = self.window;
+            slot.by_midi = false;
         }
     }
 
-    pub(crate) fn held(&self, index: usize) -> bool {
-        self.slots.get(index).is_some_and(|slot| slot.held)
+    /// A learned CC's, from the next block's first frame; refused while the mouse holds the
+    /// control.
+    pub(crate) fn touch_by_midi(&mut self, index: usize) -> bool {
+        let Some(slot) = self.slots.get_mut(index) else {
+            return false;
+        };
+        if slot.held {
+            return false;
+        }
+        slot.window_left = self.window;
+        slot.by_midi = true;
+        true
+    }
+
+    /// Whether recording writes the control's value at a sixteenth starting at `frame`: held, or
+    /// in a learned CC's window.
+    pub(crate) fn records(&self, index: usize, frame: usize) -> bool {
+        self.slots
+            .get(index)
+            .is_some_and(|slot| slot.held || (slot.by_midi && (frame < slot.window_left)))
     }
 
     pub(crate) fn entry(&self, index: usize, bar: u16, sixteenth: u8) -> Option<u8> {
@@ -160,7 +182,7 @@ impl StripLanes {
     pub(crate) fn new(fs: f64, max_ticks: usize) -> Self {
         Self {
             lanes: Lanes::new(STRIP_CONTROLS.len(), STRIP_TOUCH_S, fs),
-            changes: Vec::with_capacity(STRIP_CONTROLS.len() * (max_ticks + 1)),
+            changes: Vec::with_capacity(STRIP_CONTROLS.len() * (max_ticks + 1) + midi::ROOM),
         }
     }
 
@@ -168,14 +190,9 @@ impl StripLanes {
         STRIP_CONTROLS.iter().position(|&strip| strip == control)
     }
 
-    /// The block's changes: `transport` is at its first frame, `ticks` start within it.
-    pub(crate) fn fill(
-        &mut self,
-        cues: Cues,
-        transport: &Transport,
-        ticks: &[Tick],
-        frames: usize,
-    ) {
+    /// The block's changes: `transport` is at its first frame, `ticks` start within it. The
+    /// windows elapse after recording reads them.
+    pub(crate) fn fill(&mut self, cues: Cues, transport: &Transport, ticks: &[Tick]) {
         self.changes.clear();
         for (frame, bar, sixteenth) in sixteenths(cues, transport, ticks) {
             for (index, value) in self.lanes.entries(frame, bar, sixteenth) {
@@ -190,6 +207,31 @@ impl StripLanes {
                 });
             }
         }
-        self.lanes.elapse(frames);
+    }
+
+    /// A learned CC's value at `frame`, after the block's lane changes, replacing those of the
+    /// control after it; nothing while the mouse holds the control.
+    pub(crate) fn move_by_midi(&mut self, frame: usize, control: Control, value: u8) {
+        let Some(index) = Self::index(control) else {
+            return;
+        };
+        if !self.lanes.touch_by_midi(index) {
+            return;
+        }
+        self.changes
+            .retain(|change| (change.control != control) || (change.frame <= frame));
+        debug_assert!(
+            self.changes.len() < self.changes.capacity(),
+            "a block's learned CCs fit the strip's buffer",
+        );
+        let at = self.changes.partition_point(|change| change.frame <= frame);
+        self.changes.insert(
+            at,
+            StripChange {
+                frame,
+                control,
+                value,
+            },
+        );
     }
 }

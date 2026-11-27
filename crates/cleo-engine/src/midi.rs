@@ -1,3 +1,5 @@
+use crate::lanes::Control;
+use crate::remote::StripId;
 use cleo_module::Midi;
 use rtrb::{Consumer, Producer, RingBuffer};
 use std::sync::Arc;
@@ -16,6 +18,26 @@ pub(crate) const PORTS: usize = 64;
 /// A MIDI input by the engine's index; the songs and preferences name it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct PortId(pub u16);
+
+/// A control a controller moves; `None` matches any port or channel.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Learned {
+    pub port: Option<PortId>,
+    /// 0–15.
+    pub channel: Option<u8>,
+    pub controller: u8,
+    pub strip: StripId,
+    /// A module parameter's is the node's.
+    pub control: Control,
+}
+
+impl Learned {
+    pub(crate) fn matches(&self, port: PortId, channel: u8, controller: u8) -> bool {
+        self.port.is_none_or(|learned| learned == port)
+            && self.channel.is_none_or(|learned| learned == channel)
+            && (self.controller == controller)
+    }
+}
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Received {

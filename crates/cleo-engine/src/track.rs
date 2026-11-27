@@ -189,7 +189,25 @@ impl Track {
         }
         self.sequences.play(positions, timeline, &mut self.events);
         self.param_lanes.elapse(frames);
-        self.strip_lanes.fill(cues, transport, ticks, frames);
+        self.strip_lanes.fill(cues, transport, ticks);
+    }
+
+    /// A learned CC's value for a parameter at `frame`, replacing its lane's later entries in
+    /// the block; nothing while the mouse holds it.
+    pub(crate) fn move_param_by_midi(&mut self, frame: usize, index: u16, value: u8) {
+        let i = usize::from(index);
+        let Some(param) = self.params.get(i) else {
+            return;
+        };
+        if !self.param_lanes.touch_by_midi(i) {
+            return;
+        }
+        self.values[i] = value;
+        self.events.retain(|event| {
+            !matches!(event.kind, EventKind::Param { index: moved, .. } if (moved == index) && (event.frame > frame))
+        });
+        let value = param.from_midi(value);
+        push(&mut self.events, frame, EventKind::Param { index, value });
     }
 
     fn bar_start(&mut self, frame: usize, bar: u16, recording: bool) {
@@ -220,7 +238,8 @@ impl Track {
     }
 
     /// The parameters' lane entries, then the step, so the step plays the new values; while
-    /// recording, a held parameter's value, and at a bar start every value whose entry is empty.
+    /// recording, a held or MIDI-moved parameter's value, and at a bar start every value whose
+    /// entry is empty.
     fn step(&mut self, frame: usize, bar: u16, sixteenth: u8, recording: bool) {
         for (index, value) in self.param_lanes.entries(frame, bar, sixteenth) {
             self.values[index] = value;
@@ -229,7 +248,7 @@ impl Track {
             push(&mut self.events, frame, EventKind::Param { index, value });
         }
         if recording {
-            self.record_params(bar, sixteenth);
+            self.record_params(frame, bar, sixteenth);
         }
         push(
             &mut self.events,
@@ -242,11 +261,13 @@ impl Track {
         );
     }
 
-    fn record_params(&mut self, bar: u16, sixteenth: u8) {
+    fn record_params(&mut self, frame: usize, bar: u16, sixteenth: u8) {
         for index in 0..self.params.len() {
             let empty_bar_start =
                 (sixteenth == 0) && self.param_lanes.entry(index, bar, 0).is_none();
-            if self.params[index].automated && (self.param_lanes.held(index) || empty_bar_start) {
+            if self.params[index].automated
+                && (self.param_lanes.records(index, frame) || empty_bar_start)
+            {
                 self.record(Recorded::Lane {
                     strip: StripId::Node(self.id),
                     control: Control::Param(index as u16),

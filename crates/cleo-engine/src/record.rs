@@ -1,4 +1,5 @@
 use crate::lanes::{Control, Lanes, STRIP_CONTROLS};
+use crate::midi::PortId;
 use crate::remote::{NodeId, StripId};
 use crate::transport::TransportValues;
 use rtrb::{Consumer, Producer, RingBuffer};
@@ -7,7 +8,8 @@ use std::sync::atomic::Ordering::Relaxed;
 /// 16 controller lanes recorded at 1 ms for 4 s while the UI does not run.
 pub(crate) const RECORDED: usize = 65536;
 
-/// An entry recording writes into the song; the model writes it.
+/// What the engine tells the model: an entry recording writes into the song, which the model
+/// writes, or the controller learning waited for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Recorded {
     /// A control lane's entry; a module parameter's lane is a node's.
@@ -20,6 +22,12 @@ pub enum Recorded {
     },
     /// A pattern score's entry.
     Pattern { node: NodeId, bar: u16, pattern: u8 },
+    /// The CC that came while learning, not routed; the learn popup makes it a `Learned`.
+    Controller {
+        port: PortId,
+        channel: u8,
+        controller: u8,
+    },
 }
 
 /// The engine's end of the queue to the model.
@@ -60,7 +68,8 @@ impl Recorder {
         }
     }
 
-    /// A held strip control's value at each sixteenth; `value` is `None` for one without a lane.
+    /// A held or MIDI-moved strip control's value at each sixteenth; `value` is `None` for one
+    /// without a lane.
     pub(crate) fn record_strip(
         &mut self,
         strip: StripId,
@@ -69,9 +78,9 @@ impl Recorder {
         sixteenths: impl Iterator<Item = (usize, u16, u8)>,
         transport: &TransportValues,
     ) {
-        for (_, bar, sixteenth) in sixteenths {
+        for (frame, bar, sixteenth) in sixteenths {
             for (index, &control) in STRIP_CONTROLS.iter().enumerate() {
-                if lanes.held(index)
+                if lanes.records(index, frame)
                     && let Some(value) = value(control)
                 {
                     let recorded = Recorded::Lane {

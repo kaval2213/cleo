@@ -1,6 +1,6 @@
 use crate::engine::{Engine, EngineSetup, Node};
 use crate::lanes::{Control, Lane};
-use crate::midi::{self, MidiInput, PortId, Received};
+use crate::midi::{self, Learned, MidiInput, PortId, Received};
 use crate::record::{RECORDED, Recorded, Recorder};
 use crate::sequence::Sequence;
 use crate::strip::{StripControl, StripValues};
@@ -126,6 +126,12 @@ pub enum Command {
     },
     /// What the port sent but the engine did not take is dropped.
     CloseMidiInput(PortId),
+    /// Every learned control, replacing the table: a matching CC moves its controls and reaches
+    /// no track.
+    Learned(Box<[Learned]>),
+    /// While on, the next CC reaches no track and comes back as `Recorded::Controller`; it turns
+    /// learning off.
+    LearnNext(bool),
 }
 
 pub(crate) enum Message {
@@ -149,6 +155,7 @@ pub(crate) enum Garbage {
     Sequences(Box<[Sequence]>),
     Lane(Option<Box<Lane>>),
     MidiInput(Consumer<Received>),
+    Learned(Box<[Learned]>),
 }
 
 /// The UI's end of the engine: commands in, garbage back.
@@ -213,7 +220,8 @@ impl Remote {
         &self.transport
     }
 
-    /// What recording wrote since the last call, in order; the model writes it into the song.
+    /// What recording wrote and the learned controllers since the last call, in order; the
+    /// model writes them into the song.
     pub fn recorded(&mut self) -> impl Iterator<Item = Recorded> + '_ {
         std::iter::from_fn(|| self.recorded.pop().ok())
     }
@@ -276,6 +284,7 @@ impl Remote {
                 Garbage::MuteScore(score) => drop(score),
                 Garbage::Sequences(sequences) => drop(sequences),
                 Garbage::Lane(lane) => drop(lane),
+                Garbage::Learned(learned) => drop(learned),
                 Garbage::MidiInput(input) => {
                     self.ports -= 1;
                     drop(input);

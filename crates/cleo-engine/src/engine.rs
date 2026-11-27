@@ -1,6 +1,6 @@
 use crate::lanes::{Control, Lane, Lanes, StripChange, StripLanes, sixteenths};
-use crate::midi::{self, PortId, Received};
-use crate::record::Recorder;
+use crate::midi::{self, Learned, PortId, Received};
+use crate::record::{Recorded, Recorder};
 use crate::remote::{Command, Garbage, Message, NodeId, SendSettings, StripId};
 use crate::strip::{
     Strip, StripControl, StripSettings, StripValues, approach, ramp_factor, volume_gain,
@@ -8,7 +8,7 @@ use crate::strip::{
 use crate::track::{Cues, Track};
 use crate::transport::{Playhead, TransportValues, max_ticks};
 use cleo_dsp::written_buffer;
-use cleo_module::{Block, Module, ModuleType, Transport};
+use cleo_module::{Block, Midi, Module, ModuleType, Transport};
 use rtrb::{Consumer, Producer};
 use std::ops::Range;
 use std::sync::Arc;
@@ -42,6 +42,9 @@ pub struct Engine {
     /// One source a driver output.
     driver_outputs: Vec<Option<(StripId, usize)>>,
     midi_inputs: Vec<(PortId, Consumer<Received>)>,
+    learned: Box<[Learned]>,
+    /// The next CC is reported to the model instead of routed.
+    learn_next: bool,
     /// The last block's first frame, which its MIDI input counts from.
     last_start: Option<Instant>,
 }
@@ -255,6 +258,8 @@ impl Engine {
                 .collect(),
             driver_outputs,
             midi_inputs: Vec::with_capacity(midi::PORTS),
+            learned: Box::new([]),
+            learn_next: false,
             last_start: None,
         }
     }
@@ -397,10 +402,11 @@ impl Engine {
                     &self.transport,
                 );
             }
+            node.track.strip_lanes.lanes.elapse(frames);
         }
         self.master
             .lanes
-            .fill(self.cues, transport, self.playhead.ticks(), frames);
+            .fill(self.cues, transport, self.playhead.ticks());
         if recording {
             let settings = self.master.strip.settings();
             self.recorder.record_strip(
@@ -411,6 +417,7 @@ impl Engine {
                 &self.transport,
             );
         }
+        self.master.lanes.lanes.elapse(frames);
     }
 
     /// The MIDI input received before the block's `start`, at its offset from the last block's
@@ -418,8 +425,13 @@ impl Engine {
     fn take_midi(&mut self, start: Instant, frames: usize) {
         let previous = self.last_start.unwrap_or(start);
         let mut room = midi::ROOM;
-        for (_, input) in &mut self.midi_inputs {
-            while (room > 0) && input.peek().is_ok_and(|received| received.at < start) {
+        for p in 0..self.midi_inputs.len() {
+            let port = self.midi_inputs[p].0;
+            while room > 0 {
+                let input = &mut self.midi_inputs[p].1;
+                if !input.peek().is_ok_and(|received| received.at < start) {
+                    break;
+                }
                 let Ok(received) = input.pop() else {
                     break;
                 };
@@ -429,10 +441,60 @@ impl Engine {
                     .saturating_duration_since(previous)
                     .as_secs_f64();
                 let frame = ((offset * self.fs).round() as usize).min(frames - 1);
-                for node in &mut self.nodes {
-                    node.track.take_midi(frame, received.midi);
+                if !self.take_learned(port, frame, received.midi) {
+                    for node in &mut self.nodes {
+                        node.track.take_midi(frame, received.midi);
+                    }
                 }
             }
+        }
+    }
+
+    /// Whether a CC was learning's or a learned control's, which it moves; either way it goes
+    /// no further.
+    fn take_learned(&mut self, port: PortId, frame: usize, midi: Midi) -> bool {
+        let Midi::Control {
+            channel,
+            controller,
+            value,
+        } = midi
+        else {
+            return false;
+        };
+        if self.learn_next {
+            self.learn_next = false;
+            let reported = Recorded::Controller {
+                port,
+                channel,
+                controller,
+            };
+            self.recorder.push(reported, &self.transport);
+            return true;
+        }
+        let mut taken = false;
+        for k in 0..self.learned.len() {
+            let learned = self.learned[k];
+            if learned.matches(port, channel, controller) {
+                taken = true;
+                self.move_by_midi(learned.strip, learned.control, frame, value);
+            }
+        }
+        taken
+    }
+
+    fn move_by_midi(&mut self, strip: StripId, control: Control, frame: usize, value: u8) {
+        let track = match strip {
+            StripId::Master => None,
+            StripId::Node(id) => match self.find(id) {
+                Some(i) => Some(&mut self.nodes[i].track),
+                None => return,
+            },
+        };
+        match (control, track) {
+            (Control::Param(index), Some(track)) => track.move_param_by_midi(frame, index, value),
+            (Control::Param(_), None) => {}
+            (control, Some(track)) => track.strip_lanes.move_by_midi(frame, control, value),
+            (control, None) => self.master.lanes.move_by_midi(frame, control, value),
         }
     }
 
@@ -597,6 +659,8 @@ impl Engine {
                 armed,
             } => self.set_track_midi(node, channel, armed),
             Command::CloseMidiInput(port) => self.close_midi_input(port),
+            Command::Learned(learned) => self.set_learned(learned),
+            Command::LearnNext(on) => self.learn_next = on,
             Command::SelectPattern { node, pattern } => {
                 let playing = self.playhead.transport().playing;
                 if let Some(i) = self.find(node) {
@@ -628,6 +692,11 @@ impl Engine {
             let (_, input) = self.midi_inputs.swap_remove(i);
             self.discard(Garbage::MidiInput(input));
         }
+    }
+
+    fn set_learned(&mut self, learned: Box<[Learned]>) {
+        let replaced = std::mem::replace(&mut self.learned, learned);
+        self.discard(Garbage::Learned(replaced));
     }
 
     fn record(&mut self, on: bool) {
@@ -2021,6 +2090,10 @@ mod tests {
             channel: None,
             armed: true,
         });
+        // The first CC is learning's, the second moves the learned volume.
+        for value in [1, 2] {
+            input.push(Instant::now(), &control_change(0, 7, value));
+        }
         for key in 0..(midi::ROOM + 44) {
             input.push(Instant::now(), &[0x90, (key % 128) as u8, 100]);
         }
@@ -2068,6 +2141,15 @@ mod tests {
         sequences(&mut remote, 0, vec![crowded_sequence()]);
         let automated = automate(&mut remote, instrument);
         let port = crowded_midi_input(&mut remote, instrument);
+        let learned = Learned {
+            port: None,
+            channel: None,
+            controller: 7,
+            strip: StripId::Node(instrument),
+            control: Control::Volume,
+        };
+        remote.send(Command::Learned(Box::new([learned])));
+        remote.send(Command::LearnNext(true));
         remote.send(Command::Record(true));
         remote.send(Command::Play);
         let input = vec![0.25; BLOCK];
@@ -2084,6 +2166,7 @@ mod tests {
         );
         remote.send(Command::Remove(fading));
         remote.send(Command::CloseMidiInput(port));
+        remote.send(Command::Learned(Box::new([learned, learned])));
         remote.send(Command::Send {
             node: instrument,
             slot: 0,
@@ -2255,7 +2338,7 @@ mod tests {
                     sixteenth,
                     value,
                 } => Some((strip, control, bar, sixteenth, value)),
-                Recorded::Pattern { .. } => None,
+                _ => None,
             })
             .collect()
     }
@@ -2377,13 +2460,207 @@ mod tests {
             .recorded()
             .filter_map(|recorded| match recorded {
                 Recorded::Pattern { bar, pattern, .. } => Some((bar, pattern)),
-                Recorded::Lane { .. } => None,
+                _ => None,
             })
             .collect();
         assert_eq!(
             patterns,
             [(0, 0), (4, 2), (6, 3), (8, 3)],
             "bar 2's entry is kept, the selection lands at bar 6",
+        );
+    }
+
+    fn control_change(channel: u8, controller: u8, value: u8) -> [u8; 3] {
+        [0xb0 | channel, controller, value]
+    }
+
+    fn learned(
+        port: Option<PortId>,
+        channel: Option<u8>,
+        controller: u8,
+        strip: StripId,
+        control: Control,
+    ) -> Learned {
+        Learned {
+            port,
+            channel,
+            controller,
+            strip,
+            control,
+        }
+    }
+
+    #[test]
+    fn learn_matches_port_channel_and_controller() {
+        let (mut engine, mut remote) = engine(0, 2);
+        let node = NodeId(0);
+        let heard = Heard::default();
+        let values = remote.add_node(
+            node,
+            &AUTOMATED,
+            Box::new(Recorder {
+                heard: Arc::clone(&heard),
+                frame: 0,
+            }),
+        );
+        remote.send(Command::TrackMidi {
+            node,
+            channel: None,
+            armed: true,
+        });
+        let (one, mut first) = remote.add_midi_input().expect("a port is free");
+        let (_, mut second) = remote.add_midi_input().expect("a port is free");
+        let strip = StripId::Node(node);
+        remote.send(Command::Learned(Box::new([
+            learned(Some(one), Some(1), 7, strip, Control::Volume),
+            learned(None, None, 10, strip, Control::Pan),
+            learned(None, Some(0), 1, strip, Control::Param(0)),
+        ])));
+        let now = Instant::now();
+        first.push(now, &control_change(2, 7, 21));
+        second.push(now, &control_change(1, 7, 20));
+        run(&mut engine, 0.0, BLOCK);
+        assert_eq!(values.settings().volume, 100, "another port or channel");
+        first.push(Instant::now(), &control_change(1, 7, 30));
+        second.push(Instant::now(), &control_change(5, 10, 3));
+        first.push(Instant::now(), &control_change(0, 1, 50));
+        run(&mut engine, 0.0, BLOCK);
+        assert_eq!(values.settings().volume, 30);
+        assert_eq!(values.settings().pan, 3, "any port and any channel");
+        let params: Vec<f32> = params_heard(&heard)
+            .into_iter()
+            .map(|(_, value)| value)
+            .collect();
+        assert_eq!(params, [50.0]);
+        let routed: Vec<Midi> = midi_heard(&heard)
+            .into_iter()
+            .map(|(_, midi)| midi)
+            .collect();
+        assert_eq!(
+            routed,
+            [
+                Midi::Control {
+                    channel: 2,
+                    controller: 7,
+                    value: 21,
+                },
+                Midi::Control {
+                    channel: 1,
+                    controller: 7,
+                    value: 20,
+                },
+            ],
+            "only the unmatched CCs reach the track",
+        );
+    }
+
+    #[test]
+    fn learn_next_reports_the_next_controller() {
+        let (mut engine, mut remote) = engine(0, 2);
+        let heard = recorder(&mut remote, 0, &INSTRUMENT);
+        remote.send(Command::TrackMidi {
+            node: NodeId(0),
+            channel: None,
+            armed: true,
+        });
+        let (port, mut input) = remote.add_midi_input().expect("a port is free");
+        remote.send(Command::LearnNext(true));
+        input.push(Instant::now(), &[0x90, 60, 100]);
+        input.push(Instant::now(), &control_change(3, 74, 1));
+        input.push(Instant::now(), &control_change(3, 75, 2));
+        run(&mut engine, 0.0, BLOCK);
+        assert_eq!(
+            remote.recorded().collect::<Vec<_>>(),
+            [Recorded::Controller {
+                port,
+                channel: 3,
+                controller: 74,
+            }],
+        );
+        let routed: Vec<Midi> = midi_heard(&heard)
+            .into_iter()
+            .map(|(_, midi)| midi)
+            .collect();
+        assert_eq!(
+            routed,
+            [
+                on(60),
+                Midi::Control {
+                    channel: 3,
+                    controller: 75,
+                    value: 2,
+                },
+            ],
+            "the learned CC is not routed, and learning ends with it",
+        );
+    }
+
+    #[test]
+    fn held_control_ignores_its_cc() {
+        let (mut engine, mut remote) = engine(0, 2);
+        let node = NodeId(0);
+        let heard = recorder(&mut remote, 0, &INSTRUMENT);
+        let values = remote.add_node(NodeId(1), &INSTRUMENT, Box::new(Dc(0.0)));
+        remote.send(Command::TrackMidi {
+            node,
+            channel: None,
+            armed: true,
+        });
+        let strip = StripId::Node(NodeId(1));
+        remote.send(Command::Learned(Box::new([learned(
+            None,
+            None,
+            7,
+            strip,
+            Control::Volume,
+        )])));
+        touch(&mut remote, strip, Control::Volume, true);
+        let (_, mut input) = remote.add_midi_input().expect("a port is free");
+        input.push(Instant::now(), &control_change(0, 7, 30));
+        run(&mut engine, 0.0, BLOCK);
+        assert_eq!(values.settings().volume, 100, "the mouse wins");
+        assert_eq!(
+            midi_heard(&heard),
+            [],
+            "a learned CC is consumed while held"
+        );
+        touch(&mut remote, strip, Control::Volume, false);
+        input.push(Instant::now(), &control_change(0, 7, 40));
+        run(&mut engine, 0.0, BLOCK);
+        assert_eq!(values.settings().volume, 40, "released");
+    }
+
+    #[test]
+    fn midi_moved_control_records_each_sixteenth_of_its_window() {
+        let (mut engine, mut remote) = engine(0, 2);
+        tempo(&mut remote, 120);
+        let source = dc(&mut remote, 0, 1.0);
+        let strip = StripId::Node(source);
+        remote.send(Command::Learned(Box::new([learned(
+            None,
+            None,
+            7,
+            strip,
+            Control::Volume,
+        )])));
+        let (_, mut input) = remote.add_midi_input().expect("a port is free");
+        remote.send(Command::Record(true));
+        remote.send(Command::Play);
+        run(&mut engine, 0.0, BAR);
+        input.push(Instant::now(), &control_change(0, 7, 90));
+        run(&mut engine, 0.0, BAR);
+        // The 0.5 s window from the block after the CC's: sixteenths 1–4 of bar 1.
+        let expected: Vec<_> = (1..=4)
+            .map(|sixteenth| (strip, Control::Volume, 1, sixteenth, 90))
+            .collect();
+        assert_eq!(lanes_recorded(&mut remote), expected);
+        touch(&mut remote, strip, Control::Volume, true);
+        touch(&mut remote, strip, Control::Volume, false);
+        run(&mut engine, 0.0, BAR);
+        assert_eq!(
+            lanes_recorded(&mut remote),
+            [],
+            "a mouse-released control does not record"
         );
     }
 }
