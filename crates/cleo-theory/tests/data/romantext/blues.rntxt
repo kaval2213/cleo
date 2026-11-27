@@ -1,0 +1,16 @@
+Title: Twelve-bar blues
+Composer: Cleo test fixture
+Time Signature: 4/4
+
+m1 G: I
+m2 I
+m3 I
+m4 V7/IV
+m5 IV
+m6 IV
+m7 I
+m8 I
+m9 V7
+m10 IV
+m11 I b3 vi
+m12 ii b3 V7

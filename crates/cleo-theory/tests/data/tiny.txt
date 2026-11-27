@@ -1,0 +1,23 @@
+c d e f
+CC C c c' c''
+AAA BBB b'''
+c# d- en f## g--
+c'# d'- e'n f''#
+c1 c2 c4 c8 c16 c32
+c4. d8 e2.. f8 g16. a32
+c8 d e f g4 a
+c4 r d r8 e r2
+c2~ c4 d4
+c4~ c~ c d
+trip{c8 d e} f4
+trip{c4 d8} e4 f
+trip{c8 d e~} e4 f2
+trip{c16 d e} trip{f g a} b8 r4
+3/4 E4 r f# g trip{b-8 a g} c4~ c
+3/4 C4 D E 2/4 F G A B 1/4 c
+4/4 c1~ 3/4 c2.
+4/4 c2. d2 e4
+6/8 c8 d e f4. g8 a4 b8 c'4.
+2/4 trip{c8 d 4/4} e4 f4 g2
+r1
+c c# d d# e f f# g g# a a# b
