@@ -14,7 +14,11 @@ const START: &[u8] = &[0xfa];
 const CONTINUE: &[u8] = &[0xfb];
 const STOP: &[u8] = &[0xfc];
 
+/// An engine whose blocks run on the calling thread at the priority of a device's callback, so
+/// macOS does not coalesce `play`'s sleeps; `play` must run on the same thread.
 fn engine(mode: SyncMode, latency_ms: u8, tempo: u16) -> (Engine, Remote) {
+    let _realtime =
+        audio_thread_priority::promote_current_thread_to_real_time(BLOCK as u32, FS as u32);
     let (engine, mut remote) = Engine::new(EngineSetup {
         fs: FS,
         max_block: BLOCK,
