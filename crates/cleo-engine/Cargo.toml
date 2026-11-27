@@ -9,6 +9,8 @@ publish = false
 
 [dependencies]
 cleo-dsp = { path = "../cleo-dsp" }
+cleo-module = { path = "../cleo-module" }
+rtrb.workspace = true
 
 [dev-dependencies]
 cleo-dsp = { path = "../cleo-dsp", features = ["test-util"] }

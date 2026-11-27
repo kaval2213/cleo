@@ -1,0 +1,166 @@
+use crate::engine::{Engine, EngineSetup, Node};
+use crate::strip::{StripControl, StripValues};
+use cleo_module::{Module, ModuleType};
+use rtrb::{Consumer, Producer, PushError, RingBuffer};
+use std::collections::VecDeque;
+use std::sync::Arc;
+
+pub(crate) const QUEUE: usize = 4096;
+const FIRST_NODES: usize = 64;
+
+/// A module's strip, chosen by the UI; stays the module's while it lives.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct NodeId(pub u32);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StripId {
+    Master,
+    Node(NodeId),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SendSettings {
+    /// An effect after the strip in the send graph: the model refuses loops.
+    pub target: NodeId,
+    /// Before the equaliser, volume and pan, silent while muted; otherwise the strip's output.
+    pub pre: bool,
+    /// The volume law, 0 sends nothing.
+    pub level: u8,
+}
+
+#[derive(Debug)]
+pub enum Command {
+    Strip {
+        strip: StripId,
+        control: StripControl,
+    },
+    /// `None` fades the slot's send out, then disconnects it.
+    Send {
+        node: NodeId,
+        slot: usize,
+        send: Option<SendSettings>,
+    },
+    /// Fades the strip and the sends to it out, then hands the module back.
+    Remove(NodeId),
+    /// The driver inputs mixed into one of the module's two inputs.
+    PlugInputs {
+        node: NodeId,
+        channel: usize,
+        driver: Box<[usize]>,
+    },
+    /// What a driver output plays, unplugging what played there; a strip's channel 0 or 1.
+    PlugOutput {
+        driver: usize,
+        source: Option<(StripId, usize)>,
+    },
+    /// A driver input's linear gain, shared by every module plugged to it.
+    InputGain { driver: usize, gain: f32 },
+}
+
+pub(crate) enum Message {
+    Command(Command),
+    /// A vector of the one node.
+    Add(Vec<Node>),
+    /// Larger empty node and order vectors, so adding never allocates on the audio thread.
+    Grow(Vec<Node>, Vec<usize>),
+}
+
+/// What the engine replaced or removed, dropped on the UI thread.
+pub(crate) enum Garbage {
+    /// A removed node in its vector of one.
+    Node(Vec<Node>),
+    Nodes(Vec<Node>, Vec<usize>),
+    Plugs(Box<[usize]>),
+}
+
+/// The UI's end of the engine: commands in, garbage back.
+pub struct Remote {
+    pub(crate) commands: Producer<Message>,
+    /// What did not fit in the queue, sent in order as room frees.
+    pending: VecDeque<Message>,
+    garbage: Consumer<Garbage>,
+    setup: EngineSetup,
+    master: Arc<StripValues>,
+    pub(crate) nodes: usize,
+    capacity: usize,
+}
+
+impl Engine {
+    pub fn new(setup: EngineSetup) -> (Self, Remote) {
+        Self::with_queues(setup, QUEUE)
+    }
+
+    pub(crate) fn with_queues(setup: EngineSetup, capacity: usize) -> (Self, Remote) {
+        let (commands, command_queue) = RingBuffer::new(capacity);
+        // Never full: the engine reads a command only while there is room for its garbage.
+        let (garbage_queue, garbage) = RingBuffer::new(capacity);
+        let engine = Engine::build(setup, FIRST_NODES, command_queue, garbage_queue);
+        let master = Arc::clone(engine.master_values());
+        let remote = Remote {
+            commands,
+            pending: VecDeque::new(),
+            garbage,
+            setup,
+            master,
+            nodes: 0,
+            capacity: FIRST_NODES,
+        };
+        (engine, remote)
+    }
+}
+
+impl Remote {
+    pub fn master(&self) -> &Arc<StripValues> {
+        &self.master
+    }
+
+    pub fn send(&mut self, command: Command) {
+        self.queue(Message::Command(command));
+    }
+
+    /// Adds the module's strip after the others, into the master and with empty sends.
+    pub fn add_node(
+        &mut self,
+        id: NodeId,
+        module_type: &ModuleType,
+        module: Box<dyn Module>,
+    ) -> Arc<StripValues> {
+        if self.nodes == self.capacity {
+            self.capacity *= 2;
+            self.queue(Message::Grow(
+                Vec::with_capacity(self.capacity),
+                Vec::with_capacity(self.capacity),
+            ));
+        }
+        self.nodes += 1;
+        let node = Node::new(id, module_type, module, &self.setup);
+        let values = Arc::clone(node.values());
+        self.queue(Message::Add(vec![node]));
+        values
+    }
+
+    /// Drops the garbage, then sends what waits; the UI calls it each frame.
+    pub fn flush(&mut self) {
+        while let Ok(garbage) = self.garbage.pop() {
+            match garbage {
+                Garbage::Node(node) => {
+                    self.nodes -= 1;
+                    drop(node);
+                }
+                Garbage::Nodes(nodes, order) => drop((nodes, order)),
+                Garbage::Plugs(plugs) => drop(plugs),
+            }
+        }
+        while let Some(message) = self.pending.pop_front() {
+            if let Err(PushError::Full(message)) = self.commands.push(message) {
+                self.pending.push_front(message);
+                break;
+            }
+        }
+    }
+
+    fn queue(&mut self, message: Message) {
+        self.pending.push_back(message);
+        self.flush();
+    }
+}

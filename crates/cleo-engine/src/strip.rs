@@ -1,4 +1,5 @@
 use cleo_dsp::{Response, Svf};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering::Relaxed};
 
 // The gains move 2 % of the way a frame at 44100 Hz: a time constant of 50 frames there, the same
 // time at every rate.
@@ -19,8 +20,7 @@ const MEDIUM_Q: f64 = 0.5;
 pub struct Strip {
     ramp: f32,
     meter_fall: f32,
-    volume: u8,
-    pan: u8,
+    settings: StripSettings,
     gains: [f32; 2],
     gain_targets: [f32; 2],
     mute_gain: f32,
@@ -36,14 +36,48 @@ pub enum Band {
     Treble,
 }
 
+/// A strip's controls as the user set them, 0–127.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StripSettings {
+    pub volume: u8,
+    pub pan: u8,
+    pub muted: bool,
+    pub equaliser: bool,
+    /// By `Band`.
+    pub bands: [u8; 3],
+    pub medium_frequency: u8,
+}
+
+impl Default for StripSettings {
+    fn default() -> Self {
+        Self {
+            volume: 100,
+            pan: 64,
+            muted: false,
+            equaliser: false,
+            bands: [64; 3],
+            medium_frequency: 28,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StripControl {
+    Volume(u8),
+    Pan(u8),
+    Mute(bool),
+    Equaliser(bool),
+    Band(Band, u8),
+    MediumFrequency(u8),
+}
+
 impl Strip {
     pub fn new(fs: f64) -> Self {
         let ramp = ramp_factor(fs);
         let mut strip = Self {
             ramp: ramp as f32,
             meter_fall: 10.0_f64.powf(-METER_FALL_DB_PER_S / 20.0 / fs) as f32,
-            volume: 100,
-            pan: 64,
+            settings: StripSettings::default(),
             gains: [0.0; 2],
             gain_targets: [0.0; 2],
             mute_gain: 1.0,
@@ -56,39 +90,44 @@ impl Strip {
         strip
     }
 
-    pub fn volume(&self) -> u8 {
-        self.volume
-    }
-
-    pub fn pan(&self) -> u8 {
-        self.pan
-    }
-
-    pub fn set_volume(&mut self, volume: u8) {
-        self.volume = volume.min(127);
-        self.set_gain_targets();
-    }
-
-    pub fn set_pan(&mut self, pan: u8) {
-        self.pan = pan.min(127);
-        self.set_gain_targets();
+    pub fn settings(&self) -> StripSettings {
+        self.settings
     }
 
     /// Volume and pan keep following their values while muted, so unmuting ramps to them.
-    pub fn set_mute(&mut self, muted: bool) {
-        self.mute_target = if muted { 0.0 } else { 1.0 };
+    pub fn set(&mut self, control: StripControl) {
+        let settings = &mut self.settings;
+        match control {
+            StripControl::Volume(volume) => {
+                settings.volume = volume.min(127);
+                self.set_gain_targets();
+            }
+            StripControl::Pan(pan) => {
+                settings.pan = pan.min(127);
+                self.set_gain_targets();
+            }
+            StripControl::Mute(muted) => {
+                settings.muted = muted;
+                self.mute_target = if muted { 0.0 } else { 1.0 };
+            }
+            StripControl::Equaliser(on) => {
+                settings.equaliser = on;
+                self.equaliser.set_on(on);
+            }
+            StripControl::Band(band, gain) => {
+                settings.bands[band as usize] = gain.min(127);
+                self.equaliser.target[band as usize] = band_gain_db(gain.min(127));
+            }
+            StripControl::MediumFrequency(frequency) => {
+                settings.medium_frequency = frequency.min(127);
+                self.equaliser.target[MEDIUM_HZ] = medium_hz(frequency.min(127));
+            }
+        }
     }
 
-    pub fn set_equaliser(&mut self, on: bool) {
-        self.equaliser.set_on(on);
-    }
-
-    pub fn set_band(&mut self, band: Band, gain: u8) {
-        self.equaliser.target[band as usize] = band_gain_db(gain.min(127));
-    }
-
-    pub fn set_medium_frequency(&mut self, frequency: u8) {
-        self.equaliser.target[MEDIUM_HZ] = medium_hz(frequency.min(127));
+    /// Muted and ramped all the way down.
+    pub fn silent(&self) -> bool {
+        (self.mute_target == 0.0) && (self.mute_gain == 0.0)
     }
 
     /// Each channel's peak after volume, pan and mute, falling 72 dB a second.
@@ -131,17 +170,73 @@ impl Strip {
     }
 
     fn set_gain_targets(&mut self) {
-        let gain = volume_gain(self.volume);
-        let [left, right] = pan_gains(self.pan);
+        let gain = volume_gain(self.settings.volume);
+        let [left, right] = pan_gains(self.settings.pan);
         self.gain_targets = [gain * left, gain * right];
     }
 }
 
-fn ramp_factor(fs: f64) -> f64 {
+/// A strip's meters and settings as the engine last published them, for the UI to read each frame.
+#[derive(Debug, Default)]
+pub struct StripValues {
+    peaks: [AtomicU32; 2],
+    volume: AtomicU8,
+    pan: AtomicU8,
+    muted: AtomicBool,
+    equaliser: AtomicBool,
+    bands: [AtomicU8; 3],
+    medium_frequency: AtomicU8,
+    send_levels: [AtomicU8; 3],
+}
+
+impl StripValues {
+    pub fn peaks(&self) -> [f32; 2] {
+        self.peaks
+            .each_ref()
+            .map(|peak| f32::from_bits(peak.load(Relaxed)))
+    }
+
+    pub fn settings(&self) -> StripSettings {
+        StripSettings {
+            volume: self.volume.load(Relaxed),
+            pan: self.pan.load(Relaxed),
+            muted: self.muted.load(Relaxed),
+            equaliser: self.equaliser.load(Relaxed),
+            bands: self.bands.each_ref().map(|band| band.load(Relaxed)),
+            medium_frequency: self.medium_frequency.load(Relaxed),
+        }
+    }
+
+    /// By slot; 0 for an empty slot, and always 0 for the master.
+    pub fn send_levels(&self) -> [u8; 3] {
+        self.send_levels.each_ref().map(|level| level.load(Relaxed))
+    }
+
+    pub(crate) fn publish(&self, strip: &Strip, send_levels: [u8; 3]) {
+        for (peak, value) in self.peaks.iter().zip(strip.peaks()) {
+            peak.store(value.to_bits(), Relaxed);
+        }
+        let settings = strip.settings();
+        self.volume.store(settings.volume, Relaxed);
+        self.pan.store(settings.pan, Relaxed);
+        self.muted.store(settings.muted, Relaxed);
+        self.equaliser.store(settings.equaliser, Relaxed);
+        for (band, value) in self.bands.iter().zip(settings.bands) {
+            band.store(value, Relaxed);
+        }
+        self.medium_frequency
+            .store(settings.medium_frequency, Relaxed);
+        for (level, value) in self.send_levels.iter().zip(send_levels) {
+            level.store(value, Relaxed);
+        }
+    }
+}
+
+pub(crate) fn ramp_factor(fs: f64) -> f64 {
     1.0 - (-1.0 / (RAMP_S * fs)).exp()
 }
 
-fn approach(value: f32, target: f32, ramp: f32) -> f32 {
+pub(crate) fn approach(value: f32, target: f32, ramp: f32) -> f32 {
     let next = value + ramp * (target - value);
     if (next - target).abs() < GAIN_SNAP {
         target
@@ -307,7 +402,7 @@ mod tests {
                 "pan {pan} keeps the power"
             );
         }
-        assert_eq!(Strip::new(48000.0).pan(), 64);
+        assert_eq!(Strip::new(48000.0).settings().pan, 64);
     }
 
     #[test]
@@ -315,14 +410,14 @@ mod tests {
         for fs in RATES {
             let tenth = (fs / 10.0) as usize;
             let mut strip = Strip::new(fs);
-            strip.set_volume(127);
+            strip.set(StripControl::Volume(127));
             run(&mut strip, 1.0, tenth);
-            strip.set_mute(true);
+            strip.set(StripControl::Mute(true));
             run(&mut strip, 1.0, tenth);
-            strip.set_volume(40);
+            strip.set(StripControl::Volume(40));
             let muted = run(&mut strip, 1.0, tenth);
             assert!(muted[0].iter().all(|&y| y == 0.0), "muted at {fs} Hz");
-            strip.set_mute(false);
+            strip.set(StripControl::Mute(false));
             let unmuted = run(&mut strip, 1.0, tenth);
             let gain = volume_gain(40) * FRAC_1_SQRT_2;
             for channel in unmuted {
@@ -339,7 +434,7 @@ mod tests {
     fn the_gain_ramp_takes_the_same_time_at_every_rate() {
         for fs in RATES {
             let mut strip = Strip::new(fs);
-            strip.set_volume(0);
+            strip.set(StripControl::Volume(0));
             let frames = (RAMP_S * fs).round() as usize;
             let [left, _] = run(&mut strip, 1.0, frames);
             let start = volume_gain(100) * FRAC_1_SQRT_2;
@@ -355,7 +450,7 @@ mod tests {
     fn meter_falls_72_db_a_second() {
         for fs in RATES {
             let mut strip = Strip::new(fs);
-            strip.set_volume(127);
+            strip.set(StripControl::Volume(127));
             run(&mut strip, 1.0, 1000);
             let peak = strip.peaks()[0];
             run(&mut strip, 0.0, fs as usize);
@@ -402,9 +497,9 @@ mod tests {
         let mut pre = [vec![0.0; frames], vec![0.0; frames]];
         let mut post = [vec![0.0; frames], vec![0.0; frames]];
         let mut strip = Strip::new(48000.0);
-        strip.set_equaliser(true);
-        strip.set_band(Band::Treble, 100);
-        strip.set_mute(true);
+        strip.set(StripControl::Equaliser(true));
+        strip.set(StripControl::Band(Band::Treble, 100));
+        strip.set(StripControl::Mute(true));
         let [pre_left, pre_right] = &mut pre;
         let [post_left, post_right] = &mut post;
         let allocations = allocations_in(|| {

@@ -3,6 +3,10 @@
 
 #[cfg(test)]
 mod counting_alloc;
+mod engine;
+mod remote;
 mod strip;
 
-pub use strip::{Band, Strip};
+pub use engine::{Engine, EngineSetup};
+pub use remote::{Command, NodeId, Remote, SendSettings, StripId};
+pub use strip::{Band, StripControl, StripSettings, StripValues};
