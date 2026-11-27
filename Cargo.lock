@@ -3,6 +3,10 @@
 version = 4
 
 [[package]]
+name = "cleo-dsp"
+version = "0.1.0"
+
+[[package]]
 name = "cleo-theory"
 version = "0.1.0"
 dependencies = [

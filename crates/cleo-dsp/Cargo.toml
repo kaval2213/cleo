@@ -1,0 +1,16 @@
+[package]
+name = "cleo-dsp"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "DSP blocks for Cleo: oscillators, filters, envelopes, smoothers, detectors"
+publish = false
+
+[features]
+test-util = []
+
+[dependencies]
+
+[lints]
+workspace = true
