@@ -15,6 +15,7 @@ rtrb.workspace = true
 
 [dev-dependencies]
 cleo-dsp = { path = "../cleo-dsp", features = ["test-util"] }
+cleo-io = { path = "../cleo-io", features = ["test-util"] }
 
 [lints]
 workspace = true
