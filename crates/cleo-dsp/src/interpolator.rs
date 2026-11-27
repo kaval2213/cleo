@@ -82,8 +82,9 @@ impl Kernel {
         self.cutoff
     }
 
-    /// The signal at the 32.32 `position`; samples outside `signal` read as 0.
-    pub fn read(&self, signal: &[f32], position: u64) -> f32 {
+    /// The signal at the 32.32 `position`; samples outside `signal` read as 0. An `i16` signal
+    /// reads in its own units, for the caller's scale.
+    pub fn read<S: Copy + Into<f32>>(&self, signal: &[S], position: u64) -> f32 {
         let frame = (position >> 32) as usize;
         let fraction = position as u32;
         let phase = (fraction >> 24) as usize;
@@ -101,14 +102,14 @@ impl Kernel {
                 .checked_sub(reach_back)
                 .and_then(|index| signal.get(index))
             {
-                *sample = x;
+                *sample = x.into();
             }
         }
         dot(&window[..self.taps], row, next, blend)
     }
 }
 
-fn dot(samples: &[f32], row: &[f32], next: &[f32], blend: f32) -> f32 {
+fn dot<S: Copy + Into<f32>>(samples: &[S], row: &[f32], next: &[f32], blend: f32) -> f32 {
     let mut lanes = [0.0_f32; LANES];
     for ((x, h0), h1) in samples
         .as_chunks::<LANES>()
@@ -118,7 +119,7 @@ fn dot(samples: &[f32], row: &[f32], next: &[f32], blend: f32) -> f32 {
         .zip(next.as_chunks::<LANES>().0)
     {
         for (((lane, &x), &h0), &h1) in lanes.iter_mut().zip(x).zip(h0).zip(h1) {
-            *lane += x * (h0 + blend * (h1 - h0));
+            *lane += x.into() * (h0 + blend * (h1 - h0));
         }
     }
     lanes.iter().map(|&lane| f64::from(lane)).sum::<f64>() as f32
@@ -265,5 +266,20 @@ mod tests {
         }
         assert_eq!(kernel.read(&signal, (40 + 16) << 32), 0.0);
         assert_eq!(kernel.read(&signal, u64::MAX), 0.0);
+    }
+
+    #[test]
+    fn an_i16_signal_reads_as_its_values_in_f32() {
+        let kernel = bank().kernel(1.3);
+        let signal: Vec<i16> = (0..200)
+            .map(|i| ((i * 7919) % 2001 - 1000) as i16)
+            .collect();
+        let as_f32: Vec<f32> = signal.iter().map(|&x| f32::from(x)).collect();
+        for position in [0, fixed_point(0.4), fixed_point(57.25), fixed_point(199.9)] {
+            assert_eq!(
+                kernel.read(&signal, position),
+                kernel.read(&as_f32, position)
+            );
+        }
     }
 }

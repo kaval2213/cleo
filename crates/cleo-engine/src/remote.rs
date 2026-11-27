@@ -1,18 +1,20 @@
 use crate::engine::{Engine, EngineSetup, Node, Room};
 use crate::lanes::{Control, Lane};
 use crate::midi::{self, InputQueues, Learned, MidiInput, PortId};
+use crate::preview::Preview;
 use crate::record::{RECORDED, Recorded, Recorder};
 use crate::sequence::Sequence;
 use crate::strip::{StripControl, StripValues};
 use crate::sync::{SyncMode, SyncOut, Synchroniser};
+use crate::tap::{self, Tap, TapId, TapPoint, TapRings};
 use crate::track::{MuteScore, PatternScore};
 use crate::transport::{Timeline, TransportValues};
 use cleo_module::{Module, ModuleType};
 use rtrb::{Consumer, Producer, PushError, RingBuffer};
 use std::collections::VecDeque;
 use std::sync::Arc;
-use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering::Relaxed;
+use std::sync::atomic::{AtomicBool, AtomicU64};
 
 pub(crate) const QUEUE: usize = 4096;
 const FIRST_NODES: usize = 64;
@@ -141,6 +143,10 @@ pub enum Command {
         mode: SyncMode,
         latency_ms: u8,
     },
+    /// Its rings get nothing more and go back with the tap.
+    CloseTap(TapId),
+    /// Starts a preview, stopping the one playing; `None` stops it.
+    Preview(Option<Preview>),
 }
 
 pub(crate) enum Message {
@@ -150,6 +156,7 @@ pub(crate) enum Message {
     /// More room, so adding never allocates on the audio thread.
     Grow(Room),
     MidiInput(PortId, InputQueues),
+    OpenTap(Tap),
 }
 
 /// What the engine replaced or removed, dropped on the UI thread.
@@ -165,6 +172,8 @@ pub(crate) enum Garbage {
     Lane(Option<Box<Lane>>),
     MidiInput(InputQueues),
     Learned(Box<[Learned]>),
+    Tap(Tap),
+    Preview(Preview),
 }
 
 /// The UI's end of the engine: commands in, garbage back.
@@ -188,6 +197,10 @@ pub struct Remote {
     next_port: u16,
     /// Open in the engine, or on the way there or back.
     ports: usize,
+    next_tap: u16,
+    /// Like `ports`.
+    taps: usize,
+    previewing: Arc<AtomicBool>,
 }
 
 impl Engine {
@@ -215,6 +228,7 @@ impl Engine {
             sync,
         );
         let master = Arc::clone(engine.master_values());
+        let previewing = Arc::clone(&engine.previewing);
         let transport = Arc::clone(engine.transport_values());
         let remote = Remote {
             commands,
@@ -233,6 +247,9 @@ impl Engine {
             sync_dropped,
             next_port: 0,
             ports: 0,
+            next_tap: 0,
+            taps: 0,
+            previewing,
         };
         (engine, remote)
     }
@@ -282,6 +299,25 @@ impl Remote {
         Some((port, input))
     }
 
+    /// A scope's rings of chunks and beats at `point`, filled until `Command::CloseTap`; `None`
+    /// while too many are open.
+    pub fn open_tap(&mut self, point: TapPoint) -> Option<(TapId, TapRings)> {
+        if self.taps == tap::TAPS {
+            return None;
+        }
+        self.taps += 1;
+        let id = TapId(self.next_tap);
+        self.next_tap = self.next_tap.wrapping_add(1);
+        let (tap, rings) = Tap::new(id, point);
+        self.queue(Message::OpenTap(tap));
+        Some((id, rings))
+    }
+
+    /// Whether a preview plays, till its end or `Command::Preview(None)`.
+    pub fn previewing(&self) -> bool {
+        self.previewing.load(Relaxed)
+    }
+
     pub fn send(&mut self, command: Command) {
         self.queue(Message::Command(command));
     }
@@ -327,6 +363,11 @@ impl Remote {
                     self.ports -= 1;
                     drop(input);
                 }
+                Garbage::Tap(tap) => {
+                    self.taps -= 1;
+                    drop(tap);
+                }
+                Garbage::Preview(preview) => drop(preview),
             }
         }
         while let Some(message) = self.pending.pop_front() {

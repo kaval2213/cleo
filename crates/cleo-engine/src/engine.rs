@@ -1,12 +1,14 @@
 use crate::lanes::{Control, Lane, Lanes, StripChange, StripLanes, sixteenths};
 use crate::midi::{self, InputQueues, Learned, PortId};
 use crate::pool::{EMPTY, Groups, Pool};
+use crate::preview::{Player, Preview};
 use crate::record::{Recorded, Recorder};
 use crate::remote::{Command, Garbage, Message, NodeId, SendSettings, StripId};
 use crate::strip::{
     Strip, StripControl, StripSettings, StripValues, approach, ramp_factor, volume_gain,
 };
 use crate::sync::{self, SyncMessage, SyncMode, Synchroniser};
+use crate::tap::{self, Beat, Tap, TapId, TapPoint};
 use crate::track::{Cues, Track};
 use crate::transport::{Playhead, TransportValues, max_ticks};
 use cleo_dsp::written_buffer;
@@ -14,7 +16,8 @@ use cleo_module::{Block, Midi, Module, ModuleType, Transport, VoiceGroup};
 use rtrb::{Consumer, Producer};
 use std::ops::Range;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, AtomicUsize};
+use std::sync::atomic::Ordering::Relaxed;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize};
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, Debug)]
@@ -66,6 +69,11 @@ pub struct Engine {
     last_start: Option<Instant>,
     /// The position of the last frame played, `None` while stopped.
     last_position: Option<f64>,
+    taps: Vec<Tap>,
+    preview: Player,
+    pub(crate) previewing: Arc<AtomicBool>,
+    /// The block's first frame since the engine began.
+    frame: u64,
 }
 
 /// Room for the nodes and their jobs, built on the UI thread, so adding a node never allocates
@@ -406,6 +414,10 @@ impl Engine {
             learn_next: false,
             last_start: None,
             last_position: None,
+            taps: Vec::with_capacity(tap::TAPS),
+            preview: Player::default(),
+            previewing: Arc::default(),
+            frame: 0,
         }
     }
 
@@ -458,6 +470,7 @@ impl Engine {
         self.follow_master(start, frames);
         let transport = self.playhead.advance(frames, &self.clocks);
         self.play_tracks(&transport, frames);
+        self.tap_beats(&transport);
         let jump = jump_back(self.last_position, self.playhead.positions());
         self.sync.clocks(
             self.playhead.timeline(),
@@ -527,6 +540,7 @@ impl Engine {
             &mut master.post,
             frames,
         );
+        self.preview_and_tap(frames);
         for (channel, output) in outputs.iter_mut().enumerate() {
             let output = &mut output[range.clone()];
             match self.driver_output_source(channel) {
@@ -539,6 +553,35 @@ impl Engine {
         }
         self.master.values.publish(&self.master.strip, [0; 3]);
         self.transport.publish(&self.playhead.transport());
+        self.previewing.store(self.preview.playing(), Relaxed);
+    }
+
+    /// The beats starting in the block; `transport` is at its first frame.
+    fn tap_beats(&mut self, transport: &Transport) {
+        let beats = sixteenths(self.cues, transport, self.playhead.ticks())
+            .filter(|&(_, _, sixteenth)| sixteenth % 4 == 0);
+        for (frame, bar, sixteenth) in beats {
+            for tap in &mut self.taps {
+                tap.beat(Beat {
+                    frame: self.frame + frame as u64,
+                    bar,
+                    beat: sixteenth / 4,
+                });
+            }
+        }
+    }
+
+    /// After the master strip: the preview into the master, then the open taps.
+    fn preview_and_tap(&mut self, frames: usize) {
+        self.preview.mix(&mut self.master.post, frames);
+        if self.preview.ended() && (self.garbage.slots() > 0) {
+            self.discard_preview(None);
+        }
+        for tap in &mut self.taps {
+            let source = tap_source(&self.nodes, &self.master, tap.point, frames);
+            tap.push(source, frames, self.frame);
+        }
+        self.frame += frames as u64;
     }
 
     /// Each track's events, strip changes and recording for the block; `transport` is at its
@@ -803,6 +846,7 @@ impl Engine {
                 self.order_stale = true;
             }
             Message::MidiInput(port, input) => self.midi_inputs.push((port, input)),
+            Message::OpenTap(tap) => self.taps.push(tap),
             Message::Command(command) => self.command(command),
         }
     }
@@ -898,6 +942,8 @@ impl Engine {
                 self.sync.set(mode, latency_ms);
                 self.playhead.set_follow(mode == SyncMode::Slave);
             }
+            Command::CloseTap(id) => self.close_tap(id),
+            Command::Preview(preview) => self.discard_preview(preview),
             Command::SelectPattern { node, pattern } => {
                 let playing = self.playhead.transport().playing;
                 if let Some(i) = self.find(node) {
@@ -1047,6 +1093,20 @@ impl Engine {
         }
     }
 
+    fn close_tap(&mut self, id: TapId) {
+        if let Some(i) = self.taps.iter().position(|tap| tap.id == id) {
+            let tap = self.taps.swap_remove(i);
+            self.discard(Garbage::Tap(tap));
+        }
+    }
+
+    /// Starts `preview` or stops, handing back what played.
+    fn discard_preview(&mut self, preview: Option<Preview>) {
+        if let Some(played) = self.preview.start(preview, self.fs) {
+            self.discard(Garbage::Preview(played));
+        }
+    }
+
     fn discard(&mut self, garbage: Garbage) {
         let pushed = self.garbage.push(garbage).is_ok();
         assert!(pushed, "room for the garbage is checked before");
@@ -1156,6 +1216,24 @@ impl Engine {
     }
 }
 
+/// A tap's signal; `None` for a strip that is gone.
+fn tap_source<'a>(
+    nodes: &'a [Node],
+    master: &'a Master,
+    point: TapPoint,
+    frames: usize,
+) -> Option<[&'a [f32]; 2]> {
+    let node = |id| nodes.iter().find(|node: &&Node| node.id == id);
+    let buffers = match point {
+        TapPoint::Pre(StripId::Master) => &master.pre,
+        TapPoint::Post(StripId::Master) => &master.post,
+        TapPoint::Pre(StripId::Node(id)) => &node(id)?.pre,
+        TapPoint::Post(StripId::Node(id)) => &node(id)?.post,
+        TapPoint::Input(id) => &node(id)?.input,
+    };
+    Some(part(buffers, 0..frames))
+}
+
 /// The frame of a message received `at`, placed at its offset from the last block's start
 /// `previous`, within the block.
 fn frame_at(at: Instant, previous: Instant, fs: f64, frames: usize) -> usize {
@@ -1217,8 +1295,9 @@ mod tests {
     use super::*;
     use crate::counting_alloc::allocations_in;
     use crate::remote::Remote;
+    use crate::tap::{Chunk, TapRings};
     use crate::{Band, MidiInput, Recorded, SeqEvent, SeqKind, Sequence};
-    use cleo_module::{EventKind, Kind, Midi};
+    use cleo_module::{EventKind, Kind, Midi, SampleData, Samples};
     use std::any::Any;
     use std::f32::consts::FRAC_1_SQRT_2;
 
@@ -3083,5 +3162,207 @@ mod tests {
             [],
             "a mouse-released control does not record"
         );
+    }
+
+    fn bank() -> Arc<cleo_dsp::Interpolator> {
+        static BANK: std::sync::OnceLock<Arc<cleo_dsp::Interpolator>> = std::sync::OnceLock::new();
+        Arc::clone(BANK.get_or_init(Arc::default))
+    }
+
+    /// Each channel constant at its value, so a read away from the ends gives it back.
+    fn constant_sample(fs: f64, values: &[f32], frames: usize, i16_data: bool) -> Arc<SampleData> {
+        let samples = if i16_data {
+            let scale = 1.0 / 32768.0;
+            let channels = values
+                .iter()
+                .map(|&v| vec![(v / scale) as i16; frames].into_boxed_slice())
+                .collect();
+            Samples::I16 { channels, scale }
+        } else {
+            let channels = values
+                .iter()
+                .map(|&v| vec![v; frames].into_boxed_slice())
+                .collect();
+            Samples::F32(channels)
+        };
+        Arc::new(SampleData::new(fs, samples))
+    }
+
+    fn listen(remote: &mut Remote, sample: Arc<SampleData>, rate: f64, gain: f32) {
+        remote.send(Command::Preview(Some(Preview {
+            sample,
+            interpolator: bank(),
+            rate,
+            gain,
+        })));
+    }
+
+    #[test]
+    fn preview_plays_every_channel_count() {
+        let k = FRAC_1_SQRT_2;
+        let cases: [(&[f32], [f32; 2]); 4] = [
+            (&[0.5], [0.5, 0.5]),
+            (&[0.5, -0.25], [0.5, -0.25]),
+            (&[0.5, -0.25, 0.2], [0.5 + 0.2 * k, -0.25 + 0.2 * k]),
+            (
+                &[0.5, -0.25, 0.2, 0.1, -0.3, 0.05],
+                [0.5 + 0.05 * k, -0.25 + 0.05 * k],
+            ),
+        ];
+        for i16_data in [false, true] {
+            for (values, expected) in cases {
+                let (mut engine, mut remote) = engine(0, 2);
+                listen(
+                    &mut remote,
+                    constant_sample(FS, values, 4096, i16_data),
+                    1.0,
+                    2.0,
+                );
+                let outputs = run(&mut engine, 0.0, 1024);
+                for (output, expected) in outputs.iter().zip(expected) {
+                    // Away from the sample's start, where the kernel reaches before it.
+                    for &x in &output[100..] {
+                        assert!(
+                            (x - 2.0 * expected).abs() < 2e-3,
+                            "{values:?} i16 {i16_data}: {x} against {expected}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn preview_plays_at_its_own_rate_after_the_master_strip_and_ends_by_itself() {
+        let (mut engine, mut remote) = engine(0, 2);
+        dc(&mut remote, 0, 0.5);
+        remote.send(Command::Strip {
+            strip: StripId::Master,
+            control: StripControl::Mute(true),
+        });
+        run(&mut engine, 0.0, SETTLE);
+        // 1000 frames at half the rate times 1.25 play 1600 frames.
+        let sample = constant_sample(FS / 2.0, &[0.5], 1000, false);
+        listen(&mut remote, Arc::clone(&sample), 1.25, 1.0);
+        let first = run(&mut engine, 0.0, 1024);
+        assert!(remote.previewing());
+        let second = run(&mut engine, 0.0, 1024);
+        let left = [first[0].as_slice(), second[0].as_slice()].concat();
+        assert!(left[100..1500].iter().all(|&x| (x - 0.5).abs() < 2e-3));
+        assert!(left[1600..].iter().all(|&x| x == 0.0));
+        remote.flush();
+        assert!(!remote.previewing(), "ended and handed back");
+        assert_eq!(Arc::strong_count(&sample), 1, "the preview came back");
+    }
+
+    fn chunks(rings: &mut TapRings) -> Vec<Chunk> {
+        std::iter::from_fn(|| rings.chunks.pop().ok()).collect()
+    }
+
+    #[test]
+    fn tap_chunks_carry_their_absolute_frame() {
+        let (mut engine, mut remote) = engine(2, 2);
+        let effect = through(&mut remote, 0);
+        remote.send(Command::PlugInputs {
+            node: effect,
+            channel: 1,
+            driver: Box::new([0]),
+        });
+        run(&mut engine, 0.0, 100);
+        let (id, mut ring) = remote
+            .open_tap(TapPoint::Input(effect))
+            .expect("a tap is free");
+        // Calls that cut the chunks: 100 frames before the tap opened.
+        for _ in 0..5 {
+            run(&mut engine, 0.25, 100);
+        }
+        let chunks = chunks(&mut ring);
+        let frames: Vec<u64> = chunks.iter().map(|chunk| chunk.frame).collect();
+        assert_eq!(frames, [100, 164, 228, 292, 356, 420, 484]);
+        for chunk in &chunks {
+            assert!(chunk.channels[0].iter().all(|&x| x == 0.0));
+            assert!(chunk.channels[1].iter().all(|&x| close(x, 0.25)));
+        }
+        remote.send(Command::CloseTap(id));
+        run(&mut engine, 0.25, 100);
+        remote.flush();
+        assert!(ring.chunks.is_abandoned(), "the tap came back");
+        assert!(engine.taps.is_empty());
+    }
+
+    #[test]
+    fn a_full_tap_drops_chunks_and_the_next_chunk_shows_the_gap() {
+        let (mut engine, mut remote) = engine(0, 2);
+        let (_, mut ring) = remote
+            .open_tap(TapPoint::Post(StripId::Master))
+            .expect("a tap is free");
+        let ring_frames = tap::RING * tap::CHUNK;
+        run(&mut engine, 0.0, ring_frames + 4 * tap::CHUNK);
+        let full = chunks(&mut ring);
+        assert_eq!(full.len(), tap::RING);
+        assert_eq!(
+            full.last().map(|chunk| chunk.frame),
+            Some(ring_frames as u64 - 64)
+        );
+        run(&mut engine, 0.0, tap::CHUNK);
+        let next = chunks(&mut ring);
+        assert_eq!(next.len(), 1);
+        assert_eq!(
+            next[0].frame,
+            (ring_frames + 4 * tap::CHUNK) as u64,
+            "four dropped"
+        );
+    }
+
+    #[test]
+    fn taps_get_the_beat_starts() {
+        let (mut engine, mut remote) = engine(0, 2);
+        let (_, mut ring) = remote
+            .open_tap(TapPoint::Pre(StripId::Master))
+            .expect("a tap is free");
+        run(&mut engine, 0.0, BLOCK);
+        remote.send(Command::Play);
+        let start = BLOCK as u64;
+        let mut beats = Vec::new();
+        for _ in 0..400 {
+            run(&mut engine, 0.0, BLOCK);
+            beats.extend(
+                std::iter::from_fn(|| ring.beats.pop().ok())
+                    .map(|beat| (beat.frame - start, beat.bar, beat.beat)),
+            );
+        }
+        let timeline = crate::Timeline::default();
+        assert_eq!(beats.len(), 5);
+        for (beat, &(frame, bar, beat_in_bar)) in (0..5).zip(&beats) {
+            assert_eq!((bar, beat_in_bar), (u16::from(beat / 4), beat % 4));
+            let expected = timeline.seconds_at(f64::from(beat) / 4.0) * FS;
+            assert!((frame as f64 - expected).abs() <= 1.0, "{frame} {expected}");
+        }
+    }
+
+    #[test]
+    fn taps_and_the_preview_allocate_nothing() {
+        let (mut engine, mut remote) = engine(2, 2);
+        let effect = through(&mut remote, 0);
+        let (tap, _rings) = remote
+            .open_tap(TapPoint::Input(effect))
+            .expect("a tap is free");
+        let _master_rings = remote.open_tap(TapPoint::Post(StripId::Master));
+        let sample = constant_sample(FS, &[0.5, 0.1, 0.2], 3 * BLOCK, true);
+        listen(&mut remote, Arc::clone(&sample), 1.1, 1.0);
+        remote.send(Command::Play);
+        let process = |engine: &mut Engine| {
+            let mut outputs = [vec![0.0; BLOCK], vec![0.0; BLOCK]];
+            let [left, right] = &mut outputs;
+            let mut slices: [&mut [f32]; 2] = [left, right];
+            allocations_in(|| engine.process(&[], &mut slices, BLOCK, Instant::now()))
+        };
+        assert_eq!(process(&mut engine), 0, "opening, starting");
+        remote.send(Command::CloseTap(tap));
+        listen(&mut remote, sample, 0.7, 1.0);
+        for _ in 0..400 {
+            assert_eq!(process(&mut engine), 0, "closing, restarting, ending");
+        }
+        assert!(!engine.preview.playing());
     }
 }
