@@ -30,6 +30,8 @@ jobs:
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@v7
+      - if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y pkg-config libdbus-1-dev
       # Installs rustup where the image lacks it; rust-toolchain.toml pins the same channel.
       - uses: dtolnay/rust-toolchain@master
         with:
@@ -37,6 +39,20 @@ jobs:
           components: clippy
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - run: cargo test --workspace --locked
+
+  miri:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v7
+      - run: sudo apt-get update && sudo apt-get install -y pkg-config libdbus-1-dev
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: nightly-2026-11-25
+          components: miri, rust-src
+      - run: cargo +nightly-2026-11-25 miri test -p cleo-engine --locked pool
+        env:
+          # Miri varies the rounding of float functions, and the pool's test compares bits.
+          MIRIFLAGS: -Zmiri-deterministic-floats
 
   licences:
     runs-on: ubuntu-22.04

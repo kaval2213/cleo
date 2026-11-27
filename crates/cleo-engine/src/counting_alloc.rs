@@ -5,18 +5,24 @@
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
+use std::ptr;
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::Ordering::Relaxed;
 
 thread_local! {
-    static COUNTING: Cell<bool> = const { Cell::new(false) };
-    static COUNT: Cell<usize> = const { Cell::new(0) };
+    /// Where this thread counts, null while it does not.
+    static COUNTER: Cell<*const AtomicUsize> = const { Cell::new(ptr::null()) };
 }
 
 struct Counting;
 
 fn count() {
     // try_with: the allocator also runs while the thread's locals are torn down.
-    if COUNTING.try_with(Cell::get) == Ok(true) {
-        let _ = COUNT.try_with(|count| count.set(count.get() + 1));
+    if let Ok(counter) = COUNTER.try_with(Cell::get)
+        && !counter.is_null()
+    {
+        // SAFETY: `counting_into` resets the pointer before its counter can go.
+        unsafe { &*counter }.fetch_add(1, Relaxed);
     }
 }
 
@@ -52,11 +58,16 @@ static GLOBAL: Counting = Counting;
 
 /// The allocations and frees `f` makes on this thread.
 pub fn allocations_in(f: impl FnOnce()) -> usize {
-    COUNT.with(|count| count.set(0));
-    COUNTING.with(|counting| counting.set(true));
+    let counter = AtomicUsize::new(0);
+    counting_into(&counter, f);
+    counter.into_inner()
+}
+
+/// Counts the allocations and frees `f` makes on this thread into `counter`.
+pub fn counting_into(counter: &AtomicUsize, f: impl FnOnce()) {
+    let before = COUNTER.replace(counter);
     f();
-    COUNTING.with(|counting| counting.set(false));
-    COUNT.with(Cell::get)
+    COUNTER.set(before);
 }
 
 #[cfg(test)]

@@ -1,5 +1,6 @@
 use crate::lanes::{Control, Lane, Lanes, StripChange, StripLanes, sixteenths};
 use crate::midi::{self, InputQueues, Learned, PortId};
+use crate::pool::{EMPTY, Groups, Pool};
 use crate::record::{Recorded, Recorder};
 use crate::remote::{Command, Garbage, Message, NodeId, SendSettings, StripId};
 use crate::strip::{
@@ -9,10 +10,11 @@ use crate::sync::{self, SyncMessage, SyncMode, Synchroniser};
 use crate::track::{Cues, Track};
 use crate::transport::{Playhead, TransportValues, max_ticks};
 use cleo_dsp::written_buffer;
-use cleo_module::{Block, Midi, Module, ModuleType, Transport};
+use cleo_module::{Block, Midi, Module, ModuleType, Transport, VoiceGroup};
 use rtrb::{Consumer, Producer};
 use std::ops::Range;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, AtomicUsize};
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, Debug)]
@@ -21,6 +23,12 @@ pub struct EngineSetup {
     pub max_block: usize,
     pub driver_inputs: usize,
     pub driver_outputs: usize,
+    /// The threads beside the callback's that render the strips and voice groups.
+    pub workers: usize,
+    /// The workers ask for realtime priority: a device plays the engine. Not offline, where
+    /// blocks follow at once and a realtime worker that never sleeps for one buffer's time is
+    /// stopped by `SIGXCPU` (`RTKit`'s `RLIMIT_RTTIME`).
+    pub realtime: bool,
 }
 
 /// The audio thread's graph: the module strips in send order, the master, the driver's channels.
@@ -35,7 +43,12 @@ pub struct Engine {
     nodes: Vec<Node>,
     /// Indices into `nodes`, every strip after the strips sending to it.
     order: Vec<usize>,
+    /// Each node's senders `(node, send slot)` at its `senders` range, in send order.
+    senders: Vec<(usize, usize)>,
+    /// The block's jobs as the pool takes them.
+    ready: Box<[AtomicU64]>,
     order_stale: bool,
+    pool: Pool,
     master: Master,
     pub(crate) playhead: Playhead,
     cues: Cues,
@@ -55,6 +68,26 @@ pub struct Engine {
     last_position: Option<f64>,
 }
 
+/// Room for the nodes and their jobs, built on the UI thread, so adding a node never allocates
+/// on the audio thread.
+pub(crate) struct Room {
+    nodes: Vec<Node>,
+    order: Vec<usize>,
+    senders: Vec<(usize, usize)>,
+    ready: Box<[AtomicU64]>,
+}
+
+impl Room {
+    pub(crate) fn new(nodes: usize, jobs: usize) -> Self {
+        Self {
+            nodes: Vec::with_capacity(nodes),
+            order: Vec::with_capacity(nodes),
+            senders: Vec::with_capacity(3 * nodes),
+            ready: (0..jobs).map(|_| AtomicU64::new(EMPTY)).collect(),
+        }
+    }
+}
+
 /// A module with its strip and the buffers it renders into, built on the UI thread.
 pub(crate) struct Node {
     id: NodeId,
@@ -68,9 +101,17 @@ pub(crate) struct Node {
     output: [Vec<f32>; 2],
     pre: [Vec<f32>; 2],
     post: [Vec<f32>; 2],
+    /// Each send's signal times its gain, which the strip it feeds adds to its input.
+    pub(crate) sent: [[Vec<f32>; 2]; 3],
     changed_params: Box<[Option<f32>]>,
     indicators: Box<[f32]>,
     values: Arc<StripValues>,
+    /// The module's voice groups and its strip.
+    jobs: usize,
+    pub(crate) senders: Range<usize>,
+    /// The block's senders not yet done.
+    pub(crate) pending: AtomicUsize,
+    pub(crate) groups: Groups,
     /// The one-node vector the node came in, empty while it plays; it goes back in it, so
     /// neither way allocates on the audio thread.
     home: Vec<Node>,
@@ -154,9 +195,10 @@ impl Node {
     pub(crate) fn new(
         id: NodeId,
         module_type: &ModuleType,
-        module: Box<dyn Module>,
+        mut module: Box<dyn Module>,
         setup: &EngineSetup,
     ) -> Self {
+        let jobs = 1 + module.groups().len();
         let strip = Strip::new(setup.fs);
         let values = Arc::new(StripValues::default());
         values.publish(&strip, [0; 3]);
@@ -177,9 +219,14 @@ impl Node {
             output: buffers(setup.max_block),
             pre: buffers(setup.max_block),
             post: buffers(setup.max_block),
+            sent: std::array::from_fn(|_| buffers(setup.max_block)),
             changed_params: vec![None; module_type.params.len()].into_boxed_slice(),
             indicators: vec![0.0; module_type.indicators.len()].into_boxed_slice(),
             values,
+            jobs,
+            senders: 0..0,
+            pending: AtomicUsize::new(0),
+            groups: Groups::default(),
             home: Vec::new(),
             removed: false,
             waiting: 0,
@@ -196,8 +243,53 @@ impl Node {
             .map(|send| if send.target.is_some() { send.level } else { 0 })
     }
 
-    /// The module and the strip after it.
-    fn render(&mut self, frames: usize, transport: Transport) {
+    pub(crate) fn jobs(&self) -> usize {
+        self.jobs
+    }
+
+    /// The strips this one feeds through its sends.
+    pub(crate) fn targets(&self) -> impl Iterator<Item = usize> + use<> {
+        self.sends.map(|send| send.index).into_iter().flatten()
+    }
+
+    /// Adds a sender's send to the module's input.
+    pub(crate) fn gather(&mut self, sent: &[Vec<f32>; 2], frames: usize) {
+        for (input, sent) in self.input.iter_mut().zip(sent) {
+            for (y, x) in input[..frames].iter_mut().zip(&sent[..frames]) {
+                *y += x;
+            }
+        }
+    }
+
+    /// The module, the strip after it and the sends; for a module with voice groups only its
+    /// `begin`, returning the groups to render before `end`.
+    pub(crate) fn start(
+        &mut self,
+        frames: usize,
+        transport: Transport,
+        ramp: f32,
+    ) -> &mut [Box<dyn VoiceGroup>] {
+        if self.module.groups().is_empty() {
+            self.module_block(frames, transport, |module, block| module.process(block));
+            self.strip_and_sends(frames, ramp);
+            return &mut [];
+        }
+        self.module_block(frames, transport, |module, block| module.begin(block));
+        self.module.groups()
+    }
+
+    /// After the voice groups: the module's `end`, the strip and the sends.
+    pub(crate) fn end(&mut self, frames: usize, transport: Transport, ramp: f32) {
+        self.module_block(frames, transport, |module, block| module.end(block));
+        self.strip_and_sends(frames, ramp);
+    }
+
+    fn module_block(
+        &mut self,
+        frames: usize,
+        transport: Transport,
+        call: impl FnOnce(&mut dyn Module, &mut Block<'_>),
+    ) {
         let inputs = part(&self.input, 0..frames);
         let mut block = Block::new(
             &inputs[..self.inputs],
@@ -207,7 +299,10 @@ impl Node {
             &mut self.changed_params,
             &mut self.indicators,
         );
-        self.module.process(&mut block);
+        call(self.module.as_mut(), &mut block);
+    }
+
+    fn strip_and_sends(&mut self, frames: usize, ramp: f32) {
         process_strip(
             &mut self.strip,
             &self.track.strip_lanes.changes,
@@ -216,13 +311,50 @@ impl Node {
             &mut self.post,
             frames,
         );
+        for slot in 0..self.sends.len() {
+            self.feed_send(slot, frames, ramp);
+        }
+    }
+
+    /// The send's signal times its gain into `sent`, each lane entry at its frame.
+    fn feed_send(&mut self, slot: usize, frames: usize, ramp: f32) {
+        let send = &mut self.sends[slot];
+        if send.index.is_none() {
+            return;
+        }
+        let signal = if send.pre { &self.pre } else { &self.post };
+        let level = |send: &SendState| {
+            if send.fading {
+                0.0
+            } else {
+                volume_gain(send.level)
+            }
+        };
+        let mut target = level(send);
+        let mut changes = self
+            .track
+            .strip_lanes
+            .changes
+            .iter()
+            .filter(|change| change.control == Control::Send(slot))
+            .peekable();
+        for i in 0..frames {
+            while let Some(change) = changes.next_if(|change| change.frame == i) {
+                send.level = change.value.min(127);
+                target = level(send);
+            }
+            send.gain = approach(send.gain, target, ramp);
+            for (sent, x) in self.sent[slot].iter_mut().zip(signal) {
+                sent[i] = x[i] * send.gain;
+            }
+        }
     }
 }
 
 impl Engine {
     pub(crate) fn build(
         setup: EngineSetup,
-        nodes: usize,
+        room: Room,
         commands: Consumer<Message>,
         garbage: Producer<Garbage>,
         recorder: Recorder,
@@ -243,9 +375,12 @@ impl Engine {
             garbage,
             recorder,
             sync,
-            nodes: Vec::with_capacity(nodes),
-            order: Vec::with_capacity(nodes),
+            nodes: room.nodes,
+            order: room.order,
+            senders: room.senders,
+            ready: room.ready,
             order_stale: false,
+            pool: Pool::new(setup.workers, setup.realtime, setup.fs, setup.max_block),
             master: Master {
                 strip,
                 lanes: StripLanes::new(setup.fs, max_ticks(setup.fs, setup.max_block)),
@@ -362,17 +497,25 @@ impl Engine {
         for bus in &mut self.master.bus {
             bus[..frames].fill(0.0);
         }
-        for k in 0..self.order.len() {
-            let i = self.order[k];
-            self.nodes[i].render(frames, transport);
-            for slot in 0..self.nodes[i].sends.len() {
-                self.feed_send(i, slot, frames);
-            }
-            let node = &self.nodes[i];
-            for (bus, post) in self.master.bus.iter_mut().zip(&node.post) {
+        self.pool.run(
+            &mut self.nodes,
+            &self.senders,
+            &self.ready,
+            frames,
+            transport,
+            self.ramp,
+        );
+        for &i in &self.order {
+            for (bus, post) in self.master.bus.iter_mut().zip(&self.nodes[i].post) {
                 for (y, x) in bus.iter_mut().zip(&post[..frames]) {
                     *y += x;
                 }
+            }
+        }
+        for send in self.nodes.iter_mut().flat_map(|node| &mut node.sends) {
+            if send.fading && (send.gain == 0.0) {
+                *send = SendState::default();
+                self.order_stale = true;
             }
         }
         let master = &mut self.master;
@@ -638,43 +781,6 @@ impl Engine {
         post.get(channel).map(Vec::as_slice)
     }
 
-    fn feed_send(&mut self, source: usize, slot: usize, frames: usize) {
-        let Some(target) = self.nodes[source].sends[slot].index else {
-            return;
-        };
-        let (from, to) = pair_mut(&mut self.nodes, source, target);
-        let send = &mut from.sends[slot];
-        let signal = if send.pre { &from.pre } else { &from.post };
-        let level = |send: &SendState| {
-            if send.fading {
-                0.0
-            } else {
-                volume_gain(send.level)
-            }
-        };
-        let mut target = level(send);
-        let mut changes = from
-            .track
-            .strip_lanes
-            .changes
-            .iter()
-            .filter(|change| change.control == Control::Send(slot))
-            .peekable();
-        for i in 0..frames {
-            while let Some(change) = changes.next_if(|change| change.frame == i) {
-                send.level = change.value.min(127);
-                target = level(send);
-            }
-            send.gain = approach(send.gain, target, self.ramp);
-            for (input, x) in to.input.iter_mut().zip(signal) {
-                input[i] += x[i] * send.gain;
-            }
-        }
-        if send.fading && (send.gain == 0.0) {
-            *send = SendState::default();
-        }
-    }
-
     fn find(&self, id: NodeId) -> Option<usize> {
         self.nodes.iter().position(|node| node.id == id)
     }
@@ -687,11 +793,13 @@ impl Engine {
                 self.nodes.push(node);
                 self.order_stale = true;
             }
-            Message::Grow(mut nodes, order) => {
-                nodes.append(&mut self.nodes);
-                let nodes = std::mem::replace(&mut self.nodes, nodes);
-                let order = std::mem::replace(&mut self.order, order);
-                self.discard(Garbage::Nodes(nodes, order));
+            Message::Grow(mut room) => {
+                room.nodes.append(&mut self.nodes);
+                std::mem::swap(&mut self.nodes, &mut room.nodes);
+                std::mem::swap(&mut self.order, &mut room.order);
+                std::mem::swap(&mut self.senders, &mut room.senders);
+                std::mem::swap(&mut self.ready, &mut room.ready);
+                self.discard(Garbage::Room(room));
                 self.order_stale = true;
             }
             Message::MidiInput(port, input) => self.midi_inputs.push((port, input)),
@@ -1022,6 +1130,19 @@ impl Engine {
                 }
             }
         }
+        // Fading sends still feed their strips, which wait for them too.
+        self.senders.clear();
+        for target in 0..self.nodes.len() {
+            let first = self.senders.len();
+            for &source in &self.order {
+                for (slot, send) in self.nodes[source].sends.iter().enumerate() {
+                    if send.index == Some(target) {
+                        self.senders.push((source, slot));
+                    }
+                }
+            }
+            self.nodes[target].senders = first..self.senders.len();
+        }
         self.order_stale = false;
     }
 
@@ -1089,17 +1210,6 @@ fn set_send(send: &mut SendState, settings: Option<SendSettings>) {
     send.fading = false;
     send.pre = settings.pre;
     send.level = settings.level.min(127);
-}
-
-fn pair_mut<T>(items: &mut [T], a: usize, b: usize) -> (&mut T, &mut T) {
-    assert_ne!(a, b, "a strip does not send to itself");
-    if a < b {
-        let (left, right) = items.split_at_mut(b);
-        (&mut left[a], &mut right[0])
-    } else {
-        let (left, right) = items.split_at_mut(a);
-        (&mut right[0], &mut left[b])
-    }
 }
 
 #[cfg(test)]
@@ -1314,13 +1424,19 @@ mod tests {
     const SIXTEENTH: usize = 6000;
     const BAR: usize = 16 * SIXTEENTH;
 
-    fn engine(driver_inputs: usize, driver_outputs: usize) -> (Engine, Remote) {
-        Engine::new(EngineSetup {
+    fn setup(driver_inputs: usize, driver_outputs: usize) -> EngineSetup {
+        EngineSetup {
             fs: FS,
             max_block: BLOCK,
             driver_inputs,
             driver_outputs,
-        })
+            workers: 0,
+            realtime: false,
+        }
+    }
+
+    fn engine(driver_inputs: usize, driver_outputs: usize) -> (Engine, Remote) {
+        Engine::new(setup(driver_inputs, driver_outputs))
     }
 
     fn dc(remote: &mut Remote, id: u32, value: f32) -> NodeId {
@@ -1563,6 +1679,8 @@ mod tests {
                 max_block: BLOCK,
                 driver_inputs: 1,
                 driver_outputs: 2,
+                workers: 0,
+                realtime: false,
             },
             4,
             crate::record::RECORDED,
@@ -1829,6 +1947,8 @@ mod tests {
                 max_block: block,
                 driver_inputs: 0,
                 driver_outputs: 2,
+                workers: 0,
+                realtime: false,
             });
             let heard = recorder(&mut remote, 0, &INSTRUMENT);
             remote.send(Command::Timeline(Box::new(timeline.clone())));
@@ -2068,6 +2188,8 @@ mod tests {
                 max_block: BLOCK,
                 driver_inputs: 0,
                 driver_outputs: 2,
+                workers: 0,
+                realtime: false,
             });
             let frame =
                 |sixteenth: f64| (timeline.seconds_at(sixteenth / 16.0) * fs).ceil() as usize;
@@ -2279,7 +2401,9 @@ mod tests {
 
     #[test]
     fn process_allocates_nothing() {
-        let (mut engine, mut remote) = engine(2, 4);
+        let mut setup = setup(2, 4);
+        setup.workers = 2;
+        let (mut engine, mut remote) = Engine::new(setup);
         let instrument = dc(&mut remote, 0, 0.5);
         let effect = through(&mut remote, 1);
         let fading = through(&mut remote, 2);
@@ -2333,6 +2457,7 @@ mod tests {
             let mut slices: Vec<&mut [f32]> = outputs.iter_mut().map(Vec::as_mut_slice).collect();
             let inputs: [&[f32]; 2] = [&input, &input];
             allocations_in(|| engine.process(&inputs, &mut slices, BLOCK, Instant::now()))
+                + engine.pool.allocations()
         };
         assert_eq!(
             process(&mut engine),
@@ -2525,6 +2650,8 @@ mod tests {
             max_block: BLOCK,
             driver_inputs: 0,
             driver_outputs: 2,
+            workers: 0,
+            realtime: false,
         };
         let (mut engine, mut remote) = Engine::with_queues(setup, crate::remote::QUEUE, 4);
         let values = Arc::clone(remote.transport());

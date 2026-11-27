@@ -6,6 +6,7 @@ mod counting_alloc;
 mod engine;
 mod lanes;
 mod midi;
+mod pool;
 mod record;
 mod remote;
 mod sequence;

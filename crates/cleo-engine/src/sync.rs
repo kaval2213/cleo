@@ -267,6 +267,8 @@ mod tests {
             max_block: BLOCK,
             driver_inputs: 0,
             driver_outputs: 2,
+            workers: 0,
+            realtime: false,
         })
     }
 

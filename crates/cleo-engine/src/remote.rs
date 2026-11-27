@@ -1,4 +1,4 @@
-use crate::engine::{Engine, EngineSetup, Node};
+use crate::engine::{Engine, EngineSetup, Node, Room};
 use crate::lanes::{Control, Lane};
 use crate::midi::{self, InputQueues, Learned, MidiInput, PortId};
 use crate::record::{RECORDED, Recorded, Recorder};
@@ -16,6 +16,7 @@ use std::sync::atomic::Ordering::Relaxed;
 
 pub(crate) const QUEUE: usize = 4096;
 const FIRST_NODES: usize = 64;
+const FIRST_JOBS: usize = 128;
 
 /// A module's strip, chosen by the UI; stays the module's while it lives.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -146,8 +147,8 @@ pub(crate) enum Message {
     Command(Command),
     /// A vector of the one node.
     Add(Vec<Node>),
-    /// Larger empty node and order vectors, so adding never allocates on the audio thread.
-    Grow(Vec<Node>, Vec<usize>),
+    /// More room, so adding never allocates on the audio thread.
+    Grow(Room),
     MidiInput(PortId, InputQueues),
 }
 
@@ -155,7 +156,7 @@ pub(crate) enum Message {
 pub(crate) enum Garbage {
     /// A removed node in its vector of one.
     Node(Vec<Node>),
-    Nodes(Vec<Node>, Vec<usize>),
+    Room(Room),
     Plugs(Box<[usize]>),
     Timeline(Box<Timeline>),
     PatternScore(Box<PatternScore>),
@@ -178,6 +179,9 @@ pub struct Remote {
     transport: Arc<TransportValues>,
     pub(crate) nodes: usize,
     capacity: usize,
+    /// The nodes' jobs: each strip and voice group.
+    jobs: usize,
+    job_capacity: usize,
     midi_dropped: Arc<AtomicU64>,
     sync_out: Option<Consumer<SyncOut>>,
     sync_dropped: Arc<AtomicU64>,
@@ -204,7 +208,7 @@ impl Engine {
         let (sync, sync_out) = Synchroniser::new(setup.fs, Arc::clone(&sync_dropped));
         let engine = Engine::build(
             setup,
-            FIRST_NODES,
+            Room::new(FIRST_NODES, FIRST_JOBS),
             command_queue,
             garbage_queue,
             recorder,
@@ -222,6 +226,8 @@ impl Engine {
             transport,
             nodes: 0,
             capacity: FIRST_NODES,
+            jobs: 0,
+            job_capacity: FIRST_JOBS,
             midi_dropped: Arc::default(),
             sync_out: Some(sync_out),
             sync_dropped,
@@ -287,15 +293,14 @@ impl Remote {
         module_type: &ModuleType,
         module: Box<dyn Module>,
     ) -> Arc<StripValues> {
-        if self.nodes == self.capacity {
+        let node = Node::new(id, module_type, module, &self.setup);
+        if (self.nodes == self.capacity) || (self.jobs + node.jobs() > self.job_capacity) {
             self.capacity *= 2;
-            self.queue(Message::Grow(
-                Vec::with_capacity(self.capacity),
-                Vec::with_capacity(self.capacity),
-            ));
+            self.job_capacity = (2 * self.job_capacity).max(self.jobs + node.jobs());
+            self.queue(Message::Grow(Room::new(self.capacity, self.job_capacity)));
         }
         self.nodes += 1;
-        let node = Node::new(id, module_type, module, &self.setup);
+        self.jobs += node.jobs();
         let values = Arc::clone(node.values());
         self.queue(Message::Add(vec![node]));
         values
@@ -307,9 +312,10 @@ impl Remote {
             match garbage {
                 Garbage::Node(node) => {
                     self.nodes -= 1;
+                    self.jobs -= node[0].jobs();
                     drop(node);
                 }
-                Garbage::Nodes(nodes, order) => drop((nodes, order)),
+                Garbage::Room(room) => drop(room),
                 Garbage::Plugs(plugs) => drop(plugs),
                 Garbage::Timeline(timeline) => drop(timeline),
                 Garbage::PatternScore(score) => drop(score),

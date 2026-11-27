@@ -8,6 +8,7 @@ description = "Cleo's audio-thread graph: transport, track playback, strips, sen
 publish = false
 
 [dependencies]
+audio_thread_priority.workspace = true
 cleo-dsp = { path = "../cleo-dsp" }
 cleo-module = { path = "../cleo-module" }
 rtrb.workspace = true

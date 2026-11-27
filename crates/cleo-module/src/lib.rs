@@ -113,8 +113,9 @@ pub trait Module: Send {
     fn end(&mut self, _block: &mut Block<'_>) {}
 }
 
-/// Voices that render into their own bus and touch nothing else of the module.
-pub trait VoiceGroup: Send {
+/// Voices that render into their own bus and touch nothing else of the module; the module reads
+/// the buses in `end` through `&dyn Any`'s downcast to its own group type.
+pub trait VoiceGroup: Any + Send {
     fn render(&mut self, frames: usize);
 }
 
