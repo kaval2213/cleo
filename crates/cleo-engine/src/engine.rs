@@ -1,5 +1,6 @@
 use crate::remote::{Command, Garbage, Message, NodeId, SendSettings, StripId};
 use crate::strip::{Strip, StripControl, StripValues, approach, ramp_factor, volume_gain};
+use crate::transport::{Playhead, Tick, TransportValues};
 use cleo_dsp::written_buffer;
 use cleo_module::{Block, Module, ModuleType, Transport};
 use rtrb::{Consumer, Producer};
@@ -25,6 +26,8 @@ pub struct Engine {
     order: Vec<usize>,
     order_stale: bool,
     master: Master,
+    playhead: Playhead,
+    transport: Arc<TransportValues>,
     driver_inputs: Vec<DriverInput>,
     /// One source a driver output.
     driver_outputs: Vec<Option<(StripId, usize)>>,
@@ -133,12 +136,12 @@ impl Node {
     }
 
     /// The module and the strip after it.
-    fn render(&mut self, frames: usize) {
+    fn render(&mut self, frames: usize, transport: Transport) {
         let inputs = first_ref(&self.input, frames);
         let mut block = Block::new(
             &inputs[..self.inputs],
             first(&mut self.output, frames),
-            Transport::default(),
+            transport,
             &mut [],
             &mut self.changed_params,
             &mut self.indicators,
@@ -181,6 +184,8 @@ impl Engine {
                 post: buffers(setup.max_block),
                 values,
             },
+            playhead: Playhead::new(setup.fs, setup.max_block),
+            transport: Arc::default(),
             driver_inputs: (0..setup.driver_inputs)
                 .map(|_| DriverInput {
                     gain: 1.0,
@@ -194,6 +199,15 @@ impl Engine {
 
     pub(crate) fn master_values(&self) -> &Arc<StripValues> {
         &self.master.values
+    }
+
+    pub(crate) fn transport_values(&self) -> &Arc<TransportValues> {
+        &self.transport
+    }
+
+    /// Where ticks started in the last block, from its first frame.
+    pub fn ticks(&self) -> &[Tick] {
+        self.playhead.ticks()
     }
 
     /// Renders `frames` frames of the driver's channels, in blocks of at most the largest.
@@ -224,6 +238,7 @@ impl Engine {
             self.sort();
         }
         let frames = range.len();
+        let transport = self.playhead.advance(frames);
         for (channel, input) in self.driver_inputs.iter_mut().enumerate() {
             let source = inputs.get(channel).map(|source| &source[range.clone()]);
             for (i, y) in input.buffer[..frames].iter_mut().enumerate() {
@@ -246,7 +261,7 @@ impl Engine {
         }
         for k in 0..self.order.len() {
             let i = self.order[k];
-            self.nodes[i].render(frames);
+            self.nodes[i].render(frames, transport);
             for slot in 0..self.nodes[i].sends.len() {
                 self.feed_send(i, slot, frames);
             }
@@ -274,6 +289,7 @@ impl Engine {
             node.values.publish(&node.strip, node.send_levels());
         }
         self.master.values.publish(&self.master.strip, [0; 3]);
+        self.transport.publish(&self.playhead.transport());
     }
 
     fn driver_output_source(&self, channel: usize) -> Option<&[f32]> {
@@ -382,6 +398,28 @@ impl Engine {
                     input.target = gain;
                 }
             }
+            Command::Play => self.playhead.play(),
+            Command::Stop => {
+                self.playhead.stop();
+                self.stop_modules();
+            }
+            Command::Locate(position) => {
+                self.stop_modules();
+                self.playhead.locate(position);
+            }
+            Command::Record(on) => self.playhead.record(on),
+            Command::Loop { on, start, end } => self.playhead.set_loop(on, start, end),
+            Command::Shuffle(percent) => self.playhead.shuffle(percent),
+            Command::Timeline(timeline) => {
+                let replaced = self.playhead.set_timeline(timeline);
+                self.discard(Garbage::Timeline(replaced));
+            }
+        }
+    }
+
+    fn stop_modules(&mut self) {
+        for node in &mut self.nodes {
+            node.module.stop();
         }
     }
 
@@ -584,6 +622,23 @@ mod tests {
         }
 
         fn stop(&mut self) {}
+    }
+
+    /// Keeps the transport of its last block and counts its stops.
+    struct Probe(Arc<std::sync::Mutex<(Transport, usize)>>);
+
+    impl Module for Probe {
+        fn process(&mut self, block: &mut Block<'_>) {
+            self.0.lock().expect("the test holds no lock").0 = block.transport;
+        }
+
+        fn edit(&mut self, _: Box<dyn Any + Send>) -> Option<Box<dyn Any + Send>> {
+            None
+        }
+
+        fn stop(&mut self) {
+            self.0.lock().expect("the test holds no lock").1 += 1;
+        }
     }
 
     fn engine(driver_inputs: usize, driver_outputs: usize) -> (Engine, Remote) {
@@ -859,6 +914,49 @@ mod tests {
     }
 
     #[test]
+    fn modules_get_the_transport_and_stop_with_it() {
+        let (mut engine, mut remote) = engine(0, 2);
+        let probe = Arc::default();
+        remote.add_node(NodeId(0), &INSTRUMENT, Box::new(Probe(Arc::clone(&probe))));
+        let seen = || *probe.lock().expect("the engine holds no lock");
+        let mut timeline = Box::<crate::Timeline>::default();
+        timeline.tempo = 90;
+        remote.send(Command::Timeline(timeline));
+        remote.send(Command::Locate(2.25));
+        remote.send(Command::Record(true));
+        remote.send(Command::Play);
+        run(&mut engine, 0.0, BLOCK);
+        let (transport, stops) = seen();
+        assert_eq!(
+            (transport.bar, transport.sixteenth, transport.position),
+            (2, 4, 2.25),
+        );
+        assert_eq!(
+            (transport.playing, transport.recording, transport.tempo_bpm),
+            (true, true, 90.0),
+        );
+        assert_eq!(stops, 1, "the locate stopped the notes");
+        run(&mut engine, 0.0, 10 * BLOCK);
+        let values = Arc::clone(remote.transport());
+        assert_eq!(
+            (values.playing(), values.recording(), values.tempo()),
+            (true, true, 90)
+        );
+        let expected = 2.25 + 11.0 * BLOCK as f64 / FS * 90.0 / 240.0;
+        assert!((values.position() - expected).abs() < 1e-9);
+        remote.send(Command::Stop);
+        run(&mut engine, 0.0, BLOCK);
+        let (transport, stops) = seen();
+        assert_eq!((transport.playing, transport.recording), (false, false));
+        assert_eq!(stops, 2);
+        assert_eq!(
+            transport.position,
+            values.position(),
+            "stopped where it was"
+        );
+    }
+
+    #[test]
     fn process_allocates_nothing() {
         let (mut engine, mut remote) = engine(2, 4);
         let instrument = dc(&mut remote, 0, 0.5);
@@ -888,6 +986,14 @@ mod tests {
             source: Some((StripId::Node(effect), 0)),
         });
         strip(&mut remote, effect, StripControl::Equaliser(true));
+        remote.send(Command::Timeline(Box::default()));
+        remote.send(Command::Loop {
+            on: true,
+            start: 0,
+            end: 1,
+        });
+        remote.send(Command::Shuffle(70));
+        remote.send(Command::Play);
         let input = vec![0.25; BLOCK];
         let mut outputs = vec![vec![0.0; BLOCK]; 4];
         let mut process = |engine: &mut Engine| {
@@ -906,8 +1012,12 @@ mod tests {
             slot: 0,
             send: None,
         });
-        for _ in 0..40 {
-            assert_eq!(process(&mut engine), 0, "fading and handing back");
+        for _ in 0..400 {
+            assert_eq!(
+                process(&mut engine),
+                0,
+                "fading, handing back, playing the loop"
+            );
         }
         assert!(engine.find(fading).is_none());
     }

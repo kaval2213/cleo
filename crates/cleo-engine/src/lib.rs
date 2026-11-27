@@ -6,7 +6,9 @@ mod counting_alloc;
 mod engine;
 mod remote;
 mod strip;
+mod transport;
 
 pub use engine::{Engine, EngineSetup};
 pub use remote::{Command, NodeId, Remote, SendSettings, StripId};
 pub use strip::{Band, StripControl, StripSettings, StripValues};
+pub use transport::{BARS, Tick, Timeline, TransportValues};

@@ -1,5 +1,6 @@
 use crate::engine::{Engine, EngineSetup, Node};
 use crate::strip::{StripControl, StripValues};
+use crate::transport::{Timeline, TransportValues};
 use cleo_module::{Module, ModuleType};
 use rtrb::{Consumer, Producer, PushError, RingBuffer};
 use std::collections::VecDeque;
@@ -54,7 +55,25 @@ pub enum Command {
         source: Option<(StripId, usize)>,
     },
     /// A driver input's linear gain, shared by every module plugged to it.
-    InputGain { driver: usize, gain: f32 },
+    InputGain {
+        driver: usize,
+        gain: f32,
+    },
+    Play,
+    /// Ends recording; every module stops its notes.
+    Stop,
+    /// To a position in bars; every module stops its notes.
+    Locate(f64),
+    Record(bool),
+    /// Bars `start` to before `end`.
+    Loop {
+        on: bool,
+        start: u16,
+        end: u16,
+    },
+    /// 0–100 %.
+    Shuffle(u8),
+    Timeline(Box<Timeline>),
 }
 
 pub(crate) enum Message {
@@ -71,6 +90,7 @@ pub(crate) enum Garbage {
     Node(Vec<Node>),
     Nodes(Vec<Node>, Vec<usize>),
     Plugs(Box<[usize]>),
+    Timeline(Box<Timeline>),
 }
 
 /// The UI's end of the engine: commands in, garbage back.
@@ -81,6 +101,7 @@ pub struct Remote {
     garbage: Consumer<Garbage>,
     setup: EngineSetup,
     master: Arc<StripValues>,
+    transport: Arc<TransportValues>,
     pub(crate) nodes: usize,
     capacity: usize,
 }
@@ -96,12 +117,14 @@ impl Engine {
         let (garbage_queue, garbage) = RingBuffer::new(capacity);
         let engine = Engine::build(setup, FIRST_NODES, command_queue, garbage_queue);
         let master = Arc::clone(engine.master_values());
+        let transport = Arc::clone(engine.transport_values());
         let remote = Remote {
             commands,
             pending: VecDeque::new(),
             garbage,
             setup,
             master,
+            transport,
             nodes: 0,
             capacity: FIRST_NODES,
         };
@@ -112,6 +135,10 @@ impl Engine {
 impl Remote {
     pub fn master(&self) -> &Arc<StripValues> {
         &self.master
+    }
+
+    pub fn transport(&self) -> &Arc<TransportValues> {
+        &self.transport
     }
 
     pub fn send(&mut self, command: Command) {
@@ -149,6 +176,7 @@ impl Remote {
                 }
                 Garbage::Nodes(nodes, order) => drop((nodes, order)),
                 Garbage::Plugs(plugs) => drop(plugs),
+                Garbage::Timeline(timeline) => drop(timeline),
             }
         }
         while let Some(message) = self.pending.pop_front() {
