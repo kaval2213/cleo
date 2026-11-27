@@ -7,6 +7,13 @@ name = "cleo-dsp"
 version = "0.1.0"
 
 [[package]]
+name = "cleo-engine"
+version = "0.1.0"
+dependencies = [
+ "cleo-dsp",
+]
+
+[[package]]
 name = "cleo-module"
 version = "0.1.0"
 
