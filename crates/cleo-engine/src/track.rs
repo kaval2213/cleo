@@ -1,4 +1,5 @@
-use crate::transport::{BARS, Tick};
+use crate::sequence::{self, Sequences};
+use crate::transport::{BARS, Tick, Timeline};
 use cleo_module::{Event, EventKind, Transport};
 
 /// Per bar the pattern that starts there; `None` continues the one before.
@@ -15,11 +16,12 @@ pub(crate) struct Cues {
     pub(crate) start: bool,
 }
 
-/// A node's scores and the events they make for its module each block.
+/// A node's scores and sequences, and the events they make for its module each block.
 pub(crate) struct Track {
     uses_patterns: bool,
     pub(crate) patterns: Box<PatternScore>,
     pub(crate) mutes: Box<MuteScore>,
+    pub(crate) sequences: Sequences,
     pattern: u8,
     /// Chosen while playing, plays from the next bar start.
     selection: Option<u8>,
@@ -35,11 +37,13 @@ impl Track {
             uses_patterns,
             patterns: Box::new([None; BARS]),
             mutes: Box::new([false; BARS]),
+            sequences: Sequences::new(),
             pattern: 0,
             selection: None,
             announce: false,
-            // Per sixteenth a pattern and a step, the first sixteenth's pair, play and stop.
-            events: Vec::with_capacity(2 * max_ticks + 4),
+            // Per sixteenth a pattern and a step, the first sixteenth's pair, play and stop; then
+            // the sequences' events.
+            events: Vec::with_capacity(2 * max_ticks + 4 + sequence::ROOM),
         }
     }
 
@@ -65,8 +69,16 @@ impl Track {
         transport.playing && self.mutes[usize::from(transport.bar)]
     }
 
-    /// The block's events: `transport` is at its first frame, `ticks` start within it.
-    pub(crate) fn fill(&mut self, cues: Cues, transport: &Transport, ticks: &[Tick]) {
+    /// The block's events: `transport` is at its first frame, `ticks` start within it, its
+    /// frames play `positions`.
+    pub(crate) fn fill(
+        &mut self,
+        cues: Cues,
+        transport: &Transport,
+        ticks: &[Tick],
+        positions: &[f64],
+        timeline: &Timeline,
+    ) {
         self.events.clear();
         if cues.stop {
             self.push(0, EventKind::Stop);
@@ -94,6 +106,10 @@ impl Track {
             }
             self.step(tick.frame, tick.bar, tick.sixteenth);
         }
+        if cues.start || cues.stop {
+            self.sequences.restart(&mut self.events);
+        }
+        self.sequences.play(positions, timeline, &mut self.events);
     }
 
     fn bar_start(&mut self, frame: usize, bar: u16) {
@@ -111,7 +127,7 @@ impl Track {
             EventKind::Step {
                 bar,
                 sixteenth,
-                sequence: false,
+                sequence: self.sequences.covers(bar),
             },
         );
     }

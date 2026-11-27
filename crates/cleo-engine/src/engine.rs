@@ -246,8 +246,13 @@ impl Engine {
             // shortcut: a muted bar mutes from the first block starting in it, up to a block late;
             // split the strip's block at bar starts if the late edge is heard.
             node.strip.mute_bar(node.track.muted(&transport));
-            node.track
-                .fill(self.cues, &transport, self.playhead.ticks());
+            node.track.fill(
+                self.cues,
+                &transport,
+                self.playhead.ticks(),
+                self.playhead.positions(),
+                self.playhead.timeline(),
+            );
         }
         self.cues = Cues {
             start: self.cues.start && !transport.playing,
@@ -417,15 +422,7 @@ impl Engine {
                 self.cues.play = true;
                 self.cues.start = true;
             }
-            Command::Stop => {
-                self.playhead.stop();
-                self.stop_modules();
-                for node in &mut self.nodes {
-                    node.track.stopped();
-                }
-                self.cues.stop = true;
-                self.cues.play = false;
-            }
+            Command::Stop => self.stop(),
             Command::Locate(position) => {
                 self.stop_modules();
                 self.playhead.locate(position);
@@ -450,6 +447,15 @@ impl Engine {
                 }
                 self.discard(Garbage::MuteScore(score));
             }
+            Command::Sequences {
+                node,
+                mut sequences,
+            } => {
+                if let Some(i) = self.find(node) {
+                    sequences = self.nodes[i].track.sequences.replace(sequences);
+                }
+                self.discard(Garbage::Sequences(sequences));
+            }
             Command::SelectPattern { node, pattern } => {
                 let playing = self.playhead.transport().playing;
                 if let Some(i) = self.find(node) {
@@ -457,6 +463,16 @@ impl Engine {
                 }
             }
         }
+    }
+
+    fn stop(&mut self) {
+        self.playhead.stop();
+        self.stop_modules();
+        for node in &mut self.nodes {
+            node.track.stopped();
+        }
+        self.cues.stop = true;
+        self.cues.play = false;
     }
 
     fn stop_modules(&mut self) {
@@ -605,7 +621,8 @@ mod tests {
     use super::*;
     use crate::counting_alloc::allocations_in;
     use crate::remote::Remote;
-    use cleo_module::{EventKind, Kind};
+    use crate::{SeqEvent, SeqKind, Sequence};
+    use cleo_module::{EventKind, Kind, Midi};
     use std::any::Any;
     use std::f32::consts::FRAC_1_SQRT_2;
 
@@ -749,6 +766,52 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    fn midi_heard(heard: &Heard) -> Vec<(usize, Midi)> {
+        let heard = heard.lock().expect("the engine holds no lock");
+        heard
+            .iter()
+            .filter_map(|&(frame, kind)| match kind {
+                EventKind::Midi(midi) => Some((frame, midi)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn note(tick: u32, key: u8, length: u32) -> SeqEvent {
+        SeqEvent {
+            tick,
+            kind: SeqKind::Note {
+                channel: 0,
+                key,
+                velocity: 100,
+                length,
+            },
+        }
+    }
+
+    fn on(key: u8) -> Midi {
+        Midi::NoteOn {
+            channel: 0,
+            key,
+            velocity: 100,
+        }
+    }
+
+    fn off(key: u8) -> Midi {
+        Midi::NoteOff {
+            channel: 0,
+            key,
+            velocity: 0,
+        }
+    }
+
+    fn sequences(remote: &mut Remote, node: u32, sequences: Vec<Sequence>) {
+        remote.send(Command::Sequences {
+            node: NodeId(node),
+            sequences: sequences.into_boxed_slice(),
+        });
     }
 
     fn tempo(remote: &mut Remote, tempo: u16) {
@@ -1244,6 +1307,200 @@ mod tests {
     }
 
     #[test]
+    fn note_off_is_due_at_date_plus_length() {
+        let timeline = crate::Timeline {
+            tempo: 123,
+            ..crate::Timeline::default()
+        };
+        // 480 ticks a quarter: a bar is 1920 ticks; the second note ends in bar 1.
+        let notes = [(7, 60, 1001), (1800, 62, 300)];
+        let frame =
+            |tick: u32| (timeline.seconds_at(f64::from(tick) / 1920.0) * FS).ceil() as usize;
+        let mut expected = Vec::new();
+        for (tick, key, length) in notes {
+            expected.push((frame(tick), on(key)));
+            expected.push((frame(tick + length), off(key)));
+        }
+        expected.sort_by_key(|&(frame, _)| frame);
+        for block in [64, 256, 1000] {
+            let (mut engine, mut remote) = Engine::new(EngineSetup {
+                fs: FS,
+                max_block: block,
+                driver_inputs: 0,
+                driver_outputs: 2,
+            });
+            let heard = recorder(&mut remote, 0, &INSTRUMENT);
+            remote.send(Command::Timeline(Box::new(timeline.clone())));
+            let events = notes.map(|(tick, key, length)| note(tick, key, length));
+            sequences(
+                &mut remote,
+                0,
+                vec![Sequence::new(0, 2, 480, events.to_vec())],
+            );
+            remote.send(Command::Play);
+            run(&mut engine, 0.0, 2 * frame(1920));
+            assert_eq!(midi_heard(&heard), expected, "blocks of {block}");
+        }
+    }
+
+    #[test]
+    fn no_sequence_event_is_dropped() {
+        let (mut engine, mut remote) = engine(0, 2);
+        let heard = recorder(&mut remote, 0, &INSTRUMENT);
+        tempo(&mut remote, 120);
+        let control = |i: usize| Midi::Control {
+            channel: 0,
+            controller: (i / 128) as u8,
+            value: (i % 128) as u8,
+        };
+        // All on the second sixteenth, 4 ticks a quarter.
+        let events = (0..4096)
+            .map(|i| SeqEvent {
+                tick: 1,
+                kind: SeqKind::Midi(control(i)),
+            })
+            .collect();
+        sequences(&mut remote, 0, vec![Sequence::new(0, 1, 4, events)]);
+        remote.send(Command::Play);
+        run(&mut engine, 0.0, BAR);
+        let heard = midi_heard(&heard);
+        let expected: Vec<_> = (0..4096).map(control).collect();
+        assert_eq!(
+            heard.iter().map(|&(_, midi)| midi).collect::<Vec<_>>(),
+            expected
+        );
+        let on_time = heard
+            .iter()
+            .filter(|&&(frame, _)| frame == SIXTEENTH)
+            .count();
+        assert!(on_time < 4096, "more than a block's room");
+        assert!(
+            heard[on_time..]
+                .iter()
+                .all(|&(frame, _)| (frame > SIXTEENTH) && (frame % BLOCK == 0)),
+            "the rest at the next blocks' starts",
+        );
+    }
+
+    #[test]
+    fn loop_jump_ends_the_held_notes_at_the_jump() {
+        let (mut engine, mut remote) = engine(0, 2);
+        let heard = recorder(&mut remote, 0, &INSTRUMENT);
+        tempo(&mut remote, 120);
+        remote.send(Command::Loop {
+            on: true,
+            start: 0,
+            end: 1,
+        });
+        // From the thirteenth sixteenth for eight: past the loop's end.
+        sequences(
+            &mut remote,
+            0,
+            vec![Sequence::new(0, 1, 4, vec![note(12, 60, 8)])],
+        );
+        remote.send(Command::Play);
+        run(&mut engine, 0.0, 2 * BAR + 13 * SIXTEENTH);
+        let start = 12 * SIXTEENTH;
+        assert_eq!(
+            midi_heard(&heard),
+            [
+                (start, on(60)),
+                (BAR, off(60)),
+                (BAR + start, on(60)),
+                (2 * BAR, off(60)),
+                (2 * BAR + start, on(60)),
+            ],
+        );
+    }
+
+    #[test]
+    fn short_bar_plays_its_first_sixteenths_of_the_sequence() {
+        let (mut engine, mut remote) = engine(0, 2);
+        let heard = recorder(&mut remote, 0, &INSTRUMENT);
+        let mut timeline = Box::new(crate::Timeline {
+            tempo: 120,
+            ..crate::Timeline::default()
+        });
+        timeline.bar_lengths[0] = 8;
+        remote.send(Command::Timeline(timeline));
+        // Ends in bar 0's cut part; starts in it; starts bar 1.
+        let notes = vec![note(4, 60, 6), note(12, 62, 1), note(16, 64, 1)];
+        sequences(&mut remote, 0, vec![Sequence::new(0, 2, 4, notes)]);
+        remote.send(Command::Play);
+        run(&mut engine, 0.0, 9 * SIXTEENTH);
+        let bar_1 = 8 * SIXTEENTH;
+        assert_eq!(
+            midi_heard(&heard),
+            [(4 * SIXTEENTH, on(60)), (bar_1, off(60)), (bar_1, on(64))],
+        );
+    }
+
+    #[test]
+    fn bar_under_a_sequence_steps_as_a_sequence() {
+        let (mut engine, mut remote) = engine(0, 2);
+        let heard = recorder(&mut remote, 0, &INSTRUMENT);
+        // A tempo whose bar starts fall between frames.
+        tempo(&mut remote, 123);
+        sequences(
+            &mut remote,
+            0,
+            vec![Sequence::new(1, 2, 4, vec![note(0, 60, 1)])],
+        );
+        remote.send(Command::Play);
+        // Three and a half bars.
+        run(&mut engine, 0.0, 7 * BAR * 60 / 123);
+        let bars: Vec<_> = heard
+            .lock()
+            .expect("the engine holds no lock")
+            .iter()
+            .filter_map(|&(frame, kind)| match kind {
+                EventKind::Step {
+                    bar,
+                    sixteenth: 0,
+                    sequence,
+                } => Some((frame, bar, sequence)),
+                _ => None,
+            })
+            .collect();
+        let flags: Vec<_> = bars
+            .iter()
+            .map(|&(_, bar, sequence)| (bar, sequence))
+            .collect();
+        assert_eq!(flags, [(0, false), (1, true), (2, true), (3, false)]);
+        assert_eq!(
+            midi_heard(&heard)[0],
+            (bars[1].0, on(60)),
+            "the sequence's first note at its bar start",
+        );
+    }
+
+    #[test]
+    fn replaced_sequences_do_not_replay_what_played() {
+        let (mut engine, mut remote) = engine(0, 2);
+        let heard = recorder(&mut remote, 0, &INSTRUMENT);
+        tempo(&mut remote, 120);
+        sequences(
+            &mut remote,
+            0,
+            vec![Sequence::new(0, 1, 4, vec![note(2, 60, 1)])],
+        );
+        remote.send(Command::Play);
+        run(&mut engine, 0.0, 4 * SIXTEENTH);
+        let notes = vec![note(2, 60, 1), note(6, 62, 1)];
+        sequences(&mut remote, 0, vec![Sequence::new(0, 1, 4, notes)]);
+        run(&mut engine, 0.0, 8 * SIXTEENTH);
+        assert_eq!(
+            midi_heard(&heard),
+            [
+                (2 * SIXTEENTH, on(60)),
+                (3 * SIXTEENTH, off(60)),
+                (6 * SIXTEENTH, on(62)),
+                (7 * SIXTEENTH, off(62)),
+            ],
+        );
+    }
+
+    #[test]
     fn process_allocates_nothing() {
         let (mut engine, mut remote) = engine(2, 4);
         let instrument = dc(&mut remote, 0, 0.5);
@@ -1294,6 +1551,16 @@ mod tests {
             node: instrument,
             score: mutes,
         });
+        // Notes held past the loop's end, and more events than a block's room.
+        let mut events = vec![note(12, 60, 8), note(14, 61, 8)];
+        events.extend((0..2000).map(|_| SeqEvent {
+            tick: 3,
+            kind: SeqKind::Midi(Midi::ChannelPressure {
+                channel: 0,
+                pressure: 1,
+            }),
+        }));
+        sequences(&mut remote, 0, vec![Sequence::new(0, 1, 4, events)]);
         remote.send(Command::Play);
         let input = vec![0.25; BLOCK];
         let mut outputs = vec![vec![0.0; BLOCK]; 4];
@@ -1318,6 +1585,11 @@ mod tests {
             pattern: 3,
         });
         remote.send(Command::Locate(0.5));
+        sequences(
+            &mut remote,
+            0,
+            vec![Sequence::new(0, 1, 4, vec![note(10, 62, 9)])],
+        );
         for _ in 0..400 {
             assert_eq!(
                 process(&mut engine),

@@ -154,6 +154,7 @@ pub(crate) struct Playhead {
     playing: bool,
     recording: bool,
     ticks: Vec<Tick>,
+    positions: Vec<f64>,
 }
 
 impl Playhead {
@@ -176,6 +177,7 @@ impl Playhead {
             playing: false,
             recording: false,
             ticks: Vec::with_capacity(max_ticks(fs, max_block)),
+            positions: Vec::with_capacity(max_block),
         }
     }
 
@@ -237,21 +239,38 @@ impl Playhead {
         &self.ticks
     }
 
-    /// Moves on by `frames`, noting where ticks start; the transport at the block's first frame.
+    /// Each frame's position in the last block, empty while stopped.
+    pub(crate) fn positions(&self) -> &[f64] {
+        &self.positions
+    }
+
+    pub(crate) fn timeline(&self) -> &Timeline {
+        &self.timeline
+    }
+
+    /// Moves on by `frames`, noting where ticks start and each frame's position; the transport
+    /// at the block's first frame.
     pub(crate) fn advance(&mut self, frames: usize) -> Transport {
         self.ticks.clear();
+        self.positions.clear();
         if self.playing {
             self.cross(0);
+            self.positions.push(self.position());
         }
         let transport = self.transport();
         if self.playing {
             for frame in 1..frames {
                 self.phase += self.speed();
                 self.cross(frame);
+                self.positions.push(self.position());
             }
             self.phase += self.speed();
         }
         transport
+    }
+
+    fn position(&self) -> f64 {
+        f64::from(self.bar) + (f64::from(self.sixteenth) + self.phase / f64::from(TICKS)) / 16.0
     }
 
     pub(crate) fn transport(&self) -> Transport {
@@ -262,8 +281,7 @@ impl Playhead {
             bar: self.bar,
             sixteenth: self.sixteenth,
             tick: self.tick,
-            position: f64::from(self.bar)
-                + (f64::from(self.sixteenth) + self.phase / f64::from(TICKS)) / 16.0,
+            position: self.position(),
             input_latency_frames: 0,
         }
     }

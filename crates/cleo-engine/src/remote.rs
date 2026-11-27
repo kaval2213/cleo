@@ -1,4 +1,5 @@
 use crate::engine::{Engine, EngineSetup, Node};
+use crate::sequence::Sequence;
 use crate::strip::{StripControl, StripValues};
 use crate::track::{MuteScore, PatternScore};
 use crate::transport::{Timeline, TransportValues};
@@ -83,6 +84,11 @@ pub enum Command {
         node: NodeId,
         score: Box<MuteScore>,
     },
+    /// Replaces every sequence of the track; what played already does not play again.
+    Sequences {
+        node: NodeId,
+        sequences: Box<[Sequence]>,
+    },
     /// Plays at once while stopped, from the next bar start while playing.
     SelectPattern {
         node: NodeId,
@@ -107,6 +113,7 @@ pub(crate) enum Garbage {
     Timeline(Box<Timeline>),
     PatternScore(Box<PatternScore>),
     MuteScore(Box<MuteScore>),
+    Sequences(Box<[Sequence]>),
 }
 
 /// The UI's end of the engine: commands in, garbage back.
@@ -195,6 +202,7 @@ impl Remote {
                 Garbage::Timeline(timeline) => drop(timeline),
                 Garbage::PatternScore(score) => drop(score),
                 Garbage::MuteScore(score) => drop(score),
+                Garbage::Sequences(sequences) => drop(sequences),
             }
         }
         while let Some(message) = self.pending.pop_front() {
