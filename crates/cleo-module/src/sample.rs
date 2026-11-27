@@ -1,0 +1,56 @@
+/// A sample as its source holds it, planar at the source's rate, shared by `Arc` and never
+/// changed.
+#[derive(Debug)]
+pub struct SampleData {
+    fs: f64,
+    frames: usize,
+    samples: Samples,
+}
+
+#[derive(Debug)]
+pub enum Samples {
+    /// A 16-bit source; a value is `x as f32 * scale`.
+    I16 {
+        channels: Box<[Box<[i16]>]>,
+        scale: f32,
+    },
+    F32(Box<[Box<[f32]>]>),
+}
+
+impl SampleData {
+    pub fn new(fs: f64, samples: Samples) -> Self {
+        let lengths: Vec<usize> = match &samples {
+            Samples::I16 { channels, .. } => channels.iter().map(|c| c.len()).collect(),
+            Samples::F32(channels) => channels.iter().map(|c| c.len()).collect(),
+        };
+        let frames = lengths.first().copied().unwrap_or(0);
+        assert!(
+            lengths.iter().all(|&len| len == frames),
+            "a sample's channels have one length",
+        );
+        Self {
+            fs,
+            frames,
+            samples,
+        }
+    }
+
+    pub fn fs(&self) -> f64 {
+        self.fs
+    }
+
+    pub fn frames(&self) -> usize {
+        self.frames
+    }
+
+    pub fn channel_count(&self) -> usize {
+        match &self.samples {
+            Samples::I16 { channels, .. } => channels.len(),
+            Samples::F32(channels) => channels.len(),
+        }
+    }
+
+    pub fn samples(&self) -> &Samples {
+        &self.samples
+    }
+}
