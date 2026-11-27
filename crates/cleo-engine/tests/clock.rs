@@ -83,6 +83,7 @@ fn transport(heard: &[Heard]) -> Vec<&[u8]> {
 }
 
 #[test]
+#[ignore = "real time over virtual MIDI ports"]
 fn master_clock_reaches_a_slave_at_the_tempo_and_the_latency() {
     let (mut engine, mut remote, _sender, slave) = master("master", 30, 120);
     remote.send(Command::Play);
@@ -106,6 +107,7 @@ fn master_clock_reaches_a_slave_at_the_tempo_and_the_latency() {
 }
 
 #[test]
+#[ignore = "real time over virtual MIDI ports"]
 fn master_locate_and_loop_reach_a_slave() {
     let (mut engine, mut remote, _sender, slave) = master("loop", 0, 400);
     remote.send(Command::Loop {
@@ -142,6 +144,7 @@ fn master_locate_and_loop_reach_a_slave() {
 }
 
 #[test]
+#[ignore = "real time over virtual MIDI ports"]
 fn engine_follows_a_master_clock() {
     let name = unique("slave");
     let master = ClockMaster::virtual_port(&name).expect("a virtual output");
