@@ -2,18 +2,24 @@
 
 mod attack_decay;
 mod glide;
+mod interpolator;
 mod level;
 mod noise;
+mod oversampler;
 mod smoother;
+mod svf;
 #[cfg(any(test, feature = "test-util"))]
 pub mod test_util;
 pub mod time;
 
 pub use attack_decay::{ATTACK_END, AttackDecay, AttackDecayRates, END_LEVEL};
 pub use glide::Glide;
+pub use interpolator::{Interpolator, Kernel, fixed_point};
 pub use level::{Level, SILENCE_DB};
 pub use noise::Noise;
+pub use oversampler::{Adaa1, MAX_FACTOR, Oversampler};
 pub use smoother::Smoother;
+pub use svf::{Response, Svf};
 
 /// A buffer of `len` default values whose pages are written now, off the audio thread: a zeroed
 /// allocation would map them at the audio thread's first write.
