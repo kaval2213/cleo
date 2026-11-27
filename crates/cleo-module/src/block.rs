@@ -139,6 +139,21 @@ pub enum Midi {
     },
 }
 
+impl Midi {
+    /// 0–15.
+    pub fn channel(self) -> u8 {
+        match self {
+            Self::NoteOff { channel, .. }
+            | Self::NoteOn { channel, .. }
+            | Self::KeyPressure { channel, .. }
+            | Self::Control { channel, .. }
+            | Self::Program { channel, .. }
+            | Self::ChannelPressure { channel, .. }
+            | Self::PitchBend { channel, .. } => channel,
+        }
+    }
+}
+
 /// The chord a module that follows the chord sequencer transposes to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Chord {

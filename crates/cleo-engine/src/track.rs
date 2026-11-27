@@ -1,9 +1,10 @@
 use crate::lanes::{Control, Lanes, PARAM_TOUCH_S, StripLanes};
+use crate::midi;
 use crate::record::Recorded;
 use crate::remote::{NodeId, StripId};
 use crate::sequence::{self, Sequences};
 use crate::transport::{BARS, Tick, Timeline};
-use cleo_module::{Event, EventKind, ModuleType, ParamDesc, Transport};
+use cleo_module::{Event, EventKind, Kind, Midi, ModuleType, ParamDesc, Transport};
 
 /// Per bar the pattern that starts there; `None` continues the one before.
 pub type PatternScore = [Option<u8>; BARS];
@@ -23,6 +24,11 @@ pub(crate) struct Cues {
 pub(crate) struct Track {
     id: NodeId,
     uses_patterns: bool,
+    /// Only instruments take MIDI input.
+    kind: Kind,
+    /// 0–15, `None` for All.
+    channel: Option<u8>,
+    armed: bool,
     params: &'static [ParamDesc],
     pub(crate) param_lanes: Lanes,
     /// The UI's latest value a parameter, sent at the next block's first frame.
@@ -50,6 +56,9 @@ impl Track {
         Self {
             id,
             uses_patterns: module_type.uses_patterns,
+            kind: module_type.kind,
+            channel: None,
+            armed: false,
             params,
             param_lanes: Lanes::new(params.len(), PARAM_TOUCH_S, fs),
             param_values: vec![None; params.len()].into_boxed_slice(),
@@ -65,9 +74,14 @@ impl Track {
             selection: None,
             announce: false,
             // Per sixteenth a pattern, a step and the parameters' lane entries, the first
-            // sixteenth's, play and stop, the UI's values; then the sequences' events.
+            // sixteenth's, play and stop, the UI's values; then the sequences' events and the
+            // MIDI input.
             events: Vec::with_capacity(
-                (2 + params.len()) * (max_ticks + 1) + 2 + params.len() + sequence::ROOM,
+                (2 + params.len()) * (max_ticks + 1)
+                    + 2
+                    + params.len()
+                    + sequence::ROOM
+                    + midi::ROOM,
             ),
             // Per sixteenth a pattern and the parameters.
             recorded: Vec::with_capacity((1 + params.len()) * (max_ticks + 1)),
@@ -80,6 +94,22 @@ impl Track {
         if let Some(slot) = self.param_values.get_mut(index) {
             *slot = Some(value);
             self.values[index] = self.params[index].to_midi(value);
+        }
+    }
+
+    pub(crate) fn set_midi(&mut self, channel: Option<u8>, armed: bool) {
+        self.channel = channel;
+        self.armed = armed;
+    }
+
+    /// MIDI input on the track's channel, or on any while All is armed; after `fill`.
+    pub(crate) fn take_midi(&mut self, frame: usize, midi: Midi) {
+        let takes = match self.channel {
+            Some(channel) => channel == midi.channel(),
+            None => self.armed,
+        };
+        if (self.kind == Kind::Instrument) && takes {
+            push(&mut self.events, frame, EventKind::Midi(midi));
         }
     }
 

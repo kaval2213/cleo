@@ -1,5 +1,6 @@
 use crate::engine::{Engine, EngineSetup, Node};
 use crate::lanes::{Control, Lane};
+use crate::midi::{self, MidiInput, PortId, Received};
 use crate::record::{RECORDED, Recorded, Recorder};
 use crate::sequence::Sequence;
 use crate::strip::{StripControl, StripValues};
@@ -9,6 +10,8 @@ use cleo_module::{Module, ModuleType};
 use rtrb::{Consumer, Producer, PushError, RingBuffer};
 use std::collections::VecDeque;
 use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
+use std::sync::atomic::Ordering::Relaxed;
 
 pub(crate) const QUEUE: usize = 4096;
 const FIRST_NODES: usize = 64;
@@ -115,6 +118,14 @@ pub enum Command {
         index: u16,
         value: f32,
     },
+    /// An instrument's channel 0–15, `None` for All, which takes MIDI input only while armed.
+    TrackMidi {
+        node: NodeId,
+        channel: Option<u8>,
+        armed: bool,
+    },
+    /// What the port sent but the engine did not take is dropped.
+    CloseMidiInput(PortId),
 }
 
 pub(crate) enum Message {
@@ -123,6 +134,7 @@ pub(crate) enum Message {
     Add(Vec<Node>),
     /// Larger empty node and order vectors, so adding never allocates on the audio thread.
     Grow(Vec<Node>, Vec<usize>),
+    MidiInput(PortId, Consumer<Received>),
 }
 
 /// What the engine replaced or removed, dropped on the UI thread.
@@ -136,6 +148,7 @@ pub(crate) enum Garbage {
     MuteScore(Box<MuteScore>),
     Sequences(Box<[Sequence]>),
     Lane(Option<Box<Lane>>),
+    MidiInput(Consumer<Received>),
 }
 
 /// The UI's end of the engine: commands in, garbage back.
@@ -150,6 +163,10 @@ pub struct Remote {
     transport: Arc<TransportValues>,
     pub(crate) nodes: usize,
     capacity: usize,
+    midi_dropped: Arc<AtomicU64>,
+    next_port: u16,
+    /// Open in the engine, or on the way there or back.
+    ports: usize,
 }
 
 impl Engine {
@@ -179,6 +196,9 @@ impl Engine {
             transport,
             nodes: 0,
             capacity: FIRST_NODES,
+            midi_dropped: Arc::default(),
+            next_port: 0,
+            ports: 0,
         };
         (engine, remote)
     }
@@ -196,6 +216,24 @@ impl Remote {
     /// What recording wrote since the last call, in order; the model writes it into the song.
     pub fn recorded(&mut self) -> impl Iterator<Item = Recorded> + '_ {
         std::iter::from_fn(|| self.recorded.pop().ok())
+    }
+
+    /// The messages every MIDI input dropped since the engine began, its queue full.
+    pub fn midi_dropped(&self) -> u64 {
+        self.midi_dropped.load(Relaxed)
+    }
+
+    /// A new port's input end for the backend; `None` while too many are open.
+    pub fn add_midi_input(&mut self) -> Option<(PortId, MidiInput)> {
+        if self.ports == midi::PORTS {
+            return None;
+        }
+        self.ports += 1;
+        let port = PortId(self.next_port);
+        self.next_port = self.next_port.wrapping_add(1);
+        let (input, consumer) = MidiInput::new(Arc::clone(&self.midi_dropped));
+        self.queue(Message::MidiInput(port, consumer));
+        Some((port, input))
     }
 
     pub fn send(&mut self, command: Command) {
@@ -238,6 +276,10 @@ impl Remote {
                 Garbage::MuteScore(score) => drop(score),
                 Garbage::Sequences(sequences) => drop(sequences),
                 Garbage::Lane(lane) => drop(lane),
+                Garbage::MidiInput(input) => {
+                    self.ports -= 1;
+                    drop(input);
+                }
             }
         }
         while let Some(message) = self.pending.pop_front() {

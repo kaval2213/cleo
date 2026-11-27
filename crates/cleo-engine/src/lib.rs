@@ -5,6 +5,7 @@
 mod counting_alloc;
 mod engine;
 mod lanes;
+mod midi;
 mod record;
 mod remote;
 mod sequence;
@@ -14,6 +15,7 @@ mod transport;
 
 pub use engine::{Engine, EngineSetup};
 pub use lanes::{Control, Lane};
+pub use midi::{MidiInput, PortId};
 pub use record::Recorded;
 pub use remote::{Command, NodeId, Remote, SendSettings, StripId};
 pub use sequence::{SeqEvent, SeqKind, Sequence};

@@ -1,4 +1,5 @@
 use crate::lanes::{Control, Lane, Lanes, StripChange, StripLanes, sixteenths};
+use crate::midi::{self, PortId, Received};
 use crate::record::Recorder;
 use crate::remote::{Command, Garbage, Message, NodeId, SendSettings, StripId};
 use crate::strip::{
@@ -11,6 +12,7 @@ use cleo_module::{Block, Module, ModuleType, Transport};
 use rtrb::{Consumer, Producer};
 use std::ops::Range;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, Debug)]
 pub struct EngineSetup {
@@ -22,6 +24,7 @@ pub struct EngineSetup {
 
 /// The audio thread's graph: the module strips in send order, the master, the driver's channels.
 pub struct Engine {
+    fs: f64,
     max_block: usize,
     ramp: f32,
     commands: Consumer<Message>,
@@ -38,6 +41,9 @@ pub struct Engine {
     driver_inputs: Vec<DriverInput>,
     /// One source a driver output.
     driver_outputs: Vec<Option<(StripId, usize)>>,
+    midi_inputs: Vec<(PortId, Consumer<Received>)>,
+    /// The last block's first frame, which its MIDI input counts from.
+    last_start: Option<Instant>,
 }
 
 /// A module with its strip and the buffers it renders into, built on the UI thread.
@@ -220,6 +226,7 @@ impl Engine {
             *output = Some((StripId::Master, channel));
         }
         Self {
+            fs: setup.fs,
             max_block: setup.max_block,
             ramp: ramp_factor(setup.fs) as f32,
             commands,
@@ -247,6 +254,8 @@ impl Engine {
                 })
                 .collect(),
             driver_outputs,
+            midi_inputs: Vec::with_capacity(midi::PORTS),
+            last_start: None,
         }
     }
 
@@ -258,12 +267,20 @@ impl Engine {
         &self.transport
     }
 
-    /// Renders `frames` frames of the driver's channels, in blocks of at most the largest.
-    pub fn process(&mut self, inputs: &[&[f32]], outputs: &mut [&mut [f32]], frames: usize) {
+    /// Renders `frames` frames of the driver's channels, in blocks of at most the largest;
+    /// `now` is when the call began, which MIDI input is placed against.
+    pub fn process(
+        &mut self,
+        inputs: &[&[f32]],
+        outputs: &mut [&mut [f32]],
+        frames: usize,
+        now: Instant,
+    ) {
         let mut start = 0;
         while start < frames {
             let end = frames.min(start + self.max_block);
-            self.process_block(inputs, outputs, start..end);
+            let at = now + Duration::from_secs_f64(start as f64 / self.fs);
+            self.process_block(inputs, outputs, start..end, at);
             start = end;
         }
     }
@@ -273,6 +290,7 @@ impl Engine {
         inputs: &[&[f32]],
         outputs: &mut [&mut [f32]],
         range: Range<usize>,
+        start: Instant,
     ) {
         // Each command leaves at most one piece of garbage, so the garbage queue never fills.
         while self.garbage.slots() > 0 {
@@ -288,6 +306,8 @@ impl Engine {
         let frames = range.len();
         let transport = self.playhead.advance(frames);
         self.play_tracks(&transport, frames);
+        self.take_midi(start, frames);
+        self.last_start = Some(start);
         self.cues = Cues {
             start: self.cues.start && !transport.playing,
             ..Cues::default()
@@ -393,6 +413,29 @@ impl Engine {
         }
     }
 
+    /// The MIDI input received before the block's `start`, at its offset from the last block's
+    /// start, so it acts a block late without jitter.
+    fn take_midi(&mut self, start: Instant, frames: usize) {
+        let previous = self.last_start.unwrap_or(start);
+        let mut room = midi::ROOM;
+        for (_, input) in &mut self.midi_inputs {
+            while (room > 0) && input.peek().is_ok_and(|received| received.at < start) {
+                let Ok(received) = input.pop() else {
+                    break;
+                };
+                room -= 1;
+                let offset = received
+                    .at
+                    .saturating_duration_since(previous)
+                    .as_secs_f64();
+                let frame = ((offset * self.fs).round() as usize).min(frames - 1);
+                for node in &mut self.nodes {
+                    node.track.take_midi(frame, received.midi);
+                }
+            }
+        }
+    }
+
     fn driver_output_source(&self, channel: usize) -> Option<&[f32]> {
         let (strip, channel) = (*self.driver_outputs.get(channel)?)?;
         let post = match strip {
@@ -458,6 +501,7 @@ impl Engine {
                 self.discard(Garbage::Nodes(nodes, order));
                 self.order_stale = true;
             }
+            Message::MidiInput(port, input) => self.midi_inputs.push((port, input)),
             Message::Command(command) => self.command(command),
         }
     }
@@ -482,16 +526,7 @@ impl Engine {
                 node,
                 channel,
                 driver,
-            } => {
-                let plugs = self
-                    .find(node)
-                    .and_then(|i| self.nodes[i].plugs.get_mut(channel));
-                let replaced = match plugs {
-                    Some(plugs) => std::mem::replace(plugs, driver),
-                    None => driver,
-                };
-                self.discard(Garbage::Plugs(replaced));
-            }
+            } => self.plug_inputs(node, channel, driver),
             Command::PlugOutput { driver, source } => {
                 if let Some(output) = self.driver_outputs.get_mut(driver) {
                     *output = source;
@@ -556,12 +591,42 @@ impl Engine {
                 }
             }
             Command::Param { node, index, value } => self.set_param(node, index, value),
+            Command::TrackMidi {
+                node,
+                channel,
+                armed,
+            } => self.set_track_midi(node, channel, armed),
+            Command::CloseMidiInput(port) => self.close_midi_input(port),
             Command::SelectPattern { node, pattern } => {
                 let playing = self.playhead.transport().playing;
                 if let Some(i) = self.find(node) {
                     self.nodes[i].track.select(pattern, playing);
                 }
             }
+        }
+    }
+
+    fn plug_inputs(&mut self, node: NodeId, channel: usize, driver: Box<[usize]>) {
+        let plugs = self
+            .find(node)
+            .and_then(|i| self.nodes[i].plugs.get_mut(channel));
+        let replaced = match plugs {
+            Some(plugs) => std::mem::replace(plugs, driver),
+            None => driver,
+        };
+        self.discard(Garbage::Plugs(replaced));
+    }
+
+    fn set_track_midi(&mut self, node: NodeId, channel: Option<u8>, armed: bool) {
+        if let Some(i) = self.find(node) {
+            self.nodes[i].track.set_midi(channel, armed);
+        }
+    }
+
+    fn close_midi_input(&mut self, port: PortId) {
+        if let Some(i) = self.midi_inputs.iter().position(|(id, _)| *id == port) {
+            let (_, input) = self.midi_inputs.swap_remove(i);
+            self.discard(Garbage::MidiInput(input));
         }
     }
 
@@ -1047,8 +1112,19 @@ mod tests {
         let inputs: Vec<&[f32]> = engine.driver_inputs.iter().map(|_| &input[..]).collect();
         let mut outputs = vec![vec![0.0; frames]; engine.driver_outputs.len()];
         let mut slices: Vec<&mut [f32]> = outputs.iter_mut().map(Vec::as_mut_slice).collect();
-        engine.process(&inputs, &mut slices, frames);
+        engine.process(&inputs, &mut slices, frames, Instant::now());
         outputs
+    }
+
+    /// A call of `frames` frames begun at `now`, the driver inputs silent.
+    fn run_at(engine: &mut Engine, frames: usize, now: Instant) {
+        let mut outputs = vec![vec![0.0; frames]; engine.driver_outputs.len()];
+        let mut slices: Vec<&mut [f32]> = outputs.iter_mut().map(Vec::as_mut_slice).collect();
+        engine.process(&[], &mut slices, frames, now);
+    }
+
+    fn after(start: Instant, frames: usize) -> Instant {
+        start + Duration::from_secs_f64(frames as f64 / FS)
     }
 
     fn node(engine: &Engine, id: NodeId) -> &Node {
@@ -1918,6 +1994,39 @@ mod tests {
         Sequence::new(0, 1, 4, events)
     }
 
+    /// A pattern module playing its score, and the instrument's first bar muted; the module.
+    fn scores(remote: &mut Remote, instrument: NodeId) -> NodeId {
+        let patterns = NodeId(200);
+        remote.add_node(patterns, &PATTERNS, Box::new(Dc(0.1)));
+        let mut score = Box::new([None; crate::BARS]);
+        score[0] = Some(1);
+        remote.send(Command::PatternScore {
+            node: patterns,
+            score,
+        });
+        let mut mutes = Box::new([false; crate::BARS]);
+        mutes[0] = true;
+        remote.send(Command::MuteScore {
+            node: instrument,
+            score: mutes,
+        });
+        patterns
+    }
+
+    /// An input with more waiting than a block takes, into the instrument, which is armed.
+    fn crowded_midi_input(remote: &mut Remote, instrument: NodeId) -> PortId {
+        let (port, mut input) = remote.add_midi_input().expect("a port is free");
+        remote.send(Command::TrackMidi {
+            node: instrument,
+            channel: None,
+            armed: true,
+        });
+        for key in 0..(midi::ROOM + 44) {
+            input.push(Instant::now(), &[0x90, (key % 128) as u8, 100]);
+        }
+        port
+    }
+
     #[test]
     fn process_allocates_nothing() {
         let (mut engine, mut remote) = engine(2, 4);
@@ -1955,22 +2064,10 @@ mod tests {
             end: 1,
         });
         remote.send(Command::Shuffle(70));
-        let patterns = NodeId(200);
-        remote.add_node(patterns, &PATTERNS, Box::new(Dc(0.1)));
-        let mut score = Box::new([None; crate::BARS]);
-        score[0] = Some(1);
-        remote.send(Command::PatternScore {
-            node: patterns,
-            score,
-        });
-        let mut mutes = Box::new([false; crate::BARS]);
-        mutes[0] = true;
-        remote.send(Command::MuteScore {
-            node: instrument,
-            score: mutes,
-        });
+        let patterns = scores(&mut remote, instrument);
         sequences(&mut remote, 0, vec![crowded_sequence()]);
         let automated = automate(&mut remote, instrument);
+        let port = crowded_midi_input(&mut remote, instrument);
         remote.send(Command::Record(true));
         remote.send(Command::Play);
         let input = vec![0.25; BLOCK];
@@ -1978,7 +2075,7 @@ mod tests {
         let mut process = |engine: &mut Engine| {
             let mut slices: Vec<&mut [f32]> = outputs.iter_mut().map(Vec::as_mut_slice).collect();
             let inputs: [&[f32]; 2] = [&input, &input];
-            allocations_in(|| engine.process(&inputs, &mut slices, BLOCK))
+            allocations_in(|| engine.process(&inputs, &mut slices, BLOCK, Instant::now()))
         };
         assert_eq!(
             process(&mut engine),
@@ -1986,6 +2083,7 @@ mod tests {
             "adding, growing, sending, plugging"
         );
         remote.send(Command::Remove(fading));
+        remote.send(Command::CloseMidiInput(port));
         remote.send(Command::Send {
             node: instrument,
             slot: 0,
@@ -2021,6 +2119,128 @@ mod tests {
             );
         }
         assert!(engine.find(fading).is_none());
+    }
+
+    #[test]
+    fn midi_input_acts_one_block_late_at_its_offset() {
+        let (mut engine, mut remote) = engine(0, 2);
+        let heard = recorder(&mut remote, 0, &INSTRUMENT);
+        remote.send(Command::TrackMidi {
+            node: NodeId(0),
+            channel: Some(0),
+            armed: false,
+        });
+        let (_, mut input) = remote.add_midi_input().expect("a port is free");
+        let start = Instant::now();
+        input.push(after(start, 100), &[0x90, 60, 100]);
+        run_at(&mut engine, BLOCK, start);
+        input.push(after(start, BLOCK + 10), &[0x80, 60, 0]);
+        run_at(&mut engine, BLOCK, after(start, BLOCK));
+        run_at(&mut engine, BLOCK, after(start, 2 * BLOCK));
+        assert_eq!(
+            midi_heard(&heard),
+            [(BLOCK + 100, on(60)), (2 * BLOCK + 10, off(60))],
+        );
+    }
+
+    #[test]
+    fn channel_messages_reach_matching_or_armed_all_instruments() {
+        let (mut engine, mut remote) = engine(0, 2);
+        let tracks = [
+            (Some(1), false),
+            (None, true),
+            (None, false),
+            (Some(2), true),
+        ];
+        let mut heard: Vec<Heard> = Vec::new();
+        for (id, (channel, armed)) in (0..).zip(tracks) {
+            heard.push(recorder(&mut remote, id, &INSTRUMENT));
+            let node = NodeId(id);
+            remote.send(Command::TrackMidi {
+                node,
+                channel,
+                armed,
+            });
+        }
+        heard.push(recorder(&mut remote, 9, &EFFECT));
+        remote.send(Command::TrackMidi {
+            node: NodeId(9),
+            channel: None,
+            armed: true,
+        });
+        let (_, mut input) = remote.add_midi_input().expect("a port is free");
+        let start = Instant::now();
+        input.push(start, &[0xb1, 7, 90]);
+        input.push(start, &[0xc3, 4]);
+        run_at(&mut engine, BLOCK, after(start, 1));
+        let volume = Midi::Control {
+            channel: 1,
+            controller: 7,
+            value: 90,
+        };
+        let program = Midi::Program {
+            channel: 3,
+            program: 4,
+        };
+        let messages: Vec<Vec<Midi>> = heard
+            .iter()
+            .map(|heard| {
+                midi_heard(heard)
+                    .into_iter()
+                    .map(|(_, midi)| midi)
+                    .collect()
+            })
+            .collect();
+        assert_eq!(
+            messages,
+            [vec![volume], vec![volume, program], vec![], vec![], vec![]],
+            "channel 1, All armed, All, channel 2, an effect",
+        );
+    }
+
+    #[test]
+    fn full_midi_input_drops_the_newest_and_counts() {
+        let (mut engine, mut remote) = engine(0, 2);
+        let heard = recorder(&mut remote, 0, &INSTRUMENT);
+        remote.send(Command::TrackMidi {
+            node: NodeId(0),
+            channel: None,
+            armed: true,
+        });
+        let (_, mut input) = remote.add_midi_input().expect("a port is free");
+        let start = Instant::now();
+        for i in 0..(midi::QUEUE + 10) {
+            input.push(start, &[0xb0, 1, (i % 128) as u8]);
+        }
+        assert_eq!(remote.midi_dropped(), 10);
+        for k in 1..=(midi::QUEUE / midi::ROOM + 1) {
+            run_at(&mut engine, BLOCK, after(start, k * BLOCK));
+        }
+        let heard = midi_heard(&heard);
+        let values: Vec<u8> = heard
+            .iter()
+            .map(|&(_, midi)| match midi {
+                Midi::Control { value, .. } => value,
+                _ => unreachable!("only controllers were sent"),
+            })
+            .collect();
+        let kept: Vec<u8> = (0..midi::QUEUE).map(|i| (i % 128) as u8).collect();
+        assert_eq!(values, kept);
+        let first_block = heard.iter().filter(|&&(frame, _)| frame < BLOCK).count();
+        assert_eq!(first_block, midi::ROOM, "the rest waits for the next block");
+    }
+
+    #[test]
+    fn closed_midi_inputs_free_their_ports() {
+        let (mut engine, mut remote) = engine(0, 2);
+        let ports: Vec<PortId> = (0..midi::PORTS)
+            .map(|_| remote.add_midi_input().expect("a port is free").0)
+            .collect();
+        assert!(remote.add_midi_input().is_none());
+        remote.send(Command::CloseMidiInput(ports[0]));
+        run(&mut engine, 0.0, BLOCK);
+        remote.flush();
+        assert!(remote.add_midi_input().is_some());
     }
 
     /// Each recorded lane entry as strip, control, bar, sixteenth and value.
