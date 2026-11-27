@@ -36,8 +36,8 @@ pub struct EngineSetup {
 
 /// The audio thread's graph: the module strips in send order, the master, the driver's channels.
 pub struct Engine {
-    fs: f64,
-    max_block: usize,
+    pub(crate) fs: f64,
+    pub(crate) max_block: usize,
     ramp: f32,
     commands: Consumer<Message>,
     garbage: Producer<Garbage>,
@@ -817,11 +817,15 @@ impl Engine {
 
     fn driver_output_source(&self, channel: usize) -> Option<&[f32]> {
         let (strip, channel) = (*self.driver_outputs.get(channel)?)?;
-        let post = match strip {
-            StripId::Master => &self.master.post,
-            StripId::Node(id) => &self.nodes[self.find(id)?].post,
-        };
-        post.get(channel).map(Vec::as_slice)
+        self.strip_output(strip)?.get(channel).map(Vec::as_slice)
+    }
+
+    /// The strip's output of the last block.
+    pub(crate) fn strip_output(&self, strip: StripId) -> Option<&[Vec<f32>; 2]> {
+        match strip {
+            StripId::Master => Some(&self.master.post),
+            StripId::Node(id) => Some(&self.nodes[self.find(id)?].post),
+        }
     }
 
     fn find(&self, id: NodeId) -> Option<usize> {
@@ -1291,7 +1295,7 @@ fn set_send(send: &mut SendState, settings: Option<SendSettings>) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::counting_alloc::allocations_in;
     use crate::remote::Remote;
@@ -1306,7 +1310,7 @@ mod tests {
     // Long enough for every ramp to settle within 1e-6.
     const SETTLE: usize = 4800;
 
-    static INSTRUMENT: ModuleType = ModuleType {
+    pub(crate) static INSTRUMENT: ModuleType = ModuleType {
         id: "dc",
         kind: Kind::Instrument,
         inputs: 0,
@@ -1518,17 +1522,17 @@ mod tests {
         Engine::new(setup(driver_inputs, driver_outputs))
     }
 
-    fn dc(remote: &mut Remote, id: u32, value: f32) -> NodeId {
+    pub(crate) fn dc(remote: &mut Remote, id: u32, value: f32) -> NodeId {
         remote.add_node(NodeId(id), &INSTRUMENT, Box::new(Dc(value)));
         NodeId(id)
     }
 
-    fn through(remote: &mut Remote, id: u32) -> NodeId {
+    pub(crate) fn through(remote: &mut Remote, id: u32) -> NodeId {
         remote.add_node(NodeId(id), &EFFECT, Box::new(Through));
         NodeId(id)
     }
 
-    fn send(remote: &mut Remote, from: NodeId, to: NodeId, pre: bool, level: u8) {
+    pub(crate) fn send(remote: &mut Remote, from: NodeId, to: NodeId, pre: bool, level: u8) {
         remote.send(Command::Send {
             node: from,
             slot: 0,
@@ -1576,7 +1580,7 @@ mod tests {
         buffer[BLOCK - 1]
     }
 
-    fn close(a: f32, b: f32) -> bool {
+    pub(crate) fn close(a: f32, b: f32) -> bool {
         (a - b).abs() < 1e-5
     }
 
