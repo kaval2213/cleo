@@ -124,7 +124,7 @@ fn dot(samples: &[f32], row: &[f32], next: &[f32], blend: f32) -> f32 {
     lanes.iter().map(|&lane| f64::from(lane)).sum::<f64>() as f32
 }
 
-fn bessel_i0(x: f64) -> f64 {
+pub(crate) fn bessel_i0(x: f64) -> f64 {
     let quarter_square = x * x / 4.0;
     let mut term = 1.0;
     let mut sum = 1.0;

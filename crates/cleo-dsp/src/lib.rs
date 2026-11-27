@@ -1,9 +1,12 @@
 //! The DSP blocks Cleo's modules and engine are built from.
 
 mod attack_decay;
+mod blep;
+mod denormal;
 mod glide;
 mod interpolator;
 mod level;
+pub mod math;
 mod noise;
 mod oversampler;
 mod smoother;
@@ -13,6 +16,8 @@ pub mod test_util;
 pub mod time;
 
 pub use attack_decay::{ATTACK_END, AttackDecay, AttackDecayRates, END_LEVEL};
+pub use blep::{Blep, BlepEdges, BlepTable, LATENCY, Wave};
+pub use denormal::DenormalGuard;
 pub use glide::Glide;
 pub use interpolator::{Interpolator, Kernel, fixed_point};
 pub use level::{Level, SILENCE_DB};
