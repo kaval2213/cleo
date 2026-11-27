@@ -1,4 +1,4 @@
-use crate::transport::{Tick, Timeline};
+use crate::transport::{BARS, Tick, Timeline};
 use cleo_module::Transport;
 use rtrb::{Consumer, Producer, RingBuffer};
 use std::sync::Arc;
@@ -8,6 +8,10 @@ use std::time::{Duration, Instant};
 
 /// 24 clocks a beat at 400 BPM is 160 a second.
 pub(crate) const QUEUE: usize = 1024;
+/// Clocks a slave takes from all ports in a block; the rest wait for the next.
+pub(crate) const ROOM: usize = 64;
+/// The most ticks a slave plays ahead: 150 ms at 400 BPM.
+pub(crate) const MAX_LEAD: usize = 24;
 const LATENCY_MS: u8 = 80;
 const MAX_LATENCY_MS: u8 = 150;
 
@@ -66,6 +70,19 @@ pub(crate) fn song_position(timeline: &Timeline, bar: u16, sixteenth: u8) -> u16
     before + u16::from(sixteenth)
 }
 
+/// The position in bars of `song_position`'s MIDI sixteenths; past the song's end, its end.
+pub(crate) fn position_at(timeline: &Timeline, sixteenths: u16) -> f64 {
+    let mut left = sixteenths;
+    for bar in 0..BARS {
+        let length = u16::from(timeline.bar_length(bar));
+        if left < length {
+            return bar as f64 + f64::from(left) / 16.0;
+        }
+        left -= length;
+    }
+    BARS as f64
+}
+
 /// The engine's end of the queue to the MIDI out sender, and the sync mode.
 pub(crate) struct Synchroniser {
     fs: f64,
@@ -77,6 +94,8 @@ pub(crate) struct Synchroniser {
     start: Instant,
     /// The clock waits for the next sixteenth's start, where the slaves start or continue.
     waiting: bool,
+    /// As slave: the clock that began the beat being measured, and the clocks since.
+    beat: Option<(Instant, u8)>,
 }
 
 impl Synchroniser {
@@ -98,6 +117,7 @@ impl Synchroniser {
             dropped,
             start,
             waiting: false,
+            beat: None,
         };
         (synchroniser, consumer)
     }
@@ -106,8 +126,42 @@ impl Synchroniser {
     pub(crate) fn set(&mut self, mode: SyncMode, latency_ms: u8) {
         // Becoming master while playing, the slaves continue at the next sixteenth.
         self.waiting |= (mode == SyncMode::Master) && (self.mode != SyncMode::Master);
+        if mode != self.mode {
+            self.beat = None;
+        }
         self.mode = mode;
         self.latency = Duration::from_millis(latency_ms.min(MAX_LATENCY_MS).into());
+    }
+
+    pub(crate) fn following(&self) -> bool {
+        self.mode == SyncMode::Slave
+    }
+
+    /// As slave, a clock received at `at`; each 24th after the first gives the tempo of the beat
+    /// they span.
+    pub(crate) fn measure(&mut self, at: Instant) -> Option<f64> {
+        let Some((first, clocks)) = &mut self.beat else {
+            self.beat = Some((at, 0));
+            return None;
+        };
+        *clocks += 1;
+        if *clocks < 24 {
+            return None;
+        }
+        let beat = at.saturating_duration_since(*first).as_secs_f64();
+        self.beat = Some((at, 0));
+        (beat > 0.0).then(|| 60.0 / beat)
+    }
+
+    /// Start or continue: the master may have paused its clock, so the beat measured restarts.
+    pub(crate) fn restart_measure(&mut self) {
+        self.beat = None;
+    }
+
+    /// The ticks a slave plays ahead at `tempo`, so its sound, `latency` late, lines up with the
+    /// master's.
+    pub(crate) fn lead_ticks(&self, tempo: f64) -> u32 {
+        (self.latency.as_secs_f64() * tempo * 24.0 / 60.0).round() as u32
     }
 
     pub(crate) fn begin(&mut self, start: Instant) {
@@ -197,7 +251,8 @@ impl Synchroniser {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Command, Engine, EngineSetup, Remote};
+    use crate::counting_alloc::allocations_in;
+    use crate::{Command, Engine, EngineSetup, MidiInput, Remote};
     use SyncMessage::{Clock, Continue, SongPosition, Start, Stop};
 
     const FS: f64 = 48000.0;
@@ -206,13 +261,17 @@ mod tests {
     const TICK: usize = 1000;
     const BAR: usize = 96 * TICK;
 
-    fn master(latency_ms: u8) -> (Engine, Remote, Consumer<SyncOut>) {
-        let (engine, mut remote) = Engine::new(EngineSetup {
+    fn engine() -> (Engine, Remote) {
+        Engine::new(EngineSetup {
             fs: FS,
             max_block: BLOCK,
             driver_inputs: 0,
             driver_outputs: 2,
-        });
+        })
+    }
+
+    fn master(latency_ms: u8) -> (Engine, Remote, Consumer<SyncOut>) {
+        let (engine, mut remote) = engine();
         let out = remote.take_sync_out().expect("taken once");
         remote.send(Command::Sync {
             mode: SyncMode::Master,
@@ -234,19 +293,56 @@ mod tests {
         frames: usize,
         latency_ms: u8,
     ) -> Vec<(usize, SyncMessage)> {
-        let mut outputs = vec![vec![0.0; BLOCK]; 2];
         let mut sent = Vec::new();
-        for block in 0..frames / BLOCK {
-            let mut slices: Vec<&mut [f32]> = outputs.iter_mut().map(Vec::as_mut_slice).collect();
-            let at = start + Duration::from_secs_f64((block * BLOCK) as f64 / FS);
-            engine.process(&[], &mut slices, BLOCK, at);
-        }
+        process(engine, start, frames);
         let latency = Duration::from_millis(latency_ms.into());
         while let Ok(SyncOut { due, message }) = out.pop() {
             let frames = due.duration_since(start + latency).as_secs_f64() * FS;
             sent.push((frames.round() as usize, message));
         }
         sent
+    }
+
+    fn after(start: Instant, frames: usize) -> Instant {
+        start + Duration::from_secs_f64(frames as f64 / FS)
+    }
+
+    /// Plays `frames` from `start` in blocks; the frame of each tick's start from `start`.
+    fn process(engine: &mut Engine, start: Instant, frames: usize) -> Vec<usize> {
+        let mut outputs = vec![vec![0.0; BLOCK]; 2];
+        let mut ticks = Vec::new();
+        for block in 0..frames / BLOCK {
+            let mut slices: Vec<&mut [f32]> = outputs.iter_mut().map(Vec::as_mut_slice).collect();
+            engine.process(&[], &mut slices, BLOCK, after(start, block * BLOCK));
+            let played = engine.playhead.ticks().iter();
+            ticks.extend(played.map(|tick| block * BLOCK + tick.frame));
+        }
+        ticks
+    }
+
+    fn slave(latency_ms: u8, timeline: Timeline) -> (Engine, Remote, MidiInput) {
+        let (engine, mut remote) = engine();
+        let (_, input) = remote.add_midi_input().expect("a port is free");
+        remote.send(Command::Sync {
+            mode: SyncMode::Slave,
+            latency_ms,
+        });
+        remote.send(Command::Timeline(Box::new(timeline)));
+        (engine, remote, input)
+    }
+
+    /// Bytes received each at its frame from `start`.
+    fn receive(input: &mut MidiInput, start: Instant, messages: &[(usize, &[u8])]) {
+        for &(frame, bytes) in messages {
+            input.push(after(start, frame), bytes);
+        }
+    }
+
+    /// `count` clocks a tick apart at 120 BPM from `first`.
+    fn clocks(first: usize, count: usize) -> Vec<(usize, &'static [u8])> {
+        (0..count)
+            .map(|i| (first + i * TICK, &[0xf8][..]))
+            .collect()
     }
 
     #[test]
@@ -387,5 +483,167 @@ mod tests {
         );
         assert_eq!(sent.len(), QUEUE);
         assert_eq!(remote.sync_dropped(), 1 + 1030 - QUEUE as u64);
+    }
+    #[test]
+    fn slave_maps_song_position_through_bar_lengths() {
+        let mut timeline = Timeline {
+            tempo: 120,
+            ..Timeline::default()
+        };
+        timeline.bar_lengths[0] = 12;
+        timeline.bar_lengths[2] = 12;
+        for (bar, sixteenth) in [(0, 0), (0, 11), (1, 0), (1, 15), (2, 3), (3, 0), (399, 15)] {
+            let sixteenths = song_position(&timeline, bar, sixteenth);
+            let position = f64::from(bar) + f64::from(sixteenth) / 16.0;
+            assert_eq!(position_at(&timeline, sixteenths), position, "{sixteenths}");
+        }
+        assert_eq!(position_at(&Timeline::default(), 16383), BARS as f64);
+
+        let (mut engine, mut remote, mut input) = slave(0, timeline);
+        remote.send(Command::Loop {
+            on: true,
+            start: 1,
+            end: 2,
+        });
+        let start = Instant::now();
+        // Song position 12 + 15 is bar 1's last sixteenth.
+        receive(&mut input, start, &[(10, &[0xf2, 27, 0]), (20, &[0xfb])]);
+        receive(&mut input, start, &clocks(30, 7));
+        process(&mut engine, start, 14 * TICK);
+        let position = remote.transport().position();
+        assert!(
+            (2.0..2.0 + 1.0 / 96.0).contains(&position),
+            "past the slave's own loop to bar 2, not {position}"
+        );
+
+        let start = after(start, 14 * TICK);
+        receive(
+            &mut input,
+            start,
+            &[(0, &[0xfc]), (1, &[0xf2, 12, 0]), (2, &[0xfb])],
+        );
+        receive(&mut input, start, &clocks(3, 1));
+        process(&mut engine, start, 2 * BLOCK);
+        let position = remote.transport().position();
+        assert!(
+            (1.0..1.0 + 1.0 / 96.0).contains(&position),
+            "the master's jump to bar 1 arrives as song position, not {position}"
+        );
+    }
+
+    #[test]
+    fn slave_measures_the_tempo() {
+        let (mut engine, remote, mut input) = slave(0, Timeline::default());
+        let start = Instant::now();
+        receive(&mut input, start, &clocks(0, 24));
+        process(&mut engine, start, 24 * TICK);
+        assert_eq!(
+            remote.transport().tempo(),
+            125,
+            "the song's until a beat is measured"
+        );
+        receive(&mut input, start, &clocks(24 * TICK, 26));
+        process(&mut engine, after(start, 24 * TICK), 26 * TICK);
+        assert_eq!(remote.transport().tempo(), 120);
+    }
+
+    #[test]
+    fn start_continue_and_stop_drive_play() {
+        let (mut engine, mut remote, mut input) = slave(
+            0,
+            Timeline {
+                tempo: 120,
+                ..Timeline::default()
+            },
+        );
+        remote.send(Command::Play);
+        let start = Instant::now();
+        process(&mut engine, start, BLOCK);
+        assert!(!remote.transport().playing(), "Play is the master's");
+
+        let start = after(start, BLOCK);
+        receive(&mut input, start, &[(400, &[0xfa])]);
+        receive(&mut input, start, &clocks(500, 13));
+        let ticks = process(&mut engine, start, 14 * TICK);
+        assert!(remote.transport().playing());
+        let expected: Vec<usize> = (1..13).map(|i| 500 + i * TICK + BLOCK).collect();
+        assert_eq!(
+            ticks, expected,
+            "the first clock is the song's start, each later one a tick at its frame, a block late"
+        );
+        let position = remote.transport().position();
+        assert!(
+            (12.0 / 96.0..13.0 / 96.0).contains(&position),
+            "the ticks run on to the next clock, not past it: {position}"
+        );
+
+        let start = after(start, 14 * TICK);
+        receive(&mut input, start, &[(0, &[0xfc])]);
+        receive(&mut input, start, &clocks(TICK, 3));
+        process(&mut engine, start, 4 * TICK);
+        assert!(!remote.transport().playing(), "stopped");
+        assert_eq!(
+            remote.transport().position(),
+            position,
+            "clocks move no stopped song"
+        );
+
+        remote.send(Command::Stop);
+        let start = after(start, 4 * TICK);
+        receive(&mut input, start, &[(0, &[0xfb])]);
+        receive(&mut input, start, &clocks(TICK, 2));
+        process(&mut engine, start, 3 * TICK);
+        assert!(remote.transport().playing(), "Stop is the master's too");
+        let continued = remote.transport().position();
+        assert!(
+            (13.0 / 96.0..14.0 / 96.0).contains(&continued),
+            "continued from where it stopped: {continued}"
+        );
+    }
+
+    #[test]
+    fn slave_plays_the_latency_ahead() {
+        let (mut engine, remote, mut input) = slave(
+            80,
+            Timeline {
+                tempo: 120,
+                ..Timeline::default()
+            },
+        );
+        let start = Instant::now();
+        receive(&mut input, start, &[(0, &[0xfa])]);
+        receive(&mut input, start, &clocks(TICK, 1));
+        let ticks = process(&mut engine, start, 2 * TICK);
+        // 80 ms at 120 BPM is 3.84 ticks.
+        assert_eq!(ticks, [TICK + BLOCK; 4], "four ticks at the first clock");
+        let position = remote.transport().position();
+        assert!((4.0 / 96.0..5.0 / 96.0).contains(&position), "{position}");
+    }
+
+    #[test]
+    fn slave_allocates_nothing() {
+        let (mut engine, mut remote, mut input) = slave(
+            MAX_LATENCY_MS,
+            Timeline {
+                tempo: 400,
+                ..Timeline::default()
+            },
+        );
+        remote.send(Command::Locate(3.0));
+        let start = Instant::now();
+        let mut messages: Vec<(usize, &[u8])> = vec![(0, &[0xf2, 0, 1]), (0, &[0xfb])];
+        messages.extend((0..ROOM + 10).map(|i| (1 + i, &[0xf8][..])));
+        receive(&mut input, start, &messages);
+        process(&mut engine, start, BLOCK);
+        let mut outputs = vec![vec![0.0; BLOCK]; 2];
+        let mut slices: Vec<&mut [f32]> = outputs.iter_mut().map(Vec::as_mut_slice).collect();
+        let allocations =
+            allocations_in(|| engine.process(&[], &mut slices, BLOCK, after(start, BLOCK)));
+        assert_eq!(allocations, 0);
+        assert_eq!(
+            engine.playhead.ticks().len(),
+            MAX_LEAD + ROOM - 1,
+            "the latency ahead and the room's clocks in one block"
+        );
     }
 }

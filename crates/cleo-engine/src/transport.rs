@@ -1,3 +1,4 @@
+use crate::sync;
 use cleo_module::Transport;
 use std::sync::atomic::Ordering::Relaxed;
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64};
@@ -7,6 +8,8 @@ pub const BARS: usize = 400;
 const END_JUMP: u16 = 396;
 const TICKS: u8 = 6;
 const TEMPO: std::ops::RangeInclusive<u16> = 10..=400;
+/// How close to the next tick a slave's ticks run before its clock.
+const EDGE: f64 = 1e-6;
 
 /// The song's tempo and its bars' tempos and lengths, as the model holds them.
 #[derive(Clone, Debug, PartialEq)]
@@ -141,7 +144,19 @@ struct Loop {
 pub(crate) fn max_ticks(fs: f64, max_block: usize) -> usize {
     // A shuffled sixteenth's ticks run at most 1.5 times as fast, at most 400 BPM.
     let ticks_a_second = 1.5 * 400.0 / 60.0 * 24.0;
-    (max_block as f64 / fs * ticks_a_second) as usize + 2
+    // As slave each clock steps a tick, the first after a start or continue the latency ahead.
+    let own = (max_block as f64 / fs * ticks_a_second) as usize + 2;
+    own.max(sync::ROOM + sync::MAX_LEAD)
+}
+
+/// Following a clock master: its clocks step the ticks.
+#[derive(Clone, Copy, Debug, Default)]
+struct Follow {
+    /// The master's, measured each beat.
+    tempo: Option<f64>,
+    /// After start or continue the playhead waits for the first clock, which steps these ticks
+    /// instead of one.
+    resume: Option<u32>,
 }
 
 /// The song position moving at the playing tempo.
@@ -157,6 +172,7 @@ pub(crate) struct Playhead {
     /// Delay of each odd sixteenth in ticks, 0–2.
     shuffle: f64,
     looping: Loop,
+    follow: Option<Follow>,
     playing: bool,
     recording: bool,
     ticks: Vec<Tick>,
@@ -180,6 +196,7 @@ impl Playhead {
                 start: 4,
                 end: 8,
             },
+            follow: None,
             playing: false,
             recording: false,
             ticks: Vec::with_capacity(max_ticks(fs, max_block)),
@@ -214,6 +231,28 @@ impl Playhead {
             start,
             end: end.clamp(start + 1, BARS as u16),
         };
+    }
+
+    /// As slave the clocks step the ticks, which run at the measured tempo between them, without
+    /// shuffle or the loop.
+    pub(crate) fn set_follow(&mut self, on: bool) {
+        if on != self.follow.is_some() {
+            self.follow = on.then(Follow::default);
+        }
+    }
+
+    pub(crate) fn follow_tempo(&mut self, tempo: f64) {
+        if let Some(follow) = &mut self.follow {
+            follow.tempo = Some(tempo.clamp(f64::from(*TEMPO.start()), f64::from(*TEMPO.end())));
+        }
+    }
+
+    /// Start or continue as slave: wait for the master's first clock, then play `lead` ticks
+    /// ahead of it.
+    pub(crate) fn resume(&mut self, lead: u32) {
+        if let Some(follow) = &mut self.follow {
+            follow.resume = Some(lead);
+        }
     }
 
     /// Returns the timeline replaced.
@@ -255,24 +294,62 @@ impl Playhead {
     }
 
     /// Moves on by `frames`, noting where ticks start and each frame's position; the transport
-    /// at the block's first frame.
-    pub(crate) fn advance(&mut self, frames: usize) -> Transport {
+    /// at the block's first frame. `clocks` are the frames of a master's clocks, in order.
+    pub(crate) fn advance(&mut self, frames: usize, clocks: &[usize]) -> Transport {
         self.ticks.clear();
         self.positions.clear();
+        let mut clocks = clocks.iter().peekable();
         if self.playing {
+            while clocks.next_if(|&&clock| clock == 0).is_some() {
+                self.clock(0);
+            }
             self.cross(0);
             self.positions.push(self.position());
         }
         let transport = self.transport();
         if self.playing {
             for frame in 1..frames {
-                self.phase += self.speed();
+                self.run();
+                while clocks.next_if(|&&clock| clock <= frame).is_some() {
+                    self.clock(frame);
+                }
                 self.cross(frame);
                 self.positions.push(self.position());
             }
-            self.phase += self.speed();
+            self.run();
         }
         transport
+    }
+
+    /// A frame's time; as slave only a clock crosses into the next tick.
+    fn run(&mut self) {
+        match self.follow {
+            None => self.phase += self.speed(),
+            Some(Follow {
+                resume: Some(_), ..
+            }) => {}
+            Some(_) => {
+                let before_the_next = f64::from(self.tick + 1) - EDGE;
+                self.phase = (self.phase + self.speed()).min(before_the_next);
+            }
+        }
+    }
+
+    fn clock(&mut self, frame: usize) {
+        let Some(follow) = &mut self.follow else {
+            return;
+        };
+        for _ in 0..follow.resume.take().unwrap_or(1) {
+            self.phase = f64::from(self.tick + 1);
+            self.cross(frame);
+        }
+    }
+
+    /// The master's measured tempo as slave, else the song's or the bar's.
+    fn tempo(&self) -> f64 {
+        self.follow
+            .and_then(|follow| follow.tempo)
+            .unwrap_or(self.tempo.into())
     }
 
     fn position(&self) -> f64 {
@@ -281,7 +358,7 @@ impl Playhead {
 
     pub(crate) fn transport(&self) -> Transport {
         Transport {
-            tempo_bpm: self.tempo.into(),
+            tempo_bpm: self.tempo(),
             playing: self.playing,
             recording: self.recording,
             bar: self.bar,
@@ -294,7 +371,10 @@ impl Playhead {
 
     /// Ticks a frame within the current sixteenth, whose ticks shuffle stretches or squeezes.
     fn speed(&self) -> f64 {
-        let ticks_a_frame = f64::from(self.tempo) * 24.0 / 60.0 / self.fs;
+        let ticks_a_frame = self.tempo() * 24.0 / 60.0 / self.fs;
+        if self.follow.is_some() {
+            return ticks_a_frame;
+        }
         let length = self.timeline.bar_length(self.bar.into());
         let paired = (self.sixteenth | 1) < length;
         let stretch = match (self.sixteenth % 2, paired) {
@@ -337,7 +417,7 @@ impl Playhead {
     }
 
     fn next_bar(&self, bar: u16) -> u16 {
-        if self.looping.on && (bar == self.looping.end) {
+        if self.looping.on && self.follow.is_none() && (bar == self.looping.end) {
             self.looping.start
         } else if bar >= BARS as u16 {
             END_JUMP
@@ -365,7 +445,7 @@ mod tests {
     fn play(playhead: &mut Playhead, blocks: usize) -> Vec<Tick> {
         let mut ticks = Vec::new();
         for block in 0..blocks {
-            playhead.advance(BLOCK);
+            playhead.advance(BLOCK, &[]);
             ticks.extend(playhead.ticks().iter().map(|tick| Tick {
                 frame: tick.frame + block * BLOCK,
                 ..*tick
@@ -396,14 +476,14 @@ mod tests {
         timeline.bar_tempos[2] = Some(90);
         let mut playhead = playhead(timeline);
         play(&mut playhead, 700);
-        let played = playhead.advance(BLOCK);
+        let played = playhead.advance(BLOCK, &[]);
         assert!(played.bar >= 3, "played past the bar tempo");
         assert_eq!(played.tempo_bpm, 90.0);
         playhead.locate(0.0);
-        assert_eq!(playhead.advance(BLOCK).tempo_bpm, 120.0, "rewound");
+        assert_eq!(playhead.advance(BLOCK, &[]).tempo_bpm, 120.0, "rewound");
         playhead.locate(5.5);
         assert_eq!(
-            playhead.advance(BLOCK).tempo_bpm,
+            playhead.advance(BLOCK, &[]).tempo_bpm,
             90.0,
             "past the bar tempo"
         );
@@ -411,7 +491,11 @@ mod tests {
         faster.tempo = 140;
         playhead.set_timeline(Box::new(faster));
         playhead.locate(1.0);
-        assert_eq!(playhead.advance(BLOCK).tempo_bpm, 140.0, "a new song tempo");
+        assert_eq!(
+            playhead.advance(BLOCK, &[]).tempo_bpm,
+            140.0,
+            "a new song tempo"
+        );
     }
 
     #[test]
@@ -545,13 +629,13 @@ mod tests {
         timeline.bar_lengths[3] = 8;
         let mut playhead = playhead(timeline);
         playhead.locate(3.75);
-        let transport = playhead.advance(BLOCK);
+        let transport = playhead.advance(BLOCK, &[]);
         assert_eq!(
             (transport.bar, transport.sixteenth, transport.tick),
             (4, 0, 0)
         );
         playhead.locate(3.3125);
-        let transport = playhead.advance(BLOCK);
+        let transport = playhead.advance(BLOCK, &[]);
         assert_eq!(
             (transport.bar, transport.sixteenth, transport.tick),
             (3, 5, 0)

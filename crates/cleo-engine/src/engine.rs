@@ -1,11 +1,11 @@
 use crate::lanes::{Control, Lane, Lanes, StripChange, StripLanes, sixteenths};
-use crate::midi::{self, Learned, PortId, Received};
+use crate::midi::{self, InputQueues, Learned, PortId};
 use crate::record::{Recorded, Recorder};
 use crate::remote::{Command, Garbage, Message, NodeId, SendSettings, StripId};
 use crate::strip::{
     Strip, StripControl, StripSettings, StripValues, approach, ramp_factor, volume_gain,
 };
-use crate::sync::Synchroniser;
+use crate::sync::{self, SyncMessage, SyncMode, Synchroniser};
 use crate::track::{Cues, Track};
 use crate::transport::{Playhead, TransportValues, max_ticks};
 use cleo_dsp::written_buffer;
@@ -37,13 +37,15 @@ pub struct Engine {
     order: Vec<usize>,
     order_stale: bool,
     master: Master,
-    playhead: Playhead,
+    pub(crate) playhead: Playhead,
     cues: Cues,
     transport: Arc<TransportValues>,
     driver_inputs: Vec<DriverInput>,
     /// One source a driver output.
     driver_outputs: Vec<Option<(StripId, usize)>>,
-    midi_inputs: Vec<(PortId, Consumer<Received>)>,
+    midi_inputs: Vec<(PortId, InputQueues)>,
+    /// As slave, the frames of the block's clocks.
+    clocks: Vec<usize>,
     learned: Box<[Learned]>,
     /// The next CC is reported to the model instead of routed.
     learn_next: bool,
@@ -264,6 +266,7 @@ impl Engine {
                 .collect(),
             driver_outputs,
             midi_inputs: Vec::with_capacity(midi::PORTS),
+            clocks: Vec::with_capacity(sync::ROOM),
             learned: Box::new([]),
             learn_next: false,
             last_start: None,
@@ -317,7 +320,8 @@ impl Engine {
             self.sort();
         }
         let frames = range.len();
-        let transport = self.playhead.advance(frames);
+        self.follow_master(start, frames);
+        let transport = self.playhead.advance(frames, &self.clocks);
         self.play_tracks(&transport, frames);
         let jump = jump_back(self.last_position, self.playhead.positions());
         self.sync.clocks(
@@ -441,6 +445,62 @@ impl Engine {
         self.master.lanes.lanes.elapse(frames);
     }
 
+    /// As slave, the clock and transport received before the block's `start`: start, continue,
+    /// stop and song position act at the block's first frame, each clock at its offset from the
+    /// last block's start, like the input to the tracks. Otherwise they are dropped.
+    fn follow_master(&mut self, start: Instant, frames: usize) {
+        self.clocks.clear();
+        let previous = self.last_start.unwrap_or(start);
+        for p in 0..self.midi_inputs.len() {
+            while self.clocks.len() < sync::ROOM {
+                let queue = &mut self.midi_inputs[p].1.sync;
+                if !queue.peek().is_ok_and(|received| received.at < start) {
+                    break;
+                }
+                let Ok(received) = queue.pop() else {
+                    break;
+                };
+                if !self.sync.following() {
+                    continue;
+                }
+                if received.message == SyncMessage::Clock {
+                    if let Some(tempo) = self.sync.measure(received.at) {
+                        self.playhead.follow_tempo(tempo);
+                    }
+                    let frame = frame_at(received.at, previous, self.fs, frames);
+                    self.clocks.push(frame);
+                } else {
+                    // The clocks before it were the transport's before the block.
+                    self.clocks.clear();
+                    self.follow_transport(received.message);
+                }
+            }
+        }
+        self.clocks.sort_unstable();
+    }
+
+    fn follow_transport(&mut self, message: SyncMessage) {
+        match message {
+            SyncMessage::Start => {
+                self.locate(0.0);
+                self.resume();
+            }
+            SyncMessage::Continue => self.resume(),
+            SyncMessage::Stop => self.stop(),
+            SyncMessage::SongPosition(sixteenths) => {
+                self.locate(sync::position_at(self.playhead.timeline(), sixteenths));
+            }
+            SyncMessage::Clock => unreachable!("clocks step the playhead"),
+        }
+    }
+
+    fn resume(&mut self) {
+        self.sync.restart_measure();
+        let tempo = self.playhead.transport().tempo_bpm;
+        self.playhead.resume(self.sync.lead_ticks(tempo));
+        self.play();
+    }
+
     /// The MIDI input received before the block's `start`, at its offset from the last block's
     /// start, so it acts a block late without jitter; while `recording`, also to the model, the
     /// notes it holds ended at `jump`, a jump back's frame and the position before it.
@@ -458,7 +518,7 @@ impl Engine {
         for p in 0..self.midi_inputs.len() {
             let port = self.midi_inputs[p].0;
             while room > 0 {
-                let input = &mut self.midi_inputs[p].1;
+                let input = &mut self.midi_inputs[p].1.channel;
                 if !input.peek().is_ok_and(|received| received.at < start) {
                     break;
                 }
@@ -466,12 +526,9 @@ impl Engine {
                     break;
                 };
                 room -= 1;
-                let offset = received
-                    .at
-                    .saturating_duration_since(previous)
-                    .as_secs_f64();
-                let frame = ((offset * self.fs).round() as usize).min(frames - 1);
-                if self.take_learned(port, frame, received.midi) {
+                let frame = frame_at(received.at, previous, self.fs, frames);
+                let midi = received.message;
+                if self.take_learned(port, frame, midi) {
                     continue;
                 }
                 if let Some((at, before)) = jump
@@ -487,11 +544,11 @@ impl Engine {
                     .filter(|&(at, _)| jumped && (frame < at))
                     .map(|(_, before)| before);
                 for node in &mut self.nodes {
-                    if node.track.take_midi(frame, received.midi) && recording {
+                    if node.track.take_midi(frame, midi) && recording {
                         self.recorder.record_midi(
                             node.id,
                             &mut node.track.held_input,
-                            received.midi,
+                            midi,
                             self.playhead.positions()[frame],
                             ended,
                             &self.transport,
@@ -673,8 +730,10 @@ impl Engine {
                     input.target = gain;
                 }
             }
-            Command::Play => self.play(),
-            Command::Stop => self.stop(),
+            Command::Play if !self.sync.following() => self.play(),
+            Command::Stop if !self.sync.following() => self.stop(),
+            // A slave's transport is the master's.
+            Command::Play | Command::Stop => {}
             Command::Locate(position) => self.locate(position),
             Command::Record(on) => self.record(on),
             Command::Loop { on, start, end } => self.playhead.set_loop(on, start, end),
@@ -727,7 +786,10 @@ impl Engine {
             Command::CloseMidiInput(port) => self.close_midi_input(port),
             Command::Learned(learned) => self.set_learned(learned),
             Command::LearnNext(on) => self.learn_next = on,
-            Command::Sync { mode, latency_ms } => self.sync.set(mode, latency_ms),
+            Command::Sync { mode, latency_ms } => {
+                self.sync.set(mode, latency_ms);
+                self.playhead.set_follow(mode == SyncMode::Slave);
+            }
             Command::SelectPattern { node, pattern } => {
                 let playing = self.playhead.transport().playing;
                 if let Some(i) = self.find(node) {
@@ -971,6 +1033,13 @@ impl Engine {
             .into_iter()
             .flatten()
     }
+}
+
+/// The frame of a message received `at`, placed at its offset from the last block's start
+/// `previous`, within the block.
+fn frame_at(at: Instant, previous: Instant, fs: f64, frames: usize) -> usize {
+    let offset = at.saturating_duration_since(previous).as_secs_f64();
+    ((offset * fs).round() as usize).min(frames - 1)
 }
 
 /// The first frame played at a position below the one before it (a loop or the end jump), with

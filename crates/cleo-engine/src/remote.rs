@@ -1,6 +1,6 @@
 use crate::engine::{Engine, EngineSetup, Node};
 use crate::lanes::{Control, Lane};
-use crate::midi::{self, Learned, MidiInput, PortId, Received};
+use crate::midi::{self, InputQueues, Learned, MidiInput, PortId};
 use crate::record::{RECORDED, Recorded, Recorder};
 use crate::sequence::Sequence;
 use crate::strip::{StripControl, StripValues};
@@ -67,6 +67,7 @@ pub enum Command {
         driver: usize,
         gain: f32,
     },
+    /// Ignored as slave, like `Stop`: the master's start, continue and stop play.
     Play,
     /// Ends recording; every module stops its notes.
     Stop,
@@ -133,7 +134,8 @@ pub enum Command {
     /// While on, the next CC reaches no track and comes back as `Recorded::Controller`; it turns
     /// learning off.
     LearnNext(bool),
-    /// The latency 0–150 ms delays every clock and transport message a master sends.
+    /// The latency 0–150 ms delays every clock and transport message a master sends; a slave
+    /// plays that much ahead of the clocks it receives.
     Sync {
         mode: SyncMode,
         latency_ms: u8,
@@ -146,7 +148,7 @@ pub(crate) enum Message {
     Add(Vec<Node>),
     /// Larger empty node and order vectors, so adding never allocates on the audio thread.
     Grow(Vec<Node>, Vec<usize>),
-    MidiInput(PortId, Consumer<Received>),
+    MidiInput(PortId, InputQueues),
 }
 
 /// What the engine replaced or removed, dropped on the UI thread.
@@ -160,7 +162,7 @@ pub(crate) enum Garbage {
     MuteScore(Box<MuteScore>),
     Sequences(Box<[Sequence]>),
     Lane(Option<Box<Lane>>),
-    MidiInput(Consumer<Received>),
+    MidiInput(InputQueues),
     Learned(Box<[Learned]>),
 }
 
@@ -269,8 +271,8 @@ impl Remote {
         self.ports += 1;
         let port = PortId(self.next_port);
         self.next_port = self.next_port.wrapping_add(1);
-        let (input, consumer) = MidiInput::new(Arc::clone(&self.midi_dropped));
-        self.queue(Message::MidiInput(port, consumer));
+        let (input, queues) = MidiInput::new(Arc::clone(&self.midi_dropped));
+        self.queue(Message::MidiInput(port, queues));
         Some((port, input))
     }
 
