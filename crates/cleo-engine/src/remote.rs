@@ -4,6 +4,7 @@ use crate::midi::{self, Learned, MidiInput, PortId, Received};
 use crate::record::{RECORDED, Recorded, Recorder};
 use crate::sequence::Sequence;
 use crate::strip::{StripControl, StripValues};
+use crate::sync::{SyncMode, SyncOut, Synchroniser};
 use crate::track::{MuteScore, PatternScore};
 use crate::transport::{Timeline, TransportValues};
 use cleo_module::{Module, ModuleType};
@@ -132,6 +133,11 @@ pub enum Command {
     /// While on, the next CC reaches no track and comes back as `Recorded::Controller`; it turns
     /// learning off.
     LearnNext(bool),
+    /// The latency 0–150 ms delays every clock and transport message a master sends.
+    Sync {
+        mode: SyncMode,
+        latency_ms: u8,
+    },
 }
 
 pub(crate) enum Message {
@@ -171,6 +177,8 @@ pub struct Remote {
     pub(crate) nodes: usize,
     capacity: usize,
     midi_dropped: Arc<AtomicU64>,
+    sync_out: Option<Consumer<SyncOut>>,
+    sync_dropped: Arc<AtomicU64>,
     next_port: u16,
     /// Open in the engine, or on the way there or back.
     ports: usize,
@@ -190,7 +198,16 @@ impl Engine {
         // Never full: the engine reads a command only while there is room for its garbage.
         let (garbage_queue, garbage) = RingBuffer::new(capacity);
         let (recorder, entries) = Recorder::new(records);
-        let engine = Engine::build(setup, FIRST_NODES, command_queue, garbage_queue, recorder);
+        let sync_dropped = Arc::default();
+        let (sync, sync_out) = Synchroniser::new(setup.fs, Arc::clone(&sync_dropped));
+        let engine = Engine::build(
+            setup,
+            FIRST_NODES,
+            command_queue,
+            garbage_queue,
+            recorder,
+            sync,
+        );
         let master = Arc::clone(engine.master_values());
         let transport = Arc::clone(engine.transport_values());
         let remote = Remote {
@@ -204,6 +221,8 @@ impl Engine {
             nodes: 0,
             capacity: FIRST_NODES,
             midi_dropped: Arc::default(),
+            sync_out: Some(sync_out),
+            sync_dropped,
             next_port: 0,
             ports: 0,
         };
@@ -229,6 +248,17 @@ impl Remote {
     /// The messages every MIDI input dropped since the engine began, its queue full.
     pub fn midi_dropped(&self) -> u64 {
         self.midi_dropped.load(Relaxed)
+    }
+
+    /// The clock and transport messages for the MIDI out sender, in due order; `None` once
+    /// taken.
+    pub fn take_sync_out(&mut self) -> Option<Consumer<SyncOut>> {
+        self.sync_out.take()
+    }
+
+    /// The messages to the MIDI out sender dropped since the engine began, its queue full.
+    pub fn sync_dropped(&self) -> u64 {
+        self.sync_dropped.load(Relaxed)
     }
 
     /// A new port's input end for the backend; `None` while too many are open.

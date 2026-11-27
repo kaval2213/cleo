@@ -10,6 +10,7 @@ mod record;
 mod remote;
 mod sequence;
 mod strip;
+mod sync;
 mod track;
 mod transport;
 
@@ -20,5 +21,6 @@ pub use record::Recorded;
 pub use remote::{Command, NodeId, Remote, SendSettings, StripId};
 pub use sequence::{SeqEvent, SeqKind, Sequence};
 pub use strip::{Band, StripControl, StripSettings, StripValues};
+pub use sync::{SyncMessage, SyncMode, SyncOut};
 pub use track::{MuteScore, PatternScore};
 pub use transport::{BARS, Tick, Timeline, TransportValues};

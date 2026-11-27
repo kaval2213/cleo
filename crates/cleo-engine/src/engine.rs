@@ -5,6 +5,7 @@ use crate::remote::{Command, Garbage, Message, NodeId, SendSettings, StripId};
 use crate::strip::{
     Strip, StripControl, StripSettings, StripValues, approach, ramp_factor, volume_gain,
 };
+use crate::sync::Synchroniser;
 use crate::track::{Cues, Track};
 use crate::transport::{Playhead, TransportValues, max_ticks};
 use cleo_dsp::written_buffer;
@@ -30,6 +31,7 @@ pub struct Engine {
     commands: Consumer<Message>,
     garbage: Producer<Garbage>,
     recorder: Recorder,
+    sync: Synchroniser,
     nodes: Vec<Node>,
     /// Indices into `nodes`, every strip after the strips sending to it.
     order: Vec<usize>,
@@ -222,6 +224,7 @@ impl Engine {
         commands: Consumer<Message>,
         garbage: Producer<Garbage>,
         recorder: Recorder,
+        sync: Synchroniser,
     ) -> Self {
         let strip = Strip::new(setup.fs);
         let values = Arc::new(StripValues::default());
@@ -237,6 +240,7 @@ impl Engine {
             commands,
             garbage,
             recorder,
+            sync,
             nodes: Vec::with_capacity(nodes),
             order: Vec::with_capacity(nodes),
             order_stale: false,
@@ -300,6 +304,7 @@ impl Engine {
         range: Range<usize>,
         start: Instant,
     ) {
+        self.sync.begin(start);
         // Each command leaves at most one piece of garbage, so the garbage queue never fills.
         while self.garbage.slots() > 0 {
             let Ok(message) = self.commands.pop() else {
@@ -314,7 +319,19 @@ impl Engine {
         let frames = range.len();
         let transport = self.playhead.advance(frames);
         self.play_tracks(&transport, frames);
-        self.take_midi(start, frames, transport.playing && transport.recording);
+        let jump = jump_back(self.last_position, self.playhead.positions());
+        self.sync.clocks(
+            self.playhead.timeline(),
+            &transport,
+            self.playhead.ticks(),
+            jump.map(|(frame, _)| frame),
+        );
+        self.take_midi(
+            start,
+            frames,
+            transport.playing && transport.recording,
+            jump,
+        );
         self.last_start = Some(start);
         self.last_position = self.playhead.positions().last().copied();
         self.cues = Cues {
@@ -426,10 +443,16 @@ impl Engine {
 
     /// The MIDI input received before the block's `start`, at its offset from the last block's
     /// start, so it acts a block late without jitter; while `recording`, also to the model, the
-    /// notes it holds ended at a jump back.
-    fn take_midi(&mut self, start: Instant, frames: usize, recording: bool) {
+    /// notes it holds ended at `jump`, a jump back's frame and the position before it.
+    fn take_midi(
+        &mut self,
+        start: Instant,
+        frames: usize,
+        recording: bool,
+        jump: Option<(usize, f64)>,
+    ) {
         let previous = self.last_start.unwrap_or(start);
-        let jump = jump_back(self.last_position, self.playhead.positions()).filter(|_| recording);
+        let jump = jump.filter(|_| recording);
         let mut jumped = false;
         let mut room = midi::ROOM;
         for p in 0..self.midi_inputs.len() {
@@ -650,18 +673,9 @@ impl Engine {
                     input.target = gain;
                 }
             }
-            Command::Play => {
-                self.playhead.play();
-                self.cues.play = true;
-                self.cues.start = true;
-            }
+            Command::Play => self.play(),
             Command::Stop => self.stop(),
-            Command::Locate(position) => {
-                self.end_recorded_input();
-                self.stop_modules();
-                self.playhead.locate(position);
-                self.cues.start = true;
-            }
+            Command::Locate(position) => self.locate(position),
             Command::Record(on) => self.record(on),
             Command::Loop { on, start, end } => self.playhead.set_loop(on, start, end),
             Command::Shuffle(percent) => self.playhead.shuffle(percent),
@@ -713,6 +727,7 @@ impl Engine {
             Command::CloseMidiInput(port) => self.close_midi_input(port),
             Command::Learned(learned) => self.set_learned(learned),
             Command::LearnNext(on) => self.learn_next = on,
+            Command::Sync { mode, latency_ms } => self.sync.set(mode, latency_ms),
             Command::SelectPattern { node, pattern } => {
                 let playing = self.playhead.transport().playing;
                 if let Some(i) = self.find(node) {
@@ -760,7 +775,30 @@ impl Engine {
         self.playhead.record(on);
     }
 
+    fn play(&mut self) {
+        if !self.playhead.transport().playing {
+            self.sync.play();
+        }
+        self.playhead.play();
+        self.cues.play = true;
+        self.cues.start = true;
+    }
+
+    fn locate(&mut self, position: f64) {
+        self.end_recorded_input();
+        self.stop_modules();
+        self.playhead.locate(position);
+        // No jump back: the move is the locate's.
+        self.last_position = None;
+        self.sync
+            .locate(self.playhead.timeline(), &self.playhead.transport());
+        self.cues.start = true;
+    }
+
     fn stop(&mut self) {
+        if self.playhead.transport().playing {
+            self.sync.stop();
+        }
         self.end_recorded_input();
         self.playhead.stop();
         self.stop_modules();
@@ -2211,15 +2249,13 @@ mod tests {
         sequences(&mut remote, 0, vec![crowded_sequence()]);
         let automated = automate(&mut remote, instrument);
         let port = crowded_midi_input(&mut remote, instrument);
-        let learned = Learned {
-            port: None,
-            channel: None,
-            controller: 7,
-            strip: StripId::Node(instrument),
-            control: Control::Volume,
-        };
+        let learned = learned(None, None, 7, StripId::Node(instrument), Control::Volume);
         remote.send(Command::Learned(Box::new([learned])));
         remote.send(Command::LearnNext(true));
+        remote.send(Command::Sync {
+            mode: crate::SyncMode::Master,
+            latency_ms: 80,
+        });
         remote.send(Command::Record(true));
         remote.send(Command::Play);
         let input = vec![0.25; BLOCK];
