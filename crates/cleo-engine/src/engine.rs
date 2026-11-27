@@ -1,6 +1,7 @@
 use crate::remote::{Command, Garbage, Message, NodeId, SendSettings, StripId};
 use crate::strip::{Strip, StripControl, StripValues, approach, ramp_factor, volume_gain};
-use crate::transport::{Playhead, Tick, TransportValues};
+use crate::track::{Cues, Track};
+use crate::transport::{Playhead, TransportValues, max_ticks};
 use cleo_dsp::written_buffer;
 use cleo_module::{Block, Module, ModuleType, Transport};
 use rtrb::{Consumer, Producer};
@@ -27,6 +28,7 @@ pub struct Engine {
     order_stale: bool,
     master: Master,
     playhead: Playhead,
+    cues: Cues,
     transport: Arc<TransportValues>,
     driver_inputs: Vec<DriverInput>,
     /// One source a driver output.
@@ -39,6 +41,7 @@ pub(crate) struct Node {
     module: Box<dyn Module>,
     inputs: usize,
     strip: Strip,
+    track: Track,
     sends: [SendState; 3],
     plugs: [Box<[usize]>; 2],
     input: [Vec<f32>; 2],
@@ -110,6 +113,10 @@ impl Node {
             module,
             inputs: module_type.inputs,
             strip,
+            track: Track::new(
+                module_type.uses_patterns,
+                max_ticks(setup.fs, setup.max_block),
+            ),
             sends: [SendState::default(); 3],
             plugs: [Box::new([]), Box::new([])],
             input: buffers(setup.max_block),
@@ -142,7 +149,7 @@ impl Node {
             &inputs[..self.inputs],
             first(&mut self.output, frames),
             transport,
-            &mut [],
+            &mut self.track.events,
             &mut self.changed_params,
             &mut self.indicators,
         );
@@ -185,6 +192,7 @@ impl Engine {
                 values,
             },
             playhead: Playhead::new(setup.fs, setup.max_block),
+            cues: Cues::default(),
             transport: Arc::default(),
             driver_inputs: (0..setup.driver_inputs)
                 .map(|_| DriverInput {
@@ -203,11 +211,6 @@ impl Engine {
 
     pub(crate) fn transport_values(&self) -> &Arc<TransportValues> {
         &self.transport
-    }
-
-    /// Where ticks started in the last block, from its first frame.
-    pub fn ticks(&self) -> &[Tick] {
-        self.playhead.ticks()
     }
 
     /// Renders `frames` frames of the driver's channels, in blocks of at most the largest.
@@ -239,6 +242,17 @@ impl Engine {
         }
         let frames = range.len();
         let transport = self.playhead.advance(frames);
+        for node in &mut self.nodes {
+            // shortcut: a muted bar mutes from the first block starting in it, up to a block late;
+            // split the strip's block at bar starts if the late edge is heard.
+            node.strip.mute_bar(node.track.muted(&transport));
+            node.track
+                .fill(self.cues, &transport, self.playhead.ticks());
+        }
+        self.cues = Cues {
+            start: self.cues.start && !transport.playing,
+            ..Cues::default()
+        };
         for (channel, input) in self.driver_inputs.iter_mut().enumerate() {
             let source = inputs.get(channel).map(|source| &source[range.clone()]);
             for (i, y) in input.buffer[..frames].iter_mut().enumerate() {
@@ -398,14 +412,24 @@ impl Engine {
                     input.target = gain;
                 }
             }
-            Command::Play => self.playhead.play(),
+            Command::Play => {
+                self.playhead.play();
+                self.cues.play = true;
+                self.cues.start = true;
+            }
             Command::Stop => {
                 self.playhead.stop();
                 self.stop_modules();
+                for node in &mut self.nodes {
+                    node.track.stopped();
+                }
+                self.cues.stop = true;
+                self.cues.play = false;
             }
             Command::Locate(position) => {
                 self.stop_modules();
                 self.playhead.locate(position);
+                self.cues.start = true;
             }
             Command::Record(on) => self.playhead.record(on),
             Command::Loop { on, start, end } => self.playhead.set_loop(on, start, end),
@@ -413,6 +437,24 @@ impl Engine {
             Command::Timeline(timeline) => {
                 let replaced = self.playhead.set_timeline(timeline);
                 self.discard(Garbage::Timeline(replaced));
+            }
+            Command::PatternScore { node, mut score } => {
+                if let Some(i) = self.find(node) {
+                    std::mem::swap(&mut self.nodes[i].track.patterns, &mut score);
+                }
+                self.discard(Garbage::PatternScore(score));
+            }
+            Command::MuteScore { node, mut score } => {
+                if let Some(i) = self.find(node) {
+                    std::mem::swap(&mut self.nodes[i].track.mutes, &mut score);
+                }
+                self.discard(Garbage::MuteScore(score));
+            }
+            Command::SelectPattern { node, pattern } => {
+                let playing = self.playhead.transport().playing;
+                if let Some(i) = self.find(node) {
+                    self.nodes[i].track.select(pattern, playing);
+                }
             }
         }
     }
@@ -563,7 +605,7 @@ mod tests {
     use super::*;
     use crate::counting_alloc::allocations_in;
     use crate::remote::Remote;
-    use cleo_module::Kind;
+    use cleo_module::{EventKind, Kind};
     use std::any::Any;
     use std::f32::consts::FRAC_1_SQRT_2;
 
@@ -640,6 +682,85 @@ mod tests {
             self.0.lock().expect("the test holds no lock").1 += 1;
         }
     }
+
+    static PATTERNS: ModuleType = ModuleType {
+        id: "patterns",
+        kind: Kind::Instrument,
+        inputs: 0,
+        params: &[],
+        indicators: &[],
+        uses_patterns: true,
+    };
+
+    type Heard = Arc<std::sync::Mutex<Vec<(usize, EventKind)>>>;
+
+    /// Keeps every event with its frame from the first block.
+    struct Recorder {
+        heard: Heard,
+        frame: usize,
+    }
+
+    impl Module for Recorder {
+        fn process(&mut self, block: &mut Block<'_>) {
+            let mut heard = self.heard.lock().expect("the test holds no lock");
+            for event in block.events() {
+                heard.push((self.frame + event.frame, event.kind));
+            }
+            self.frame += block.frames();
+        }
+
+        fn edit(&mut self, _: Box<dyn Any + Send>) -> Option<Box<dyn Any + Send>> {
+            None
+        }
+
+        fn stop(&mut self) {}
+    }
+
+    fn recorder(remote: &mut Remote, id: u32, module_type: &ModuleType) -> Heard {
+        let heard = Heard::default();
+        remote.add_node(
+            NodeId(id),
+            module_type,
+            Box::new(Recorder {
+                heard: Arc::clone(&heard),
+                frame: 0,
+            }),
+        );
+        heard
+    }
+
+    fn patterns_heard(heard: &Heard) -> Vec<(usize, u8)> {
+        let heard = heard.lock().expect("the engine holds no lock");
+        heard
+            .iter()
+            .filter_map(|&(frame, kind)| match kind {
+                EventKind::Pattern(pattern) => Some((frame, pattern)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn steps_heard(heard: &Heard) -> Vec<(usize, u16, u8)> {
+        let heard = heard.lock().expect("the engine holds no lock");
+        heard
+            .iter()
+            .filter_map(|&(frame, kind)| match kind {
+                EventKind::Step { bar, sixteenth, .. } => Some((frame, bar, sixteenth)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn tempo(remote: &mut Remote, tempo: u16) {
+        remote.send(Command::Timeline(Box::new(crate::Timeline {
+            tempo,
+            ..crate::Timeline::default()
+        })));
+    }
+
+    /// At 120 BPM and 48000 Hz.
+    const SIXTEENTH: usize = 6000;
+    const BAR: usize = 16 * SIXTEENTH;
 
     fn engine(driver_inputs: usize, driver_outputs: usize) -> (Engine, Remote) {
         Engine::new(EngineSetup {
@@ -957,6 +1078,172 @@ mod tests {
     }
 
     #[test]
+    fn selection_plays_from_the_next_bar_start_while_playing() {
+        let (mut engine, mut remote) = engine(0, 2);
+        let heard = recorder(&mut remote, 0, &PATTERNS);
+        tempo(&mut remote, 120);
+        remote.send(Command::Play);
+        run(&mut engine, 0.0, BAR / 2);
+        remote.send(Command::SelectPattern {
+            node: NodeId(0),
+            pattern: 5,
+        });
+        run(&mut engine, 0.0, BAR);
+        assert_eq!(patterns_heard(&heard), [(0, 0), (BAR, 5)]);
+        let at_bar: Vec<_> = heard
+            .lock()
+            .expect("the engine holds no lock")
+            .iter()
+            .filter(|&&(frame, _)| frame == BAR)
+            .map(|&(_, kind)| kind)
+            .collect();
+        let step = EventKind::Step {
+            bar: 1,
+            sixteenth: 0,
+            sequence: false,
+        };
+        assert_eq!(
+            at_bar,
+            [EventKind::Pattern(5), step],
+            "the pattern, then the step"
+        );
+        remote.send(Command::Stop);
+        remote.send(Command::SelectPattern {
+            node: NodeId(0),
+            pattern: 7,
+        });
+        run(&mut engine, 0.0, BLOCK);
+        let stopped_at = BAR / 2 + BAR;
+        assert_eq!(
+            patterns_heard(&heard).last(),
+            Some(&(stopped_at, 7)),
+            "at once while stopped"
+        );
+    }
+
+    #[test]
+    fn empty_entry_keeps_the_pattern_and_locate_takes_the_last_entry() {
+        let (mut engine, mut remote) = engine(0, 2);
+        let heard = recorder(&mut remote, 0, &PATTERNS);
+        let effect = recorder(&mut remote, 1, &EFFECT);
+        tempo(&mut remote, 120);
+        let mut score = Box::new([None; crate::BARS]);
+        score[0] = Some(2);
+        score[2] = Some(3);
+        remote.send(Command::PatternScore {
+            node: NodeId(0),
+            score,
+        });
+        remote.send(Command::Play);
+        run(&mut engine, 0.0, 3 * BAR - BLOCK);
+        assert_eq!(patterns_heard(&heard), [(0, 2), (BAR, 2), (2 * BAR, 3)]);
+        remote.send(Command::Locate(1.5));
+        run(&mut engine, 0.0, BLOCK);
+        remote.send(Command::Locate(3.0));
+        run(&mut engine, 0.0, BLOCK);
+        assert_eq!(
+            patterns_heard(&heard)[3..],
+            [(3 * BAR - BLOCK, 2), (3 * BAR, 3)],
+        );
+        assert!(patterns_heard(&effect).is_empty(), "only pattern modules");
+        assert_eq!(steps_heard(&effect)[..2], [(0, 0, 0), (SIXTEENTH, 0, 1)]);
+    }
+
+    #[test]
+    fn steps_start_at_each_sixteenth_with_shuffle_and_loop() {
+        let (mut engine, mut remote) = engine(0, 2);
+        let heard = recorder(&mut remote, 0, &EFFECT);
+        tempo(&mut remote, 120);
+        remote.send(Command::Shuffle(50));
+        remote.send(Command::Loop {
+            on: true,
+            start: 0,
+            end: 1,
+        });
+        remote.send(Command::Play);
+        let mut expected = vec![(0, 0, 0)];
+        let mut start = 0;
+        for _ in 0..(3 * BAR / BLOCK) {
+            run(&mut engine, 0.0, BLOCK);
+            expected.extend(
+                engine
+                    .playhead
+                    .ticks()
+                    .iter()
+                    .filter(|tick| tick.tick == 0)
+                    .map(|tick| (start + tick.frame, tick.bar, tick.sixteenth)),
+            );
+            start += BLOCK;
+        }
+        let steps = steps_heard(&heard);
+        assert_eq!(steps, expected);
+        assert_eq!(steps.len(), 3 * 16, "three times round the loop");
+        assert!(steps.iter().all(|&(_, bar, _)| bar == 0), "the loop's bar");
+        // A factor of 2 delays the odd sixteenth by one of its six ticks.
+        assert_eq!(steps[1].0, SIXTEENTH + SIXTEENTH / 6);
+    }
+
+    #[test]
+    fn muted_bar_silences_the_strip_and_the_next_restores_it() {
+        let (mut engine, mut remote) = engine(0, 2);
+        let source = dc(&mut remote, 0, 1.0);
+        tempo(&mut remote, 120);
+        let mut score = Box::new([false; crate::BARS]);
+        score[1] = true;
+        remote.send(Command::MuteScore {
+            node: source,
+            score,
+        });
+        remote.send(Command::Play);
+        let gain = volume_gain(100) * FRAC_1_SQRT_2;
+        run(&mut engine, 0.0, BAR - BLOCK);
+        assert!(close(last(&node(&engine, source).post[0]), gain));
+        run(&mut engine, 0.0, BLOCK + SETTLE);
+        assert_eq!(last(&node(&engine, source).post[0]), 0.0, "bar 1 is muted");
+        run(&mut engine, 0.0, BAR);
+        assert!(
+            close(last(&node(&engine, source).post[0]), gain),
+            "bar 2 is not"
+        );
+        remote.send(Command::Stop);
+        remote.send(Command::Locate(1.0));
+        run(&mut engine, 0.0, SETTLE);
+        assert!(
+            close(last(&node(&engine, source).post[0]), gain),
+            "only while playing"
+        );
+    }
+
+    #[test]
+    fn play_and_stop_reach_the_modules_as_events() {
+        let (mut engine, mut remote) = engine(0, 2);
+        let heard = recorder(&mut remote, 0, &INSTRUMENT);
+        remote.send(Command::Play);
+        run(&mut engine, 0.0, BLOCK);
+        remote.send(Command::Stop);
+        remote.send(Command::Play);
+        run(&mut engine, 0.0, BLOCK);
+        remote.send(Command::Play);
+        remote.send(Command::Stop);
+        run(&mut engine, 0.0, BLOCK);
+        let heard = heard.lock().expect("the engine holds no lock");
+        let transport: Vec<_> = heard
+            .iter()
+            .filter(|(_, kind)| matches!(kind, EventKind::Play | EventKind::Stop))
+            .copied()
+            .collect();
+        assert_eq!(
+            transport,
+            [
+                (0, EventKind::Play),
+                (BLOCK, EventKind::Stop),
+                (BLOCK, EventKind::Play),
+                (2 * BLOCK, EventKind::Stop),
+            ],
+        );
+    }
+
+    #[test]
     fn process_allocates_nothing() {
         let (mut engine, mut remote) = engine(2, 4);
         let instrument = dc(&mut remote, 0, 0.5);
@@ -993,6 +1280,20 @@ mod tests {
             end: 1,
         });
         remote.send(Command::Shuffle(70));
+        let patterns = NodeId(200);
+        remote.add_node(patterns, &PATTERNS, Box::new(Dc(0.1)));
+        let mut score = Box::new([None; crate::BARS]);
+        score[0] = Some(1);
+        remote.send(Command::PatternScore {
+            node: patterns,
+            score,
+        });
+        let mut mutes = Box::new([false; crate::BARS]);
+        mutes[0] = true;
+        remote.send(Command::MuteScore {
+            node: instrument,
+            score: mutes,
+        });
         remote.send(Command::Play);
         let input = vec![0.25; BLOCK];
         let mut outputs = vec![vec![0.0; BLOCK]; 4];
@@ -1012,6 +1313,11 @@ mod tests {
             slot: 0,
             send: None,
         });
+        remote.send(Command::SelectPattern {
+            node: patterns,
+            pattern: 3,
+        });
+        remote.send(Command::Locate(0.5));
         for _ in 0..400 {
             assert_eq!(
                 process(&mut engine),

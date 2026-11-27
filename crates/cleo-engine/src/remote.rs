@@ -1,5 +1,6 @@
 use crate::engine::{Engine, EngineSetup, Node};
 use crate::strip::{StripControl, StripValues};
+use crate::track::{MuteScore, PatternScore};
 use crate::transport::{Timeline, TransportValues};
 use cleo_module::{Module, ModuleType};
 use rtrb::{Consumer, Producer, PushError, RingBuffer};
@@ -74,6 +75,19 @@ pub enum Command {
     /// 0–100 %.
     Shuffle(u8),
     Timeline(Box<Timeline>),
+    PatternScore {
+        node: NodeId,
+        score: Box<PatternScore>,
+    },
+    MuteScore {
+        node: NodeId,
+        score: Box<MuteScore>,
+    },
+    /// Plays at once while stopped, from the next bar start while playing.
+    SelectPattern {
+        node: NodeId,
+        pattern: u8,
+    },
 }
 
 pub(crate) enum Message {
@@ -91,6 +105,8 @@ pub(crate) enum Garbage {
     Nodes(Vec<Node>, Vec<usize>),
     Plugs(Box<[usize]>),
     Timeline(Box<Timeline>),
+    PatternScore(Box<PatternScore>),
+    MuteScore(Box<MuteScore>),
 }
 
 /// The UI's end of the engine: commands in, garbage back.
@@ -177,6 +193,8 @@ impl Remote {
                 Garbage::Nodes(nodes, order) => drop((nodes, order)),
                 Garbage::Plugs(plugs) => drop(plugs),
                 Garbage::Timeline(timeline) => drop(timeline),
+                Garbage::PatternScore(score) => drop(score),
+                Garbage::MuteScore(score) => drop(score),
             }
         }
         while let Some(message) = self.pending.pop_front() {

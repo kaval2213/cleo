@@ -131,6 +131,13 @@ struct Loop {
     end: u16,
 }
 
+/// The most ticks that start in a block.
+pub(crate) fn max_ticks(fs: f64, max_block: usize) -> usize {
+    // A shuffled sixteenth's ticks run at most 1.5 times as fast, at most 400 BPM.
+    let ticks_a_second = 1.5 * 400.0 / 60.0 * 24.0;
+    (max_block as f64 / fs * ticks_a_second) as usize + 2
+}
+
 /// The song position moving at the playing tempo.
 pub(crate) struct Playhead {
     fs: f64,
@@ -152,9 +159,6 @@ pub(crate) struct Playhead {
 impl Playhead {
     pub(crate) fn new(fs: f64, max_block: usize) -> Self {
         let timeline = Box::<Timeline>::default();
-        // A shuffled sixteenth's ticks run at most 1.5 times as fast, at most 400 BPM.
-        let ticks_a_second = 1.5 * 400.0 / 60.0 * 24.0;
-        let capacity = (max_block as f64 / fs * ticks_a_second) as usize + 2;
         Self {
             fs,
             tempo: timeline.tempo_at(0),
@@ -171,7 +175,7 @@ impl Playhead {
             },
             playing: false,
             recording: false,
-            ticks: Vec::with_capacity(capacity),
+            ticks: Vec::with_capacity(max_ticks(fs, max_block)),
         }
     }
 

@@ -23,6 +23,8 @@ pub struct Strip {
     settings: StripSettings,
     gains: [f32; 2],
     gain_targets: [f32; 2],
+    /// The mute score's, apart from the user's: either mutes.
+    bar_muted: bool,
     mute_gain: f32,
     mute_target: f32,
     peaks: [f32; 2],
@@ -80,6 +82,7 @@ impl Strip {
             settings: StripSettings::default(),
             gains: [0.0; 2],
             gain_targets: [0.0; 2],
+            bar_muted: false,
             mute_gain: 1.0,
             mute_target: 1.0,
             peaks: [0.0; 2],
@@ -108,7 +111,7 @@ impl Strip {
             }
             StripControl::Mute(muted) => {
                 settings.muted = muted;
-                self.mute_target = if muted { 0.0 } else { 1.0 };
+                self.set_mute_target();
             }
             StripControl::Equaliser(on) => {
                 settings.equaliser = on;
@@ -123,6 +126,16 @@ impl Strip {
                 self.equaliser.target[MEDIUM_HZ] = medium_hz(frequency.min(127));
             }
         }
+    }
+
+    pub(crate) fn mute_bar(&mut self, muted: bool) {
+        self.bar_muted = muted;
+        self.set_mute_target();
+    }
+
+    fn set_mute_target(&mut self) {
+        let muted = self.settings.muted || self.bar_muted;
+        self.mute_target = if muted { 0.0 } else { 1.0 };
     }
 
     /// Muted and ramped all the way down.
