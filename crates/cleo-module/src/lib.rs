@@ -47,6 +47,24 @@ pub struct ParamDesc {
     pub automated: bool,
 }
 
+impl ParamDesc {
+    /// A lane entry or a controller's value 0–127 over the range, on its steps.
+    pub fn from_midi(&self, value: u8) -> f32 {
+        let t = f32::from(value.min(127)) / 127.0;
+        let t = match self.steps {
+            Steps::Continuous => t,
+            Steps::Count(count) => on_steps(t, usize::from(count)),
+            Steps::Labels(labels) => on_steps(t, labels.len()),
+        };
+        self.min + (self.max - self.min) * t
+    }
+}
+
+fn on_steps(t: f32, steps: usize) -> f32 {
+    let last = steps.saturating_sub(1).max(1) as f32;
+    (t * last).round() / last
+}
+
 #[derive(Debug)]
 pub enum Steps {
     Continuous,
@@ -92,4 +110,41 @@ pub trait Module: Send {
 /// Voices that render into their own bus and touch nothing else of the module.
 pub trait VoiceGroup: Send {
     fn render(&mut self, frames: usize);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn param(min: f32, max: f32, steps: Steps) -> ParamDesc {
+        ParamDesc {
+            id: "p",
+            name: "p",
+            min,
+            max,
+            default: min,
+            steps,
+            unit: None,
+            smoothing_ms: None,
+            automated: true,
+        }
+    }
+
+    #[test]
+    fn midi_values_span_the_range_on_its_steps() {
+        let continuous = param(-1.0, 1.0, Steps::Continuous);
+        assert_eq!(continuous.from_midi(0), -1.0);
+        assert_eq!(continuous.from_midi(127), 1.0);
+        assert_eq!(continuous.from_midi(200), 1.0, "past 127 is 127");
+        let classic = param(0.0, 127.0, Steps::Count(128));
+        let values: Vec<f32> = (0..=127).map(|value| classic.from_midi(value)).collect();
+        let exact: Vec<f32> = (0..=127_u8).map(f32::from).collect();
+        assert_eq!(values, exact, "the classic controls keep their values");
+        let modes = param(0.0, 3.0, Steps::Labels(&["a", "b", "c", "d"]));
+        let values: Vec<f32> = [0, 21, 22, 63, 64, 127]
+            .into_iter()
+            .map(|value| modes.from_midi(value))
+            .collect();
+        assert_eq!(values, [0.0, 0.0, 1.0, 1.0, 2.0, 3.0]);
+    }
 }

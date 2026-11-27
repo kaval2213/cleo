@@ -1,6 +1,7 @@
+use crate::lanes::{Lanes, PARAM_TOUCH_S, StripLanes};
 use crate::sequence::{self, Sequences};
 use crate::transport::{BARS, Tick, Timeline};
-use cleo_module::{Event, EventKind, Transport};
+use cleo_module::{Event, EventKind, ModuleType, ParamDesc, Transport};
 
 /// Per bar the pattern that starts there; `None` continues the one before.
 pub type PatternScore = [Option<u8>; BARS];
@@ -16,9 +17,14 @@ pub(crate) struct Cues {
     pub(crate) start: bool,
 }
 
-/// A node's scores and sequences, and the events they make for its module each block.
+/// A node's scores, lanes and sequences, and the events and strip changes they make each block.
 pub(crate) struct Track {
     uses_patterns: bool,
+    params: &'static [ParamDesc],
+    pub(crate) param_lanes: Lanes,
+    /// The UI's latest value a parameter, sent at the next block's first frame.
+    pub(crate) param_values: Box<[Option<f32>]>,
+    pub(crate) strip_lanes: StripLanes,
     pub(crate) patterns: Box<PatternScore>,
     pub(crate) mutes: Box<MuteScore>,
     pub(crate) sequences: Sequences,
@@ -32,18 +38,25 @@ pub(crate) struct Track {
 }
 
 impl Track {
-    pub(crate) fn new(uses_patterns: bool, max_ticks: usize) -> Self {
+    pub(crate) fn new(module_type: &ModuleType, fs: f64, max_ticks: usize) -> Self {
+        let params = module_type.params;
         Self {
-            uses_patterns,
+            uses_patterns: module_type.uses_patterns,
+            params,
+            param_lanes: Lanes::new(params.len(), PARAM_TOUCH_S, fs),
+            param_values: vec![None; params.len()].into_boxed_slice(),
+            strip_lanes: StripLanes::new(fs, max_ticks),
             patterns: Box::new([None; BARS]),
             mutes: Box::new([false; BARS]),
             sequences: Sequences::new(),
             pattern: 0,
             selection: None,
             announce: false,
-            // Per sixteenth a pattern and a step, the first sixteenth's pair, play and stop; then
-            // the sequences' events.
-            events: Vec::with_capacity(2 * max_ticks + 4 + sequence::ROOM),
+            // Per sixteenth a pattern, a step and the parameters' lane entries, the first
+            // sixteenth's, play and stop, the UI's values; then the sequences' events.
+            events: Vec::with_capacity(
+                (2 + params.len()) * (max_ticks + 1) + 2 + params.len() + sequence::ROOM,
+            ),
         }
     }
 
@@ -69,8 +82,8 @@ impl Track {
         transport.playing && self.mutes[usize::from(transport.bar)]
     }
 
-    /// The block's events: `transport` is at its first frame, `ticks` start within it, its
-    /// frames play `positions`.
+    /// The block's events and strip changes: `transport` is at its first frame, `ticks` start
+    /// within it, its `frames` play `positions` while playing.
     pub(crate) fn fill(
         &mut self,
         cues: Cues,
@@ -78,13 +91,20 @@ impl Track {
         ticks: &[Tick],
         positions: &[f64],
         timeline: &Timeline,
+        frames: usize,
     ) {
         self.events.clear();
         if cues.stop {
-            self.push(0, EventKind::Stop);
+            push(&mut self.events, 0, EventKind::Stop);
         }
         if cues.play {
-            self.push(0, EventKind::Play);
+            push(&mut self.events, 0, EventKind::Play);
+        }
+        for (index, value) in self.param_values.iter_mut().enumerate() {
+            if let Some(value) = value.take() {
+                let index = index as u16;
+                push(&mut self.events, 0, EventKind::Param { index, value });
+            }
         }
         if transport.playing && cues.start {
             let bar = usize::from(transport.bar);
@@ -94,7 +114,7 @@ impl Track {
             self.announce = true;
         }
         if self.announce && self.uses_patterns {
-            self.push(0, EventKind::Pattern(self.pattern));
+            push(&mut self.events, 0, EventKind::Pattern(self.pattern));
         }
         self.announce = false;
         if transport.playing && cues.start {
@@ -110,6 +130,8 @@ impl Track {
             self.sequences.restart(&mut self.events);
         }
         self.sequences.play(positions, timeline, &mut self.events);
+        self.param_lanes.elapse(frames);
+        self.strip_lanes.fill(cues, transport, ticks, frames);
     }
 
     fn bar_start(&mut self, frame: usize, bar: u16) {
@@ -117,12 +139,19 @@ impl Track {
             self.pattern = pattern;
         }
         if self.uses_patterns {
-            self.push(frame, EventKind::Pattern(self.pattern));
+            push(&mut self.events, frame, EventKind::Pattern(self.pattern));
         }
     }
 
+    /// The parameters' lane entries, then the step, so the step plays the new values.
     fn step(&mut self, frame: usize, bar: u16, sixteenth: u8) {
-        self.push(
+        for (index, value) in self.param_lanes.entries(frame, bar, sixteenth) {
+            let value = self.params[index].from_midi(value);
+            let index = index as u16;
+            push(&mut self.events, frame, EventKind::Param { index, value });
+        }
+        push(
+            &mut self.events,
             frame,
             EventKind::Step {
                 bar,
@@ -131,12 +160,12 @@ impl Track {
             },
         );
     }
+}
 
-    fn push(&mut self, frame: usize, kind: EventKind) {
-        debug_assert!(
-            self.events.len() < self.events.capacity(),
-            "a block's events fit the track's buffer",
-        );
-        self.events.push(Event { frame, kind });
-    }
+fn push(events: &mut Vec<Event>, frame: usize, kind: EventKind) {
+    debug_assert!(
+        events.len() < events.capacity(),
+        "a block's events fit the track's buffer",
+    );
+    events.push(Event { frame, kind });
 }

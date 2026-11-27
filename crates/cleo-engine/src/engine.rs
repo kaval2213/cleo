@@ -1,3 +1,4 @@
+use crate::lanes::{Control, Lane, Lanes, StripChange, StripLanes};
 use crate::remote::{Command, Garbage, Message, NodeId, SendSettings, StripId};
 use crate::strip::{Strip, StripControl, StripValues, approach, ramp_factor, volume_gain};
 use crate::track::{Cues, Track};
@@ -73,6 +74,7 @@ struct SendState {
 
 struct Master {
     strip: Strip,
+    lanes: StripLanes,
     bus: [Vec<f32>; 2],
     pre: [Vec<f32>; 2],
     post: [Vec<f32>; 2],
@@ -89,13 +91,44 @@ fn buffers(max_block: usize) -> [Vec<f32>; 2] {
     [written_buffer(max_block), written_buffer(max_block)]
 }
 
-fn first(buffers: &mut [Vec<f32>; 2], frames: usize) -> [&mut [f32]; 2] {
+fn part_mut(buffers: &mut [Vec<f32>; 2], range: Range<usize>) -> [&mut [f32]; 2] {
     let [left, right] = buffers;
-    [&mut left[..frames], &mut right[..frames]]
+    [&mut left[range.clone()], &mut right[range]]
 }
 
-fn first_ref(buffers: &[Vec<f32>; 2], frames: usize) -> [&[f32]; 2] {
-    [&buffers[0][..frames], &buffers[1][..frames]]
+fn part(buffers: &[Vec<f32>; 2], range: Range<usize>) -> [&[f32]; 2] {
+    [&buffers[0][range.clone()], &buffers[1][range]]
+}
+
+/// The strip's block in pieces, each lane entry set at its frame.
+fn process_strip(
+    strip: &mut Strip,
+    changes: &[StripChange],
+    input: &[Vec<f32>; 2],
+    pre: &mut [Vec<f32>; 2],
+    post: &mut [Vec<f32>; 2],
+    frames: usize,
+) {
+    let mut start = 0;
+    for change in changes {
+        if change.frame > start {
+            let piece = start..change.frame;
+            strip.process(
+                part(input, piece.clone()),
+                &mut part_mut(pre, piece.clone()),
+                &mut part_mut(post, piece),
+            );
+            start = change.frame;
+        }
+        if let Some(control) = change.strip_control(strip.settings().equaliser) {
+            strip.set(control);
+        }
+    }
+    strip.process(
+        part(input, start..frames),
+        &mut part_mut(pre, start..frames),
+        &mut part_mut(post, start..frames),
+    );
 }
 
 impl Node {
@@ -113,10 +146,7 @@ impl Node {
             module,
             inputs: module_type.inputs,
             strip,
-            track: Track::new(
-                module_type.uses_patterns,
-                max_ticks(setup.fs, setup.max_block),
-            ),
+            track: Track::new(module_type, setup.fs, max_ticks(setup.fs, setup.max_block)),
             sends: [SendState::default(); 3],
             plugs: [Box::new([]), Box::new([])],
             input: buffers(setup.max_block),
@@ -144,20 +174,23 @@ impl Node {
 
     /// The module and the strip after it.
     fn render(&mut self, frames: usize, transport: Transport) {
-        let inputs = first_ref(&self.input, frames);
+        let inputs = part(&self.input, 0..frames);
         let mut block = Block::new(
             &inputs[..self.inputs],
-            first(&mut self.output, frames),
+            part_mut(&mut self.output, 0..frames),
             transport,
             &mut self.track.events,
             &mut self.changed_params,
             &mut self.indicators,
         );
         self.module.process(&mut block);
-        self.strip.process(
-            first_ref(&self.output, frames),
-            &mut first(&mut self.pre, frames),
-            &mut first(&mut self.post, frames),
+        process_strip(
+            &mut self.strip,
+            &self.track.strip_lanes.changes,
+            &self.output,
+            &mut self.pre,
+            &mut self.post,
+            frames,
         );
     }
 }
@@ -186,6 +219,7 @@ impl Engine {
             order_stale: false,
             master: Master {
                 strip,
+                lanes: StripLanes::new(setup.fs, max_ticks(setup.fs, setup.max_block)),
                 bus: buffers(setup.max_block),
                 pre: buffers(setup.max_block),
                 post: buffers(setup.max_block),
@@ -252,8 +286,12 @@ impl Engine {
                 self.playhead.ticks(),
                 self.playhead.positions(),
                 self.playhead.timeline(),
+                frames,
             );
         }
+        self.master
+            .lanes
+            .fill(self.cues, &transport, self.playhead.ticks(), frames);
         self.cues = Cues {
             start: self.cues.start && !transport.playing,
             ..Cues::default()
@@ -292,10 +330,13 @@ impl Engine {
             }
         }
         let master = &mut self.master;
-        master.strip.process(
-            first_ref(&master.bus, frames),
-            &mut first(&mut master.pre, frames),
-            &mut first(&mut master.post, frames),
+        process_strip(
+            &mut master.strip,
+            &master.lanes.changes,
+            &master.bus,
+            &mut master.pre,
+            &mut master.post,
+            frames,
         );
         for (channel, output) in outputs.iter_mut().enumerate() {
             let output = &mut output[range.clone()];
@@ -327,13 +368,27 @@ impl Engine {
         let (from, to) = pair_mut(&mut self.nodes, source, target);
         let send = &mut from.sends[slot];
         let signal = if send.pre { &from.pre } else { &from.post };
-        let level = if send.fading {
-            0.0
-        } else {
-            volume_gain(send.level)
+        let level = |send: &SendState| {
+            if send.fading {
+                0.0
+            } else {
+                volume_gain(send.level)
+            }
         };
+        let mut target = level(send);
+        let mut changes = from
+            .track
+            .strip_lanes
+            .changes
+            .iter()
+            .filter(|change| change.control == Control::Send(slot))
+            .peekable();
         for i in 0..frames {
-            send.gain = approach(send.gain, level, self.ramp);
+            while let Some(change) = changes.next_if(|change| change.frame == i) {
+                send.level = change.value.min(127);
+                target = level(send);
+            }
+            send.gain = approach(send.gain, target, self.ramp);
             for (input, x) in to.input.iter_mut().zip(signal) {
                 input[i] += x[i] * send.gain;
             }
@@ -381,18 +436,7 @@ impl Engine {
                     self.order_stale = true;
                 }
             }
-            Command::Remove(id) => {
-                if let Some(i) = self.find(id) {
-                    self.nodes[i].removed = true;
-                    self.nodes[i].strip.set(StripControl::Mute(true));
-                }
-                for send in self.nodes.iter_mut().flat_map(|node| &mut node.sends) {
-                    if send.target == Some(id) {
-                        send.fading = true;
-                    }
-                }
-                self.order_stale = true;
-            }
+            Command::Remove(id) => self.remove(id),
             Command::PlugInputs {
                 node,
                 channel,
@@ -456,6 +500,21 @@ impl Engine {
                 }
                 self.discard(Garbage::Sequences(sequences));
             }
+            Command::Lane {
+                strip,
+                control,
+                lane,
+            } => self.set_lane(strip, control, lane),
+            Command::Touch {
+                strip,
+                control,
+                held,
+            } => {
+                if let Some((lanes, index)) = self.lanes_mut(strip, control) {
+                    lanes.touch(index, held);
+                }
+            }
+            Command::Param { node, index, value } => self.set_param(node, index, value),
             Command::SelectPattern { node, pattern } => {
                 let playing = self.playhead.transport().playing;
                 if let Some(i) = self.find(node) {
@@ -478,6 +537,60 @@ impl Engine {
     fn stop_modules(&mut self) {
         for node in &mut self.nodes {
             node.module.stop();
+        }
+    }
+
+    /// Fades the strip and the sends to it out.
+    fn remove(&mut self, id: NodeId) {
+        if let Some(i) = self.find(id) {
+            self.nodes[i].removed = true;
+            self.nodes[i].strip.set(StripControl::Mute(true));
+        }
+        for send in self.nodes.iter_mut().flat_map(|node| &mut node.sends) {
+            if send.target == Some(id) {
+                send.fading = true;
+            }
+        }
+        self.order_stale = true;
+    }
+
+    fn set_lane(&mut self, strip: StripId, control: Control, lane: Option<Box<Lane>>) {
+        let replaced = match self.lanes_mut(strip, control) {
+            Some((lanes, index)) => lanes.replace(index, lane),
+            None => lane,
+        };
+        self.discard(Garbage::Lane(replaced));
+    }
+
+    fn set_param(&mut self, node: NodeId, index: u16, value: f32) {
+        if let Some(i) = self.find(node)
+            && let Some(slot) = self.nodes[i].track.param_values.get_mut(usize::from(index))
+        {
+            *slot = Some(value);
+        }
+    }
+
+    /// The lanes holding the control's lane, with its index there.
+    fn lanes_mut(&mut self, strip: StripId, control: Control) -> Option<(&mut Lanes, usize)> {
+        let track = match strip {
+            StripId::Master => None,
+            StripId::Node(id) => {
+                let i = self.find(id)?;
+                Some(&mut self.nodes[i].track)
+            }
+        };
+        match (control, track) {
+            (Control::Param(index), Some(track)) => {
+                Some((&mut track.param_lanes, usize::from(index)))
+            }
+            (Control::Param(_), None) => None,
+            (control, track) => {
+                let lanes = match track {
+                    Some(track) => &mut track.strip_lanes.lanes,
+                    None => &mut self.master.lanes.lanes,
+                };
+                Some((lanes, StripLanes::index(control)?))
+            }
         }
     }
 
@@ -621,7 +734,7 @@ mod tests {
     use super::*;
     use crate::counting_alloc::allocations_in;
     use crate::remote::Remote;
-    use crate::{SeqEvent, SeqKind, Sequence};
+    use crate::{Band, SeqEvent, SeqKind, Sequence};
     use cleo_module::{EventKind, Kind, Midi};
     use std::any::Any;
     use std::f32::consts::FRAC_1_SQRT_2;
@@ -719,6 +832,9 @@ mod tests {
 
     impl Module for Recorder {
         fn process(&mut self, block: &mut Block<'_>) {
+            for output in &mut block.outputs {
+                output.fill(0.0);
+            }
             let mut heard = self.heard.lock().expect("the test holds no lock");
             for event in block.events() {
                 heard.push((self.frame + event.frame, event.kind));
@@ -1500,6 +1616,244 @@ mod tests {
         );
     }
 
+    static AUTOMATED: ModuleType = ModuleType {
+        id: "automated",
+        kind: Kind::Instrument,
+        inputs: 0,
+        params: &[cleo_module::ParamDesc {
+            id: "level",
+            name: "level",
+            min: 0.0,
+            max: 127.0,
+            default: 64.0,
+            steps: cleo_module::Steps::Count(128),
+            unit: None,
+            smoothing_ms: None,
+            automated: true,
+        }],
+        indicators: &[],
+        uses_patterns: false,
+    };
+
+    /// Each sixteenth of bar 0 holds `value(sixteenth)`.
+    fn lane(value: impl Fn(u8) -> Option<u8>) -> Box<crate::Lane> {
+        let mut lane = Box::new([None; crate::BARS * 16]);
+        for sixteenth in 0..16 {
+            lane[usize::from(sixteenth)] = value(sixteenth);
+        }
+        lane
+    }
+
+    fn set_lane(remote: &mut Remote, strip: StripId, control: Control, lane: Box<crate::Lane>) {
+        remote.send(Command::Lane {
+            strip,
+            control,
+            lane: Some(lane),
+        });
+    }
+
+    fn touch(remote: &mut Remote, strip: StripId, control: Control, held: bool) {
+        remote.send(Command::Touch {
+            strip,
+            control,
+            held,
+        });
+    }
+
+    fn params_heard(heard: &Heard) -> Vec<(usize, f32)> {
+        let heard = heard.lock().expect("the engine holds no lock");
+        heard
+            .iter()
+            .filter_map(|&(frame, kind)| match kind {
+                EventKind::Param { index: 0, value } => Some((frame, value)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn touch_windows_are_times() {
+        let timeline = crate::Timeline {
+            tempo: 400,
+            ..crate::Timeline::default()
+        };
+        for fs in [44100.0, 96000.0] {
+            let (mut engine, mut remote) = Engine::new(EngineSetup {
+                fs,
+                max_block: BLOCK,
+                driver_inputs: 0,
+                driver_outputs: 2,
+            });
+            let frame =
+                |sixteenth: f64| (timeline.seconds_at(sixteenth / 16.0) * fs).ceil() as usize;
+            let source = NodeId(0);
+            let values = remote.add_node(source, &INSTRUMENT, Box::new(Dc(1.0)));
+            let heard = recorder(&mut remote, 1, &AUTOMATED);
+            remote.send(Command::Timeline(Box::new(timeline.clone())));
+            set_lane(
+                &mut remote,
+                StripId::Node(source),
+                Control::Volume,
+                lane(|s| Some(10 + s)),
+            );
+            set_lane(
+                &mut remote,
+                StripId::Node(NodeId(1)),
+                Control::Param(0),
+                lane(Some),
+            );
+            for held in [true, false] {
+                for (strip, control) in [(source, Control::Volume), (NodeId(1), Control::Param(0))]
+                {
+                    touch(&mut remote, StripId::Node(strip), control, held);
+                }
+            }
+            remote.send(Command::Play);
+            // At 400 BPM a sixteenth is 37.5 ms: 0.5 s ends in sixteenth 13, 0.25 s in 6.
+            run(&mut engine, 0.0, frame(13.5));
+            assert_eq!(values.settings().volume, 100, "at {fs} Hz, 13 skipped");
+            run(&mut engine, 0.0, frame(14.5) - frame(13.5));
+            assert_eq!(values.settings().volume, 24, "at {fs} Hz, 14 played");
+            let params = params_heard(&heard);
+            assert_eq!(params.first(), Some(&(frame(7.0), 7.0)), "at {fs} Hz");
+        }
+    }
+
+    #[test]
+    fn lane_entries_set_strip_controls_at_their_sixteenths() {
+        let (mut engine, mut remote) = engine(0, 2);
+        tempo(&mut remote, 120);
+        let source = dc(&mut remote, 0, 1.0);
+        let effect = through(&mut remote, 1);
+        send(&mut remote, source, effect, true, 100);
+        let lanes = StripId::Node(source);
+        set_lane(
+            &mut remote,
+            lanes,
+            Control::Volume,
+            lane(|s| (s == 1).then_some(0)),
+        );
+        for control in [
+            Control::Send(0),
+            Control::Send(1),
+            Control::Band(Band::Bass),
+        ] {
+            set_lane(
+                &mut remote,
+                lanes,
+                control,
+                lane(|s| (s == 2).then_some(50)),
+            );
+        }
+        remote.send(Command::Strip {
+            strip: StripId::Master,
+            control: StripControl::Equaliser(true),
+        });
+        set_lane(
+            &mut remote,
+            StripId::Master,
+            Control::Band(Band::Treble),
+            lane(|s| (s == 2).then_some(90)),
+        );
+        remote.send(Command::Play);
+        let output = run(&mut engine, 0.0, SIXTEENTH + BLOCK);
+        let gain = output[0][SIXTEENTH - 1];
+        assert!(
+            close(gain, output[0][SIXTEENTH - 2]),
+            "settled before the entry"
+        );
+        assert!(output[0][SIXTEENTH] < gain, "the entry plays at its frame");
+        strip(&mut remote, source, StripControl::Volume(90));
+        run(&mut engine, 0.0, 2 * SIXTEENTH);
+        let node = node(&engine, source);
+        assert_eq!(
+            node.strip.settings().volume,
+            90,
+            "an empty entry keeps the value"
+        );
+        assert_eq!(
+            node.sends[0].level, 50,
+            "a send with an effect plays its lane"
+        );
+        assert_eq!(node.sends[1].level, 0, "an empty slot's lane is skipped");
+        assert_eq!(node.strip.settings().bands, [64; 3], "the equaliser is off");
+        assert_eq!(
+            engine.master.strip.settings().bands,
+            [64, 64, 90],
+            "the master's is on"
+        );
+    }
+
+    #[test]
+    fn param_lanes_and_values_reach_the_module_at_their_frames() {
+        let (mut engine, mut remote) = engine(0, 2);
+        tempo(&mut remote, 120);
+        let heard = recorder(&mut remote, 0, &AUTOMATED);
+        let id = StripId::Node(NodeId(0));
+        set_lane(
+            &mut remote,
+            id,
+            Control::Param(0),
+            lane(|s| (s == 3).then_some(5)),
+        );
+        remote.send(Command::Param {
+            node: NodeId(0),
+            index: 0,
+            value: 0.5,
+        });
+        run(&mut engine, 0.0, BLOCK);
+        remote.send(Command::Play);
+        run(&mut engine, 0.0, 4 * SIXTEENTH);
+        // Play came a block after the song's first frame.
+        let at = BLOCK + 3 * SIXTEENTH;
+        assert_eq!(params_heard(&heard), [(0, 0.5), (at, 5.0)]);
+        let heard = heard.lock().expect("the engine holds no lock");
+        let at = heard
+            .iter()
+            .position(|&(frame, _)| frame == at)
+            .expect("the sixteenth was heard");
+        assert!(
+            matches!(heard[at + 1].1, EventKind::Step { sixteenth: 3, .. }),
+            "the step after its values",
+        );
+    }
+
+    fn every() -> Box<crate::Lane> {
+        lane(|s| Some(s * 8))
+    }
+
+    /// Lanes on the instrument's strip, the master's and a module's parameter, the parameter
+    /// held and set by the UI; the module's node.
+    fn automate(remote: &mut Remote, instrument: NodeId) -> NodeId {
+        let automated = NodeId(201);
+        remote.add_node(automated, &AUTOMATED, Box::new(Dc(0.1)));
+        for control in [Control::Volume, Control::Send(0), Control::Band(Band::Bass)] {
+            set_lane(remote, StripId::Node(instrument), control, every());
+        }
+        set_lane(remote, StripId::Master, Control::Pan, every());
+        set_lane(remote, StripId::Node(automated), Control::Param(0), every());
+        remote.send(Command::Param {
+            node: automated,
+            index: 0,
+            value: 1.0,
+        });
+        touch(remote, StripId::Node(automated), Control::Param(0), true);
+        automated
+    }
+
+    /// Notes held past the loop's end, and more events than a block's room.
+    fn crowded_sequence() -> Sequence {
+        let mut events = vec![note(12, 60, 8), note(14, 61, 8)];
+        events.extend((0..2000).map(|_| SeqEvent {
+            tick: 3,
+            kind: SeqKind::Midi(Midi::ChannelPressure {
+                channel: 0,
+                pressure: 1,
+            }),
+        }));
+        Sequence::new(0, 1, 4, events)
+    }
+
     #[test]
     fn process_allocates_nothing() {
         let (mut engine, mut remote) = engine(2, 4);
@@ -1551,16 +1905,8 @@ mod tests {
             node: instrument,
             score: mutes,
         });
-        // Notes held past the loop's end, and more events than a block's room.
-        let mut events = vec![note(12, 60, 8), note(14, 61, 8)];
-        events.extend((0..2000).map(|_| SeqEvent {
-            tick: 3,
-            kind: SeqKind::Midi(Midi::ChannelPressure {
-                channel: 0,
-                pressure: 1,
-            }),
-        }));
-        sequences(&mut remote, 0, vec![Sequence::new(0, 1, 4, events)]);
+        sequences(&mut remote, 0, vec![crowded_sequence()]);
+        let automated = automate(&mut remote, instrument);
         remote.send(Command::Play);
         let input = vec![0.25; BLOCK];
         let mut outputs = vec![vec![0.0; BLOCK]; 4];
@@ -1585,6 +1931,18 @@ mod tests {
             pattern: 3,
         });
         remote.send(Command::Locate(0.5));
+        touch(
+            &mut remote,
+            StripId::Node(automated),
+            Control::Param(0),
+            false,
+        );
+        set_lane(
+            &mut remote,
+            StripId::Node(instrument),
+            Control::Pan,
+            every(),
+        );
         sequences(
             &mut remote,
             0,

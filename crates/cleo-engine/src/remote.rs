@@ -1,4 +1,5 @@
 use crate::engine::{Engine, EngineSetup, Node};
+use crate::lanes::{Control, Lane};
 use crate::sequence::Sequence;
 use crate::strip::{StripControl, StripValues};
 use crate::track::{MuteScore, PatternScore};
@@ -94,6 +95,25 @@ pub enum Command {
         node: NodeId,
         pattern: u8,
     },
+    /// Replaces a control's lane; `None` empties it. A module parameter's lane is a node's.
+    Lane {
+        strip: StripId,
+        control: Control,
+        lane: Option<Box<Lane>>,
+    },
+    /// Pressed or released: a held control skips its lane, a released one for its touch window
+    /// (0.5 s a strip's, 0.25 s a module parameter's).
+    Touch {
+        strip: StripId,
+        control: Control,
+        held: bool,
+    },
+    /// A module parameter's value from the UI, at the next block's first frame.
+    Param {
+        node: NodeId,
+        index: u16,
+        value: f32,
+    },
 }
 
 pub(crate) enum Message {
@@ -114,6 +134,7 @@ pub(crate) enum Garbage {
     PatternScore(Box<PatternScore>),
     MuteScore(Box<MuteScore>),
     Sequences(Box<[Sequence]>),
+    Lane(Option<Box<Lane>>),
 }
 
 /// The UI's end of the engine: commands in, garbage back.
@@ -203,6 +224,7 @@ impl Remote {
                 Garbage::PatternScore(score) => drop(score),
                 Garbage::MuteScore(score) => drop(score),
                 Garbage::Sequences(sequences) => drop(sequences),
+                Garbage::Lane(lane) => drop(lane),
             }
         }
         while let Some(message) = self.pending.pop_front() {
