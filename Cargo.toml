@@ -9,6 +9,8 @@ license = "MIT OR Apache-2.0"
 
 [workspace.dependencies]
 audio_thread_priority = "=0.35.1"
+cpal = { version = "=0.18.2", features = ["realtime", "realtime-dbus"] }
+libc = "=0.2.191"
 rtrb = "=0.4.1"
 
 [workspace.lints.rust]

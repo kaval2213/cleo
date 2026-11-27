@@ -429,6 +429,12 @@ impl Engine {
         &self.transport
     }
 
+    /// The device's round trip from an input frame's capture to an output frame's playback,
+    /// which the modules get in their transport; the audio callback sets it before `process`.
+    pub fn set_input_latency(&mut self, frames: usize) {
+        self.playhead.input_latency_frames = frames;
+    }
+
     /// Renders `frames` frames of the driver's channels, in blocks of at most the largest;
     /// `now` is when the call began, which MIDI input is placed against.
     pub fn process(
@@ -1811,12 +1817,14 @@ pub(crate) mod tests {
         remote.send(Command::Locate(2.25));
         remote.send(Command::Record(true));
         remote.send(Command::Play);
+        engine.set_input_latency(960);
         run(&mut engine, 0.0, BLOCK);
         let (transport, stops) = seen();
         assert_eq!(
             (transport.bar, transport.sixteenth, transport.position),
             (2, 4, 2.25),
         );
+        assert_eq!(transport.input_latency_frames, 960);
         assert_eq!(
             (transport.playing, transport.recording, transport.tempo_bpm),
             (true, true, 90.0),

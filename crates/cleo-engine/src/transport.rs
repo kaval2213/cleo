@@ -175,6 +175,7 @@ pub(crate) struct Playhead {
     follow: Option<Follow>,
     playing: bool,
     recording: bool,
+    pub(crate) input_latency_frames: usize,
     ticks: Vec<Tick>,
     positions: Vec<f64>,
 }
@@ -199,6 +200,7 @@ impl Playhead {
             follow: None,
             playing: false,
             recording: false,
+            input_latency_frames: 0,
             ticks: Vec::with_capacity(max_ticks(fs, max_block)),
             positions: Vec::with_capacity(max_block),
         }
@@ -365,7 +367,7 @@ impl Playhead {
             sixteenth: self.sixteenth,
             tick: self.tick,
             position: self.position(),
-            input_latency_frames: 0,
+            input_latency_frames: self.input_latency_frames,
         }
     }
 

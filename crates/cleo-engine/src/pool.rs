@@ -173,6 +173,8 @@ fn worker(shared: &Shared, realtime: Option<(f64, usize)>) {
     let _guard = cleo_dsp::DenormalGuard::new();
     // shortcut: a refused priority leaves the worker at normal priority unreported; report it
     // with the callback's `RealtimeDenied` if users see xruns from it.
+    // shortcut: on macOS the workers do not join the device's audio workgroup (cpal does not
+    // expose it; joining takes CoreAudio calls of our own); join it when workers lose time there.
     let _realtime = realtime.map(|(fs, max_block)| {
         audio_thread_priority::promote_current_thread_to_real_time(max_block as u32, fs as u32)
     });
