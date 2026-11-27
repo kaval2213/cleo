@@ -1,6 +1,9 @@
-use crate::lanes::{Control, Lane, Lanes, StripChange, StripLanes};
+use crate::lanes::{Control, Lane, Lanes, StripChange, StripLanes, sixteenths};
+use crate::record::Recorder;
 use crate::remote::{Command, Garbage, Message, NodeId, SendSettings, StripId};
-use crate::strip::{Strip, StripControl, StripValues, approach, ramp_factor, volume_gain};
+use crate::strip::{
+    Strip, StripControl, StripSettings, StripValues, approach, ramp_factor, volume_gain,
+};
 use crate::track::{Cues, Track};
 use crate::transport::{Playhead, TransportValues, max_ticks};
 use cleo_dsp::written_buffer;
@@ -23,6 +26,7 @@ pub struct Engine {
     ramp: f32,
     commands: Consumer<Message>,
     garbage: Producer<Garbage>,
+    recorder: Recorder,
     nodes: Vec<Node>,
     /// Indices into `nodes`, every strip after the strips sending to it.
     order: Vec<usize>,
@@ -146,7 +150,12 @@ impl Node {
             module,
             inputs: module_type.inputs,
             strip,
-            track: Track::new(module_type, setup.fs, max_ticks(setup.fs, setup.max_block)),
+            track: Track::new(
+                id,
+                module_type,
+                setup.fs,
+                max_ticks(setup.fs, setup.max_block),
+            ),
             sends: [SendState::default(); 3],
             plugs: [Box::new([]), Box::new([])],
             input: buffers(setup.max_block),
@@ -201,6 +210,7 @@ impl Engine {
         nodes: usize,
         commands: Consumer<Message>,
         garbage: Producer<Garbage>,
+        recorder: Recorder,
     ) -> Self {
         let strip = Strip::new(setup.fs);
         let values = Arc::new(StripValues::default());
@@ -214,6 +224,7 @@ impl Engine {
             ramp: ramp_factor(setup.fs) as f32,
             commands,
             garbage,
+            recorder,
             nodes: Vec::with_capacity(nodes),
             order: Vec::with_capacity(nodes),
             order_stale: false,
@@ -276,22 +287,7 @@ impl Engine {
         }
         let frames = range.len();
         let transport = self.playhead.advance(frames);
-        for node in &mut self.nodes {
-            // shortcut: a muted bar mutes from the first block starting in it, up to a block late;
-            // split the strip's block at bar starts if the late edge is heard.
-            node.strip.mute_bar(node.track.muted(&transport));
-            node.track.fill(
-                self.cues,
-                &transport,
-                self.playhead.ticks(),
-                self.playhead.positions(),
-                self.playhead.timeline(),
-                frames,
-            );
-        }
-        self.master
-            .lanes
-            .fill(self.cues, &transport, self.playhead.ticks(), frames);
+        self.play_tracks(&transport, frames);
         self.cues = Cues {
             start: self.cues.start && !transport.playing,
             ..Cues::default()
@@ -350,6 +346,51 @@ impl Engine {
         }
         self.master.values.publish(&self.master.strip, [0; 3]);
         self.transport.publish(&self.playhead.transport());
+    }
+
+    /// Each track's events, strip changes and recording for the block; `transport` is at its
+    /// first frame.
+    fn play_tracks(&mut self, transport: &Transport, frames: usize) {
+        let recording = transport.playing && transport.recording;
+        for node in &mut self.nodes {
+            // shortcut: a muted bar mutes from the first block starting in it, up to a block late;
+            // split the strip's block at bar starts if the late edge is heard.
+            node.strip.mute_bar(node.track.muted(transport));
+            node.track.fill(
+                self.cues,
+                transport,
+                self.playhead.ticks(),
+                self.playhead.positions(),
+                self.playhead.timeline(),
+                frames,
+            );
+            for recorded in node.track.recorded.drain(..) {
+                self.recorder.push(recorded, &self.transport);
+            }
+            if recording {
+                let settings = node.strip.settings();
+                self.recorder.record_strip(
+                    StripId::Node(node.id),
+                    &node.track.strip_lanes.lanes,
+                    |control| strip_value(settings, &node.sends, control),
+                    sixteenths(self.cues, transport, self.playhead.ticks()),
+                    &self.transport,
+                );
+            }
+        }
+        self.master
+            .lanes
+            .fill(self.cues, transport, self.playhead.ticks(), frames);
+        if recording {
+            let settings = self.master.strip.settings();
+            self.recorder.record_strip(
+                StripId::Master,
+                &self.master.lanes.lanes,
+                |control| strip_value(settings, &[], control),
+                sixteenths(self.cues, transport, self.playhead.ticks()),
+                &self.transport,
+            );
+        }
     }
 
     fn driver_output_source(&self, channel: usize) -> Option<&[f32]> {
@@ -472,7 +513,7 @@ impl Engine {
                 self.playhead.locate(position);
                 self.cues.start = true;
             }
-            Command::Record(on) => self.playhead.record(on),
+            Command::Record(on) => self.record(on),
             Command::Loop { on, start, end } => self.playhead.set_loop(on, start, end),
             Command::Shuffle(percent) => self.playhead.shuffle(percent),
             Command::Timeline(timeline) => {
@@ -524,6 +565,13 @@ impl Engine {
         }
     }
 
+    fn record(&mut self, on: bool) {
+        if on {
+            self.recorder.restart();
+        }
+        self.playhead.record(on);
+    }
+
     fn stop(&mut self) {
         self.playhead.stop();
         self.stop_modules();
@@ -563,10 +611,8 @@ impl Engine {
     }
 
     fn set_param(&mut self, node: NodeId, index: u16, value: f32) {
-        if let Some(i) = self.find(node)
-            && let Some(slot) = self.nodes[i].track.param_values.get_mut(usize::from(index))
-        {
-            *slot = Some(value);
+        if let Some(i) = self.find(node) {
+            self.nodes[i].track.set_param(index, value);
         }
     }
 
@@ -700,6 +746,22 @@ impl Engine {
     }
 }
 
+/// A strip control's value as a lane entry; `None` while it has no lane: a send without an
+/// effect, the equaliser's controls while it is off.
+fn strip_value(settings: StripSettings, sends: &[SendState], control: Control) -> Option<u8> {
+    match control {
+        Control::Volume => Some(settings.volume),
+        Control::Pan => Some(settings.pan),
+        Control::Send(slot) => sends
+            .get(slot)
+            .filter(|send| send.target.is_some() && (!send.fading))
+            .map(|send| send.level),
+        Control::Band(band) => settings.equaliser.then_some(settings.bands[band as usize]),
+        Control::MediumFrequency => settings.equaliser.then_some(settings.medium_frequency),
+        Control::Param(_) => None,
+    }
+}
+
 fn set_send(send: &mut SendState, settings: Option<SendSettings>) {
     let Some(settings) = settings else {
         send.fading = send.target.is_some();
@@ -734,7 +796,7 @@ mod tests {
     use super::*;
     use crate::counting_alloc::allocations_in;
     use crate::remote::Remote;
-    use crate::{Band, SeqEvent, SeqKind, Sequence};
+    use crate::{Band, Recorded, SeqEvent, SeqKind, Sequence};
     use cleo_module::{EventKind, Kind, Midi};
     use std::any::Any;
     use std::f32::consts::FRAC_1_SQRT_2;
@@ -1181,6 +1243,7 @@ mod tests {
                 driver_outputs: 2,
             },
             4,
+            crate::record::RECORDED,
         );
         let effect = through(&mut remote, 1);
         let other = through(&mut remote, 2);
@@ -1823,7 +1886,7 @@ mod tests {
     }
 
     /// Lanes on the instrument's strip, the master's and a module's parameter, the parameter
-    /// held and set by the UI; the module's node.
+    /// held and set by the UI, the instrument's volume held; the module's node.
     fn automate(remote: &mut Remote, instrument: NodeId) -> NodeId {
         let automated = NodeId(201);
         remote.add_node(automated, &AUTOMATED, Box::new(Dc(0.1)));
@@ -1838,6 +1901,7 @@ mod tests {
             value: 1.0,
         });
         touch(remote, StripId::Node(automated), Control::Param(0), true);
+        touch(remote, StripId::Node(instrument), Control::Volume, true);
         automated
     }
 
@@ -1907,6 +1971,7 @@ mod tests {
         });
         sequences(&mut remote, 0, vec![crowded_sequence()]);
         let automated = automate(&mut remote, instrument);
+        remote.send(Command::Record(true));
         remote.send(Command::Play);
         let input = vec![0.25; BLOCK];
         let mut outputs = vec![vec![0.0; BLOCK]; 4];
@@ -1956,5 +2021,149 @@ mod tests {
             );
         }
         assert!(engine.find(fading).is_none());
+    }
+
+    /// Each recorded lane entry as strip, control, bar, sixteenth and value.
+    fn lanes_recorded(remote: &mut Remote) -> Vec<(StripId, Control, u16, u8, u8)> {
+        remote
+            .recorded()
+            .filter_map(|recorded| match recorded {
+                Recorded::Lane {
+                    strip,
+                    control,
+                    bar,
+                    sixteenth,
+                    value,
+                } => Some((strip, control, bar, sixteenth, value)),
+                Recorded::Pattern { .. } => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn full_record_queue_drops_the_newest_and_tells_once() {
+        let setup = EngineSetup {
+            fs: FS,
+            max_block: BLOCK,
+            driver_inputs: 0,
+            driver_outputs: 2,
+        };
+        let (mut engine, mut remote) = Engine::with_queues(setup, crate::remote::QUEUE, 4);
+        let values = Arc::clone(remote.transport());
+        tempo(&mut remote, 120);
+        let source = dc(&mut remote, 0, 1.0);
+        touch(&mut remote, StripId::Node(source), Control::Volume, true);
+        remote.send(Command::Record(true));
+        remote.send(Command::Play);
+        run(&mut engine, 0.0, 8 * SIXTEENTH);
+        let sixteenths: Vec<u8> = lanes_recorded(&mut remote)
+            .into_iter()
+            .map(|(.., sixteenth, _)| sixteenth)
+            .collect();
+        assert_eq!(sixteenths, [0, 1, 2, 3], "the newest dropped");
+        assert!(values.take_incomplete(), "marked incomplete");
+        run(&mut engine, 0.0, 8 * SIXTEENTH);
+        assert!(!values.take_incomplete(), "told once a recording");
+        assert_eq!(remote.recorded().count(), 4);
+        remote.send(Command::Record(true));
+        run(&mut engine, 0.0, 8 * SIXTEENTH);
+        assert!(values.take_incomplete(), "a new recording is told again");
+    }
+
+    #[test]
+    fn held_strip_control_records_each_sixteenth_and_leaves_bar_starts_empty() {
+        let (mut engine, mut remote) = engine(0, 2);
+        tempo(&mut remote, 120);
+        let source = dc(&mut remote, 0, 1.0);
+        remote.send(Command::Record(true));
+        remote.send(Command::Play);
+        run(&mut engine, 0.0, BAR + SIXTEENTH);
+        assert_eq!(
+            lanes_recorded(&mut remote),
+            [],
+            "nothing held, no bar start"
+        );
+        for control in [Control::Volume, Control::Send(0)] {
+            touch(&mut remote, StripId::Node(source), control, true);
+        }
+        strip(&mut remote, source, StripControl::Volume(90));
+        run(&mut engine, 0.0, BAR);
+        let expected: Vec<_> = (1..16)
+            .map(|sixteenth| (1, sixteenth))
+            .chain([(2, 0)])
+            .map(|(bar, sixteenth)| (StripId::Node(source), Control::Volume, bar, sixteenth, 90))
+            .collect();
+        assert_eq!(
+            lanes_recorded(&mut remote),
+            expected,
+            "an empty slot's send is not recorded",
+        );
+    }
+
+    #[test]
+    fn module_control_fills_empty_bar_starts_and_records_while_held() {
+        let (mut engine, mut remote) = engine(0, 2);
+        tempo(&mut remote, 120);
+        let node = NodeId(0);
+        remote.add_node(node, &AUTOMATED, Box::new(Dc(0.0)));
+        let mut lane = Box::new([None; crate::BARS * 16]);
+        lane[16] = Some(5);
+        set_lane(&mut remote, StripId::Node(node), Control::Param(0), lane);
+        remote.send(Command::Record(true));
+        remote.send(Command::Play);
+        run(&mut engine, 0.0, 3 * BAR + SIXTEENTH);
+        let entry = |bar, sixteenth, value| {
+            (
+                StripId::Node(node),
+                Control::Param(0),
+                bar,
+                sixteenth,
+                value,
+            )
+        };
+        assert_eq!(
+            lanes_recorded(&mut remote),
+            [entry(0, 0, 64), entry(2, 0, 5), entry(3, 0, 5)],
+            "the default, then the value bar 1's entry played",
+        );
+        touch(&mut remote, StripId::Node(node), Control::Param(0), true);
+        remote.send(Command::Param {
+            node,
+            index: 0,
+            value: 10.0,
+        });
+        run(&mut engine, 0.0, 2 * SIXTEENTH);
+        assert_eq!(
+            lanes_recorded(&mut remote),
+            [entry(3, 1, 10), entry(3, 2, 10)]
+        );
+    }
+
+    #[test]
+    fn recording_writes_selections_and_fills_every_fourth_bar() {
+        let (mut engine, mut remote) = engine(0, 2);
+        tempo(&mut remote, 120);
+        let node = NodeId(0);
+        remote.add_node(node, &PATTERNS, Box::new(Dc(0.0)));
+        let mut score = Box::new([None; crate::BARS]);
+        score[2] = Some(2);
+        remote.send(Command::PatternScore { node, score });
+        remote.send(Command::Record(true));
+        remote.send(Command::Play);
+        run(&mut engine, 0.0, 5 * BAR + SIXTEENTH);
+        remote.send(Command::SelectPattern { node, pattern: 3 });
+        run(&mut engine, 0.0, 4 * BAR);
+        let patterns: Vec<(u16, u8)> = remote
+            .recorded()
+            .filter_map(|recorded| match recorded {
+                Recorded::Pattern { bar, pattern, .. } => Some((bar, pattern)),
+                Recorded::Lane { .. } => None,
+            })
+            .collect();
+        assert_eq!(
+            patterns,
+            [(0, 0), (4, 2), (6, 3), (8, 3)],
+            "bar 2's entry is kept, the selection lands at bar 6",
+        );
     }
 }

@@ -1,4 +1,6 @@
-use crate::lanes::{Lanes, PARAM_TOUCH_S, StripLanes};
+use crate::lanes::{Control, Lanes, PARAM_TOUCH_S, StripLanes};
+use crate::record::Recorded;
+use crate::remote::{NodeId, StripId};
 use crate::sequence::{self, Sequences};
 use crate::transport::{BARS, Tick, Timeline};
 use cleo_module::{Event, EventKind, ModuleType, ParamDesc, Transport};
@@ -19,11 +21,14 @@ pub(crate) struct Cues {
 
 /// A node's scores, lanes and sequences, and the events and strip changes they make each block.
 pub(crate) struct Track {
+    id: NodeId,
     uses_patterns: bool,
     params: &'static [ParamDesc],
     pub(crate) param_lanes: Lanes,
     /// The UI's latest value a parameter, sent at the next block's first frame.
-    pub(crate) param_values: Box<[Option<f32>]>,
+    param_values: Box<[Option<f32>]>,
+    /// Each parameter's value as a lane entry, for recording.
+    values: Box<[u8]>,
     pub(crate) strip_lanes: StripLanes,
     pub(crate) patterns: Box<PatternScore>,
     pub(crate) mutes: Box<MuteScore>,
@@ -35,16 +40,23 @@ pub(crate) struct Track {
     announce: bool,
     /// Built with room for every event a block can have, so pushing never allocates.
     pub(crate) events: Vec<Event>,
+    /// What the block recorded; built with room for all of it, like `events`.
+    pub(crate) recorded: Vec<Recorded>,
 }
 
 impl Track {
-    pub(crate) fn new(module_type: &ModuleType, fs: f64, max_ticks: usize) -> Self {
+    pub(crate) fn new(id: NodeId, module_type: &ModuleType, fs: f64, max_ticks: usize) -> Self {
         let params = module_type.params;
         Self {
+            id,
             uses_patterns: module_type.uses_patterns,
             params,
             param_lanes: Lanes::new(params.len(), PARAM_TOUCH_S, fs),
             param_values: vec![None; params.len()].into_boxed_slice(),
+            values: params
+                .iter()
+                .map(|param| param.to_midi(param.default))
+                .collect(),
             strip_lanes: StripLanes::new(fs, max_ticks),
             patterns: Box::new([None; BARS]),
             mutes: Box::new([false; BARS]),
@@ -57,6 +69,17 @@ impl Track {
             events: Vec::with_capacity(
                 (2 + params.len()) * (max_ticks + 1) + 2 + params.len() + sequence::ROOM,
             ),
+            // Per sixteenth a pattern and the parameters.
+            recorded: Vec::with_capacity((1 + params.len()) * (max_ticks + 1)),
+        }
+    }
+
+    /// From the UI, at the next block's first frame.
+    pub(crate) fn set_param(&mut self, index: u16, value: f32) {
+        let index = usize::from(index);
+        if let Some(slot) = self.param_values.get_mut(index) {
+            *slot = Some(value);
+            self.values[index] = self.params[index].to_midi(value);
         }
     }
 
@@ -94,6 +117,8 @@ impl Track {
         frames: usize,
     ) {
         self.events.clear();
+        self.recorded.clear();
+        let recording = transport.playing && transport.recording;
         if cues.stop {
             push(&mut self.events, 0, EventKind::Stop);
         }
@@ -112,19 +137,22 @@ impl Track {
                 self.pattern = pattern;
             }
             self.announce = true;
+            if recording && (transport.sixteenth == 0) {
+                self.record_pattern(transport.bar, false);
+            }
         }
         if self.announce && self.uses_patterns {
             push(&mut self.events, 0, EventKind::Pattern(self.pattern));
         }
         self.announce = false;
         if transport.playing && cues.start {
-            self.step(0, transport.bar, transport.sixteenth);
+            self.step(0, transport.bar, transport.sixteenth, recording);
         }
         for tick in ticks.iter().filter(|tick| tick.tick == 0) {
             if tick.sixteenth == 0 {
-                self.bar_start(tick.frame, tick.bar);
+                self.bar_start(tick.frame, tick.bar, recording);
             }
-            self.step(tick.frame, tick.bar, tick.sixteenth);
+            self.step(tick.frame, tick.bar, tick.sixteenth, recording);
         }
         if cues.start || cues.stop {
             self.sequences.restart(&mut self.events);
@@ -134,21 +162,44 @@ impl Track {
         self.strip_lanes.fill(cues, transport, ticks, frames);
     }
 
-    fn bar_start(&mut self, frame: usize, bar: u16) {
-        if let Some(pattern) = self.selection.take().or(self.patterns[usize::from(bar)]) {
+    fn bar_start(&mut self, frame: usize, bar: u16, recording: bool) {
+        let selection = self.selection.take();
+        if let Some(pattern) = selection.or(self.patterns[usize::from(bar)]) {
             self.pattern = pattern;
         }
         if self.uses_patterns {
             push(&mut self.events, frame, EventKind::Pattern(self.pattern));
         }
+        if recording {
+            self.record_pattern(bar, selection.is_some());
+        }
     }
 
-    /// The parameters' lane entries, then the step, so the step plays the new values.
-    fn step(&mut self, frame: usize, bar: u16, sixteenth: u8) {
+    /// A selection goes into the score at its bar start, the playing pattern into an empty entry
+    /// every 4 bars.
+    fn record_pattern(&mut self, bar: u16, selected: bool) {
+        if self.uses_patterns
+            && (selected || (bar.is_multiple_of(4) && self.patterns[usize::from(bar)].is_none()))
+        {
+            self.record(Recorded::Pattern {
+                node: self.id,
+                bar,
+                pattern: self.pattern,
+            });
+        }
+    }
+
+    /// The parameters' lane entries, then the step, so the step plays the new values; while
+    /// recording, a held parameter's value, and at a bar start every value whose entry is empty.
+    fn step(&mut self, frame: usize, bar: u16, sixteenth: u8, recording: bool) {
         for (index, value) in self.param_lanes.entries(frame, bar, sixteenth) {
+            self.values[index] = value;
             let value = self.params[index].from_midi(value);
             let index = index as u16;
             push(&mut self.events, frame, EventKind::Param { index, value });
+        }
+        if recording {
+            self.record_params(bar, sixteenth);
         }
         push(
             &mut self.events,
@@ -159,6 +210,30 @@ impl Track {
                 sequence: self.sequences.covers(bar),
             },
         );
+    }
+
+    fn record_params(&mut self, bar: u16, sixteenth: u8) {
+        for index in 0..self.params.len() {
+            let empty_bar_start =
+                (sixteenth == 0) && self.param_lanes.entry(index, bar, 0).is_none();
+            if self.params[index].automated && (self.param_lanes.held(index) || empty_bar_start) {
+                self.record(Recorded::Lane {
+                    strip: StripId::Node(self.id),
+                    control: Control::Param(index as u16),
+                    bar,
+                    sixteenth,
+                    value: self.values[index],
+                });
+            }
+        }
+    }
+
+    fn record(&mut self, recorded: Recorded) {
+        debug_assert!(
+            self.recorded.len() < self.recorded.capacity(),
+            "a block's recording fits the track's buffer",
+        );
+        self.recorded.push(recorded);
     }
 }
 

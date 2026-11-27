@@ -1,5 +1,6 @@
 use crate::engine::{Engine, EngineSetup, Node};
 use crate::lanes::{Control, Lane};
+use crate::record::{RECORDED, Recorded, Recorder};
 use crate::sequence::Sequence;
 use crate::strip::{StripControl, StripValues};
 use crate::track::{MuteScore, PatternScore};
@@ -143,6 +144,7 @@ pub struct Remote {
     /// What did not fit in the queue, sent in order as room frees.
     pending: VecDeque<Message>,
     garbage: Consumer<Garbage>,
+    recorded: Consumer<Recorded>,
     setup: EngineSetup,
     master: Arc<StripValues>,
     transport: Arc<TransportValues>,
@@ -152,20 +154,26 @@ pub struct Remote {
 
 impl Engine {
     pub fn new(setup: EngineSetup) -> (Self, Remote) {
-        Self::with_queues(setup, QUEUE)
+        Self::with_queues(setup, QUEUE, RECORDED)
     }
 
-    pub(crate) fn with_queues(setup: EngineSetup, capacity: usize) -> (Self, Remote) {
+    pub(crate) fn with_queues(
+        setup: EngineSetup,
+        capacity: usize,
+        records: usize,
+    ) -> (Self, Remote) {
         let (commands, command_queue) = RingBuffer::new(capacity);
         // Never full: the engine reads a command only while there is room for its garbage.
         let (garbage_queue, garbage) = RingBuffer::new(capacity);
-        let engine = Engine::build(setup, FIRST_NODES, command_queue, garbage_queue);
+        let (recorder, entries) = Recorder::new(records);
+        let engine = Engine::build(setup, FIRST_NODES, command_queue, garbage_queue, recorder);
         let master = Arc::clone(engine.master_values());
         let transport = Arc::clone(engine.transport_values());
         let remote = Remote {
             commands,
             pending: VecDeque::new(),
             garbage,
+            recorded: entries,
             setup,
             master,
             transport,
@@ -183,6 +191,11 @@ impl Remote {
 
     pub fn transport(&self) -> &Arc<TransportValues> {
         &self.transport
+    }
+
+    /// What recording wrote since the last call, in order; the model writes it into the song.
+    pub fn recorded(&mut self) -> impl Iterator<Item = Recorded> + '_ {
+        std::iter::from_fn(|| self.recorded.pop().ok())
     }
 
     pub fn send(&mut self, command: Command) {

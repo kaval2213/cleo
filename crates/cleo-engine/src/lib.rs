@@ -5,6 +5,7 @@
 mod counting_alloc;
 mod engine;
 mod lanes;
+mod record;
 mod remote;
 mod sequence;
 mod strip;
@@ -13,6 +14,7 @@ mod transport;
 
 pub use engine::{Engine, EngineSetup};
 pub use lanes::{Control, Lane};
+pub use record::Recorded;
 pub use remote::{Command, NodeId, Remote, SendSettings, StripId};
 pub use sequence::{SeqEvent, SeqKind, Sequence};
 pub use strip::{Band, StripControl, StripSettings, StripValues};

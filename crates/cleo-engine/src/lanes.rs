@@ -101,6 +101,15 @@ impl Lanes {
         }
     }
 
+    pub(crate) fn held(&self, index: usize) -> bool {
+        self.slots.get(index).is_some_and(|slot| slot.held)
+    }
+
+    pub(crate) fn entry(&self, index: usize, bar: u16, sixteenth: u8) -> Option<u8> {
+        let lane = self.slots.get(index)?.lane.as_ref()?;
+        lane[usize::from(bar) * SIXTEENTHS + usize::from(sixteenth)]
+    }
+
     /// Each lane's entry at a sixteenth starting at `frame`, by index, unless touched.
     pub(crate) fn entries(
         &self,
@@ -122,6 +131,22 @@ impl Lanes {
             slot.window_left = slot.window_left.saturating_sub(frames);
         }
     }
+}
+
+/// The sixteenths starting in a block as frame, bar and sixteenth: after Play or a locate the
+/// first at frame 0, though no tick crossed into it; `transport` is at the block's first frame.
+pub(crate) fn sixteenths<'a>(
+    cues: Cues,
+    transport: &Transport,
+    ticks: &'a [Tick],
+) -> impl Iterator<Item = (usize, u16, u8)> + 'a {
+    let start =
+        (transport.playing && cues.start).then_some((0, transport.bar, transport.sixteenth));
+    let crossings = ticks
+        .iter()
+        .filter(|tick| tick.tick == 0)
+        .map(|tick| (tick.frame, tick.bar, tick.sixteenth));
+    start.into_iter().chain(crossings)
 }
 
 /// A strip's nine lanes and the changes they make in a block.
@@ -152,13 +177,7 @@ impl StripLanes {
         frames: usize,
     ) {
         self.changes.clear();
-        let start =
-            (transport.playing && cues.start).then_some((0, transport.bar, transport.sixteenth));
-        let sixteenths = ticks
-            .iter()
-            .filter(|tick| tick.tick == 0)
-            .map(|tick| (tick.frame, tick.bar, tick.sixteenth));
-        for (frame, bar, sixteenth) in start.into_iter().chain(sixteenths) {
+        for (frame, bar, sixteenth) in sixteenths(cues, transport, ticks) {
             for (index, value) in self.lanes.entries(frame, bar, sixteenth) {
                 debug_assert!(
                     self.changes.len() < self.changes.capacity(),

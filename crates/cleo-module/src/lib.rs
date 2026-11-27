@@ -58,6 +58,12 @@ impl ParamDesc {
         };
         self.min + (self.max - self.min) * t
     }
+
+    /// The lane entry 0–127 nearest `value`, which `from_midi` maps back onto it.
+    pub fn to_midi(&self, value: f32) -> u8 {
+        let t = (value - self.min) / (self.max - self.min);
+        (t * 127.0).round().clamp(0.0, 127.0) as u8
+    }
 }
 
 fn on_steps(t: f32, steps: usize) -> f32 {
@@ -146,5 +152,21 @@ mod tests {
             .map(|value| modes.from_midi(value))
             .collect();
         assert_eq!(values, [0.0, 0.0, 1.0, 1.0, 2.0, 3.0]);
+    }
+
+    #[test]
+    fn values_map_back_onto_their_lane_entries() {
+        let classic = param(0.0, 127.0, Steps::Count(128));
+        let entries: Vec<u8> = (0..=127_u8)
+            .map(|entry| classic.to_midi(classic.from_midi(entry)))
+            .collect();
+        assert_eq!(entries, (0..=127).collect::<Vec<u8>>());
+        let modes = param(0.0, 3.0, Steps::Labels(&["a", "b", "c", "d"]));
+        for value in [0.0, 1.0, 2.0, 3.0] {
+            assert_eq!(modes.from_midi(modes.to_midi(value)), value);
+        }
+        let continuous = param(-1.0, 1.0, Steps::Continuous);
+        assert_eq!(continuous.to_midi(-2.0), 0, "below the range is 0");
+        assert_eq!(continuous.to_midi(2.0), 127, "above the range is 127");
     }
 }

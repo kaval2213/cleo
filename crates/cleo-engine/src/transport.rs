@@ -95,9 +95,15 @@ pub struct TransportValues {
     tempo: AtomicU16,
     playing: AtomicBool,
     recording: AtomicBool,
+    pub(crate) incomplete: AtomicBool,
 }
 
 impl TransportValues {
+    /// Whether the recording lost entries since the last call: the UI tells the user once.
+    pub fn take_incomplete(&self) -> bool {
+        self.incomplete.swap(false, Relaxed)
+    }
+
     /// Bars from the song's start.
     pub fn position(&self) -> f64 {
         f64::from_bits(self.position.load(Relaxed))
