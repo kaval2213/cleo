@@ -15,6 +15,7 @@ pipewire = ["cpal/pipewire"]
 test-util = []
 
 [dependencies]
+audio_thread_priority.workspace = true
 cleo-dsp = { path = "../cleo-dsp" }
 cpal.workspace = true
 midir.workspace = true

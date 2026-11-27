@@ -1,7 +1,9 @@
 //! A clock master and a clock slave, as a drum machine or a sequencer would be on the other end
 //! of a MIDI cable, for the synchronisation tests.
 
-use crate::midi::{MidiError, MidiIn, MidiOut, open_input, open_output, sleep_until};
+use crate::midi::{
+    MidiError, MidiIn, MidiOut, open_input, open_output, promote_to_real_time, sleep_until,
+};
 use std::sync::mpsc::{self, TryRecvError};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::{self, JoinHandle};
@@ -38,6 +40,7 @@ impl ClockMaster {
     fn new(mut output: MidiOut) -> Self {
         let (orders, taken) = mpsc::channel();
         let thread = thread::spawn(move || {
+            promote_to_real_time();
             // The next clock's time and the time between clocks.
             let mut next: Option<(Instant, Duration)> = None;
             loop {

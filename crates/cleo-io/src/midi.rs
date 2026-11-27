@@ -145,6 +145,7 @@ impl MidiSender {
     ) -> Self {
         let (outputs, checked) = mpsc::channel();
         let thread = thread::spawn(move || {
+            promote_to_real_time();
             let mut sending: Vec<MidiOut> = Vec::new();
             loop {
                 match checked.try_recv() {
@@ -185,6 +186,15 @@ impl Drop for MidiSender {
             let _ = thread.join();
         }
     }
+}
+
+/// Makes the calling thread's sleeps end on time: macOS coalesces the timers of a process with
+/// no window, or a hidden one, by tens of milliseconds, but not a time-constraint thread's.
+pub(crate) fn promote_to_real_time() {
+    // shortcut: a refused priority leaves the thread at normal priority unreported; report it
+    // like the audio callback's `RealtimeDenied` if users see a late clock from it.
+    // 0 frames: the library's default slice, 50 ms; the thread sleeps between messages.
+    let _ = audio_thread_priority::promote_current_thread_to_real_time(0, 48000);
 }
 
 pub(crate) fn sleep_until(due: Instant) {

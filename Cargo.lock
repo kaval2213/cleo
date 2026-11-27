@@ -216,6 +216,7 @@ dependencies = [
 name = "cleo-io"
 version = "0.1.0"
 dependencies = [
+ "audio_thread_priority",
  "cleo-dsp",
  "cpal",
  "libc",
