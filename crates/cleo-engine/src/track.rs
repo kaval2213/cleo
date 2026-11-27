@@ -1,6 +1,6 @@
 use crate::lanes::{Control, Lanes, PARAM_TOUCH_S, StripLanes};
 use crate::midi;
-use crate::record::Recorded;
+use crate::record::{HeldInput, Recorded};
 use crate::remote::{NodeId, StripId};
 use crate::sequence::{self, Sequences};
 use crate::transport::{BARS, Tick, Timeline};
@@ -46,6 +46,8 @@ pub(crate) struct Track {
     announce: bool,
     /// Built with room for every event a block can have, so pushing never allocates.
     pub(crate) events: Vec<Event>,
+    /// The notes recorded MIDI input holds.
+    pub(crate) held_input: HeldInput,
     /// What the block recorded; built with room for all of it, like `events`.
     pub(crate) recorded: Vec<Recorded>,
 }
@@ -83,6 +85,7 @@ impl Track {
                     + sequence::ROOM
                     + midi::ROOM,
             ),
+            held_input: HeldInput::default(),
             // Per sixteenth a pattern and the parameters.
             recorded: Vec::with_capacity((1 + params.len()) * (max_ticks + 1)),
         }
@@ -102,15 +105,18 @@ impl Track {
         self.armed = armed;
     }
 
-    /// MIDI input on the track's channel, or on any while All is armed; after `fill`.
-    pub(crate) fn take_midi(&mut self, frame: usize, midi: Midi) {
-        let takes = match self.channel {
-            Some(channel) => channel == midi.channel(),
-            None => self.armed,
-        };
-        if (self.kind == Kind::Instrument) && takes {
+    /// MIDI input on the track's channel, or on any while All is armed; after `fill`. Whether
+    /// the track took it.
+    pub(crate) fn take_midi(&mut self, frame: usize, midi: Midi) -> bool {
+        let taken = (self.kind == Kind::Instrument)
+            && match self.channel {
+                Some(channel) => channel == midi.channel(),
+                None => self.armed,
+            };
+        if taken {
             push(&mut self.events, frame, EventKind::Midi(midi));
         }
+        taken
     }
 
     /// At once while stopped, at the next bar start while playing.

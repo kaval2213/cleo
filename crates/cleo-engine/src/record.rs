@@ -2,6 +2,7 @@ use crate::lanes::{Control, Lanes, STRIP_CONTROLS};
 use crate::midi::PortId;
 use crate::remote::{NodeId, StripId};
 use crate::transport::TransportValues;
+use cleo_module::Midi;
 use rtrb::{Consumer, Producer, RingBuffer};
 use std::sync::atomic::Ordering::Relaxed;
 
@@ -22,6 +23,14 @@ pub enum Recorded {
     },
     /// A pattern score's entry.
     Pattern { node: NodeId, bar: u16, pattern: u8 },
+    /// A channel message of MIDI input a track took, at its song position; `tick` is in the bar,
+    /// 24 a beat. The model builds the notes.
+    Midi {
+        node: NodeId,
+        bar: u16,
+        tick: u8,
+        midi: Midi,
+    },
     /// The CC that came while learning, not routed; the learn popup makes it a `Learned`.
     Controller {
         port: PortId,
@@ -29,6 +38,10 @@ pub enum Recorded {
         controller: u8,
     },
 }
+
+/// The notes of a track's recorded MIDI input still held, one bit a channel and key.
+#[derive(Default)]
+pub(crate) struct HeldInput([u128; 16]);
 
 /// The engine's end of the queue to the model.
 pub(crate) struct Recorder {
@@ -68,6 +81,50 @@ impl Recorder {
         }
     }
 
+    /// A message `node`'s track took at `position`. A note on that comes after its block's jump
+    /// back was recorded, though played before it, ends at once at the jump's `ended` position.
+    pub(crate) fn record_midi(
+        &mut self,
+        node: NodeId,
+        held: &mut HeldInput,
+        midi: Midi,
+        position: f64,
+        ended: Option<f64>,
+        transport: &TransportValues,
+    ) {
+        self.push(midi_at(node, midi, position), transport);
+        let (channel, key, on) = match midi {
+            Midi::NoteOn { channel, key, .. } => (channel, key, true),
+            Midi::NoteOff { channel, key, .. } => (channel, key, false),
+            _ => return,
+        };
+        let bit = 1u128 << key;
+        match (on, ended) {
+            (true, Some(ended)) => {
+                self.push(midi_at(node, note_off(channel, key), ended), transport);
+            }
+            (true, None) => held.0[usize::from(channel)] |= bit,
+            (false, _) => held.0[usize::from(channel)] &= !bit,
+        }
+    }
+
+    /// The held notes end at `position`: a jump back, Stop, a locate, record off.
+    pub(crate) fn end_held(
+        &mut self,
+        node: NodeId,
+        held: &mut HeldInput,
+        position: f64,
+        transport: &TransportValues,
+    ) {
+        for (channel, keys) in (0..).zip(&mut held.0) {
+            while *keys != 0 {
+                let key = keys.trailing_zeros() as u8;
+                *keys &= !(1u128 << key);
+                self.push(midi_at(node, note_off(channel, key), position), transport);
+            }
+        }
+    }
+
     /// A held or MIDI-moved strip control's value at each sixteenth; `value` is `None` for one
     /// without a lane.
     pub(crate) fn record_strip(
@@ -94,5 +151,22 @@ impl Recorder {
                 }
             }
         }
+    }
+}
+
+fn note_off(channel: u8, key: u8) -> Midi {
+    Midi::NoteOff {
+        channel,
+        key,
+        velocity: 64,
+    }
+}
+
+fn midi_at(node: NodeId, midi: Midi, position: f64) -> Recorded {
+    Recorded::Midi {
+        node,
+        bar: position as u16,
+        tick: ((position.fract() * 96.0) as u8).min(95),
+        midi,
     }
 }

@@ -47,6 +47,8 @@ pub struct Engine {
     learn_next: bool,
     /// The last block's first frame, which its MIDI input counts from.
     last_start: Option<Instant>,
+    /// The position of the last frame played, `None` while stopped.
+    last_position: Option<f64>,
 }
 
 /// A module with its strip and the buffers it renders into, built on the UI thread.
@@ -261,6 +263,7 @@ impl Engine {
             learned: Box::new([]),
             learn_next: false,
             last_start: None,
+            last_position: None,
         }
     }
 
@@ -311,8 +314,9 @@ impl Engine {
         let frames = range.len();
         let transport = self.playhead.advance(frames);
         self.play_tracks(&transport, frames);
-        self.take_midi(start, frames);
+        self.take_midi(start, frames, transport.playing && transport.recording);
         self.last_start = Some(start);
+        self.last_position = self.playhead.positions().last().copied();
         self.cues = Cues {
             start: self.cues.start && !transport.playing,
             ..Cues::default()
@@ -421,9 +425,12 @@ impl Engine {
     }
 
     /// The MIDI input received before the block's `start`, at its offset from the last block's
-    /// start, so it acts a block late without jitter.
-    fn take_midi(&mut self, start: Instant, frames: usize) {
+    /// start, so it acts a block late without jitter; while `recording`, also to the model, the
+    /// notes it holds ended at a jump back.
+    fn take_midi(&mut self, start: Instant, frames: usize, recording: bool) {
         let previous = self.last_start.unwrap_or(start);
+        let jump = jump_back(self.last_position, self.playhead.positions()).filter(|_| recording);
+        let mut jumped = false;
         let mut room = midi::ROOM;
         for p in 0..self.midi_inputs.len() {
             let port = self.midi_inputs[p].0;
@@ -441,12 +448,56 @@ impl Engine {
                     .saturating_duration_since(previous)
                     .as_secs_f64();
                 let frame = ((offset * self.fs).round() as usize).min(frames - 1);
-                if !self.take_learned(port, frame, received.midi) {
-                    for node in &mut self.nodes {
-                        node.track.take_midi(frame, received.midi);
+                if self.take_learned(port, frame, received.midi) {
+                    continue;
+                }
+                if let Some((at, before)) = jump
+                    && (frame >= at)
+                    && (!jumped)
+                {
+                    jumped = true;
+                    self.end_held_input(before);
+                }
+                // Ports are taken one after another, so a later port's input may come from before
+                // the jump already ended the notes.
+                let ended = jump
+                    .filter(|&(at, _)| jumped && (frame < at))
+                    .map(|(_, before)| before);
+                for node in &mut self.nodes {
+                    if node.track.take_midi(frame, received.midi) && recording {
+                        self.recorder.record_midi(
+                            node.id,
+                            &mut node.track.held_input,
+                            received.midi,
+                            self.playhead.positions()[frame],
+                            ended,
+                            &self.transport,
+                        );
                     }
                 }
             }
+        }
+        if let Some((_, before)) = jump
+            && (!jumped)
+        {
+            self.end_held_input(before);
+        }
+    }
+
+    /// Stop, a locate or record off while recording end the notes recorded input holds where the
+    /// song is.
+    fn end_recorded_input(&mut self) {
+        let transport = self.playhead.transport();
+        if transport.playing && transport.recording {
+            self.end_held_input(transport.position);
+        }
+    }
+
+    fn end_held_input(&mut self, position: f64) {
+        for node in &mut self.nodes {
+            let held = &mut node.track.held_input;
+            self.recorder
+                .end_held(node.id, held, position, &self.transport);
         }
     }
 
@@ -606,6 +657,7 @@ impl Engine {
             }
             Command::Stop => self.stop(),
             Command::Locate(position) => {
+                self.end_recorded_input();
                 self.stop_modules();
                 self.playhead.locate(position);
                 self.cues.start = true;
@@ -702,11 +754,14 @@ impl Engine {
     fn record(&mut self, on: bool) {
         if on {
             self.recorder.restart();
+        } else {
+            self.end_recorded_input();
         }
         self.playhead.record(on);
     }
 
     fn stop(&mut self) {
+        self.end_recorded_input();
         self.playhead.stop();
         self.stop_modules();
         for node in &mut self.nodes {
@@ -880,6 +935,21 @@ impl Engine {
     }
 }
 
+/// The first frame played at a position below the one before it (a loop or the end jump), with
+/// that position; `last` is the last block's last.
+fn jump_back(last: Option<f64>, positions: &[f64]) -> Option<(usize, f64)> {
+    let mut before = last;
+    for (frame, &position) in positions.iter().enumerate() {
+        if let Some(before) = before
+            && (position < before)
+        {
+            return Some((frame, before));
+        }
+        before = Some(position);
+    }
+    None
+}
+
 /// A strip control's value as a lane entry; `None` while it has no lane: a send without an
 /// effect, the equaliser's controls while it is off.
 fn strip_value(settings: StripSettings, sends: &[SendState], control: Control) -> Option<u8> {
@@ -930,7 +1000,7 @@ mod tests {
     use super::*;
     use crate::counting_alloc::allocations_in;
     use crate::remote::Remote;
-    use crate::{Band, Recorded, SeqEvent, SeqKind, Sequence};
+    use crate::{Band, MidiInput, Recorded, SeqEvent, SeqKind, Sequence};
     use cleo_module::{EventKind, Kind, Midi};
     use std::any::Any;
     use std::f32::consts::FRAC_1_SQRT_2;
@@ -2467,6 +2537,125 @@ mod tests {
             patterns,
             [(0, 0), (4, 2), (6, 3), (8, 3)],
             "bar 2's entry is kept, the selection lands at bar 6",
+        );
+    }
+
+    /// Each recorded MIDI message as bar, tick and message.
+    fn midi_recorded(remote: &mut Remote) -> Vec<(u16, u8, Midi)> {
+        remote
+            .recorded()
+            .filter_map(|recorded| match recorded {
+                Recorded::Midi {
+                    bar, tick, midi, ..
+                } => Some((bar, tick, midi)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// An instrument taking every channel, recording and playing at 120 BPM.
+    fn recording_input(remote: &mut Remote) -> (Heard, MidiInput) {
+        tempo(remote, 120);
+        let heard = recorder(remote, 0, &INSTRUMENT);
+        remote.send(Command::TrackMidi {
+            node: NodeId(0),
+            channel: None,
+            armed: true,
+        });
+        let (_, input) = remote.add_midi_input().expect("a port is free");
+        remote.send(Command::Record(true));
+        remote.send(Command::Play);
+        (heard, input)
+    }
+
+    fn released(key: u8) -> Midi {
+        Midi::NoteOff {
+            channel: 0,
+            key,
+            velocity: 64,
+        }
+    }
+
+    #[test]
+    fn recording_holds_only_midi_input() {
+        let (mut engine, mut remote) = engine(0, 2);
+        let (heard, mut input) = recording_input(&mut remote);
+        sequences(
+            &mut remote,
+            0,
+            vec![Sequence::new(0, 1, 4, vec![note(0, 62, 2), note(4, 64, 2)])],
+        );
+        let start = Instant::now();
+        input.push(start, &[0x90, 60, 100]);
+        run_at(&mut engine, SIXTEENTH, after(start, 1));
+        input.push(after(start, SIXTEENTH), &[0x80, 60, 0]);
+        run_at(&mut engine, BAR, after(start, SIXTEENTH + 1));
+        let played: Vec<Midi> = midi_heard(&heard).into_iter().map(|(_, m)| m).collect();
+        assert!(
+            played.contains(&on(62)) && played.contains(&on(64)),
+            "{played:?}"
+        );
+        let recorded: Vec<Midi> = midi_recorded(&mut remote)
+            .into_iter()
+            .map(|(.., midi)| midi)
+            .collect();
+        assert_eq!(
+            recorded,
+            [on(60), off(60)],
+            "the sequence's notes are not recorded"
+        );
+    }
+
+    #[test]
+    fn note_held_over_the_loop_jump_ends_at_the_loop_end() {
+        let (mut engine, mut remote) = engine(0, 2);
+        remote.send(Command::Loop {
+            on: true,
+            start: 2,
+            end: 3,
+        });
+        remote.send(Command::Locate(2.0));
+        let (_, mut input) = recording_input(&mut remote);
+        let start = Instant::now();
+        run_at(&mut engine, BLOCK, start);
+        input.push(after(start, 10), &[0x90, 60, 100]);
+        run_at(&mut engine, BAR, after(start, BLOCK));
+        assert_eq!(
+            midi_recorded(&mut remote),
+            [(2, 0, on(60)), (2, 95, released(60))],
+            "the off at the jump, before bar 2 plays again",
+        );
+    }
+
+    #[test]
+    fn stop_ends_recorded_notes_and_only_playing_records() {
+        let (mut engine, mut remote) = engine(0, 2);
+        let (_, mut input) = recording_input(&mut remote);
+        input.push(Instant::now(), &[0x90, 60, 100]);
+        run(&mut engine, 0.0, 4 * SIXTEENTH);
+        remote.send(Command::Stop);
+        run(&mut engine, 0.0, BLOCK);
+        let recorded = midi_recorded(&mut remote);
+        assert_eq!(recorded.len(), 2);
+        assert_eq!((recorded[0].2, recorded[1].2), (on(60), released(60)));
+        assert_eq!(
+            (recorded[1].0, recorded[1].1),
+            (0, 24),
+            "at the stop's position, 4 sixteenths in"
+        );
+        input.push(Instant::now(), &[0x90, 61, 100]);
+        run(&mut engine, 0.0, BLOCK);
+        remote.send(Command::Play);
+        input.push(Instant::now(), &[0x90, 62, 100]);
+        run(&mut engine, 0.0, BLOCK);
+        remote.send(Command::Record(true));
+        remote.send(Command::Record(false));
+        input.push(Instant::now(), &[0x90, 63, 100]);
+        run(&mut engine, 0.0, BLOCK);
+        assert_eq!(
+            midi_recorded(&mut remote),
+            [],
+            "stopped, then playing without recording"
         );
     }
 
