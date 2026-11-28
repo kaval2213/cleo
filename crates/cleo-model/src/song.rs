@@ -1,0 +1,411 @@
+use crate::Error;
+use cleo_engine::{
+    BARS, Control, Lane, MuteScore, NodeId, PatternScore, SendSettings, Sequence, StripId,
+    StripSettings, Timeline,
+};
+use cleo_modules::ModuleState;
+use std::collections::BTreeMap;
+
+/// The song: what the sequencer, the mixer and the rack show, and what the engine is built from.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Song {
+    pub info: Info,
+    pub transport: Transport,
+    /// The one order of the mixer and the sequencer.
+    pub tracks: Vec<Track>,
+    pub beatrice: Beatrice,
+    pub master: Master,
+    pub routing: Routing,
+}
+
+/// Its duration and tempo are the song's: `Song::duration_s`, the timeline's tempo.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Info {
+    pub name: String,
+    pub comment: String,
+    pub style: String,
+    pub author: String,
+    pub author_info: String,
+    pub email: String,
+    pub website: String,
+    pub year: String,
+    /// The file's bytes as given.
+    pub picture: Option<Vec<u8>>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Transport {
+    pub timeline: Timeline,
+    /// 0–100 %.
+    pub shuffle: u8,
+    pub looping: Loop,
+}
+
+/// Bars `start` to before `end`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Loop {
+    pub on: bool,
+    pub start: u16,
+    pub end: u16,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Track {
+    /// The module's strip in the engine, and what sends name it by.
+    pub uid: NodeId,
+    pub name: String,
+    pub module: ModuleState,
+    /// `muted` is the user's; `Song::silent` adds solo.
+    pub strip: StripSettings,
+    pub solo: bool,
+    pub sends: [Option<SendSettings>; 3],
+    /// An instrument's 0–15, `None` for All.
+    pub channel: Option<u8>,
+    /// The driver inputs mixed into each of the module's two inputs.
+    pub inputs: [Vec<usize>; 2],
+    pub learned: Vec<LearnedControl>,
+    pub colours: Box<[Option<Colour>; BARS]>,
+    pub mute_score: Box<MuteScore>,
+    /// A control without entries has none.
+    pub lanes: Vec<(Control, Box<Lane>)>,
+    pub pattern_score: Box<PatternScore>,
+    pub sequences: Vec<Sequence>,
+}
+
+/// A controller that moves one control of its track or of the master.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LearnedControl {
+    /// The MIDI input's name, `None` for any.
+    pub port: Option<String>,
+    /// 0–15, `None` for any.
+    pub channel: Option<u8>,
+    pub controller: u8,
+    pub control: Control,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Colour {
+    Blue,
+    Red,
+    Green,
+    Yellow,
+    Purple,
+}
+
+/// The song's chords: patterns of eight steps, a step half a bar.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Beatrice {
+    pub patterns: [[Step; 8]; 64],
+    pub score: Box<PatternScore>,
+}
+
+/// The default is C major at octave 0, which transposes nothing.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Step {
+    /// 0–11 from C.
+    pub key: u8,
+    pub minor: bool,
+    pub octave: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Master {
+    pub strip: StripSettings,
+    pub lanes: Vec<(Control, Box<Lane>)>,
+    pub learned: Vec<LearnedControl>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Routing {
+    /// What each driver output plays: a strip's channel 0 or 1.
+    pub outputs: BTreeMap<usize, (StripId, usize)>,
+    /// A driver input's linear gain, 1 when it has none.
+    pub input_gains: BTreeMap<usize, f32>,
+}
+
+impl Song {
+    /// New's song.
+    pub fn new(tempo: u16) -> Self {
+        Self {
+            info: Info::default(),
+            transport: Transport {
+                timeline: Timeline {
+                    tempo,
+                    ..Timeline::default()
+                },
+                shuffle: 0,
+                looping: Loop {
+                    on: false,
+                    start: 4,
+                    end: 8,
+                },
+            },
+            tracks: Vec::new(),
+            beatrice: Beatrice {
+                patterns: [[Step::default(); 8]; 64],
+                score: Box::new([None; BARS]),
+            },
+            master: Master {
+                strip: StripSettings {
+                    volume: 112,
+                    bands: [64; 3],
+                    medium_frequency: 64,
+                    ..StripSettings::default()
+                },
+                lanes: Vec::new(),
+                learned: Vec::new(),
+            },
+            routing: Routing {
+                outputs: BTreeMap::from([(0, (StripId::Master, 0)), (1, (StripId::Master, 1))]),
+                input_gains: BTreeMap::new(),
+            },
+        }
+    }
+
+    pub fn track(&self, uid: NodeId) -> &Track {
+        self.tracks
+            .iter()
+            .find(|track| track.uid == uid)
+            .expect("the UI names tracks of the song")
+    }
+
+    pub fn track_mut(&mut self, uid: NodeId) -> &mut Track {
+        self.tracks
+            .iter_mut()
+            .find(|track| track.uid == uid)
+            .expect("the UI names tracks of the song")
+    }
+
+    /// Adds a track at the end; a name another track has gets ` (2)`, ` (3)`, ….
+    pub fn add(&mut self, module: ModuleState, name: &str) -> NodeId {
+        let mut uid = NodeId(self.tracks.len() as u32);
+        while self.tracks.iter().any(|track| track.uid == uid) {
+            uid.0 += 1;
+        }
+        let taken = |name: &str| self.tracks.iter().any(|track| track.name == name);
+        let name = std::iter::once(name.to_owned())
+            .chain((2..=self.tracks.len() + 1).map(|n| format!("{name} ({n})")))
+            .find(|candidate| !taken(candidate))
+            .expect("more candidates than tracks");
+        self.tracks.push(Track {
+            uid,
+            name,
+            module,
+            strip: StripSettings::default(),
+            solo: false,
+            sends: [None; 3],
+            channel: None,
+            inputs: [Vec::new(), Vec::new()],
+            learned: Vec::new(),
+            colours: Box::new([None; BARS]),
+            mute_score: Box::new([false; BARS]),
+            lanes: Vec::new(),
+            pattern_score: Box::new([None; BARS]),
+            sequences: Vec::new(),
+        });
+        uid
+    }
+
+    /// Removes the track, every send to it and what driver outputs it played.
+    pub fn remove(&mut self, uid: NodeId) {
+        self.tracks.retain(|track| track.uid != uid);
+        for send in self.tracks.iter_mut().flat_map(|track| &mut track.sends) {
+            if send.is_some_and(|send| send.target == uid) {
+                *send = None;
+            }
+        }
+        self.routing
+            .outputs
+            .retain(|_, (strip, _)| *strip != StripId::Node(uid));
+    }
+
+    /// An effect already on another slot of the track is left there and nothing changes.
+    pub fn set_send(
+        &mut self,
+        uid: NodeId,
+        slot: usize,
+        send: Option<SendSettings>,
+    ) -> Result<(), Error> {
+        if let Some(send) = send {
+            let on_another_slot = self
+                .track(uid)
+                .sends
+                .iter()
+                .enumerate()
+                .any(|(other, sent)| {
+                    (other != slot) && sent.is_some_and(|sent| sent.target == send.target)
+                });
+            if on_another_slot {
+                return Ok(());
+            }
+            if self.reaches(send.target, uid) {
+                return Err(Error::SendLoop);
+            }
+        }
+        self.track_mut(uid).sends[slot] = send;
+        Ok(())
+    }
+
+    /// Whether `to` is `from` or gets its sound through sends; the send graph has no loops.
+    fn reaches(&self, from: NodeId, to: NodeId) -> bool {
+        let mut todo = vec![from];
+        while let Some(uid) = todo.pop() {
+            if uid == to {
+                return true;
+            }
+            todo.extend(
+                self.track(uid)
+                    .sends
+                    .iter()
+                    .flatten()
+                    .map(|send| send.target),
+            );
+        }
+        false
+    }
+
+    /// Muted, or another track is solo and this one is not.
+    pub fn silent(&self, track: &Track) -> bool {
+        track.strip.muted || (!track.solo && self.tracks.iter().any(|other| other.solo))
+    }
+
+    /// Up to the start of the last coloured bar.
+    pub fn duration_s(&self) -> f64 {
+        self.tracks
+            .iter()
+            .filter_map(|track| track.colours.iter().rposition(Option::is_some))
+            .max()
+            .map_or(0.0, |bar| self.transport.timeline.seconds_at(bar as f64))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn add(song: &mut Song, id: &str) -> NodeId {
+        song.add(ModuleState::new(id).unwrap(), id)
+    }
+
+    fn send_to(target: NodeId) -> SendSettings {
+        SendSettings {
+            target,
+            pre: true,
+            level: 100,
+        }
+    }
+
+    #[test]
+    fn a_taken_name_gets_the_next_number() {
+        let mut song = Song::new(125);
+        for _ in 0..3 {
+            song.add(ModuleState::new("probe").unwrap(), "Bass");
+        }
+        let names: Vec<&str> = song
+            .tracks
+            .iter()
+            .map(|track| track.name.as_str())
+            .collect();
+        assert_eq!(names, ["Bass", "Bass (2)", "Bass (3)"]);
+    }
+
+    #[test]
+    fn a_uid_is_the_track_count_raised_until_free() {
+        let mut song = Song::new(125);
+        let first = add(&mut song, "probe");
+        let second = add(&mut song, "probe");
+        add(&mut song, "probe");
+        song.remove(second);
+        assert_eq!(add(&mut song, "probe"), NodeId(3));
+        song.remove(first);
+        assert_eq!(add(&mut song, "probe"), NodeId(4));
+    }
+
+    #[test]
+    fn an_effect_already_on_another_send_does_nothing() {
+        let mut song = Song::new(125);
+        let instrument = add(&mut song, "probe");
+        let effect = add(&mut song, "probe-effect");
+        song.set_send(instrument, 0, Some(send_to(effect))).unwrap();
+        song.set_send(instrument, 1, Some(send_to(effect))).unwrap();
+        assert_eq!(
+            song.track(instrument).sends,
+            [Some(send_to(effect)), None, None]
+        );
+    }
+
+    #[test]
+    fn a_send_closing_a_loop_is_refused() {
+        let mut song = Song::new(125);
+        let first = add(&mut song, "probe-effect");
+        let second = add(&mut song, "probe-effect");
+        song.set_send(first, 0, Some(send_to(second))).unwrap();
+        assert_eq!(
+            song.set_send(second, 2, Some(send_to(first))),
+            Err(Error::SendLoop),
+        );
+        assert_eq!(
+            song.set_send(first, 1, Some(send_to(first))),
+            Err(Error::SendLoop)
+        );
+        assert_eq!(song.track(second).sends, [None; 3]);
+        assert_eq!(song.track(first).sends, [Some(send_to(second)), None, None]);
+    }
+
+    #[test]
+    fn mute_and_solo_follow_add_remove_and_solo() {
+        let mut song = Song::new(125);
+        let soloed = add(&mut song, "probe");
+        let other = add(&mut song, "probe");
+        let silent = |song: &Song| -> Vec<bool> {
+            song.tracks.iter().map(|track| song.silent(track)).collect()
+        };
+        assert_eq!(silent(&song), [false, false]);
+        song.track_mut(soloed).solo = true;
+        assert_eq!(silent(&song), [false, true]);
+        add(&mut song, "probe");
+        assert_eq!(silent(&song), [false, true, true]);
+        song.track_mut(other).strip.muted = true;
+        song.remove(soloed);
+        assert_eq!(silent(&song), [true, false]);
+    }
+
+    #[test]
+    fn removing_an_effect_removes_every_send_to_it_and_its_outputs() {
+        let mut song = Song::new(125);
+        let instrument = add(&mut song, "probe");
+        let effect = add(&mut song, "probe-effect");
+        let kept = add(&mut song, "probe-effect");
+        song.set_send(instrument, 0, Some(send_to(effect))).unwrap();
+        song.set_send(instrument, 1, Some(send_to(kept))).unwrap();
+        song.set_send(kept, 2, Some(send_to(effect))).unwrap();
+        song.routing.outputs.insert(2, (StripId::Node(effect), 0));
+        song.remove(effect);
+        assert_eq!(
+            song.track(instrument).sends,
+            [None, Some(send_to(kept)), None]
+        );
+        assert_eq!(song.track(kept).sends, [None; 3]);
+        assert_eq!(song.routing.outputs, Song::new(125).routing.outputs);
+    }
+
+    #[test]
+    fn new_song_master_bands_are_64() {
+        let master = Song::new(125).master.strip;
+        assert_eq!((master.volume, master.pan), (112, 64));
+        assert_eq!(master.bands, [64; 3]);
+        assert_eq!(master.medium_frequency, 64);
+    }
+
+    #[test]
+    fn duration_ends_at_the_last_coloured_bar() {
+        let mut song = Song::new(120);
+        assert_eq!(song.duration_s(), 0.0);
+        let first = add(&mut song, "probe");
+        let second = add(&mut song, "probe");
+        song.track_mut(first).colours[5] = Some(Colour::Red);
+        song.track_mut(second).colours[2] = Some(Colour::Blue);
+        // Five bars of four beats at 120 BPM.
+        assert!((song.duration_s() - 10.0).abs() < 1e-9);
+    }
+}

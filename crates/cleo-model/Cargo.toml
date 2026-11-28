@@ -1,0 +1,18 @@
+[package]
+name = "cleo-model"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Cleo's song: its tracks, mixer and routing, and the rules that edit them"
+publish = false
+
+[dependencies]
+cleo-engine = { path = "../cleo-engine" }
+cleo-modules = { path = "../cleo-modules" }
+
+[dev-dependencies]
+cleo-modules = { path = "../cleo-modules", features = ["test-module"] }
+
+[lints]
+workspace = true

@@ -264,6 +264,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "cleo-model"
+version = "0.1.0"
+dependencies = [
+ "cleo-engine",
+ "cleo-modules",
+]
+
+[[package]]
 name = "cleo-module"
 version = "0.1.0"
 
