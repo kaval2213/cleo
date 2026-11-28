@@ -2,6 +2,7 @@
 
 mod archive;
 pub mod clipboard;
+mod export;
 mod file;
 mod files;
 mod midi_import;
@@ -17,6 +18,7 @@ mod worker;
 mod writing;
 
 pub use archive::{open_song, save_song};
+pub use export::{AudioFormat, Export, ExportJob, Exported, Rendered};
 pub use files::{Answer, Event, FilePreferences, Files, Request};
 pub use midi_import::{DRUM_BANK, DRUM_CHANNEL, ImportedKey, ImportedTrack, MidiImport};
 pub use model::Model;

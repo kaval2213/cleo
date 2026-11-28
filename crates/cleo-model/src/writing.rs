@@ -38,7 +38,7 @@ fn replace(path: &Path, write: impl FnOnce(&mut File) -> io::Result<()>) -> io::
 }
 
 /// Through symbolic links, so a linked file stays a link to the new one.
-fn resolve(path: &Path) -> io::Result<PathBuf> {
+pub(crate) fn resolve(path: &Path) -> io::Result<PathBuf> {
     match fs::canonicalize(path) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
             let name = path
@@ -55,7 +55,7 @@ fn resolve(path: &Path) -> io::Result<PathBuf> {
 }
 
 /// `.<name>.<process>-<clock>.tmp`, the clock counted on past a name taken.
-fn create_temporary(folder: &Path, name: &OsStr) -> io::Result<(PathBuf, File)> {
+pub(crate) fn create_temporary(folder: &Path, name: &OsStr) -> io::Result<(PathBuf, File)> {
     let mut clock = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |since| since.as_nanos());
@@ -96,7 +96,7 @@ pub(crate) mod tests {
             Self(dir)
         }
 
-        fn entries(&self) -> Vec<OsString> {
+        pub(crate) fn entries(&self) -> Vec<OsString> {
             let mut names: Vec<OsString> = fs::read_dir(&self.0)
                 .unwrap()
                 .map(|entry| entry.unwrap().file_name())

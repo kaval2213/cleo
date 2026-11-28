@@ -1,5 +1,6 @@
 //! The song worker: opening and saving songs off the UI thread, in the order asked.
 
+use crate::export::{ExportJob, Rendered, render};
 use crate::midi_import::import_midi;
 use crate::{Error, Location, MidiImport, SaveMode, Song, open_song, save_song};
 use cleo_formats::Format;
@@ -14,6 +15,8 @@ pub enum SongJob {
     Save(SaveJob),
     /// Adds to the song in memory when it comes back.
     ImportMidi(PathBuf),
+    /// [`Files::export`](crate::Files::export)'s.
+    Export(ExportJob),
     /// Comes back in its turn, for the UI to start the new song after the jobs before it.
     New,
     /// Comes back in its turn, for the shell to quit after the jobs before it.
@@ -42,6 +45,8 @@ pub enum SongDone {
     /// For [`Model::apply_saved`](crate::Model::apply_saved).
     Saved(Saved),
     ImportedMidi(Result<MidiImport, cleo_formats::Error>),
+    /// `None` when cancelled.
+    Exported(Result<Option<Rendered>, Error>),
     New,
     Quit,
 }
@@ -149,6 +154,7 @@ fn run(job: SongJob) -> SongDone {
             })
         }
         SongJob::ImportMidi(path) => SongDone::ImportedMidi(import_midi(&path)),
+        SongJob::Export(job) => SongDone::Exported(render(job)),
         SongJob::New => SongDone::New,
         SongJob::Quit => SongDone::Quit,
     }

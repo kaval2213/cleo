@@ -1,14 +1,17 @@
 //! The file actions on the UI thread: New, Open, Save, Save As, MIDI import and quit, with the
 //! questions they ask the user, run on the song worker in the order asked.
 
+use crate::export::Rendered;
 use crate::midi_import::{set_tempos, with_key};
 use crate::undo::{self, Edit};
 use crate::{
-    Error, ImportedKey, ImportedTrack, Info, JobId, Model, SampleWorker, SaveMode, Song, SongDone,
-    SongJob, SongWorker,
+    Error, Export, Exported, ImportedKey, ImportedTrack, Info, JobId, Model, SampleWorker,
+    SaveMode, Song, SongDone, SongJob, SongWorker,
 };
-use cleo_engine::{Command, Engine};
+use cleo_engine::{Command, Engine, RenderProgress};
+use std::ops::Range;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 /// The shell's preferences the actions follow.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -48,14 +51,18 @@ pub enum Event {
         engine: Box<Engine>,
         tempo_jobs: Vec<(JobId, u32)>,
     },
-    /// A failed open (the song in memory kept), save (the song still modified) or MIDI import
-    /// (the song unchanged).
+    /// A failed open (the song in memory kept), save (the song still modified), MIDI import or
+    /// export (the song unchanged).
     Failed(Error),
     /// The tracks of a MIDI file, its tempos and key already set.
     MidiImported {
         tracks: Vec<ImportedTrack>,
         key: ImportedKey,
     },
+    /// A file written, or the stems added to the song, a modification.
+    Exported(Exported),
+    /// No file left of it, the song unchanged.
+    ExportCancelled,
     /// For the shell's hooks, then the shell's quit.
     Quit,
 }
@@ -139,6 +146,21 @@ impl Files {
         model.remote().send(Command::Stop);
         model.remote().send(Command::Locate(0.0));
         self.worker.submit(vec![SongJob::ImportMidi(path)]);
+    }
+
+    /// Renders the song as it is now at `fs` over `bars`, end exclusive, after the jobs before
+    /// it; the progress shows and cancels it. The live engine plays on untouched.
+    pub fn export(
+        &mut self,
+        model: &Model,
+        fs: u32,
+        bars: Range<u16>,
+        export: Export,
+    ) -> Arc<RenderProgress> {
+        let progress = Arc::default();
+        let job = model.export_job(fs, bars, export, Arc::clone(&progress));
+        self.worker.submit(vec![job]);
+        progress
     }
 
     pub fn save(&mut self, model: &Model) {
@@ -267,7 +289,9 @@ impl Files {
                         });
                     }
                 }
-                SongDone::Opened(_, Err(error)) => self.events.push(Event::Failed(error)),
+                SongDone::Opened(_, Err(error)) | SongDone::Exported(Err(error)) => {
+                    self.events.push(Event::Failed(error));
+                }
                 SongDone::Saved(saved) => {
                     if let Err(error) = model.apply_saved(saved) {
                         self.events.push(Event::Failed(error));
@@ -306,6 +330,14 @@ impl Files {
                 SongDone::ImportedMidi(Err(error)) => {
                     self.events.push(Event::Failed(Error::Format(error)));
                 }
+                SongDone::Exported(Ok(Some(Rendered::File(path)))) => {
+                    self.events.push(Event::Exported(Exported::File(path)));
+                }
+                SongDone::Exported(Ok(Some(Rendered::Stems(stems, settings)))) => {
+                    let ids = model.add_stems(stems, settings);
+                    self.events.push(Event::Exported(Exported::Stems(ids)));
+                }
+                SongDone::Exported(Ok(None)) => self.events.push(Event::ExportCancelled),
                 SongDone::New => self.start(model, samples, None, false),
                 SongDone::Quit => self.events.push(Event::Quit),
             }
@@ -349,11 +381,12 @@ mod tests {
     use crate::samples::tests::{data, write_sample};
     use crate::writing::tests::TempDir;
     use crate::{Done, save_song};
-    use cleo_engine::EngineSetup;
+    use cleo_engine::{EngineSetup, StripId};
     use cleo_modules::ModuleState;
     use std::collections::BTreeMap;
     use std::io::Write;
     use std::path::Path;
+    use std::sync::atomic::Ordering::Relaxed;
     use std::time::Instant;
     use std::{fs, thread};
 
@@ -650,5 +683,35 @@ mod tests {
             }
             thread::yield_now();
         }
+    }
+
+    #[test]
+    fn cancelled_stems_leave_the_song_as_it_was() {
+        let mut shell = Shell::new();
+        shell.model = Model::new(probe_song(), setup()).0;
+        let uid = shell.model.song().tracks[0].uid;
+        let stems = Export::Stems(vec![
+            (StripId::Node(uid), "Probe".into()),
+            (StripId::Master, "Master".into()),
+        ]);
+        let song = shell.model.song().clone();
+        // All 400 bars: the cancel comes long before the render's end.
+        let progress = shell
+            .files
+            .export(&shell.model, 8000, 0..400, stems.clone());
+        progress.cancel.store(true, Relaxed);
+        assert!(matches!(&shell.settle()[..], [Event::ExportCancelled]));
+        assert_eq!(shell.model.song(), &song);
+        assert!(!shell.model.modified());
+
+        shell.files.export(&shell.model, 8000, 0..1, stems);
+        let events = shell.settle();
+        let [Event::Exported(Exported::Stems(ids))] = &events[..] else {
+            panic!("the stems are added");
+        };
+        let samples = &shell.model.song().samples;
+        let names: Vec<&str> = ids.iter().map(|id| samples[id].name.as_str()).collect();
+        assert_eq!(names, ["Probe", "Master"]);
+        assert!(shell.model.modified());
     }
 }

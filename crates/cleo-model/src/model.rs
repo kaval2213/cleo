@@ -1,15 +1,20 @@
 use crate::clipboard::{Item, Owner};
+use crate::export::{Export, ExportJob};
 use crate::song_worker::{SaveJob, SavePoint, Saved, SongJob};
 use crate::undo::{self, Edit, History, Step};
-use crate::{Colour, Error, Imported, Info, Job, SaveMode, Song, Step as BeatriceStep, Track};
+use crate::{
+    Colour, Error, Imported, Info, Job, SaveMode, Settings, Song, Step as BeatriceStep, Track,
+};
 use cleo_engine::{
     BARS, Band, Command, Control, Engine, EngineSetup, Lane, Learned, NodeId, PortId, Recorded,
-    Remote, SendSettings, SeqEvent, SeqKind, Sequence, StripControl, StripId, StripSettings,
-    Timeline,
+    Remote, RenderProgress, SendSettings, SeqEvent, SeqKind, Sequence, StripControl, StripId,
+    StripSettings, Timeline,
 };
-use cleo_module::{Midi, Setup};
+use cleo_module::{Midi, SampleData, Setup};
 use cleo_modules::{ModuleState, PATTERNS, Pattern};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 /// The song and the engine that plays it: every edit changes both.
 pub struct Model {
@@ -146,6 +151,24 @@ impl Model {
             song: Box::new(self.song.clone()),
             mode,
             point: self.save_point(),
+        })
+    }
+
+    /// The song as it is now, rendered at `fs` over `bars`, end exclusive, on the song worker.
+    pub(crate) fn export_job(
+        &self,
+        fs: u32,
+        bars: Range<u16>,
+        export: Export,
+        progress: Arc<RenderProgress>,
+    ) -> SongJob {
+        SongJob::Export(ExportJob {
+            song: Box::new(self.song.clone()),
+            setup: self.setup,
+            fs,
+            bars,
+            export,
+            progress,
         })
     }
 
@@ -430,6 +453,22 @@ impl Model {
     pub fn create_sample(&mut self, name: &str, data: cleo_module::SampleData) -> u32 {
         self.edits += 1;
         self.song.create_sample(name, data)
+    }
+
+    /// A finished stem export's samples, each with the render's tempo and steps as its file's.
+    pub(crate) fn add_stems(
+        &mut self,
+        stems: Vec<(String, SampleData)>,
+        settings: Settings,
+    ) -> Vec<u32> {
+        (stems.into_iter())
+            .map(|(name, data)| {
+                let id = self.create_sample(&name, data);
+                let sample = self.song.samples.get_mut(&id).expect("created above");
+                sample.file_settings = settings;
+                id
+            })
+            .collect()
     }
 
     /// Writes the sample as a new file, which it then plays from; returns the file written.
