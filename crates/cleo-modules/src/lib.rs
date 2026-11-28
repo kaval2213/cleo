@@ -55,6 +55,17 @@ trait State {
         None
     }
 
+    /// The song samples the module plays, in the order `Setup::samples` hands their data.
+    fn sample_ids(&self) -> Vec<u32> {
+        Vec::new()
+    }
+
+    /// Forgets the song sample; returns the module's edit that stops it playing, `None` when
+    /// the module does not use it.
+    fn drop_sample(&mut self, _id: u32) -> Option<Box<dyn Any + Send>> {
+        None
+    }
+
     /// Returns the module's edit that plays the pattern; `pattern` is the module's type.
     fn set_pattern(&mut self, _index: u8, _pattern: Pattern) -> Box<dyn Any + Send> {
         panic!("{} has no patterns", self.module_type().id)
@@ -111,6 +122,17 @@ impl ModuleState {
 
     pub fn build(&self, setup: &Setup) -> Box<dyn Module> {
         self.state().build(setup)
+    }
+
+    /// The song samples the module plays, in the order `build` takes their data.
+    pub fn sample_ids(&self) -> Vec<u32> {
+        self.state().sample_ids()
+    }
+
+    /// Forgets a deleted song sample; returns the edit that stops the module playing it,
+    /// `None` when it does not use it.
+    pub fn drop_sample(&mut self, id: u32) -> Option<Box<dyn Any + Send>> {
+        self.state_mut().drop_sample(id)
     }
 
     /// One of the `PATTERNS`, `None` for a module without patterns.

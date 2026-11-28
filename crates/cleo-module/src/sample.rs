@@ -1,6 +1,6 @@
 /// A sample as its source holds it, planar at the source's rate, shared by `Arc` and never
 /// changed.
-#[derive(Debug)]
+#[derive(Debug, PartialEq)]
 pub struct SampleData {
     fs: f64,
     frames: usize,
@@ -16,7 +16,7 @@ pub enum Depth {
     Float,
 }
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq)]
 pub enum Samples {
     /// A 16-bit source; a value is `x as f32 * scale`.
     I16 {

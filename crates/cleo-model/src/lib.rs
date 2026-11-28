@@ -5,6 +5,7 @@ pub mod clipboard;
 mod file;
 mod model;
 mod preset;
+mod samples;
 mod song;
 pub mod undo;
 mod writing;
@@ -12,6 +13,7 @@ mod writing;
 pub use archive::{open_song, save_song};
 pub use model::Model;
 pub use preset::{open_preset, save_preset};
+pub use samples::{Location, Sample, Settings};
 pub use writing::write_file;
 
 pub use song::{

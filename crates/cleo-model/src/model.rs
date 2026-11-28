@@ -79,7 +79,7 @@ impl Model {
         });
         // Every node before any send names it.
         for track in &song.tracks {
-            add_node(&mut remote, &setup, track);
+            add_node(&mut remote, &setup, song, track);
         }
         for track in &song.tracks {
             send_track(&mut remote, song, track);
@@ -300,7 +300,7 @@ impl Model {
     pub fn add(&mut self, module: ModuleState, name: &str) -> NodeId {
         let uid = self.song.add(module, name);
         let track = self.song.track(uid);
-        add_node(&mut self.remote, &self.setup, track);
+        add_node(&mut self.remote, &self.setup, &self.song, track);
         send_track(&mut self.remote, &self.song, track);
         self.edited = true;
         let has_patterns = track.module.pattern(0).is_some();
@@ -309,6 +309,27 @@ impl Model {
             self.clear_all_patterns(uid);
         }
         uid
+    }
+
+    /// The id of the file's sample in the song, a new one marking the song modified.
+    pub fn import_sample(&mut self, path: &std::path::Path) -> Result<u32, cleo_formats::Error> {
+        let (id, new) = self.song.import_sample(path)?;
+        self.edited |= new;
+        Ok(id)
+    }
+
+    /// A new embedded sample of recorded or rendered audio.
+    pub fn create_sample(&mut self, name: &str, data: cleo_module::SampleData) -> u32 {
+        self.edited = true;
+        self.song.create_sample(name, data)
+    }
+
+    /// Removes the sample and stops its users playing it; the UI asks first when it has any.
+    pub fn delete_sample(&mut self, id: u32) {
+        for (node, edit) in self.song.delete_sample(id) {
+            self.remote.send(Command::Edit { node, edit });
+        }
+        self.edited = true;
     }
 
     /// The setting `song.clearpatterns`, which the shell reads.
@@ -601,12 +622,11 @@ fn lane_mut(lanes: &mut Vec<(Control, Box<Lane>)>, control: Control) -> &mut Box
     &mut lanes[i].1
 }
 
-fn add_node(remote: &mut Remote, setup: &EngineSetup, track: &Track) {
+fn add_node(remote: &mut Remote, setup: &EngineSetup, song: &Song, track: &Track) {
     let module_setup = Setup {
         fs: setup.fs,
         max_block: setup.max_block,
-        // shortcut: no samples until the song holds them (this stage's sample step).
-        samples: Vec::new(),
+        samples: song.samples_of(&track.module.sample_ids()),
     };
     remote.add_node(
         track.uid,
@@ -692,6 +712,7 @@ fn send_lanes(remote: &mut Remote, strip: StripId, lanes: &[(Control, Box<Lane>)
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::samples::tests::data;
     use cleo_engine::{RENDER_BLOCK, RenderProgress, SeqEvent, SeqKind, Sequence};
     use cleo_theory::{TICKS_PER_QUARTER, tiny};
 
@@ -854,6 +875,36 @@ mod tests {
             );
             assert_ne!(edited, played(song, StripId::Master), "{name}");
         }
+    }
+
+    #[test]
+    fn a_module_plays_its_sample_until_the_sample_is_deleted() {
+        let (mut song, uid) = song(100);
+        let id = song.create_sample("Take", data(0.25, 10));
+        if let ModuleState::Probe(probe) = &mut song.track_mut(uid).module {
+            probe.sample = Some(id);
+        }
+        let (mut model, mut engine) = Model::new(song, setup());
+        let peak = |left: &[f32]| left.iter().fold(0.0_f32, |peak, &x| peak.max(x));
+        let without = played(self::song(100).0, StripId::Master);
+        let with = play(&mut model, &mut engine, StripId::Master);
+        let ratio = peak(&with) / peak(&without);
+        assert!((ratio - 0.25 / (64.0 / 127.0)).abs() < 1e-5, "{ratio}");
+        model.delete_sample(id);
+        assert_eq!(play(&mut model, &mut engine, StripId::Master), without);
+    }
+
+    #[test]
+    fn importing_a_new_file_marks_modified_and_its_reuse_does_not() {
+        let dir = crate::writing::tests::TempDir::new();
+        let path = dir.0.join("loop.wav");
+        crate::samples::tests::write_sample(&path, 0.5, 10);
+        let (mut model, _) = probe_model();
+        let id = model.import_sample(&path).unwrap();
+        assert!(model.modified());
+        model.saved();
+        assert_eq!(model.import_sample(&path).unwrap(), id);
+        assert!(!model.modified());
     }
 
     #[test]
@@ -1189,7 +1240,7 @@ mod tests {
 
     #[test]
     fn every_edit_marks_modified() {
-        let edits: [NamedEdit; 13] = [
+        let edits: [NamedEdit; 15] = [
             ("bar pattern", |model, uid| {
                 model.set_bar_pattern(uid, 2, Some(3));
             }),
@@ -1235,6 +1286,14 @@ mod tests {
                     octave: false,
                 };
                 model.set_beatrice_step(0, 1, step);
+            }),
+            ("sample created", |model, _| {
+                model.create_sample("Take", data(0.5, 10));
+            }),
+            ("sample deleted", |model, _| {
+                let id = model.create_sample("Take", data(0.5, 10));
+                model.saved();
+                model.delete_sample(id);
             }),
         ];
         for (name, edit) in edits {

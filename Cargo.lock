@@ -277,6 +277,7 @@ name = "cleo-model"
 version = "0.1.0"
 dependencies = [
  "cleo-engine",
+ "cleo-formats",
  "cleo-module",
  "cleo-modules",
  "cleo-theory",

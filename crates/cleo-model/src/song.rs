@@ -1,4 +1,4 @@
-use crate::Error;
+use crate::{Error, Sample};
 use cleo_engine::{
     BARS, Control, Lane, MuteScore, NodeId, PatternScore, SendSettings, Sequence, StripId,
     StripSettings, Timeline,
@@ -15,6 +15,8 @@ pub struct Song {
     pub tracks: Vec<Track>,
     pub beatrice: Beatrice,
     pub master: Master,
+    /// By id, which modules name them by; unused ones stay.
+    pub samples: BTreeMap<u32, Sample>,
     pub routing: Routing,
 }
 
@@ -155,6 +157,7 @@ impl Song {
                 lanes: Vec::new(),
                 learned: Vec::new(),
             },
+            samples: BTreeMap::new(),
             routing: Routing {
                 outputs: BTreeMap::from([(0, (StripId::Master, 0)), (1, (StripId::Master, 1))]),
                 input_gains: BTreeMap::new(),

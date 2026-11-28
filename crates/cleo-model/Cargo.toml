@@ -9,6 +9,7 @@ publish = false
 
 [dependencies]
 cleo-engine = { path = "../cleo-engine" }
+cleo-formats = { path = "../cleo-formats" }
 cleo-module = { path = "../cleo-module" }
 cleo-modules = { path = "../cleo-modules" }
 ron.workspace = true

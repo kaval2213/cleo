@@ -2,10 +2,13 @@
 //! level while a note is held, and an effect passing its input through.
 
 use crate::{PATTERNS, Pattern, State};
-use cleo_module::{Block, EventKind, Kind, Midi, Module, ModuleType, ParamDesc, Setup, Steps};
+use cleo_module::{
+    Block, EventKind, Kind, Midi, Module, ModuleType, ParamDesc, SampleData, Samples, Setup, Steps,
+};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::any::Any;
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 const LEVEL: ParamDesc = ParamDesc {
     id: "level",
@@ -109,13 +112,26 @@ impl State for ProbeState {
         &mut self.params
     }
 
-    fn build(&self, _setup: &Setup) -> Box<dyn Module> {
+    fn build(&self, setup: &Setup) -> Box<dyn Module> {
         Box::new(Probe {
             level: self.params[0],
             effect: false,
             held: 0,
             velocity: 0,
+            sample: setup.samples.first().cloned(),
         })
+    }
+
+    fn sample_ids(&self) -> Vec<u32> {
+        self.sample.into_iter().collect()
+    }
+
+    fn drop_sample(&mut self, id: u32) -> Option<Box<dyn Any + Send>> {
+        if self.sample != Some(id) {
+            return None;
+        }
+        self.sample = None;
+        Some(Box::new(SampleEdit(None)))
     }
 
     fn pattern(&self, index: u8) -> Option<Pattern> {
@@ -167,12 +183,16 @@ impl State for ProbeEffectState {
             effect: true,
             held: 0,
             velocity: 0,
+            sample: None,
         })
     }
 }
 
-/// The instrument plays `level × velocity / 127` while any key is held, the effect its input
-/// times `level`.
+/// The probe's sample edit: the new sample in, the old one back out in the same box.
+struct SampleEdit(Option<Arc<SampleData>>);
+
+/// The instrument plays `level × velocity / 127` while any key is held, or with a sample
+/// `level ×` the sample's first value; the effect its input times `level`.
 struct Probe {
     level: f32,
     effect: bool,
@@ -180,6 +200,14 @@ struct Probe {
     held: u128,
     /// The last note on's.
     velocity: u8,
+    sample: Option<Arc<SampleData>>,
+}
+
+fn first_value(sample: &SampleData) -> Option<f32> {
+    match sample.samples() {
+        Samples::I16 { channels, scale } => Some(f32::from(*channels.first()?.first()?) * scale),
+        Samples::F32(channels) => channels.first()?.first().copied(),
+    }
 }
 
 impl Probe {
@@ -195,7 +223,9 @@ impl Probe {
                 let level = if self.held == 0 {
                     0.0
                 } else {
-                    self.level * f32::from(self.velocity) / 127.0
+                    let source = (self.sample.as_deref().and_then(first_value))
+                        .unwrap_or(f32::from(self.velocity) / 127.0);
+                    self.level * source
                 };
                 output.fill(level);
             }
@@ -224,7 +254,10 @@ impl Module for Probe {
         self.render(block, start..block.frames());
     }
 
-    fn edit(&mut self, edit: Box<dyn Any + Send>) -> Option<Box<dyn Any + Send>> {
+    fn edit(&mut self, mut edit: Box<dyn Any + Send>) -> Option<Box<dyn Any + Send>> {
+        if let Some(SampleEdit(sample)) = edit.downcast_mut() {
+            std::mem::swap(sample, &mut self.sample);
+        }
         Some(edit)
     }
 
