@@ -526,6 +526,11 @@ impl Model {
                     patterns: replaced,
                 }
             }
+            // shortcut: the song's alone until Beatrice's engine part (her module's step) sends it.
+            Edit::Beatrice(mut beatrice) => {
+                std::mem::swap(&mut self.song.beatrice, &mut beatrice);
+                Edit::Beatrice(beatrice)
+            }
         }
     }
 

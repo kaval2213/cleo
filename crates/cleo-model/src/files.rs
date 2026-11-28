@@ -1,10 +1,11 @@
 //! The file actions on the UI thread: New, Open, Save, Save As, MIDI import and quit, with the
 //! questions they ask the user, run on the song worker in the order asked.
 
-use crate::midi_import::set_tempos;
+use crate::midi_import::{set_tempos, with_key};
+use crate::undo::{self, Edit};
 use crate::{
-    Error, ImportedTrack, Info, JobId, Model, SampleWorker, SaveMode, Song, SongDone, SongJob,
-    SongWorker,
+    Error, ImportedKey, ImportedTrack, Info, JobId, Model, SampleWorker, SaveMode, Song, SongDone,
+    SongJob, SongWorker,
 };
 use cleo_engine::{Command, Engine};
 use std::path::PathBuf;
@@ -50,8 +51,11 @@ pub enum Event {
     /// A failed open (the song in memory kept), save (the song still modified) or MIDI import
     /// (the song unchanged).
     Failed(Error),
-    /// The tracks of a MIDI file, its tempos already set.
-    MidiImported(Vec<ImportedTrack>),
+    /// The tracks of a MIDI file, its tempos and key already set.
+    MidiImported {
+        tracks: Vec<ImportedTrack>,
+        key: ImportedKey,
+    },
     /// For the shell's hooks, then the shell's quit.
     Quit,
 }
@@ -275,7 +279,29 @@ impl Files {
                         set_tempos(&mut timeline, &import.tempos);
                         model.set_timeline(timeline);
                     }
-                    self.events.push(Event::MidiImported(import.tracks));
+                    let bars = (import.tracks.iter())
+                        .map(|track| track.sequence.bars())
+                        .max()
+                        .unwrap_or(0);
+                    let key = match import.key {
+                        None => ImportedKey::NotFound,
+                        Some((key, runner_up)) => match with_key(&model.song().beatrice, key, bars)
+                        {
+                            Some((pattern, beatrice)) => {
+                                model.step(undo::IMPORT_KEY, Edit::Beatrice(Box::new(beatrice)));
+                                ImportedKey::Set {
+                                    pattern,
+                                    key,
+                                    runner_up,
+                                }
+                            }
+                            None => ImportedKey::NoFreePattern { key },
+                        },
+                    };
+                    self.events.push(Event::MidiImported {
+                        tracks: import.tracks,
+                        key,
+                    });
                 }
                 SongDone::ImportedMidi(Err(error)) => {
                     self.events.push(Event::Failed(Error::Format(error)));
@@ -551,7 +577,7 @@ mod tests {
     }
 
     #[test]
-    fn a_midi_import_stops_rewinds_and_sets_its_tempos() {
+    fn a_midi_import_stops_rewinds_and_sets_its_tempos_and_key() {
         let dir = TempDir::new();
         let path = dir.0.join("song.mid");
         // A quarter of 96 ticks: 100 BPM at 0, two notes on channels 1 and 10 to bar 2.
@@ -572,9 +598,20 @@ mod tests {
         assert!(!shell.playing_after_a_block(), "stopped");
         assert_eq!(shell.model.remote().transport().position(), 0.0);
         let events = shell.settle();
-        let [Event::MidiImported(tracks)] = &events[..] else {
+        let [Event::MidiImported { tracks, key }] = &events[..] else {
             panic!("one import expected");
         };
+        assert!(matches!(key, ImportedKey::Set { pattern: 0, .. }));
+        assert_eq!(
+            shell.model.song().beatrice.score[..5],
+            [Some(0), None, None, None, None]
+        );
+        assert_eq!(shell.model.undo_name(), Some(undo::IMPORT_KEY));
+        let song = shell.model.song().clone();
+        shell.model.undo();
+        assert_eq!(shell.model.song().beatrice, Song::new(120).beatrice);
+        shell.model.redo();
+        assert_eq!(shell.model.song().beatrice, song.beatrice);
         let channels: Vec<_> = tracks
             .iter()
             .map(|track| (track.channel, track.bank))

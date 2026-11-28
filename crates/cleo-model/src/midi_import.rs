@@ -1,8 +1,12 @@
 //! Standard MIDI files as tracks of one MIDI sequence each and a tempo map.
 
+use crate::{Beatrice, Step};
 use cleo_engine::{BARS, SeqEvent, SeqKind, Sequence, TEMPO, Timeline};
 use cleo_formats::{MidiFile, MidiTrack, Timed, read_midi};
 use cleo_module::Midi;
+use cleo_modules::PATTERNS;
+use cleo_theory::gm::{self, Language};
+use cleo_theory::{Note, key};
 use std::collections::{BTreeMap, VecDeque};
 use std::path::Path;
 
@@ -16,6 +20,23 @@ pub struct MidiImport {
     pub tracks: Vec<ImportedTrack>,
     /// Bar and whole BPM, by bar, one a bar.
     pub tempos: Vec<(u16, u16)>,
+    /// The file's key and its runner-up, from every note off the drum channel.
+    pub key: Option<(Step, Step)>,
+}
+
+/// What a MIDI import did to Beatrice.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ImportedKey {
+    /// `key` on every step of `pattern`, selected over the imported bars: one undo step.
+    Set {
+        pattern: u8,
+        key: Step,
+        runner_up: Step,
+    },
+    /// No note off the drum channel; Beatrice unchanged.
+    NotFound,
+    /// Every pattern is in Beatrice's score and none holds the key; Beatrice unchanged.
+    NoFreePattern { key: Step },
 }
 
 /// One channel of a file's track while it plays one program.
@@ -53,12 +74,63 @@ fn import(file: &MidiFile) -> MidiImport {
         }
         map.push((bar as u16, bpm));
     }
+    let tracks: Vec<ImportedTrack> = (file.tracks.iter())
+        .flat_map(|track| parts(track, resolution))
+        .collect();
     MidiImport {
-        tracks: (file.tracks.iter())
-            .flat_map(|track| parts(track, resolution))
-            .collect(),
+        key: find_key(&tracks),
+        tracks,
         tempos: map,
     }
+}
+
+/// The best key and its runner-up over the notes off the drum channel; the file has one
+/// resolution, so its ticks weigh the notes unconverted.
+fn find_key(tracks: &[ImportedTrack]) -> Option<(Step, Step)> {
+    let notes: Vec<Note> = (tracks.iter())
+        .filter(|track| track.channel != DRUM_CHANNEL)
+        .flat_map(|track| track.sequence.events())
+        .filter_map(|event| match event.kind {
+            SeqKind::Note {
+                key,
+                velocity,
+                length,
+                ..
+            } => Some(Note {
+                start: event.tick,
+                length,
+                key,
+                velocity,
+            }),
+            SeqKind::Midi(_) => None,
+        })
+        .collect();
+    let step = |candidate: &key::KeyCandidate| Step {
+        key: candidate.key.tonic.value(),
+        minor: candidate.key.minor,
+        octave: false,
+    };
+    match &key::find(&notes)[..] {
+        [best, runner_up, ..] => Some((step(best), step(runner_up))),
+        _ => None,
+    }
+}
+
+/// Beatrice with `key` on all eight steps of a pattern selected at each group of 4 bars over
+/// `bars`, the groups' other bars continuing it: the pattern already holding it, else the
+/// first one the score never selects; `None` when there is neither.
+pub(crate) fn with_key(beatrice: &Beatrice, key: Step, bars: u16) -> Option<(u8, Beatrice)> {
+    let steps = [key; 8];
+    let pattern = (0..PATTERNS)
+        .find(|&index| beatrice.patterns[usize::from(index)] == steps)
+        .or_else(|| (0..PATTERNS).find(|&index| !beatrice.score.contains(&Some(index))))?;
+    let mut beatrice = beatrice.clone();
+    beatrice.patterns[usize::from(pattern)] = steps;
+    for group in beatrice.score[..usize::from(bars).next_multiple_of(4)].chunks_mut(4) {
+        group.fill(None);
+        group[0] = Some(pattern);
+    }
+    Some((pattern, beatrice))
 }
 
 struct Part {
@@ -142,9 +214,14 @@ fn parts(track: &MidiTrack, resolution: u16) -> Vec<ImportedTrack> {
             let before = first[c].expect("a part's channel has a message");
             let instrument = (track.instruments.iter().rev()).find(|&&(at, _)| at <= before);
             ImportedTrack {
-                name: instrument
-                    .map(|(_, name)| name.clone())
-                    .or(track.name.clone()),
+                // shortcut: English names, until the model knows the UI's language.
+                name: (instrument.map(|(_, name)| name.clone()))
+                    .or(track.name.clone())
+                    .or_else(|| {
+                        let class = gm::program_class(part.program)
+                            .filter(|_| part.channel != DRUM_CHANNEL)?;
+                        class.name(Language::English).map(str::to_owned)
+                    }),
                 channel: part.channel,
                 program: part.program,
                 bank: if part.channel == DRUM_CHANNEL {
@@ -300,7 +377,8 @@ mod tests {
         let mut track_named = track(vec![on(0, 3, 60), off(10, 3, 60)]);
         track_named.name = Some("Strings".into());
         let unnamed = track(vec![on(0, 4, 60), off(10, 4, 60)]);
-        let import = import_tracks(vec![named, track_named, unnamed]);
+        let drums = track(vec![on(0, DRUM_CHANNEL, 36), off(10, DRUM_CHANNEL, 36)]);
+        let import = import_tracks(vec![named, track_named, unnamed, drums]);
         let channel_names: Vec<_> = (import.tracks.iter())
             .map(|track| (track.channel, track.name.as_deref()))
             .collect();
@@ -311,9 +389,83 @@ mod tests {
                 (0, Some("Piano")),
                 (2, Some("Piano")),
                 (3, Some("Strings")),
-                (4, None),
+                (4, Some("piano")),
+                (DRUM_CHANNEL, None),
             ],
+            "program 0's class names an unnamed track, but on the drum channel",
         );
+    }
+
+    fn tiny_track(channel: u8, text: &str) -> MidiTrack {
+        let mut messages: Vec<_> = (cleo_theory::tiny::parse(text).unwrap().into_iter())
+            .flat_map(|note| {
+                [
+                    on(note.start, channel, note.key),
+                    off(note.start + note.length, channel, note.key),
+                ]
+            })
+            .collect();
+        messages.sort_by_key(|message| message.tick);
+        track(messages)
+    }
+
+    fn import_tiny(tracks: Vec<MidiTrack>) -> MidiImport {
+        import(&MidiFile {
+            ticks_per_quarter: cleo_theory::TICKS_PER_QUARTER as u16,
+            tracks,
+        })
+    }
+
+    const fn step(key: u8, minor: bool) -> Step {
+        Step {
+            key,
+            minor,
+            octave: false,
+        }
+    }
+
+    #[test]
+    fn four_notes_give_c_major_with_f_major_runner_up() {
+        let import = import_tiny(vec![
+            tiny_track(0, "c d e f"),
+            tiny_track(DRUM_CHANNEL, "f# f# f# f#"),
+        ]);
+        assert_eq!(import.key, Some((step(0, false), step(5, false))));
+    }
+
+    #[test]
+    fn an_all_drum_file_sets_no_key() {
+        let import = import_tiny(vec![tiny_track(DRUM_CHANNEL, "c d e f")]);
+        assert_eq!(import.tracks.len(), 1);
+        assert_eq!(import.key, None);
+    }
+
+    #[test]
+    fn the_key_takes_its_own_pattern_else_the_first_unselected_one() {
+        let mut beatrice = crate::Song::new(120).beatrice;
+        let a_minor = step(9, true);
+        beatrice.score[1] = Some(0);
+        beatrice.score[9] = Some(5);
+        let (pattern, set) = with_key(&beatrice, a_minor, 5).unwrap();
+        assert_eq!(pattern, 1, "pattern 0 is selected");
+        assert_eq!(set.patterns[1], [a_minor; 8]);
+        let mut score = [None; 9];
+        score[0] = Some(1);
+        score[4] = Some(1);
+        assert_eq!(
+            set.score[..10],
+            [&score[..], &[Some(5)]].concat(),
+            "two groups"
+        );
+
+        beatrice.patterns[7] = [a_minor; 8];
+        beatrice.score[..64].copy_from_slice(&std::array::from_fn::<_, 64, _>(|i| Some(i as u8)));
+        assert_eq!(
+            with_key(&beatrice, a_minor, 1).unwrap().0,
+            7,
+            "already holding it"
+        );
+        assert_eq!(with_key(&beatrice, step(2, false), 1), None, "all selected");
     }
 
     #[test]

@@ -12,12 +12,12 @@ cleo-engine = { path = "../cleo-engine" }
 cleo-formats = { path = "../cleo-formats" }
 cleo-module = { path = "../cleo-module" }
 cleo-modules = { path = "../cleo-modules" }
+cleo-theory = { path = "../cleo-theory" }
 ron.workspace = true
 serde.workspace = true
 zip.workspace = true
 
 [dev-dependencies]
-cleo-theory = { path = "../cleo-theory" }
 cleo-modules = { path = "../cleo-modules", features = ["test-module"] }
 
 [lints]

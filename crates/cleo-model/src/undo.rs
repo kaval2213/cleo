@@ -1,3 +1,4 @@
+use crate::Beatrice;
 use cleo_engine::NodeId;
 use cleo_modules::Pattern;
 
@@ -7,6 +8,7 @@ pub const RESET_PATTERN: &str = "undo-reset-pattern";
 pub const CLEAR_ALL_PATTERNS: &str = "undo-clear-all-patterns";
 pub const CUT: &str = "undo-cut";
 pub const PASTE: &str = "undo-paste";
+pub const IMPORT_KEY: &str = "undo-import-key";
 
 /// A change of the song that undo can apply; applying one gives its inverse.
 #[derive(Clone, Debug, PartialEq)]
@@ -16,6 +18,8 @@ pub enum Edit {
         uid: NodeId,
         patterns: Vec<(u8, Pattern)>,
     },
+    /// Beatrice's patterns and score whole.
+    Beatrice(Box<Beatrice>),
 }
 
 /// One finished gesture: its catalogue key and the edit that takes it back or forth.
