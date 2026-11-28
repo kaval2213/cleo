@@ -1,7 +1,9 @@
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use cleo_formats::{Acid, Error, Format, SampleFile, read_sample, sniff};
+use cleo_formats::{
+    Acid, Error, Format, SampleFile, read_sample, read_sample_with_progress, sniff,
+};
 use cleo_module::{Depth, Samples};
 
 /// Writes `bytes` to a file of its own in the temp folder, reads it and deletes it.
@@ -636,4 +638,190 @@ fn adpcm_length_is_the_fact_count() {
         ],
     );
     assert_eq!(read("short.wav", &bytes).unwrap().data.frames(), 300);
+}
+
+fn fixture_path(name: &str) -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/data")
+        .join(name)
+}
+
+fn fixture(name: &str) -> Vec<u8> {
+    std::fs::read(fixture_path(name)).unwrap()
+}
+
+/// Each fixture is a 440 Hz sine of 0.5 s; the frame counts of the files without a LAME header
+/// are the decoded MPEG frames (`ffprobe -count_packets`) less the 529-frame decoder delay.
+const MP3S: [(&str, f64, usize, usize); 7] = [
+    ("mono-44100-128k.mp3", 44100.0, 1, 22050),
+    ("mono-44100-128k-noheader.mp3", 44100.0, 1, 21 * 1152 - 529),
+    ("stereo-44100-320k.mp3", 44100.0, 2, 22050),
+    ("stereo-44100-32k.mp3", 44100.0, 2, 22050),
+    ("mono-22050-vbr.mp3", 22050.0, 1, 11025),
+    ("mono-22050-vbr-noheader.mp3", 22050.0, 1, 22 * 576 - 529),
+    ("mono-11025-32k.mp3", 11025.0, 1, 5513),
+];
+
+fn peak(samples: &[f32]) -> f32 {
+    samples.iter().fold(0.0, |peak, x| peak.max(x.abs()))
+}
+
+#[test]
+fn mono_mp3_stays_mono() {
+    let file = read_sample(&fixture_path("mono-44100-128k.mp3")).unwrap();
+    assert_eq!(file.channels, 1);
+    assert_eq!(file.data.channel_count(), 1);
+    assert_eq!(file.data.fs(), 44100.0);
+    assert_eq!(file.data.depth(), Depth::Float);
+    assert_eq!(
+        file.mp3.as_deref(),
+        Some(&fixture("mono-44100-128k.mp3")[..])
+    );
+}
+
+/// An ID3v2.3 frame: id, size, flags, body.
+fn id3_frame(id: [u8; 4], body: &[u8]) -> Vec<u8> {
+    let mut out = id.to_vec();
+    out.extend_from_slice(&(body.len() as u32).to_be_bytes());
+    out.extend_from_slice(&[0, 0]);
+    out.extend_from_slice(body);
+    out
+}
+
+#[test]
+fn id3v2_is_skipped_by_its_size() {
+    // A UTF-16 title starting with its 0xFF 0xFE byte order mark, and a picture holding what
+    // looks like the fixture's own frame header.
+    let title = id3_frame(*b"TIT2", b"\x01\xFF\xFEt\0i\0");
+    let mut picture_body = b"\0image/jpeg\0\x03\0".to_vec();
+    picture_body.extend_from_slice(&[0xFF, 0xD8, 0xFF, 0xFB, 0x90, 0xC4, 0xFF, 0xFF, 0x00]);
+    let picture = id3_frame(*b"APIC", &picture_body);
+    let frames = [title, picture].concat();
+    let size = frames.len();
+    let mut tagged = b"ID3\x03\0\0".to_vec();
+    tagged.extend((0..4).rev().map(|i| ((size >> (7 * i)) & 0x7F) as u8));
+    tagged.extend_from_slice(&frames);
+    let plain = fixture("mono-44100-128k.mp3");
+    tagged.extend_from_slice(&plain);
+    let tagged = read("tagged.mp3", &tagged).unwrap();
+    let plain = read("plain.mp3", &plain).unwrap();
+    assert_eq!(tagged.data.fs(), 44100.0);
+    assert_eq!(channel(&tagged, 0), channel(&plain, 0));
+}
+
+#[test]
+fn mp3_of_any_rate_and_mode_decodes() {
+    for (name, fs, channels, frames) in MP3S {
+        let file = read_sample(&fixture_path(name)).unwrap();
+        assert_eq!(file.data.fs(), fs, "{name}");
+        assert_eq!(file.channels, channels, "{name}");
+        assert_eq!(file.data.frames(), frames, "{name}");
+        for index in 0..channels {
+            assert!(
+                peak(&channel(&file, index)) > 0.05,
+                "{name} channel {index} is silent"
+            );
+        }
+    }
+}
+
+/// The length of the MPEG-1 layer III frame whose header starts `bytes`.
+fn mpeg1_frame_len(bytes: &[u8]) -> usize {
+    const KBITS: [usize; 15] = [
+        0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320,
+    ];
+    const RATES: [usize; 3] = [44100, 48000, 32000];
+    assert_eq!(bytes[1] & 0xFE, 0xFA, "an MPEG-1 layer III header");
+    let kbits = KBITS[usize::from(bytes[2] >> 4)];
+    let rate = RATES[usize::from((bytes[2] >> 2) & 3)];
+    144_000 * kbits / rate + usize::from((bytes[2] >> 1) & 1)
+}
+
+#[test]
+fn damaged_frame_decodes_as_silence() {
+    let clean = fixture("mono-44100-128k.mp3");
+    let mut damaged = clean.clone();
+    let mut start = 0;
+    for _ in 0..10 {
+        start += mpeg1_frame_len(&damaged[start..]);
+    }
+    let end = start + mpeg1_frame_len(&damaged[start..]);
+    // Garbage after the header, without a frame sync in it.
+    let mut noise = 0x1234_5678_u32;
+    for byte in &mut damaged[start + 4..end] {
+        noise = noise.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        *byte = (noise >> 24) as u8 & 0x7F;
+    }
+    let clean = channel(&read("clean.mp3", &clean).unwrap(), 0);
+    let damaged = channel(&read("damaged.mp3", &damaged).unwrap(), 0);
+    assert_eq!(damaged.len(), clean.len());
+    // The frames of the reservoir's reach after the damage may differ; the rest is in place.
+    let after = 14 * 1152;
+    assert_close(&damaged[after..], &clean[after..], 1e-6);
+    let longest_silence = damaged[..after]
+        .split(|&x| x != 0.0)
+        .map(<[f32]>::len)
+        .max();
+    assert!(
+        longest_silence >= Some(1152),
+        "the damaged frame plays as silence: {longest_silence:?} frames",
+    );
+}
+
+#[test]
+fn gapless_trim_cuts_delay_and_padding() {
+    let sine = |fs: f64, frames: usize| -> Vec<f32> {
+        (0..frames)
+            .map(|i| (std::f64::consts::TAU * 440.0 * i as f64 / fs).sin() as f32 / 8.0)
+            .collect()
+    };
+    // With a LAME header: the source's length, its first frames the source's.
+    for name in ["mono-44100-128k.mp3", "mono-22050-vbr.mp3"] {
+        let file = read_sample(&fixture_path(name)).unwrap();
+        let fs = file.data.fs();
+        let decoded = channel(&file, 0);
+        assert_eq!(decoded.len(), (fs / 2.0) as usize, "{name}");
+        assert_close(&decoded[..2000], &sine(fs, 2000), 0.02);
+    }
+    // Without one: 529 frames cut, 1152-frame and 576-frame MPEG frames alike.
+    for (name, frames) in [
+        ("mono-44100-128k-noheader.mp3", 21 * 1152 - 529),
+        ("mono-22050-vbr-noheader.mp3", 22 * 576 - 529),
+    ] {
+        assert_eq!(
+            read_sample(&fixture_path(name)).unwrap().data.frames(),
+            frames,
+            "{name}",
+        );
+    }
+}
+
+#[test]
+fn decode_progress_is_byte_position() {
+    for name in ["stereo-44100-32k.mp3", "stereo-44100-320k.mp3"] {
+        let mut shares = Vec::new();
+        read_sample_with_progress(&fixture_path(name), &mut |share| shares.push(share)).unwrap();
+        assert_eq!(shares.first(), Some(&0.0), "{name}");
+        assert_eq!(shares.last(), Some(&1.0), "{name}");
+        assert!(
+            shares.windows(2).all(|w| w[0] <= w[1]),
+            "{name}: {shares:?}"
+        );
+        assert!(shares.len() > 10, "{name}: progress during the decode");
+    }
+}
+
+#[test]
+fn mp3_decode_writes_no_file() {
+    // Other tests' own folders come and go meanwhile.
+    let listing = || -> Vec<_> {
+        std::fs::read_dir(std::env::temp_dir())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .filter(|name| !name.to_string_lossy().starts_with("cleo-formats-"))
+            .collect()
+    };
+    let before = listing();
+    read_sample(&fixture_path("stereo-44100-320k.mp3")).unwrap();
+    assert_eq!(listing(), before);
 }

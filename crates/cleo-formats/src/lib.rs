@@ -1,3 +1,4 @@
+mod mp3;
 mod sample;
 mod wav;
 
@@ -112,8 +113,17 @@ enum Problem {
     Unsupported(String),
 }
 
-/// Reads a WAV, AIFF or FLAC file whole into memory.
+/// Reads a WAV, AIFF, FLAC or MP3 file whole into memory.
 pub fn read_sample(path: &Path) -> Result<SampleFile, Error> {
+    read_sample_with_progress(path, &mut |_| {})
+}
+
+/// [`read_sample`], reporting the share of the file decoded from 0 to 1 as it goes.
+pub fn read_sample_with_progress(
+    path: &Path,
+    progress: &mut dyn FnMut(f32),
+) -> Result<SampleFile, Error> {
+    progress(0.0);
     // shortcut: the file's bytes are held while it decodes (twice a 16-bit file's size at the
     // peak); upgrade to a streaming read if loading long samples runs out of memory.
     let bytes = std::fs::read(path).map_err(|source| Error::Io {
@@ -123,7 +133,7 @@ pub fn read_sample(path: &Path) -> Result<SampleFile, Error> {
     let format = sniff(&bytes).ok_or_else(|| Error::UnknownFormat {
         path: path.to_owned(),
     })?;
-    sample::decode(format, &bytes).map_err(|problem| match problem {
+    let mut file = sample::decode(format, &bytes, progress).map_err(|problem| match problem {
         Problem::Damaged(reason) => Error::Damaged {
             path: path.to_owned(),
             format,
@@ -134,7 +144,12 @@ pub fn read_sample(path: &Path) -> Result<SampleFile, Error> {
             format,
             coding,
         },
-    })
+    })?;
+    progress(1.0);
+    if format == Format::Mp3 {
+        file.mp3 = Some(bytes);
+    }
+    Ok(file)
 }
 
 fn le_u16(bytes: &[u8], at: usize) -> Option<u16> {

@@ -10,7 +10,7 @@ use symphonia::core::io::{MediaSourceStream, MediaSourceStreamOptions};
 use symphonia::core::packet::Packet;
 use symphonia::default::formats::{AiffReader, FlacReader};
 
-use crate::{Format, Problem, be_u32, wav};
+use crate::{Format, Problem, be_u32, mp3, wav};
 
 /// A sample file as read: its data (at most two channels) and what the file says about it.
 #[derive(Debug)]
@@ -19,6 +19,9 @@ pub struct SampleFile {
     /// The file's own channel count; files of more channels play channels 1 and 2.
     pub channels: usize,
     pub acid: Acid,
+    /// An MP3's own bytes, which a song including the sample writes as they are: decoding is
+    /// lossy.
+    pub mp3: Option<Vec<u8>>,
 }
 
 /// A WAV's ACID loop info; `None` where the file leaves a field unset.
@@ -32,7 +35,11 @@ pub struct Acid {
 
 const I16_SCALE: f32 = 1.0 / 32768.0;
 
-pub(crate) fn decode(format: Format, bytes: &[u8]) -> Result<SampleFile, Problem> {
+pub(crate) fn decode(
+    format: Format,
+    bytes: &[u8],
+    progress: &mut dyn FnMut(f32),
+) -> Result<SampleFile, Problem> {
     match format {
         Format::Wav => {
             let wav = wav::parse(bytes)?;
@@ -57,19 +64,19 @@ pub(crate) fn decode(format: Format, bytes: &[u8]) -> Result<SampleFile, Problem
         Format::Flac => decode_reader(
             FlacReader::try_new(stream(bytes), FormatOptions::default()).map_err(problem)?,
         ),
-        Format::Mp3 => Err(Problem::Unsupported("MPEG audio".into())),
+        Format::Mp3 => mp3::decode(bytes, progress),
         Format::Midi => Err(Problem::Unsupported("MIDI, not audio".into())),
     }
 }
 
-fn stream(bytes: &[u8]) -> MediaSourceStream<'_> {
+pub(crate) fn stream(bytes: &[u8]) -> MediaSourceStream<'_> {
     MediaSourceStream::new(
         Box::new(Cursor::new(bytes)),
         MediaSourceStreamOptions::default(),
     )
 }
 
-fn problem(error: SymphoniaError) -> Problem {
+pub(crate) fn problem(error: SymphoniaError) -> Problem {
     match error {
         SymphoniaError::Unsupported(what) => Problem::Unsupported(what.into()),
         other => Problem::Damaged(other.to_string()),
@@ -145,6 +152,7 @@ fn decode_packets(
         data: SampleData::new(f64::from(rate), depth, samples),
         channels,
         acid: Acid::default(),
+        mp3: None,
     })
 }
 
