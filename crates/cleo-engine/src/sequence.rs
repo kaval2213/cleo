@@ -47,6 +47,27 @@ impl Sequence {
         }
     }
 
+    pub fn first_bar(&self) -> u16 {
+        self.first_bar
+    }
+
+    pub fn bars(&self) -> u16 {
+        self.bars
+    }
+
+    /// In ticks a quarter.
+    pub fn resolution(&self) -> u16 {
+        self.resolution
+    }
+
+    /// Keeps the events sorted; after those of its tick.
+    pub fn insert(&mut self, event: SeqEvent) {
+        let at = self.events.partition_point(|held| held.tick <= event.tick);
+        let mut events = std::mem::take(&mut self.events).into_vec();
+        events.insert(at, event);
+        self.events = events.into_boxed_slice();
+    }
+
     /// In bars from the song's start.
     fn position(&self, tick: u32) -> f64 {
         f64::from(self.first_bar) + f64::from(tick) / (4.0 * f64::from(self.resolution))

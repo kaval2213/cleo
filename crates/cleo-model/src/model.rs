@@ -1,9 +1,9 @@
 use crate::{Error, Song, Track};
 use cleo_engine::{
-    Band, Command, Control, Engine, EngineSetup, Lane, Learned, NodeId, PortId, Remote,
-    SendSettings, StripControl, StripId, StripSettings,
+    BARS, Band, Command, Control, Engine, EngineSetup, Lane, Learned, NodeId, PortId, Recorded,
+    Remote, SendSettings, SeqEvent, SeqKind, StripControl, StripId, StripSettings,
 };
-use cleo_module::Setup;
+use cleo_module::{Midi, Setup};
 use cleo_modules::ModuleState;
 
 /// The song and the engine that plays it: every edit changes both.
@@ -11,6 +11,25 @@ pub struct Model {
     song: Song,
     remote: Remote,
     setup: EngineSetup,
+    /// Recorded note ons waiting for their offs.
+    held: Vec<HeldNote>,
+}
+
+struct HeldNote {
+    node: NodeId,
+    /// The cursor's, which picks the sequence.
+    bar: u16,
+    channel: u8,
+    key: u8,
+    velocity: u8,
+    /// On the grid, in sixteenths from the song's start.
+    start: u32,
+}
+
+impl HeldNote {
+    fn is(&self, node: NodeId, channel: u8, key: u8) -> bool {
+        (self.node == node) && (self.channel == channel) && (self.key == key)
+    }
 }
 
 impl Model {
@@ -23,6 +42,7 @@ impl Model {
                 song,
                 remote,
                 setup,
+                held: Vec::new(),
             },
             engine,
         )
@@ -110,6 +130,143 @@ impl Model {
         self.remote.send(Command::Learned(table));
     }
 
+    /// Each frame: what the engine recorded goes into the song, and each lane, score and
+    /// sequence it changed back to the engine. Returns the controller learning waited for, as
+    /// port, channel and controller, for the learn popup.
+    pub fn drain_recorded(&mut self) -> Option<(PortId, u8, u8)> {
+        let mut learnt = None;
+        let mut lanes = Vec::new();
+        let mut scores = Vec::new();
+        let mut sequences = Vec::new();
+        let recorded: Vec<Recorded> = self.remote.recorded().collect();
+        // A track removed since its entries were recorded takes none.
+        for recorded in recorded {
+            match recorded {
+                Recorded::Lane {
+                    strip,
+                    control,
+                    bar,
+                    sixteenth,
+                    value,
+                } => {
+                    let Some(strip_lanes) = lanes_mut(&mut self.song, strip) else {
+                        continue;
+                    };
+                    let lane = lane_mut(strip_lanes, control);
+                    lane[usize::from(bar) * 16 + usize::from(sixteenth)] = Some(value);
+                    if !lanes.contains(&(strip, control)) {
+                        lanes.push((strip, control));
+                    }
+                }
+                Recorded::Pattern { node, bar, pattern } => {
+                    let Some(track) = track_mut(&mut self.song, node) else {
+                        continue;
+                    };
+                    track.pattern_score[usize::from(bar)] = Some(pattern);
+                    if !scores.contains(&node) {
+                        scores.push(node);
+                    }
+                }
+                Recorded::Midi {
+                    node,
+                    bar,
+                    tick,
+                    midi,
+                } => {
+                    if self.record_midi(node, bar, tick, midi) && !sequences.contains(&node) {
+                        sequences.push(node);
+                    }
+                }
+                Recorded::Controller {
+                    port,
+                    channel,
+                    controller,
+                } => learnt = Some((port, channel, controller)),
+            }
+        }
+        for (strip, control) in lanes {
+            let strip_lanes = lanes_mut(&mut self.song, strip).expect("written above");
+            let lane = lane_mut(strip_lanes, control).clone();
+            self.remote.send(Command::Lane {
+                strip,
+                control,
+                lane: Some(lane),
+            });
+        }
+        for node in scores {
+            self.remote.send(Command::PatternScore {
+                node,
+                score: self.song.track(node).pattern_score.clone(),
+            });
+        }
+        for node in sequences {
+            self.remote.send(Command::Sequences {
+                node,
+                sequences: self.song.track(node).sequences.clone().into_boxed_slice(),
+            });
+        }
+        learnt
+    }
+
+    /// Notes alone: an off ends its on as a note, both on the sixteenth grid, in the sequence
+    /// under the cursor at the on. True when a sequence grew.
+    fn record_midi(&mut self, node: NodeId, bar: u16, tick: u8, midi: Midi) -> bool {
+        let at = u32::from(bar) * 16 + (u32::from(tick) + 3) / 6;
+        let (channel, key) = match midi {
+            Midi::NoteOn {
+                channel,
+                key,
+                velocity,
+            } => {
+                self.held.retain(|held| !held.is(node, channel, key));
+                self.held.push(HeldNote {
+                    node,
+                    bar,
+                    channel,
+                    key,
+                    velocity,
+                    start: at,
+                });
+                return false;
+            }
+            Midi::NoteOff { channel, key, .. } => (channel, key),
+            _ => return false,
+        };
+        let Some(i) = self
+            .held
+            .iter()
+            .position(|held| held.is(node, channel, key))
+        else {
+            return false;
+        };
+        let on = self.held.swap_remove(i);
+        let Some(track) = track_mut(&mut self.song, node) else {
+            return false;
+        };
+        // Of overlapping sequences the later plays, so it takes the note.
+        let Some(sequence) = track.sequences.iter_mut().rev().find(|sequence| {
+            (sequence.first_bar()..sequence.first_bar() + sequence.bars()).contains(&on.bar)
+        }) else {
+            return false;
+        };
+        let first = u32::from(sequence.first_bar()) * 16;
+        let resolution = u32::from(sequence.resolution());
+        let ticks = |sixteenth: u32| ((sixteenth - first) * resolution + 2) / 4;
+        let start = ticks(on.start);
+        // A sixteenth at least, and a tick at a coarse resolution.
+        let length = (ticks(at.max(on.start + 1)) - start).max(1);
+        sequence.insert(SeqEvent {
+            tick: start,
+            kind: SeqKind::Note {
+                channel,
+                key,
+                velocity: on.velocity,
+                length,
+            },
+        });
+        true
+    }
+
     pub fn add(&mut self, module: ModuleState, name: &str) -> NodeId {
         let uid = self.song.add(module, name);
         let track = self.song.track(uid);
@@ -174,6 +331,28 @@ impl Model {
             });
         }
     }
+}
+
+fn track_mut(song: &mut Song, uid: NodeId) -> Option<&mut Track> {
+    song.tracks.iter_mut().find(|track| track.uid == uid)
+}
+
+fn lanes_mut(song: &mut Song, strip: StripId) -> Option<&mut Vec<(Control, Box<Lane>)>> {
+    match strip {
+        StripId::Master => Some(&mut song.master.lanes),
+        StripId::Node(uid) => Some(&mut track_mut(song, uid)?.lanes),
+    }
+}
+
+fn lane_mut(lanes: &mut Vec<(Control, Box<Lane>)>, control: Control) -> &mut Box<Lane> {
+    let i = lanes
+        .iter()
+        .position(|(held, _)| *held == control)
+        .unwrap_or_else(|| {
+            lanes.push((control, Box::new([None; BARS * 16])));
+            lanes.len() - 1
+        });
+    &mut lanes[i].1
 }
 
 fn add_node(remote: &mut Remote, setup: &EngineSetup, track: &Track) {
@@ -336,6 +515,17 @@ mod tests {
         left
     }
 
+    /// A device's stream calling for `frames` frames.
+    fn run(model: &mut Model, engine: &mut Engine, frames: usize) {
+        engine.process(&[], &mut [], frames, std::time::Instant::now());
+        model.remote().flush();
+    }
+
+    fn record(model: &mut Model) {
+        model.remote().send(Command::Record(true));
+        model.remote().send(Command::Play);
+    }
+
     fn played(song: Song, strip: StripId) -> Vec<f32> {
         let (mut model, mut engine) = Model::new(song, setup());
         play(&mut model, &mut engine, strip)
@@ -449,5 +639,109 @@ mod tests {
         assert_eq!(volume_after(&mut input_b, 7, 10), 10, "B's controller");
         assert_eq!(volume_after(&mut input_a, 8, 20), 10, "a closed input's");
         assert_eq!(volume_after(&mut input_a, 9, 30), 30, "any input's");
+    }
+
+    #[test]
+    fn recorded_lane_entries_land_in_the_song_and_play_next_time() {
+        let (mut song, uid) = song(100);
+        song.track_mut(uid).module.set_param(0, 0.2);
+        let (mut model, mut engine) = Model::new(song, setup());
+        record(&mut model);
+        run(&mut model, &mut engine, 2 * BAR + RENDER_BLOCK);
+        model.drain_recorded();
+        let lanes = &model.song().track(uid).lanes;
+        assert_eq!(lanes.len(), 1);
+        let (control, lane) = &lanes[0];
+        assert_eq!(*control, Control::Param(0));
+        let filled: Vec<usize> = (0..lane.len()).filter(|&i| lane[i].is_some()).collect();
+        assert_eq!(filled, [0, 16, 32], "the empty bar starts got the value");
+        model.remote().send(Command::Record(false));
+        model.remote().send(Command::Param {
+            node: uid,
+            index: 0,
+            value: 0.9,
+        });
+        let next = play(&mut model, &mut engine, StripId::Master);
+        assert_eq!(
+            next,
+            played(model.song().clone(), StripId::Master),
+            "the lane's value, not the UI's later one",
+        );
+    }
+
+    #[test]
+    fn a_recorded_selection_lands_in_the_score_and_plays_next_time() {
+        let (song, uid) = song(100);
+        let (mut model, mut engine) = Model::new(song, setup());
+        record(&mut model);
+        run(&mut model, &mut engine, RENDER_BLOCK);
+        model.remote().send(Command::SelectPattern {
+            node: uid,
+            pattern: 3,
+        });
+        run(&mut model, &mut engine, BAR);
+        model.drain_recorded();
+        let score = &model.song().track(uid).pattern_score;
+        let entries: Vec<(usize, u8)> = (0..BARS)
+            .filter_map(|bar| Some((bar, score[bar]?)))
+            .collect();
+        assert_eq!(entries, [(0, 0), (1, 3)]);
+        model.remote().send(Command::Locate(0.0));
+        run(&mut model, &mut engine, 4 * BAR + RENDER_BLOCK);
+        let patterns: Vec<(u16, u8)> = model
+            .remote()
+            .recorded()
+            .filter_map(|recorded| match recorded {
+                Recorded::Pattern { bar, pattern, .. } => Some((bar, pattern)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            patterns,
+            [(4, 3)],
+            "bar 0 is held, bar 1's 3 plays on into bar 4's empty entry",
+        );
+    }
+
+    #[test]
+    fn a_recorded_note_lands_on_the_grid_in_the_sequence_under_the_cursor() {
+        let mut song = Song::new(120);
+        let under = song.add(ModuleState::new("probe").unwrap(), "Under");
+        let elsewhere = song.add(ModuleState::new("probe").unwrap(), "Elsewhere");
+        for (uid, first_bar) in [(under, 0), (elsewhere, 1)] {
+            let track = song.track_mut(uid);
+            track.channel = Some(0);
+            track.sequences = vec![Sequence::new(first_bar, 1, 4, Vec::new())];
+        }
+        let (mut model, mut engine) = Model::new(song, setup());
+        let (_, mut input) = model.remote().add_midi_input().unwrap();
+        record(&mut model);
+        // Each acts at the start of the next call: 2.7 and 5.8 sixteenths in.
+        run(&mut model, &mut engine, 2700);
+        input.push(std::time::Instant::now(), &[0x90, 60, 100]);
+        run(&mut model, &mut engine, 3100);
+        input.push(std::time::Instant::now(), &[0x80, 60, 0]);
+        run(&mut model, &mut engine, RENDER_BLOCK);
+        model.drain_recorded();
+        let note = SeqEvent {
+            tick: 3,
+            kind: SeqKind::Note {
+                channel: 0,
+                key: 60,
+                velocity: 100,
+                length: 3,
+            },
+        };
+        let sequences = |uid| model.song().track(uid).sequences.clone();
+        assert_eq!(
+            sequences(under),
+            [Sequence::new(0, 1, 4, vec![note])],
+            "from sixteenth 3 to 6, the nearest",
+        );
+        assert_eq!(sequences(elsewhere), [Sequence::new(1, 1, 4, Vec::new())]);
+        model.remote().send(Command::Record(false));
+        let next = play(&mut model, &mut engine, StripId::Master);
+        assert!(next.iter().any(|&x| x != 0.0), "the note plays");
+        assert_eq!(next, played(model.song().clone(), StripId::Master));
     }
 }
