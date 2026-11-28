@@ -5,6 +5,8 @@ use cleo_modules::Pattern;
 pub const CLEAR_PATTERN: &str = "undo-clear-pattern";
 pub const RESET_PATTERN: &str = "undo-reset-pattern";
 pub const CLEAR_ALL_PATTERNS: &str = "undo-clear-all-patterns";
+pub const CUT: &str = "undo-cut";
+pub const PASTE: &str = "undo-paste";
 
 /// A change of the song that undo can apply; applying one gives its inverse.
 #[derive(Clone, Debug, PartialEq)]

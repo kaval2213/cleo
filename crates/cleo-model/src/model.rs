@@ -1,3 +1,4 @@
+use crate::clipboard::{Item, Owner};
 use crate::undo::{self, Edit, History, Step};
 use crate::{Colour, Error, Info, Song, Step as BeatriceStep, Track};
 use cleo_engine::{
@@ -21,6 +22,8 @@ pub struct Model {
     /// An edit outside undo since the last save.
     edited: bool,
     clear_new_patterns: bool,
+    clipboard: Option<Item>,
+    owner: Option<Owner>,
 }
 
 struct HeldNote {
@@ -55,6 +58,8 @@ impl Model {
                 saved_place: None,
                 edited: false,
                 clear_new_patterns: false,
+                clipboard: None,
+                owner: None,
             },
             engine,
         )
@@ -311,8 +316,12 @@ impl Model {
         self.clear_new_patterns = on;
     }
 
-    /// Empties the history: its steps may name the track.
+    /// Empties the history: its steps may name the track. The track stops owning the
+    /// clipboard.
     pub fn remove(&mut self, uid: NodeId) {
+        if self.owner == Some(Owner::Module(uid)) {
+            self.owner = None;
+        }
         self.song.remove(uid);
         self.remote.send(Command::Remove(uid));
         self.send_mutes();
@@ -412,6 +421,53 @@ impl Model {
             .filter_map(|index| pattern(module, index).map(|pattern| (index, pattern)))
             .collect();
         self.step(name, Edit::Patterns { uid, patterns });
+    }
+
+    /// The focused editor, which the UI sets; `None` when no editor is focused.
+    pub fn set_owner(&mut self, owner: Option<Owner>) {
+        self.owner = owner;
+    }
+
+    /// Copies the owner's current pattern `pattern`; nothing for a module without patterns.
+    pub fn copy(&mut self, pattern: u8) {
+        if let Some(Owner::Module(uid)) = self.owner
+            && let Some(copied) = self.song.track(uid).module.pattern(pattern)
+        {
+            self.clipboard = Some(Item::Pattern(copied));
+        }
+    }
+
+    /// Copies the owner's current pattern and clears it as one step.
+    pub fn cut(&mut self, pattern: u8) {
+        self.copy(pattern);
+        if let Some(Owner::Module(uid)) = self.owner {
+            self.write_patterns(undo::CUT, uid, pattern..=pattern, |module, _| {
+                module.cleared_pattern()
+            });
+        }
+    }
+
+    /// Whether the owner accepts the clipboard's item; no other editor ever receives it.
+    pub fn can_paste(&self) -> bool {
+        match (&self.clipboard, self.owner) {
+            (Some(Item::Pattern(pasted)), Some(Owner::Module(uid))) => {
+                self.song.track(uid).module.accepts(pasted)
+            }
+            _ => false,
+        }
+    }
+
+    /// Writes the item into the owner's current pattern as one step that stores the index.
+    pub fn paste(&mut self, pattern: u8) {
+        if let (true, Some(Owner::Module(uid))) = (self.can_paste(), self.owner) {
+            let patterns = self
+                .clipboard
+                .clone()
+                .into_iter()
+                .map(|Item::Pattern(pasted)| (pattern, pasted))
+                .collect();
+            self.step(undo::PASTE, Edit::Patterns { uid, patterns });
+        }
     }
 
     pub fn set_send(
@@ -1047,6 +1103,71 @@ mod tests {
         assert_eq!(model.undo_name(), None, "an effect has no patterns");
         model.add(ModuleState::new("probe").unwrap(), "Probe");
         assert_eq!(model.undo_name(), Some(undo::CLEAR_ALL_PATTERNS));
+    }
+
+    #[test]
+    fn paste_goes_only_to_the_focused_owner() {
+        let (mut model, uid) = probe_model();
+        let effect = model.add(ModuleState::new("probe-effect").unwrap(), "Effect");
+        model.reset_pattern(uid, 1);
+        model.set_owner(Some(Owner::Module(uid)));
+        model.copy(1);
+        assert!(model.can_paste());
+        model.set_owner(Some(Owner::Module(effect)));
+        assert!(
+            !model.can_paste(),
+            "the effect does not accept a Probe pattern"
+        );
+        model.paste(2);
+        assert_eq!(
+            pattern(&model, uid, 2),
+            cleared(&model, uid),
+            "nothing written"
+        );
+        assert_eq!(model.undo_name(), Some(undo::RESET_PATTERN), "no step");
+
+        model.set_owner(Some(Owner::Module(uid)));
+        model.remove(effect);
+        assert!(
+            model.can_paste(),
+            "another module's removal keeps the owner"
+        );
+        model.remove(uid);
+        assert!(!model.can_paste(), "a removed module is no owner");
+    }
+
+    #[test]
+    fn undoing_a_paste_after_switching_patterns_restores_the_pattern_pasted_into() {
+        let (mut model, uid) = probe_model();
+        model.reset_pattern(uid, 1);
+        model.reset_pattern(uid, 3);
+        model.set_owner(Some(Owner::Module(uid)));
+        model.copy(1);
+        model.paste(2);
+        assert_eq!(pattern(&model, uid, 2), factory(&model, uid, 1));
+        assert_eq!(model.undo_name(), Some(undo::PASTE));
+        // The UI switches to pattern 3; undo still writes pattern 2.
+        model.undo();
+        assert_eq!(pattern(&model, uid, 2), cleared(&model, uid));
+        assert_eq!(pattern(&model, uid, 3), factory(&model, uid, 3));
+        model.redo();
+        assert_eq!(pattern(&model, uid, 2), factory(&model, uid, 1));
+    }
+
+    #[test]
+    fn cut_copies_and_clears_as_one_step() {
+        let (mut model, uid) = probe_model();
+        model.reset_pattern(uid, 1);
+        model.set_owner(Some(Owner::Module(uid)));
+        model.cut(1);
+        assert_eq!(pattern(&model, uid, 1), cleared(&model, uid));
+        assert_eq!(model.undo_name(), Some(undo::CUT));
+        model.paste(4);
+        assert_eq!(pattern(&model, uid, 4), factory(&model, uid, 1));
+        model.undo();
+        model.undo();
+        assert_eq!(pattern(&model, uid, 1), factory(&model, uid, 1));
+        assert_eq!(pattern(&model, uid, 4), cleared(&model, uid));
     }
 
     #[test]

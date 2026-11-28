@@ -1,5 +1,6 @@
 //! Cleo's song, the truth the engine and the UI follow, and the rules that edit it.
 
+pub mod clipboard;
 mod model;
 mod song;
 pub mod undo;
