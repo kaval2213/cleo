@@ -116,21 +116,32 @@ fn find_key(tracks: &[ImportedTrack]) -> Option<(Step, Step)> {
     }
 }
 
-/// Beatrice with `key` on all eight steps of a pattern selected at each group of 4 bars over
-/// `bars`, the groups' other bars continuing it: the pattern already holding it, else the
-/// first one the score never selects; `None` when there is neither.
-pub(crate) fn with_key(beatrice: &Beatrice, key: Step, bars: u16) -> Option<(u8, Beatrice)> {
-    let steps = [key; 8];
-    let pattern = (0..PATTERNS)
-        .find(|&index| beatrice.patterns[usize::from(index)] == steps)
-        .or_else(|| (0..PATTERNS).find(|&index| !beatrice.score.contains(&Some(index))))?;
-    let mut beatrice = beatrice.clone();
-    beatrice.patterns[usize::from(pattern)] = steps;
-    for group in beatrice.score[..usize::from(bars).next_multiple_of(4)].chunks_mut(4) {
-        group.fill(None);
-        group[0] = Some(pattern);
+/// Beatrice with a pattern a group of 4 bars from bar 0, each selected at its group's first bar,
+/// the group's other bars continuing it: the pattern already holding the group's steps, else the
+/// first one the score never selects; the patterns chosen. `Err` names the first group with
+/// neither.
+pub(crate) fn with_patterns(
+    beatrice: &Beatrice,
+    groups: &[[Step; 8]],
+) -> Result<(Vec<u8>, Beatrice), usize> {
+    let mut set = beatrice.clone();
+    let mut chosen: Vec<u8> = Vec::with_capacity(groups.len());
+    for (group, steps) in groups.iter().enumerate() {
+        let pattern = (0..PATTERNS)
+            .find(|&index| set.patterns[usize::from(index)] == *steps)
+            .or_else(|| {
+                (0..PATTERNS).find(|index| {
+                    !beatrice.score.contains(&Some(*index)) && !chosen.contains(index)
+                })
+            })
+            .ok_or(group)?;
+        set.patterns[usize::from(pattern)] = *steps;
+        let bars = &mut set.score[4 * group..][..4];
+        bars.fill(None);
+        bars[0] = Some(pattern);
+        chosen.push(pattern);
     }
-    Some((pattern, beatrice))
+    Ok((chosen, set))
 }
 
 struct Part {
@@ -446,8 +457,8 @@ mod tests {
         let a_minor = step(9, true);
         beatrice.score[1] = Some(0);
         beatrice.score[9] = Some(5);
-        let (pattern, set) = with_key(&beatrice, a_minor, 5).unwrap();
-        assert_eq!(pattern, 1, "pattern 0 is selected");
+        let (patterns, set) = with_patterns(&beatrice, &[[a_minor; 8]; 2]).unwrap();
+        assert_eq!(patterns, [1, 1], "pattern 0 is selected");
         assert_eq!(set.patterns[1], [a_minor; 8]);
         let mut score = [None; 9];
         score[0] = Some(1);
@@ -461,11 +472,15 @@ mod tests {
         beatrice.patterns[7] = [a_minor; 8];
         beatrice.score[..64].copy_from_slice(&std::array::from_fn::<_, 64, _>(|i| Some(i as u8)));
         assert_eq!(
-            with_key(&beatrice, a_minor, 1).unwrap().0,
-            7,
+            with_patterns(&beatrice, &[[a_minor; 8]]).unwrap().0,
+            [7],
             "already holding it"
         );
-        assert_eq!(with_key(&beatrice, step(2, false), 1), None, "all selected");
+        assert_eq!(
+            with_patterns(&beatrice, &[[a_minor; 8], [step(2, false); 8]]).map(|(p, _)| p),
+            Err(1),
+            "all selected",
+        );
     }
 
     #[test]

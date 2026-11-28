@@ -10,6 +10,7 @@ mod model;
 mod musicxml;
 mod overview;
 mod preset;
+mod romantext;
 mod samples;
 mod song;
 mod song_worker;
@@ -26,6 +27,7 @@ pub use model::Model;
 pub use musicxml::MusicXmlJob;
 pub use overview::{BLOCK, Overview};
 pub use preset::{open_preset, save_preset};
+pub use romantext::RomanTextImport;
 pub use samples::{Broken, Imported, Location, Missing, Sample, SaveMode, Settings};
 pub use song_worker::{SaveJob, Saved, SongDone, SongJob, SongWorker};
 pub use worker::{Done, Job, JobId, SampleWorker};
@@ -91,6 +93,11 @@ pub enum Error {
         bar: u16,
         key: u8,
     },
+    /// A `RomanText` import's group of 4 bars from `bar` has no pattern: every one is in
+    /// Beatrice's score and none holds its steps.
+    NoFreePattern {
+        bar: u16,
+    },
 }
 
 impl fmt::Display for Error {
@@ -130,6 +137,9 @@ impl fmt::Display for Error {
             Self::BelowC0 { track, bar, key } => {
                 write!(f, "{track}: the note {key} in bar {bar} is below C0")
             }
+            Self::NoFreePattern { bar } => {
+                write!(f, "no free Beatrice pattern for the 4 bars from bar {bar}")
+            }
         }
     }
 }
@@ -147,7 +157,8 @@ impl std::error::Error for Error {
             | Self::Damaged { .. }
             | Self::NoNotes
             | Self::FifthVoice { .. }
-            | Self::BelowC0 { .. } => None,
+            | Self::BelowC0 { .. }
+            | Self::NoFreePattern { .. } => None,
         }
     }
 }

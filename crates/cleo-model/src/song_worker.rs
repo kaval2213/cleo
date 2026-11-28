@@ -3,6 +3,7 @@
 use crate::export::{ExportJob, Rendered, render};
 use crate::midi_import::import_midi;
 use crate::musicxml::{self, MusicXmlJob};
+use crate::romantext::{self, RomanTextImport};
 use crate::{Error, Location, MidiImport, SaveMode, Song, open_song, save_song};
 use cleo_formats::Format;
 use std::path::PathBuf;
@@ -20,6 +21,13 @@ pub enum SongJob {
     Export(ExportJob),
     /// [`Files::export_musicxml`](crate::Files::export_musicxml)'s.
     ExportMusicXml(MusicXmlJob),
+    /// Sets Beatrice and the bar lengths when it comes back.
+    ImportRomanText(PathBuf),
+    /// [`Files::export_romantext`](crate::Files::export_romantext)'s text.
+    ExportRomanText {
+        path: PathBuf,
+        text: String,
+    },
     /// Comes back in its turn, for the UI to start the new song after the jobs before it.
     New,
     /// Comes back in its turn, for the shell to quit after the jobs before it.
@@ -48,6 +56,7 @@ pub enum SongDone {
     /// For [`Model::apply_saved`](crate::Model::apply_saved).
     Saved(Saved),
     ImportedMidi(Result<MidiImport, cleo_formats::Error>),
+    ImportedRomanText(Result<RomanTextImport, Error>),
     /// `None` when cancelled.
     Exported(Result<Option<Rendered>, Error>),
     New,
@@ -159,6 +168,10 @@ fn run(job: SongJob) -> SongDone {
         SongJob::ImportMidi(path) => SongDone::ImportedMidi(import_midi(&path)),
         SongJob::Export(job) => SongDone::Exported(render(job)),
         SongJob::ExportMusicXml(job) => SongDone::Exported(musicxml::write(job)),
+        SongJob::ImportRomanText(path) => SongDone::ImportedRomanText(romantext::read(&path)),
+        SongJob::ExportRomanText { path, text } => {
+            SongDone::Exported(romantext::write(path, &text))
+        }
         SongJob::New => SongDone::New,
         SongJob::Quit => SongDone::Quit,
     }

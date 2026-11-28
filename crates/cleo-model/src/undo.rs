@@ -1,5 +1,5 @@
 use crate::Beatrice;
-use cleo_engine::NodeId;
+use cleo_engine::{BARS, NodeId};
 use cleo_modules::Pattern;
 
 /// The catalogue keys of the model's own steps.
@@ -9,6 +9,7 @@ pub const CLEAR_ALL_PATTERNS: &str = "undo-clear-all-patterns";
 pub const CUT: &str = "undo-cut";
 pub const PASTE: &str = "undo-paste";
 pub const IMPORT_KEY: &str = "undo-import-key";
+pub const IMPORT_ROMANTEXT: &str = "undo-import-romantext";
 
 /// A change of the song that undo can apply; applying one gives its inverse.
 #[derive(Clone, Debug, PartialEq)]
@@ -20,6 +21,11 @@ pub enum Edit {
     },
     /// Beatrice's patterns and score whole.
     Beatrice(Box<Beatrice>),
+    /// Beatrice whole and the song's bar lengths.
+    Harmony {
+        beatrice: Box<Beatrice>,
+        bar_lengths: Box<[u8; BARS]>,
+    },
 }
 
 /// One finished gesture: its catalogue key and the edit that takes it back or forth.

@@ -1,14 +1,15 @@
-//! The file actions on the UI thread: New, Open, Save, Save As, MIDI import and quit, with the
+//! The file actions on the UI thread: New, Open, Save, Save As, imports, exports and quit, with the
 //! questions they ask the user, run on the song worker in the order asked.
 
 use crate::export::Rendered;
-use crate::midi_import::{set_tempos, with_key};
+use crate::midi_import::{set_tempos, with_patterns};
 use crate::undo::{self, Edit};
 use crate::{
     Error, Export, Exported, ImportedKey, ImportedTrack, Info, JobId, Model, SampleWorker,
     SaveMode, Song, SongDone, SongJob, SongWorker,
 };
 use cleo_engine::{Command, Engine, RenderProgress};
+use cleo_theory::romantext::Skipped;
 use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -51,7 +52,7 @@ pub enum Event {
         engine: Box<Engine>,
         tempo_jobs: Vec<(JobId, u32)>,
     },
-    /// A failed open (the song in memory kept), save (the song still modified), MIDI import or
+    /// A failed open (the song in memory kept), save (the song still modified), import or
     /// export (the song unchanged).
     Failed(Error),
     /// The tracks of a MIDI file, its tempos and key already set.
@@ -59,6 +60,9 @@ pub enum Event {
         tracks: Vec<ImportedTrack>,
         key: ImportedKey,
     },
+    /// A `RomanText` file's `bars` set on Beatrice and the bar lengths from bar 0, and what it
+    /// left out.
+    RomanTextImported { bars: u16, skipped: Vec<Skipped> },
     /// A file written, or the stems added to the song, a modification.
     Exported(Exported),
     /// No file left of it, the song unchanged.
@@ -168,6 +172,19 @@ impl Files {
     pub fn export_musicxml(&mut self, model: &Model, path: PathBuf) {
         let job = crate::musicxml::job(model.song(), path);
         self.worker.submit(vec![SongJob::ExportMusicXml(job)]);
+    }
+
+    /// Sets Beatrice and the bar lengths, so no "save first".
+    pub fn import_romantext(&mut self, path: PathBuf) {
+        self.worker.submit(vec![SongJob::ImportRomanText(path)]);
+    }
+
+    /// Writes Beatrice's score as it is now, after the jobs before it; a name without an
+    /// extension gets `.rntxt`.
+    pub fn export_romantext(&mut self, model: &Model, path: PathBuf) {
+        let text = crate::romantext::export(model.song());
+        self.worker
+            .submit(vec![SongJob::ExportRomanText { path, text }]);
     }
 
     pub fn save(&mut self, model: &Model) {
@@ -296,7 +313,9 @@ impl Files {
                         });
                     }
                 }
-                SongDone::Opened(_, Err(error)) | SongDone::Exported(Err(error)) => {
+                SongDone::Opened(_, Err(error))
+                | SongDone::Exported(Err(error))
+                | SongDone::ImportedRomanText(Err(error)) => {
                     self.events.push(Event::Failed(error));
                 }
                 SongDone::Saved(saved) => {
@@ -316,9 +335,12 @@ impl Files {
                         .unwrap_or(0);
                     let key = match import.key {
                         None => ImportedKey::NotFound,
-                        Some((key, runner_up)) => match with_key(&model.song().beatrice, key, bars)
-                        {
-                            Some((pattern, beatrice)) => {
+                        Some((key, runner_up)) => match with_patterns(
+                            &model.song().beatrice,
+                            &vec![[key; 8]; usize::from(bars.div_ceil(4))],
+                        ) {
+                            Ok((patterns, beatrice)) => {
+                                let pattern = patterns[0];
                                 model.step(undo::IMPORT_KEY, Edit::Beatrice(Box::new(beatrice)));
                                 ImportedKey::Set {
                                     pattern,
@@ -326,13 +348,23 @@ impl Files {
                                     runner_up,
                                 }
                             }
-                            None => ImportedKey::NoFreePattern { key },
+                            Err(_) => ImportedKey::NoFreePattern { key },
                         },
                     };
                     self.events.push(Event::MidiImported {
                         tracks: import.tracks,
                         key,
                     });
+                }
+                SongDone::ImportedRomanText(Ok(import)) => {
+                    self.events
+                        .push(match crate::romantext::apply(model, &import) {
+                            Ok(()) => Event::RomanTextImported {
+                                bars: import.bar_lengths.len() as u16,
+                                skipped: import.skipped,
+                            },
+                            Err(error) => Event::Failed(error),
+                        });
                 }
                 SongDone::ImportedMidi(Err(error)) => {
                     self.events.push(Event::Failed(Error::Format(error)));

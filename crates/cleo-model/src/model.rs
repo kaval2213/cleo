@@ -570,6 +570,20 @@ impl Model {
                 std::mem::swap(&mut self.song.beatrice, &mut beatrice);
                 Edit::Beatrice(beatrice)
             }
+            Edit::Harmony {
+                mut beatrice,
+                mut bar_lengths,
+            } => {
+                std::mem::swap(&mut self.song.beatrice, &mut beatrice);
+                let timeline = &mut self.song.transport.timeline;
+                std::mem::swap(&mut timeline.bar_lengths, &mut *bar_lengths);
+                self.remote
+                    .send(Command::Timeline(Box::new(timeline.clone())));
+                Edit::Harmony {
+                    beatrice,
+                    bar_lengths,
+                }
+            }
         }
     }
 
