@@ -7,7 +7,7 @@ use symphonia::core::units::Duration;
 use symphonia::default::formats::MpaReader;
 
 use crate::sample::{Acid, SampleFile, problem, stream};
-use crate::{OnBlock, Problem};
+use crate::{Format, OnBlock, Problem};
 
 /// The layer III decoder's own delay, which a file without a LAME header does not state.
 const DECODER_DELAY: u64 = 529;
@@ -72,6 +72,7 @@ pub(crate) fn decode(bytes: &[u8], on_block: OnBlock<'_>) -> Result<Option<Sampl
         }
     }
     Ok(Some(SampleFile {
+        format: Format::Mp3,
         data: SampleData::new(
             f64::from(rate),
             Depth::Float,

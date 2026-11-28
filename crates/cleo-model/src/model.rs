@@ -312,8 +312,8 @@ impl Model {
     }
 
     /// The id of the file's sample in the song, a new one marking the song modified, and the
-    /// job to submit when its data is still to decode (an MP3): its `Decoded` goes to
-    /// [`set_sample_data`](Self::set_sample_data).
+    /// job to submit for it: the decode of an MP3, whose `Decoded` goes to
+    /// [`set_sample_data`](Self::set_sample_data), or a WAV's tempo detection.
     pub fn import_sample(
         &mut self,
         path: &std::path::Path,
@@ -323,7 +323,7 @@ impl Model {
             Imported::Reused => (id, None),
             Imported::New => {
                 self.edited = true;
-                (id, None)
+                (id, self.song.tempo_job(id))
             }
             Imported::Decoding(job) => {
                 self.edited = true;
@@ -342,6 +342,12 @@ impl Model {
         for (node, edit) in self.song.set_sample_data(id, file) {
             self.remote.send(Command::Edit { node, edit });
         }
+    }
+
+    /// A tempo job's result, by [`Song::set_detected_tempo`]. Not a modification: a load
+    /// detects it again.
+    pub fn set_detected_tempo(&mut self, id: u32, bpm: f32) {
+        self.song.set_detected_tempo(id, bpm);
     }
 
     /// A new embedded sample of recorded or rendered audio.
@@ -938,7 +944,10 @@ mod tests {
         crate::samples::tests::write_sample(&path, 0.5, 10);
         let (mut model, _) = probe_model();
         let (id, job) = model.import_sample(&path).unwrap();
-        assert_eq!(job, None, "a WAV reads in the call");
+        assert!(
+            matches!(job, Some(Job::Tempo(_))),
+            "a WAV reads in the call: {job:?}"
+        );
         assert!(model.modified());
         model.saved();
         assert_eq!(model.import_sample(&path).unwrap(), (id, None));

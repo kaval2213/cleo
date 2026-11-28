@@ -2,7 +2,7 @@
 
 use crate::file::{picture_entry, song_from_ron, song_to_ron};
 use crate::samples::{SaveMode, Stored, export_embedded, stored};
-use crate::{Error, Location, Song, write_file};
+use crate::{Error, Song, write_file};
 use std::fs::File;
 use std::io::{self, BufReader, Read, Write};
 use std::path::Path;
@@ -47,7 +47,7 @@ pub fn save_song(path: &Path, song: &mut Song, mode: SaveMode) -> Result<(), Err
             song.samples
                 .get_mut(id)
                 .expect("stored is by the song's ids")
-                .location = Location::Embedded;
+                .embed(mode);
         }
     }
     Ok(())

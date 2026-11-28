@@ -23,6 +23,9 @@ pub struct Sample {
     /// What the file says: its `acid` chunk's.
     pub file_settings: Settings,
     pub location: Location,
+    /// The format of the file or song entry the data comes from; `None` for audio made in Cleo
+    /// and not saved since, or none at all.
+    pub format: Option<Format>,
     pub data: Arc<SampleData>,
     /// An MP3's own bytes, which a song including the sample writes as they are.
     pub mp3: Option<Arc<[u8]>>,
@@ -123,6 +126,7 @@ impl Song {
                     data: silence(),
                     mp3: Some(bytes.into()),
                     acid: Acid::default(),
+                    format: Some(Format::Mp3),
                 };
                 (loaded, Imported::Decoding(Job::Decode(path.clone())))
             }
@@ -133,6 +137,7 @@ impl Song {
             settings: Settings::default(),
             file_settings: Settings::from(loaded.acid),
             location,
+            format: loaded.format,
             data: loaded.data,
             mp3: loaded.mp3,
             broken: None,
@@ -155,6 +160,7 @@ impl Song {
             Err(error) => {
                 sample.data = silence();
                 sample.mp3 = None;
+                sample.format = None;
                 sample.broken = Some(Broken {
                     cause: error.to_string(),
                     relative: None,
@@ -169,6 +175,7 @@ impl Song {
             share(path, &metadata, &loaded);
         }
         sample.file_settings = Settings::from(loaded.acid);
+        sample.format = loaded.format;
         sample.data = Arc::clone(&loaded.data);
         sample.mp3 = loaded.mp3;
         sample.broken = None;
@@ -178,6 +185,29 @@ impl Song {
                 Some((track.uid, edit))
             })
             .collect()
+    }
+
+    /// The job that detects the sample's tempo, for a WAV with none in the song or the file.
+    pub fn tempo_job(&self, id: u32) -> Option<Job> {
+        let sample = self.samples.get(&id)?;
+        let wav = sample.format == Some(Format::Wav);
+        let untimed =
+            sample.settings.tempo_bpm.is_none() && sample.file_settings.tempo_bpm.is_none();
+        (wav && untimed && sample.broken.is_none()).then(|| Job::Tempo(Arc::clone(&sample.data)))
+    }
+
+    /// The tempo detected in the sample becomes the file's, with the steps it takes, unless a
+    /// tempo was set since the job was made.
+    pub fn set_detected_tempo(&mut self, id: u32, bpm: f32) {
+        let Some(sample) = self.samples.get_mut(&id) else {
+            return;
+        };
+        if sample.settings.tempo_bpm.is_some() || sample.file_settings.tempo_bpm.is_some() {
+            return;
+        }
+        let seconds = sample.data.frames() as f64 / sample.data.fs();
+        sample.file_settings.tempo_bpm = Some(bpm);
+        sample.file_settings.steps = Some((f64::from(bpm) / 60.0 * seconds * 4.0) as f32);
     }
 
     /// An embedded sample of recorded or rendered audio, named `name`, or `name_2`, `name_3`, …
@@ -193,6 +223,7 @@ impl Song {
             settings: Settings::default(),
             file_settings: Settings::default(),
             location: Location::Embedded,
+            format: None,
             data: Arc::new(data),
             mp3: None,
             broken: None,
@@ -204,14 +235,16 @@ impl Song {
     /// file's. Returns the file written.
     pub fn export_sample(&mut self, id: u32, path: &Path) -> Result<PathBuf, Error> {
         let sample = &self.samples[&id];
-        let path = free_name(path, extension(sample.encoding(SaveMode::Include)));
+        let encoding = sample.encoding(SaveMode::Include);
+        let path = free_name(path, extension(encoding));
         write_file(&path, |file| sample.write_entry(SaveMode::Include, file))?;
         let canonical = path.canonicalize().map_err(|source| Error::Write {
             path: path.clone(),
             source,
         })?;
-        self.samples.get_mut(&id).expect("written above").location =
-            Location::File(canonical.clone());
+        let sample = self.samples.get_mut(&id).expect("written above");
+        sample.location = Location::File(canonical.clone());
+        sample.format = Some(encoding.format());
         Ok(canonical)
     }
 
@@ -366,6 +399,16 @@ fn entry_name(id: u32, encoding: Encoding) -> String {
     format!("samples/{id}.{}", extension(encoding))
 }
 
+impl Encoding {
+    fn format(self) -> Format {
+        match self {
+            Encoding::Wav => Format::Wav,
+            Encoding::Flac => Format::Flac,
+            Encoding::Mp3 => Format::Mp3,
+        }
+    }
+}
+
 fn extension(encoding: Encoding) -> &'static str {
     match encoding {
         Encoding::Wav => "wav",
@@ -473,6 +516,12 @@ impl Sample {
         }
     }
 
+    /// The sample once its entry of a song saved in `mode` is written.
+    pub(crate) fn embed(&mut self, mode: SaveMode) {
+        self.format = Some(self.encoding(mode).format());
+        self.location = Location::Embedded;
+    }
+
     /// Writes the sample's entry of a song saved in `mode`.
     pub(crate) fn write_entry(&self, mode: SaveMode, out: &mut impl Write) -> io::Result<()> {
         match (self.encoding(mode), &self.mp3) {
@@ -503,9 +552,8 @@ impl Sample {
                 let loaded = match entry(&entry_name) {
                     Ok(Some(bytes)) => read_sample_bytes(&named, bytes)
                         .map(|file| Loaded {
-                            data: Arc::new(file.data),
-                            mp3: file.mp3.map(Arc::from),
                             acid: Acid::default(),
+                            ..Loaded::from(file)
                         })
                         .map_err(|error| error.to_string()),
                     Ok(None) => Err(format!("{}: missing from the song", named.display())),
@@ -530,17 +578,18 @@ impl Sample {
                 None,
             ),
         };
-        let (data, mp3, file_settings, broken) = match loaded {
+        let (data, mp3, format, file_settings, broken) = match loaded {
             Ok(loaded) => {
                 let file_settings = match location {
                     Location::Embedded => file_settings,
                     // The user's file may have changed since the save.
                     Location::File(_) => Settings::from(loaded.acid),
                 };
-                (loaded.data, loaded.mp3, file_settings, None)
+                (loaded.data, loaded.mp3, loaded.format, file_settings, None)
             }
             Err(cause) => (
                 silence(),
+                None,
                 None,
                 file_settings,
                 Some(Broken { cause, relative }),
@@ -551,6 +600,7 @@ impl Sample {
             settings,
             file_settings,
             location,
+            format,
             data,
             mp3,
             broken,
@@ -587,6 +637,7 @@ struct Loaded {
     data: Arc<SampleData>,
     mp3: Option<Arc<[u8]>>,
     acid: Acid,
+    format: Option<Format>,
 }
 
 /// A file once loaded, while any song or module holds its data.
@@ -596,6 +647,7 @@ struct Held {
     data: Weak<SampleData>,
     mp3: Option<Weak<[u8]>>,
     acid: Acid,
+    format: Option<Format>,
 }
 
 impl Held {
@@ -608,6 +660,7 @@ impl Held {
             data: self.data.upgrade()?,
             mp3,
             acid: self.acid,
+            format: self.format,
         })
     }
 }
@@ -669,6 +722,7 @@ fn share(canonical: &Path, metadata: &std::fs::Metadata, loaded: &Loaded) {
             data: Arc::downgrade(&loaded.data),
             mp3: loaded.mp3.as_ref().map(Arc::downgrade),
             acid: loaded.acid,
+            format: loaded.format,
         },
     );
 }
@@ -679,6 +733,7 @@ impl From<SampleFile> for Loaded {
             data: Arc::new(file.data),
             mp3: file.mp3.map(Arc::from),
             acid: file.acid,
+            format: Some(file.format),
         }
     }
 }
@@ -948,6 +1003,70 @@ pub(crate) mod tests {
         let ids: Vec<u32> = opened.missing_samples().iter().map(|row| row.id).collect();
         assert_eq!(ids, [0, 2]);
         assert_eq!(opened.samples[&1].broken, None);
+    }
+
+    fn detect(song: &Song, id: u32) -> f32 {
+        let Some(Job::Tempo(data)) = song.tempo_job(id) else {
+            panic!("a tempo job for {id}");
+        };
+        crate::tempo::estimate_tempo(&data).expect("a tempo")
+    }
+
+    #[test]
+    fn a_tempo_set_between_the_jobs_submit_and_its_result_is_kept() {
+        let dir = TempDir::new();
+        let mut song = Song::new(120);
+        let [by_song, by_file, detected] = ["by song", "by file", "detected"].map(|name| {
+            let wav = dir.0.join(format!("{name}.wav"));
+            write_sample(&wav, 0.5, 88200);
+            song.import_sample(&wav).unwrap().0
+        });
+        let bpms = [by_song, by_file, detected].map(|id| detect(&song, id));
+        song.samples.get_mut(&by_song).unwrap().settings.tempo_bpm = Some(90.0);
+        song.samples
+            .get_mut(&by_file)
+            .unwrap()
+            .file_settings
+            .tempo_bpm = Some(95.0);
+        for (id, bpm) in [by_song, by_file, detected].into_iter().zip(bpms) {
+            song.set_detected_tempo(id, bpm);
+        }
+        assert_eq!(song.samples[&by_song].settings.tempo_bpm, Some(90.0));
+        assert_eq!(song.samples[&by_song].file_settings, Settings::default());
+        assert_eq!(song.samples[&by_file].file_settings.tempo_bpm, Some(95.0));
+        assert_eq!(song.samples[&by_file].file_settings.steps, None);
+        let settings = song.samples[&detected].file_settings;
+        assert_eq!(settings.tempo_bpm, Some(bpms[2]));
+        // 2 s of it.
+        assert_eq!(settings.steps, Some(bpms[2] / 60.0 * 2.0 * 4.0));
+    }
+
+    #[test]
+    fn only_a_wav_without_a_tempo_is_detected_and_an_included_one_once() {
+        let dir = TempDir::new();
+        let wav = dir.0.join("Loop.wav");
+        write_sample(&wav, 0.5, 88200);
+        let mut song = Song::new(120);
+        let (loop_id, _) = song.import_sample(&wav).unwrap();
+        let mp3 = import_now(&mut song, &mp3_path());
+        let take = song.create_sample("Take", data(0.5, 88200));
+        assert!(song.tempo_job(mp3).is_none(), "an MP3");
+        assert!(song.tempo_job(take).is_none(), "audio made in Cleo");
+
+        let path = dir.0.join("song.cleo");
+        crate::save_song(&path, &mut song, SaveMode::Include).unwrap();
+        let (mut opened, _) = crate::open_song(&path).unwrap();
+        assert!(opened.tempo_job(mp3).is_none());
+        let bpm = detect(&opened, loop_id);
+        detect(&opened, take);
+        opened.set_detected_tempo(loop_id, bpm);
+        crate::save_song(&path, &mut opened, SaveMode::Include).unwrap();
+        let (again, _) = crate::open_song(&path).unwrap();
+        assert!(
+            again.tempo_job(loop_id).is_none(),
+            "its tempo saved with the song"
+        );
+        assert_eq!(again.samples[&loop_id].file_settings.tempo_bpm, Some(bpm));
     }
 
     #[test]

@@ -1,6 +1,7 @@
 //! The sample worker: the slow work on samples, one job at a time, off the UI thread.
 
 use crate::overview::{Overview, overview_of};
+use crate::tempo::estimate_tempo;
 use cleo_formats::{SampleFile, read_sample_by_blocks};
 use cleo_module::SampleData;
 use std::collections::BTreeMap;
@@ -18,6 +19,8 @@ pub enum Job {
     Overview(Arc<SampleData>),
     /// Decodes a sample file, an MP3 reporting as it goes.
     Decode(PathBuf),
+    /// Estimates a loop's tempo, for [`Model::set_detected_tempo`](crate::Model).
+    Tempo(Arc<SampleData>),
 }
 
 #[derive(Debug)]
@@ -28,6 +31,8 @@ pub enum Done {
     /// The next frames of a decoding file, a `Vec` per channel, for its growing overview.
     Frames(Vec<Vec<f32>>),
     Decoded(Result<SampleFile, cleo_formats::Error>),
+    /// In BPM; `None` for no beat found.
+    Tempo(Option<f32>),
 }
 
 enum Message {
@@ -154,6 +159,7 @@ fn run(id: JobId, cancel: &AtomicBool, job: Job, send: &mpsc::Sender<Message>) {
                 .transpose()
                 .map(Done::Decoded)
         }
+        Job::Tempo(data) => Some(Done::Tempo(estimate_tempo(&data))),
     };
     if let Some(done) = done {
         report(done);
@@ -211,7 +217,7 @@ mod tests {
                 Done::Frames(frames) => growing.push(&frames, |x: f32| x),
                 Done::Progress(share) => shares.push(share),
                 Done::Decoded(file) => decoded = Some(file.unwrap()),
-                Done::Overview(_) => panic!("a decode sends no overview"),
+                other => panic!("a decode sends no {other:?}"),
             }
         }
         let decoded = decoded.expect("the decode ends in its data");

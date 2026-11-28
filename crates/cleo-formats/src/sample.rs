@@ -15,6 +15,8 @@ use crate::{Format, OnBlock, Problem, be_u32, mp3, wav};
 /// A sample file as read: its data (at most two channels) and what the file says about it.
 #[derive(Debug)]
 pub struct SampleFile {
+    /// The format found in the file's content.
+    pub format: Format,
     pub data: SampleData,
     /// The file's own channel count; files of more channels play channels 1 and 2.
     pub channels: usize,
@@ -46,7 +48,7 @@ pub(crate) fn decode(
         Format::Wav => {
             let wav = wav::parse(bytes)?;
             let mut packets = wav.packets();
-            let mut file = decode_packets(&wav.params, wav.frames, || Ok(packets.next()))?;
+            let mut file = decode_packets(format, &wav.params, wav.frames, || Ok(packets.next()))?;
             file.acid = wav.acid;
             file
         }
@@ -61,9 +63,10 @@ pub(crate) fn decode(
                         damaged @ Problem::Damaged(_) => damaged,
                     }
                 })?;
-            decode_reader(reader)?
+            decode_reader(format, reader)?
         }
         Format::Flac => decode_reader(
+            format,
             FlacReader::try_new(stream(bytes), FormatOptions::default()).map_err(problem)?,
         )?,
         Format::Mp3 => return mp3::decode(bytes, on_block),
@@ -86,19 +89,20 @@ pub(crate) fn problem(error: SymphoniaError) -> Problem {
     }
 }
 
-fn decode_reader(mut reader: impl FormatReader) -> Result<SampleFile, Problem> {
+fn decode_reader(format: Format, mut reader: impl FormatReader) -> Result<SampleFile, Problem> {
     let Some(CodecParameters::Audio(params)) = reader
         .default_track(TrackType::Audio)
         .and_then(|track| track.codec_params.clone())
     else {
         return Err(Problem::Damaged("no audio track".into()));
     };
-    decode_packets(&params, None, || reader.next_packet())
+    decode_packets(format, &params, None, || reader.next_packet())
 }
 
 /// Decodes every packet into planar data, keeping 16 bits and fewer as `i16`, and cuts it to
 /// `frames` when the container states fewer.
 fn decode_packets(
+    format: Format,
     params: &AudioCodecParameters,
     frames: Option<usize>,
     mut next_packet: impl FnMut() -> Result<Option<Packet>, SymphoniaError>,
@@ -152,6 +156,7 @@ fn decode_packets(
         Samples::F32(f32_planes.into_iter().map(Vec::into_boxed_slice).collect())
     };
     Ok(SampleFile {
+        format,
         data: SampleData::new(f64::from(rate), depth, samples),
         channels,
         acid: Acid::default(),

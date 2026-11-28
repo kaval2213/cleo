@@ -8,6 +8,7 @@ mod overview;
 mod preset;
 mod samples;
 mod song;
+mod tempo;
 pub mod undo;
 mod worker;
 mod writing;
