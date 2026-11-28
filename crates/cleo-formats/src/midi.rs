@@ -18,11 +18,14 @@ pub struct MidiFile {
 pub struct MidiTrack {
     /// The first track name event's text.
     pub name: Option<String>,
-    pub instruments: Vec<Timed<String>>,
+    /// Each instrument name event's text and the index in `messages` of the message after it.
+    pub instruments: Vec<(usize, String)>,
     /// Microseconds a quarter.
     pub tempos: Vec<Timed<u32>>,
     /// A note on of velocity 0 is a note off of velocity 0.
     pub messages: Vec<Timed<Midi>>,
+    /// The last event's tick, the end of track included.
+    pub length: u32,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -72,10 +75,9 @@ pub fn read_midi(path: &Path) -> Result<MidiFile, Error> {
                         track.name.get_or_insert_with(|| text_of(text));
                     }
                     TrackEventKind::Meta(MetaMessage::InstrumentName(text)) => {
-                        track.instruments.push(Timed {
-                            tick,
-                            value: text_of(text),
-                        });
+                        track
+                            .instruments
+                            .push((track.messages.len(), text_of(text)));
                     }
                     TrackEventKind::Meta(MetaMessage::Tempo(micros)) if metrical => {
                         track.tempos.push(Timed {
@@ -86,6 +88,7 @@ pub fn read_midi(path: &Path) -> Result<MidiFile, Error> {
                     _ => {}
                 }
             }
+            track.length = tick;
             track
         })
         .collect();

@@ -94,6 +94,7 @@ fn from_tsv(path: &Path) -> MidiFile {
         }
         let track = &mut file.tracks[index];
         let tick = row[1].parse().unwrap();
+        track.length = tick;
         let data = unhex(row[4]);
         let text = || {
             String::from_utf8(data.clone())
@@ -105,10 +106,7 @@ fn from_tsv(path: &Path) -> MidiFile {
             "ff03" => {
                 track.name.get_or_insert_with(text);
             }
-            "ff04" => track.instruments.push(Timed {
-                tick,
-                value: text(),
-            }),
+            "ff04" => track.instruments.push((track.messages.len(), text())),
             "ff51" => track.tempos.push(Timed {
                 tick,
                 value: u32::from_be_bytes([0, data[0], data[1], data[2]]),
@@ -176,6 +174,7 @@ fn smpte_time_reads_as_quarters_at_120_bpm() {
                     velocity: 100,
                 },
             }],
+            length: 1000,
             ..MidiTrack::default()
         },
     );

@@ -4,6 +4,7 @@ mod archive;
 pub mod clipboard;
 mod file;
 mod files;
+mod midi_import;
 mod model;
 mod overview;
 mod preset;
@@ -17,6 +18,7 @@ mod writing;
 
 pub use archive::{open_song, save_song};
 pub use files::{Answer, Event, FilePreferences, Files, Request};
+pub use midi_import::{DRUM_BANK, DRUM_CHANNEL, ImportedTrack, MidiImport};
 pub use model::Model;
 pub use overview::{BLOCK, Overview};
 pub use preset::{open_preset, save_preset};
@@ -69,6 +71,8 @@ pub enum Error {
         path: PathBuf,
         reason: String,
     },
+    /// A sample or MIDI file's.
+    Format(cleo_formats::Error),
 }
 
 impl fmt::Display for Error {
@@ -99,6 +103,7 @@ impl fmt::Display for Error {
                 path.display(),
             ),
             Self::Damaged { path, reason } => write!(f, "{}: damaged: {reason}", path.display()),
+            Self::Format(error) => error.fmt(f),
         }
     }
 }
@@ -107,6 +112,7 @@ impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Write { source, .. } | Self::Read { source, .. } => Some(source),
+            Self::Format(error) => error.source(),
             Self::SendLoop
             | Self::NotASong { .. }
             | Self::NotAPreset { .. }

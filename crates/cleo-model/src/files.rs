@@ -1,8 +1,10 @@
-//! The file actions on the UI thread: New, Open, Save, Save As and quit, with the questions
-//! they ask the user, run on the song worker in the order asked.
+//! The file actions on the UI thread: New, Open, Save, Save As, MIDI import and quit, with the
+//! questions they ask the user, run on the song worker in the order asked.
 
+use crate::midi_import::set_tempos;
 use crate::{
-    Error, Info, JobId, Model, SampleWorker, SaveMode, Song, SongDone, SongJob, SongWorker,
+    Error, ImportedTrack, Info, JobId, Model, SampleWorker, SaveMode, Song, SongDone, SongJob,
+    SongWorker,
 };
 use cleo_engine::{Command, Engine};
 use std::path::PathBuf;
@@ -45,8 +47,11 @@ pub enum Event {
         engine: Box<Engine>,
         tempo_jobs: Vec<(JobId, u32)>,
     },
-    /// A failed open (the song in memory kept) or save (the song still modified).
+    /// A failed open (the song in memory kept), save (the song still modified) or MIDI import
+    /// (the song unchanged).
     Failed(Error),
+    /// The tracks of a MIDI file, its tempos already set.
+    MidiImported(Vec<ImportedTrack>),
     /// For the shell's hooks, then the shell's quit.
     Quit,
 }
@@ -123,6 +128,13 @@ impl Files {
 
     pub fn quit(&mut self, model: &Model) {
         self.act(model, Action::Quit);
+    }
+
+    /// Adds to the song, so no "save first"; stops and rewinds first.
+    pub fn import_midi(&mut self, model: &mut Model, path: PathBuf) {
+        model.remote().send(Command::Stop);
+        model.remote().send(Command::Locate(0.0));
+        self.worker.submit(vec![SongJob::ImportMidi(path)]);
     }
 
     pub fn save(&mut self, model: &Model) {
@@ -256,6 +268,17 @@ impl Files {
                     if let Err(error) = model.apply_saved(saved) {
                         self.events.push(Event::Failed(error));
                     }
+                }
+                SongDone::ImportedMidi(Ok(import)) => {
+                    if !import.tempos.is_empty() {
+                        let mut timeline = model.song().transport.timeline.clone();
+                        set_tempos(&mut timeline, &import.tempos);
+                        model.set_timeline(timeline);
+                    }
+                    self.events.push(Event::MidiImported(import.tracks));
+                }
+                SongDone::ImportedMidi(Err(error)) => {
+                    self.events.push(Event::Failed(Error::Format(error)));
                 }
                 SongDone::New => self.start(model, samples, None, false),
                 SongDone::Quit => self.events.push(Event::Quit),
@@ -506,6 +529,59 @@ mod tests {
             assert!(shell.settle().is_empty());
             assert_eq!(shell.model.file(), Some(dir.0.join(saved).as_path()));
         }
+    }
+
+    #[test]
+    fn refused_file_names_file_and_reason() {
+        let dir = TempDir::new();
+        let path = dir.0.join("broken.mid");
+        fs::write(&path, b"MThd\0\0\0\x06\0").unwrap();
+        let mut shell = Shell::new();
+        let song = shell.model.song().clone();
+        shell.files.import_midi(&mut shell.model, path);
+        let events = shell.settle();
+        let [Event::Failed(error)] = &events[..] else {
+            panic!("one failure expected");
+        };
+        let message = error.to_string();
+        assert!(message.contains("broken.mid"), "{message}");
+        assert!(message.contains("damaged MIDI file: "), "{message}");
+        assert_eq!(shell.model.song(), &song);
+        assert!(!shell.model.modified());
+    }
+
+    #[test]
+    fn a_midi_import_stops_rewinds_and_sets_its_tempos() {
+        let dir = TempDir::new();
+        let path = dir.0.join("song.mid");
+        // A quarter of 96 ticks: 100 BPM at 0, two notes on channels 1 and 10 to bar 2.
+        let mut events = vec![0x00, 0xFF, 0x51, 0x03, 0x09, 0x27, 0xC0];
+        events.extend([0x00, 0x90, 60, 100, 0x00, 0x99, 36, 100]);
+        events.extend([
+            0x86, 0x00, 0x80, 60, 0, 0x00, 0x89, 36, 0, 0x00, 0xFF, 0x2F, 0x00,
+        ]);
+        let mut bytes = b"MThd\0\0\0\x06\0\0\0\x01\0\x60MTrk".to_vec();
+        bytes.extend_from_slice(&u32::try_from(events.len()).unwrap().to_be_bytes());
+        bytes.extend_from_slice(&events);
+        fs::write(&path, bytes).unwrap();
+
+        let mut shell = Shell::new();
+        shell.model.remote().send(Command::Play);
+        assert!(shell.playing_after_a_block());
+        shell.files.import_midi(&mut shell.model, path);
+        assert!(!shell.playing_after_a_block(), "stopped");
+        assert_eq!(shell.model.remote().transport().position(), 0.0);
+        let events = shell.settle();
+        let [Event::MidiImported(tracks)] = &events[..] else {
+            panic!("one import expected");
+        };
+        let channels: Vec<_> = tracks
+            .iter()
+            .map(|track| (track.channel, track.bank))
+            .collect();
+        assert_eq!(channels, [(0, 0), (9, crate::DRUM_BANK)]);
+        assert_eq!(shell.model.song().transport.timeline.tempo, 100);
+        assert!(shell.model.modified());
     }
 
     #[test]
