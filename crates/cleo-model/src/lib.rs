@@ -8,6 +8,7 @@ mod overview;
 mod preset;
 mod samples;
 mod song;
+mod song_worker;
 mod tempo;
 pub mod undo;
 mod worker;
@@ -18,6 +19,7 @@ pub use model::Model;
 pub use overview::{BLOCK, Overview};
 pub use preset::{open_preset, save_preset};
 pub use samples::{Broken, Imported, Location, Missing, Sample, SaveMode, Settings};
+pub use song_worker::{SaveJob, Saved, SongDone, SongJob, SongWorker};
 pub use worker::{Done, Job, JobId, SampleWorker};
 pub use writing::write_file;
 

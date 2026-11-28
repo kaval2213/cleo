@@ -1,6 +1,7 @@
 use crate::clipboard::{Item, Owner};
+use crate::song_worker::{SaveJob, SavePoint, Saved, SongJob};
 use crate::undo::{self, Edit, History, Step};
-use crate::{Colour, Error, Imported, Info, Job, Song, Step as BeatriceStep, Track};
+use crate::{Colour, Error, Imported, Info, Job, SaveMode, Song, Step as BeatriceStep, Track};
 use cleo_engine::{
     BARS, Band, Command, Control, Engine, EngineSetup, Lane, Learned, NodeId, PortId, Recorded,
     Remote, SendSettings, SeqEvent, SeqKind, Sequence, StripControl, StripId, StripSettings,
@@ -8,6 +9,7 @@ use cleo_engine::{
 };
 use cleo_module::{Midi, Setup};
 use cleo_modules::{ModuleState, PATTERNS, Pattern};
+use std::path::{Path, PathBuf};
 
 /// The song and the engine that plays it: every edit changes both.
 pub struct Model {
@@ -19,8 +21,11 @@ pub struct Model {
     history: History,
     /// The history's place at the last save.
     saved_place: Option<u64>,
-    /// An edit outside undo since the last save.
-    edited: bool,
+    /// Edits outside undo, counted so that one made while a save runs is not taken as saved.
+    edits: u64,
+    saved_edits: u64,
+    file: Option<PathBuf>,
+    save_mode: Option<SaveMode>,
     clear_new_patterns: bool,
     clipboard: Option<Item>,
     owner: Option<Owner>,
@@ -56,7 +61,10 @@ impl Model {
                 held: Vec::new(),
                 history: History::default(),
                 saved_place: None,
-                edited: false,
+                edits: 0,
+                saved_edits: 0,
+                file: None,
+                save_mode: None,
                 clear_new_patterns: false,
                 clipboard: None,
                 owner: None,
@@ -110,13 +118,63 @@ impl Model {
 
     /// Whether quit, New and Open ask to save first.
     pub fn modified(&self) -> bool {
-        self.edited || (self.history.place() != self.saved_place)
+        (self.edits != self.saved_edits) || (self.history.place() != self.saved_place)
     }
 
-    /// The song as it is now is in its file.
-    pub fn saved(&mut self) {
-        self.saved_place = self.history.place();
-        self.edited = false;
+    /// Open's model: [`new`](Self::new)'s, its song in `path`.
+    pub fn opened(song: Song, path: PathBuf, setup: EngineSetup) -> (Self, Engine) {
+        let (mut model, engine) = Self::new(song, setup);
+        model.file = Some(path);
+        (model, engine)
+    }
+
+    /// The song's file; `None` until it is saved or for a new song.
+    pub fn file(&self) -> Option<&Path> {
+        self.file.as_deref()
+    }
+
+    /// The mode the song was last saved in, which Save reuses.
+    pub fn save_mode(&self) -> Option<SaveMode> {
+        self.save_mode
+    }
+
+    /// The song as it is now, to save on the song worker while editing goes on.
+    pub fn save_job(&self, path: PathBuf, mode: SaveMode) -> SongJob {
+        SongJob::Save(SaveJob {
+            path,
+            song: Box::new(self.song.clone()),
+            mode,
+            point: self.save_point(),
+        })
+    }
+
+    /// Takes the samples the save moved (embedded or exported, also by a save that failed
+    /// after), then for a written file the song's file, its mode and its state at the snapshot
+    /// as saved.
+    pub fn apply_saved(&mut self, saved: Saved) -> Result<(), Error> {
+        for (id, location, format) in saved.moved {
+            if let Some(sample) = self.song.samples.get_mut(&id) {
+                sample.location = location;
+                sample.format = format;
+            }
+        }
+        saved.result?;
+        self.mark_saved(saved.point);
+        self.file = Some(saved.path);
+        self.save_mode = Some(saved.mode);
+        Ok(())
+    }
+
+    fn save_point(&self) -> SavePoint {
+        SavePoint {
+            place: self.history.place(),
+            edits: self.edits,
+        }
+    }
+
+    fn mark_saved(&mut self, point: SavePoint) {
+        self.saved_place = point.place;
+        self.saved_edits = point.edits;
     }
 
     /// Transport, taps, MIDI inputs and the frame's flush, which change no song.
@@ -212,7 +270,9 @@ impl Model {
                 } => learnt = Some((port, channel, controller)),
             }
         }
-        self.edited |= !(lanes.is_empty() && scores.is_empty() && sequences.is_empty());
+        if !(lanes.is_empty() && scores.is_empty() && sequences.is_empty()) {
+            self.edits += 1;
+        }
         for (strip, control) in lanes {
             let strip_lanes = lanes_mut(&mut self.song, strip).expect("written above");
             let lane = lane_mut(strip_lanes, control).clone();
@@ -302,7 +362,7 @@ impl Model {
         let track = self.song.track(uid);
         add_node(&mut self.remote, &self.setup, &self.song, track);
         send_track(&mut self.remote, &self.song, track);
-        self.edited = true;
+        self.edits += 1;
         let has_patterns = track.module.pattern(0).is_some();
         self.send_mutes();
         if self.clear_new_patterns && has_patterns {
@@ -322,11 +382,11 @@ impl Model {
         Ok(match imported {
             Imported::Reused => (id, None),
             Imported::New => {
-                self.edited = true;
+                self.edits += 1;
                 (id, self.song.tempo_job(id))
             }
             Imported::Decoding(job) => {
-                self.edited = true;
+                self.edits += 1;
                 (id, Some(job))
             }
         })
@@ -355,7 +415,7 @@ impl Model {
         for (node, edit) in self.song.locate_sample(id, path, file) {
             self.remote.send(Command::Edit { node, edit });
         }
-        self.edited = true;
+        self.edits += 1;
         self.song.tempo_job(id)
     }
 
@@ -367,7 +427,7 @@ impl Model {
 
     /// A new embedded sample of recorded or rendered audio.
     pub fn create_sample(&mut self, name: &str, data: cleo_module::SampleData) -> u32 {
-        self.edited = true;
+        self.edits += 1;
         self.song.create_sample(name, data)
     }
 
@@ -378,7 +438,7 @@ impl Model {
         path: &std::path::Path,
     ) -> Result<std::path::PathBuf, crate::Error> {
         let written = self.song.export_sample(id, path)?;
-        self.edited = true;
+        self.edits += 1;
         Ok(written)
     }
 
@@ -387,7 +447,7 @@ impl Model {
         for (node, edit) in self.song.delete_sample(id) {
             self.remote.send(Command::Edit { node, edit });
         }
-        self.edited = true;
+        self.edits += 1;
     }
 
     /// The setting `song.clearpatterns`, which the shell reads.
@@ -405,7 +465,7 @@ impl Model {
         self.remote.send(Command::Remove(uid));
         self.send_mutes();
         self.history.clear();
-        self.edited = true;
+        self.edits += 1;
     }
 
     /// The catalogue key of the step Undo takes back, `None` when there is none.
@@ -562,7 +622,7 @@ impl Model {
             slot,
             send,
         });
-        self.edited = true;
+        self.edits += 1;
         Ok(())
     }
 
@@ -584,13 +644,13 @@ impl Model {
             (StripId::Node(_), StripControl::Mute(_)) => self.send_mutes(),
             _ => self.remote.send(Command::Strip { strip, control }),
         }
-        self.edited = true;
+        self.edits += 1;
     }
 
     pub fn set_solo(&mut self, uid: NodeId, solo: bool) {
         self.song.track_mut(uid).solo = solo;
         self.send_mutes();
-        self.edited = true;
+        self.edits += 1;
     }
 
     /// The pattern the module selects at the bar's start, `None` to keep the bar before's.
@@ -601,7 +661,7 @@ impl Model {
             node: uid,
             score: track.pattern_score.clone(),
         });
-        self.edited = true;
+        self.edits += 1;
     }
 
     pub fn set_bar_mute(&mut self, uid: NodeId, bar: usize, muted: bool) {
@@ -611,7 +671,7 @@ impl Model {
             node: uid,
             score: track.mute_score.clone(),
         });
-        self.edited = true;
+        self.edits += 1;
     }
 
     /// The song's tempo, its bar tempos and its bar lengths.
@@ -619,13 +679,13 @@ impl Model {
         self.remote
             .send(Command::Timeline(Box::new(timeline.clone())));
         self.song.transport.timeline = timeline;
-        self.edited = true;
+        self.edits += 1;
     }
 
     /// The song's alone: the engine plays bars of any colour.
     pub fn set_colour(&mut self, uid: NodeId, bar: usize, colour: Option<Colour>) {
         self.song.track_mut(uid).colours[bar] = colour;
-        self.edited = true;
+        self.edits += 1;
     }
 
     pub fn set_sequences(&mut self, uid: NodeId, sequences: Vec<Sequence>) {
@@ -634,18 +694,18 @@ impl Model {
             sequences: sequences.clone().into_boxed_slice(),
         });
         self.song.track_mut(uid).sequences = sequences;
-        self.edited = true;
+        self.edits += 1;
     }
 
     pub fn set_info(&mut self, info: Info) {
         self.song.info = info;
-        self.edited = true;
+        self.edits += 1;
     }
 
     // shortcut: the song's alone until Beatrice's engine part (her module's step) sends it.
     pub fn set_beatrice_step(&mut self, pattern: usize, step: usize, value: BeatriceStep) {
         self.song.beatrice.patterns[pattern][step] = value;
-        self.edited = true;
+        self.edits += 1;
     }
 
     fn send_mutes(&mut self) {
@@ -964,7 +1024,7 @@ mod tests {
             "a WAV reads in the call: {job:?}"
         );
         assert!(model.modified());
-        model.saved();
+        model.mark_saved(model.save_point());
         assert_eq!(model.import_sample(&path).unwrap(), (id, None));
         assert!(!model.modified());
     }
@@ -1334,7 +1394,7 @@ mod tests {
         assert!(!model.modified(), "a new model");
         model.reset_pattern(uid, 1);
         assert!(model.modified());
-        model.saved();
+        model.mark_saved(model.save_point());
         assert!(!model.modified());
         model.undo();
         assert!(model.modified(), "undone after the save");
@@ -1343,6 +1403,29 @@ mod tests {
         model.undo();
         model.reset_pattern(uid, 2);
         assert!(model.modified(), "another step in the saved one's place");
+    }
+
+    #[test]
+    fn new_and_open_start_with_no_history_clipboard_or_modification() {
+        let (mut model, uid) = probe_model();
+        model.reset_pattern(uid, 1);
+        model.set_owner(Some(Owner::Module(uid)));
+        model.copy(1);
+        assert!(model.undo_name().is_some() && model.can_paste());
+
+        let (new, _engine) = Model::new(Song::new(120), setup());
+        assert_eq!(new.undo_name(), None);
+        assert!(!new.modified());
+        assert_eq!(new.file(), None);
+
+        let path = PathBuf::from("song.cleo");
+        let (mut opened, _engine) = Model::opened(model.song().clone(), path.clone(), setup());
+        opened.set_owner(Some(Owner::Module(uid)));
+        assert!(!opened.can_paste(), "the clipboard is empty");
+        assert_eq!(opened.undo_name(), None);
+        assert!(!opened.modified());
+        assert_eq!(opened.file(), Some(path.as_path()));
+        assert_eq!(opened.save_mode(), None);
     }
 
     #[test]
@@ -1374,7 +1457,7 @@ mod tests {
             ("removal", |model, uid| model.remove(uid)),
             ("send", |model, uid| {
                 let effect = model.add(ModuleState::new("probe-effect").unwrap(), "Effect");
-                model.saved();
+                model.mark_saved(model.save_point());
                 model.set_send(uid, 0, Some(send_to(effect))).unwrap();
             }),
             ("mute", |model, uid| {
@@ -1400,7 +1483,7 @@ mod tests {
             ("sample exported", |model, _| {
                 let id = model.create_sample("Take", data(0.5, 10));
                 let dir = crate::writing::tests::TempDir::new();
-                model.saved();
+                model.mark_saved(model.save_point());
                 model.export_sample(id, &dir.0.join("Take.wav")).unwrap();
             }),
             ("sample located", |model, _| {
@@ -1408,12 +1491,12 @@ mod tests {
                 let dir = crate::writing::tests::TempDir::new();
                 let path = dir.0.join("Take.wav");
                 crate::samples::tests::write_sample(&path, 0.25, 10);
-                model.saved();
+                model.mark_saved(model.save_point());
                 model.locate_sample(id, &path, cleo_formats::read_sample(&path).unwrap());
             }),
             ("sample deleted", |model, _| {
                 let id = model.create_sample("Take", data(0.5, 10));
-                model.saved();
+                model.mark_saved(model.save_point());
                 model.delete_sample(id);
             }),
         ];
@@ -1421,7 +1504,7 @@ mod tests {
             let (mut model, uid) = probe_model();
             edit(&mut model, uid);
             assert!(model.modified(), "{name}");
-            model.saved();
+            model.mark_saved(model.save_point());
             assert!(!model.modified(), "{name} saved");
         }
     }
