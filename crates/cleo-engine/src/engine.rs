@@ -14,6 +14,7 @@ use crate::transport::{Playhead, TransportValues, max_ticks};
 use cleo_dsp::written_buffer;
 use cleo_module::{Block, Midi, Module, ModuleType, Transport, VoiceGroup};
 use rtrb::{Consumer, Producer};
+use std::any::Any;
 use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::Ordering::Relaxed;
@@ -960,6 +961,17 @@ impl Engine {
                     self.nodes[i].track.select(pattern, playing);
                 }
             }
+            Command::Edit { node, edit } => self.edit(node, edit),
+        }
+    }
+
+    fn edit(&mut self, node: NodeId, edit: Box<dyn Any + Send>) {
+        let replaced = match self.find(node) {
+            Some(i) => self.nodes[i].module.edit(edit),
+            None => Some(edit),
+        };
+        if let Some(replaced) = replaced {
+            self.discard(Garbage::Edit(replaced));
         }
     }
 
@@ -1308,7 +1320,6 @@ pub(crate) mod tests {
     use crate::tap::{Chunk, TapRings};
     use crate::{Band, MidiInput, Recorded, SeqEvent, SeqKind, Sequence};
     use cleo_module::{Depth, EventKind, Kind, Midi, SampleData, Samples};
-    use std::any::Any;
     use std::f32::consts::FRAC_1_SQRT_2;
 
     const FS: f64 = 48000.0;
@@ -1334,7 +1345,7 @@ pub(crate) mod tests {
         uses_patterns: false,
     };
 
-    /// Plays a constant on both outputs.
+    /// Plays a constant on both outputs; an `f32` edit replaces it.
     struct Dc(f32);
 
     impl Module for Dc {
@@ -1344,8 +1355,14 @@ pub(crate) mod tests {
             }
         }
 
-        fn edit(&mut self, _: Box<dyn Any + Send>) -> Option<Box<dyn Any + Send>> {
-            None
+        fn edit(&mut self, edit: Box<dyn Any + Send>) -> Option<Box<dyn Any + Send>> {
+            match edit.downcast::<f32>() {
+                Ok(mut value) => {
+                    std::mem::swap(&mut self.0, &mut *value);
+                    Some(value)
+                }
+                Err(other) => Some(other),
+            }
         }
 
         fn stop(&mut self) {}
@@ -1588,6 +1605,37 @@ pub(crate) mod tests {
 
     pub(crate) fn close(a: f32, b: f32) -> bool {
         (a - b).abs() < 1e-5
+    }
+
+    #[test]
+    fn an_edit_reaches_the_module_and_comes_back_as_garbage() {
+        let (mut engine, mut remote) = engine(0, 2);
+        let source = dc(&mut remote, 1, 0.25);
+        remote.send(Command::Edit {
+            node: source,
+            edit: Box::new(0.75_f32),
+        });
+        let returned = Arc::new(());
+        for node in [source, NodeId(9)] {
+            remote.send(Command::Edit {
+                node,
+                edit: Box::new(Arc::clone(&returned)),
+            });
+        }
+        remote.flush();
+        run(&mut engine, 0.0, BLOCK);
+        assert_eq!(last(&node(&engine, source).output[0]), 0.75);
+        assert_eq!(
+            Arc::strong_count(&returned),
+            3,
+            "held until the UI drops it"
+        );
+        remote.flush();
+        assert_eq!(
+            Arc::strong_count(&returned),
+            1,
+            "the module's and the missing node's both came back",
+        );
     }
 
     #[test]

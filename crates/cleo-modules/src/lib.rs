@@ -8,6 +8,10 @@ pub use probe::{ProbeEffectState, ProbeState};
 
 use cleo_module::{Module, ModuleType, Setup};
 use serde::{Deserialize, Serialize};
+use std::any::Any;
+
+/// A pattern module's pattern count.
+pub const PATTERNS: u8 = 64;
 
 /// Every module a song can hold.
 pub static MODULE_TYPES: &[&ModuleType] = &[
@@ -26,13 +30,33 @@ pub enum ModuleState {
     ProbeEffect(probe::ProbeEffectState),
 }
 
-/// What every module's state type does.
+/// One pattern of a pattern module, of the module's own type: what the clipboard and undo hold.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum Pattern {
+    #[cfg(any(test, feature = "test-module"))]
+    Probe([Option<u8>; probe::STEPS]),
+}
+
+/// What every module's state type does; the pattern methods are a pattern module's.
 trait State {
     fn module_type(&self) -> &'static ModuleType;
     /// One value a `ParamDesc`, in the descriptor's order.
     fn params(&self) -> &[f32];
     fn params_mut(&mut self) -> &mut [f32];
     fn build(&self, setup: &Setup) -> Box<dyn Module>;
+
+    fn pattern(&self, _index: u8) -> Option<Pattern> {
+        None
+    }
+
+    fn factory_pattern(&self, _index: u8) -> Option<Pattern> {
+        None
+    }
+
+    /// Returns the module's edit that plays the pattern; `pattern` is the module's type.
+    fn set_pattern(&mut self, _index: u8, _pattern: Pattern) -> Box<dyn Any + Send> {
+        panic!("{} has no patterns", self.module_type().id)
+    }
 }
 
 impl ModuleState {
@@ -67,6 +91,39 @@ impl ModuleState {
 
     pub fn build(&self, setup: &Setup) -> Box<dyn Module> {
         self.state().build(setup)
+    }
+
+    /// One of the `PATTERNS`, `None` for a module without patterns.
+    pub fn pattern(&self, index: u8) -> Option<Pattern> {
+        self.state().pattern(index)
+    }
+
+    /// The module's own pattern of that index, which reset restores.
+    pub fn factory_pattern(&self, index: u8) -> Option<Pattern> {
+        self.state().factory_pattern(index)
+    }
+
+    /// The module's pattern that plays nothing, which clear writes.
+    pub fn cleared_pattern(&self) -> Option<Pattern> {
+        match *self {
+            #[cfg(any(test, feature = "test-module"))]
+            Self::Probe(_) => Some(Pattern::Probe([None; probe::STEPS])),
+            #[cfg(any(test, feature = "test-module"))]
+            Self::ProbeEffect(_) => None,
+        }
+    }
+
+    /// Whether the module can take the pattern: one of its own type.
+    pub fn accepts(&self, pattern: &Pattern) -> bool {
+        self.pattern(0)
+            .is_some_and(|own| std::mem::discriminant(&own) == std::mem::discriminant(pattern))
+    }
+
+    /// Writes a pattern it `accepts`; returns the edit that makes its module play it, for
+    /// `Command::Edit`.
+    pub fn set_pattern(&mut self, index: u8, pattern: Pattern) -> Box<dyn Any + Send> {
+        assert!(self.accepts(&pattern), "a pattern of another module type");
+        self.state_mut().set_pattern(index, pattern)
     }
 
     fn state(&self) -> &dyn State {
@@ -119,5 +176,15 @@ mod tests {
         assert_eq!(state.params()[0], 0.0);
         state.set_param(0, f32::NAN);
         assert_eq!(state.params()[0], probe::PROBE.params[0].default);
+    }
+
+    #[test]
+    fn only_a_pattern_module_of_the_type_accepts_its_pattern() {
+        let probe = ModuleState::new("probe").unwrap();
+        let effect = ModuleState::new("probe-effect").unwrap();
+        let pattern = probe.pattern(3).unwrap();
+        assert!(probe.accepts(&pattern));
+        assert!(!effect.accepts(&pattern));
+        assert_eq!(effect.pattern(3), None);
     }
 }

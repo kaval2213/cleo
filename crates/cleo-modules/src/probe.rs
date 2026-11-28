@@ -1,7 +1,7 @@
 //! Two small modules whose output shows what reached them: an instrument sounding a constant
 //! level while a note is held, and an effect passing its input through.
 
-use crate::State;
+use crate::{PATTERNS, Pattern, State};
 use cleo_module::{Block, EventKind, Kind, Midi, Module, ModuleType, ParamDesc, Setup, Steps};
 use serde::{Deserialize, Serialize};
 use std::any::Any;
@@ -36,7 +36,6 @@ pub(crate) static PROBE_EFFECT: ModuleType = ModuleType {
     uses_patterns: false,
 };
 
-pub const PATTERNS: usize = 64;
 pub const STEPS: usize = 16;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -51,10 +50,17 @@ impl Default for ProbeState {
     fn default() -> Self {
         Self {
             params: [LEVEL.default],
-            patterns: vec![[None; STEPS]; PATTERNS],
+            patterns: vec![[None; STEPS]; usize::from(PATTERNS)],
             sample: None,
         }
     }
+}
+
+/// Not empty, so that reset differs from clear: the first step holds the pattern's index.
+fn factory_pattern(index: u8) -> [Option<u8>; STEPS] {
+    let mut steps = [None; STEPS];
+    steps[0] = Some(index);
+    steps
 }
 
 impl State for ProbeState {
@@ -77,6 +83,20 @@ impl State for ProbeState {
             held: 0,
             velocity: 0,
         })
+    }
+
+    fn pattern(&self, index: u8) -> Option<Pattern> {
+        Some(Pattern::Probe(self.patterns[usize::from(index)]))
+    }
+
+    fn factory_pattern(&self, index: u8) -> Option<Pattern> {
+        Some(Pattern::Probe(factory_pattern(index)))
+    }
+
+    fn set_pattern(&mut self, index: u8, pattern: Pattern) -> Box<dyn Any + Send> {
+        let Pattern::Probe(steps) = pattern;
+        self.patterns[usize::from(index)] = steps;
+        Box::new((index, steps))
     }
 }
 

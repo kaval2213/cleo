@@ -11,6 +11,7 @@ use crate::track::{MuteScore, PatternScore};
 use crate::transport::{Timeline, TransportValues};
 use cleo_module::{Module, ModuleType};
 use rtrb::{Consumer, Producer, PushError, RingBuffer};
+use std::any::Any;
 use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::Ordering::Relaxed;
@@ -147,6 +148,11 @@ pub enum Command {
     CloseTap(TapId),
     /// Starts a preview, stopping the one playing; `None` stops it.
     Preview(Option<Preview>),
+    /// The module's own data for `Module::edit`, at the next block's start.
+    Edit {
+        node: NodeId,
+        edit: Box<dyn Any + Send>,
+    },
 }
 
 pub(crate) enum Message {
@@ -174,6 +180,7 @@ pub(crate) enum Garbage {
     Learned(Box<[Learned]>),
     Tap(Tap),
     Preview(Preview),
+    Edit(Box<dyn Any + Send>),
 }
 
 /// The UI's end of the engine: commands in, garbage back.
@@ -368,6 +375,7 @@ impl Remote {
                     drop(tap);
                 }
                 Garbage::Preview(preview) => drop(preview),
+                Garbage::Edit(edit) => drop(edit),
             }
         }
         while let Some(message) = self.pending.pop_front() {

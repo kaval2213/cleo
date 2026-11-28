@@ -1,10 +1,11 @@
+use crate::undo::{self, Edit, History, Step};
 use crate::{Error, Song, Track};
 use cleo_engine::{
     BARS, Band, Command, Control, Engine, EngineSetup, Lane, Learned, NodeId, PortId, Recorded,
     Remote, SendSettings, SeqEvent, SeqKind, StripControl, StripId, StripSettings,
 };
 use cleo_module::{Midi, Setup};
-use cleo_modules::ModuleState;
+use cleo_modules::{ModuleState, PATTERNS, Pattern};
 
 /// The song and the engine that plays it: every edit changes both.
 pub struct Model {
@@ -13,6 +14,8 @@ pub struct Model {
     setup: EngineSetup,
     /// Recorded note ons waiting for their offs.
     held: Vec<HeldNote>,
+    history: History,
+    clear_new_patterns: bool,
 }
 
 struct HeldNote {
@@ -43,6 +46,8 @@ impl Model {
                 remote,
                 setup,
                 held: Vec::new(),
+                history: History::default(),
+                clear_new_patterns: false,
             },
             engine,
         )
@@ -267,19 +272,123 @@ impl Model {
         true
     }
 
+    /// With `clear_new_patterns`, a pattern module's patterns are cleared as a step of its own.
     pub fn add(&mut self, module: ModuleState, name: &str) -> NodeId {
         let uid = self.song.add(module, name);
         let track = self.song.track(uid);
         add_node(&mut self.remote, &self.setup, track);
         send_track(&mut self.remote, &self.song, track);
+        let has_patterns = track.module.pattern(0).is_some();
         self.send_mutes();
+        if self.clear_new_patterns && has_patterns {
+            self.clear_all_patterns(uid);
+        }
         uid
     }
 
+    /// The setting `song.clearpatterns`, which the shell reads.
+    pub fn set_clear_new_patterns(&mut self, on: bool) {
+        self.clear_new_patterns = on;
+    }
+
+    /// Empties the history: its steps may name the track.
     pub fn remove(&mut self, uid: NodeId) {
         self.song.remove(uid);
         self.remote.send(Command::Remove(uid));
         self.send_mutes();
+        self.history.clear();
+    }
+
+    /// The catalogue key of the step Undo takes back, `None` when there is none.
+    pub fn undo_name(&self) -> Option<&'static str> {
+        self.history.undo_name()
+    }
+
+    pub fn redo_name(&self) -> Option<&'static str> {
+        self.history.redo_name()
+    }
+
+    pub fn undo(&mut self) {
+        if let Some(step) = self.history.undo.pop() {
+            let edit = self.apply(step.edit);
+            self.history.redo.push(Step {
+                name: step.name,
+                edit,
+            });
+        }
+    }
+
+    pub fn redo(&mut self) {
+        if let Some(step) = self.history.redo.pop() {
+            let edit = self.apply(step.edit);
+            self.history.undo.push(Step {
+                name: step.name,
+                edit,
+            });
+        }
+    }
+
+    /// Applies the edit as one finished gesture named by its catalogue key.
+    pub fn step(&mut self, name: &'static str, edit: Edit) {
+        let undo = self.apply(edit);
+        self.history.push(name, undo);
+    }
+
+    /// Writes the song and the engine; returns the inverse.
+    fn apply(&mut self, edit: Edit) -> Edit {
+        match edit {
+            Edit::Patterns { uid, patterns } => {
+                let module = &mut self.song.track_mut(uid).module;
+                // `set_pattern` checks that the module has the pattern.
+                let replaced = patterns
+                    .into_iter()
+                    .filter_map(|(index, pattern)| {
+                        let old = module.pattern(index);
+                        let edit = module.set_pattern(index, pattern);
+                        self.remote.send(Command::Edit { node: uid, edit });
+                        old.map(|old| (index, old))
+                    })
+                    .collect();
+                Edit::Patterns {
+                    uid,
+                    patterns: replaced,
+                }
+            }
+        }
+    }
+
+    /// The UI offers the pattern steps for a pattern module only.
+    pub fn clear_pattern(&mut self, uid: NodeId, index: u8) {
+        self.write_patterns(undo::CLEAR_PATTERN, uid, index..=index, |module, _| {
+            module.cleared_pattern()
+        });
+    }
+
+    pub fn reset_pattern(&mut self, uid: NodeId, index: u8) {
+        self.write_patterns(undo::RESET_PATTERN, uid, index..=index, |module, index| {
+            module.factory_pattern(index)
+        });
+    }
+
+    pub fn clear_all_patterns(&mut self, uid: NodeId) {
+        self.write_patterns(undo::CLEAR_ALL_PATTERNS, uid, 0..PATTERNS, |module, _| {
+            module.cleared_pattern()
+        });
+    }
+
+    /// One step writing `pattern`'s pattern of each index.
+    fn write_patterns(
+        &mut self,
+        name: &'static str,
+        uid: NodeId,
+        indices: impl Iterator<Item = u8>,
+        pattern: impl Fn(&ModuleState, u8) -> Option<Pattern>,
+    ) {
+        let module = &self.song.track(uid).module;
+        let patterns = indices
+            .filter_map(|index| pattern(module, index).map(|pattern| (index, pattern)))
+            .collect();
+        self.step(name, Edit::Patterns { uid, patterns });
     }
 
     pub fn set_send(
@@ -743,5 +852,89 @@ mod tests {
         let next = play(&mut model, &mut engine, StripId::Master);
         assert!(next.iter().any(|&x| x != 0.0), "the note plays");
         assert_eq!(next, played(model.song().clone(), StripId::Master));
+    }
+
+    fn probe_model() -> (Model, NodeId) {
+        let (song, uid) = song(100);
+        let (model, _engine) = Model::new(song, setup());
+        (model, uid)
+    }
+
+    fn pattern(model: &Model, uid: NodeId, index: u8) -> Option<Pattern> {
+        model.song().track(uid).module.pattern(index)
+    }
+
+    fn factory(model: &Model, uid: NodeId, index: u8) -> Option<Pattern> {
+        model.song().track(uid).module.factory_pattern(index)
+    }
+
+    fn cleared(model: &Model, uid: NodeId) -> Option<Pattern> {
+        model.song().track(uid).module.cleared_pattern()
+    }
+
+    #[test]
+    fn new_step_clears_redo() {
+        let (mut model, uid) = probe_model();
+        model.reset_pattern(uid, 1);
+        model.undo();
+        assert_eq!(model.redo_name(), Some(undo::RESET_PATTERN));
+        model.reset_pattern(uid, 2);
+        assert_eq!(model.redo_name(), None);
+        model.redo();
+        assert_eq!(
+            pattern(&model, uid, 1),
+            cleared(&model, uid),
+            "nothing redone"
+        );
+        assert_eq!(pattern(&model, uid, 2), factory(&model, uid, 2));
+    }
+
+    #[test]
+    fn removing_a_module_clears_history() {
+        let (mut model, uid) = probe_model();
+        let other = model.add(ModuleState::new("probe-effect").unwrap(), "Effect");
+        model.reset_pattern(uid, 1);
+        model.reset_pattern(uid, 2);
+        model.undo();
+        assert!(model.undo_name().is_some() && model.redo_name().is_some());
+        model.remove(other);
+        assert_eq!((model.undo_name(), model.redo_name()), (None, None));
+    }
+
+    #[test]
+    fn undo_and_redo_of_a_clear_restore_the_patterns() {
+        let (mut model, uid) = probe_model();
+        model.reset_pattern(uid, 3);
+        assert_eq!(pattern(&model, uid, 3), factory(&model, uid, 3));
+        assert_ne!(factory(&model, uid, 3), cleared(&model, uid));
+        model.clear_pattern(uid, 3);
+        assert_eq!(pattern(&model, uid, 3), cleared(&model, uid));
+        model.undo();
+        assert_eq!(pattern(&model, uid, 3), factory(&model, uid, 3));
+        model.redo();
+        assert_eq!(pattern(&model, uid, 3), cleared(&model, uid));
+        assert_eq!(model.undo_name(), Some(undo::CLEAR_PATTERN));
+
+        model.reset_pattern(uid, 1);
+        model.reset_pattern(uid, 2);
+        model.clear_all_patterns(uid);
+        assert!((0..PATTERNS).all(|index| pattern(&model, uid, index) == cleared(&model, uid)));
+        model.undo();
+        for index in [1, 2] {
+            assert_eq!(pattern(&model, uid, index), factory(&model, uid, index));
+        }
+        assert_eq!(pattern(&model, uid, 3), cleared(&model, uid));
+        assert_eq!(model.undo_name(), Some(undo::RESET_PATTERN));
+        assert_eq!(model.redo_name(), Some(undo::CLEAR_ALL_PATTERNS));
+    }
+
+    #[test]
+    fn with_clear_new_patterns_a_new_pattern_module_clears_its_patterns_as_a_step() {
+        let (mut model, _) = probe_model();
+        model.set_clear_new_patterns(true);
+        model.add(ModuleState::new("probe-effect").unwrap(), "Effect");
+        assert_eq!(model.undo_name(), None, "an effect has no patterns");
+        model.add(ModuleState::new("probe").unwrap(), "Probe");
+        assert_eq!(model.undo_name(), Some(undo::CLEAR_ALL_PATTERNS));
     }
 }

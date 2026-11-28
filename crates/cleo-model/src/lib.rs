@@ -2,6 +2,7 @@
 
 mod model;
 mod song;
+pub mod undo;
 
 pub use model::Model;
 
