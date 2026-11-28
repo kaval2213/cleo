@@ -31,7 +31,8 @@ const HEADER: &str = concat!(
 pub struct Score {
     pub title: String,
     pub parts: Vec<Part>,
-    pub bar_quarters: u32,
+    /// Each measure's length in sixteenths from measure 1; the last holds past the list.
+    pub bar_sixteenths: Vec<u32>,
     pub tempo: u16,
     pub key: Key,
 }
@@ -55,7 +56,7 @@ impl fmt::Display for MusicXmlError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::NoParts => write!(f, "a score needs at least one part"),
-            Self::EmptyBar => write!(f, "a bar needs at least one quarter note"),
+            Self::EmptyBar => write!(f, "a score needs bars of at least one sixteenth"),
             Self::OffGrid { part, note } => {
                 write!(f, "part {part}: {note:?} is not on the sixteenth grid")
             }
@@ -99,13 +100,13 @@ type Spelling = [(&'static str, i32); 12];
 ///
 /// # Errors
 ///
-/// A score without parts or with an empty bar, and the first note of a part that is off the
+/// A score without parts, without bars or with an empty bar, and the first note of a part that is off the
 /// sixteenth grid, has length zero, is below C0, or would need a fifth voice.
 pub fn write(score: &Score) -> Result<String, MusicXmlError> {
     if score.parts.is_empty() {
         return Err(MusicXmlError::NoParts);
     }
-    if score.bar_quarters == 0 {
+    if score.bar_sixteenths.is_empty() || score.bar_sixteenths.contains(&0) {
         return Err(MusicXmlError::EmptyBar);
     }
     let parts = score
@@ -130,7 +131,6 @@ impl fmt::Display for Document<'_> {
     fn fmt(&self, out: &mut fmt::Formatter<'_>) -> fmt::Result {
         let Self { score, parts } = *self;
         write!(out, "{HEADER}")?;
-        let bar = u64::from(score.bar_quarters) * u64::from(TICKS_PER_QUARTER);
         let end = parts
             .iter()
             .flatten()
@@ -138,7 +138,7 @@ impl fmt::Display for Document<'_> {
             .map(|event| event.start + event.length)
             .max()
             .unwrap_or(0);
-        let total = end.div_ceil(bar).max(1) * bar;
+        let lines = bar_lines(&score.bar_sixteenths, end);
         let fifths = fifths(score.key);
         let spelling = spelling(fifths, score.key.minor);
         writeln!(out, "  <work>")?;
@@ -153,21 +153,26 @@ impl fmt::Display for Document<'_> {
         writeln!(out, "  </part-list>")?;
         for (index, (part, voices)) in score.parts.iter().zip(parts).enumerate() {
             writeln!(out, "  <part id=\"P{}\">", index + 1)?;
-            let pieces: Vec<Vec<Piece>> = voices
-                .iter()
-                .map(|events| pieces(events, bar, total))
-                .collect();
+            let pieces: Vec<Vec<Piece>> =
+                voices.iter().map(|events| pieces(events, &lines)).collect();
             let mut bars: Vec<_> = pieces
                 .iter()
-                .map(|pieces| pieces.chunk_by(|a, b| a.start / bar == b.start / bar))
+                .map(|pieces| {
+                    pieces.chunk_by(|a, b| measure(&lines, a.start) == measure(&lines, b.start))
+                })
                 .collect();
-            for measure in 1..=total / bar {
+            for (measure, line) in (1..).zip(lines.windows(2)) {
+                let bar = line[1] - line[0];
                 writeln!(out, "    <measure number=\"{measure}\">")?;
                 if measure == 1 {
-                    attributes(out, score, fifths, clef(&part.notes))?;
+                    attributes(out, score, fifths, clef(&part.notes), bar)?;
                     if index == 0 {
                         tempo(out, score.tempo)?;
                     }
+                } else if bar != line[0] - lines[measure - 2] {
+                    writeln!(out, "      <attributes>")?;
+                    time(out, bar)?;
+                    writeln!(out, "      </attributes>")?;
                 }
                 for (voice, chunks) in (1..).zip(&mut bars) {
                     let Some(chunk) = chunks.next() else {
@@ -234,22 +239,47 @@ fn voices(part: usize, notes: &[Note]) -> Result<Vec<Vec<Event>>, MusicXmlError>
     Ok(voices)
 }
 
-fn pieces(events: &[Event], bar: u64, total: u64) -> Vec<Piece<'_>> {
+/// From 0, every bar line up to the first at or past `end`, at least one bar.
+fn bar_lines(bar_sixteenths: &[u32], end: u64) -> Vec<u64> {
+    let mut lines = vec![0];
+    for measure in 0.. {
+        let line = lines[measure];
+        if (measure > 0) && (line >= end) {
+            break;
+        }
+        let sixteenths = bar_sixteenths[measure.min(bar_sixteenths.len() - 1)];
+        lines.push(line + u64::from(sixteenths) * u64::from(SIXTEENTH));
+    }
+    lines
+}
+
+/// From 0.
+fn measure(lines: &[u64], time: u64) -> usize {
+    lines.partition_point(|&line| line <= time) - 1
+}
+
+fn pieces<'a>(events: &'a [Event], lines: &[u64]) -> Vec<Piece<'a>> {
     let mut pieces = Vec::new();
     let mut cursor = 0;
     for event in events {
-        split(&mut pieces, cursor, event.start, &[], bar);
+        split(&mut pieces, cursor, event.start, &[], lines);
         cursor = event.start + event.length;
-        split(&mut pieces, event.start, cursor, &event.keys, bar);
+        split(&mut pieces, event.start, cursor, &event.keys, lines);
     }
-    split(&mut pieces, cursor, total, &[], bar);
+    split(
+        &mut pieces,
+        cursor,
+        *lines.last().expect("a bar"),
+        &[],
+        lines,
+    );
     pieces
 }
 
-fn split<'a>(pieces: &mut Vec<Piece<'a>>, start: u64, end: u64, keys: &'a [u8], bar: u64) {
+fn split<'a>(pieces: &mut Vec<Piece<'a>>, start: u64, end: u64, keys: &'a [u8], lines: &[u64]) {
     let mut time = start;
     while time < end {
-        let room = end.min((time / bar + 1) * bar) - time;
+        let room = end.min(lines[measure(lines, time) + 1]) - time;
         let value = *VALUES
             .iter()
             .find(|(ticks, ..)| *ticks <= room)
@@ -294,7 +324,13 @@ fn clef(notes: &[Note]) -> &'static str {
     }
 }
 
-fn attributes(out: &mut fmt::Formatter<'_>, score: &Score, fifths: i32, clef: &str) -> fmt::Result {
+fn attributes(
+    out: &mut fmt::Formatter<'_>,
+    score: &Score,
+    fifths: i32,
+    clef: &str,
+    bar: u64,
+) -> fmt::Result {
     let mode = if score.key.minor { "minor" } else { "major" };
     writeln!(out, "      <attributes>")?;
     writeln!(out, "        <divisions>{TICKS_PER_QUARTER}</divisions>")?;
@@ -302,13 +338,20 @@ fn attributes(out: &mut fmt::Formatter<'_>, score: &Score, fifths: i32, clef: &s
         out,
         "        <key><fifths>{fifths}</fifths><mode>{mode}</mode></key>"
     )?;
-    writeln!(
-        out,
-        "        <time><beats>{}</beats><beat-type>4</beat-type></time>",
-        score.bar_quarters,
-    )?;
+    time(out, bar)?;
     writeln!(out, "        <clef>{clef}</clef>")?;
     writeln!(out, "      </attributes>")
+}
+
+/// `n/16` in lowest terms, but no denominator below 4: 16 is 4/4, 12 is 3/4, 6 is 3/8.
+fn time(out: &mut fmt::Formatter<'_>, bar: u64) -> fmt::Result {
+    let sixteenths = bar / u64::from(SIXTEENTH);
+    let beat_type = (16 >> sixteenths.trailing_zeros().min(2)).max(4);
+    let beats = sixteenths * beat_type / 16;
+    writeln!(
+        out,
+        "        <time><beats>{beats}</beats><beat-type>{beat_type}</beat-type></time>",
+    )
 }
 
 fn tempo(out: &mut fmt::Formatter<'_>, bpm: u16) -> fmt::Result {

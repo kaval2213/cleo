@@ -61,7 +61,7 @@ fn score(parts: Vec<Vec<Note>>) -> Score {
                 notes,
             })
             .collect(),
-        bar_quarters: 4,
+        bar_sixteenths: vec![16],
         tempo: 120,
         key,
     }

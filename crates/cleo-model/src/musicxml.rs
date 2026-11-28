@@ -1,16 +1,13 @@
 //! `MusicXML` export of the song's MIDI sequences, on the song worker.
 
 use crate::{Error, Rendered, Song, write_file};
-use cleo_engine::SeqKind;
+use cleo_engine::{BARS, SeqKind};
 use cleo_theory::musicxml::{MusicXmlError, Part, Score};
 use cleo_theory::{Key, Note, PitchClass, TICKS_PER_QUARTER};
 use std::io::Write;
 use std::path::PathBuf;
 
 const SIXTEENTH: u64 = TICKS_PER_QUARTER as u64 / 4;
-/// A sequence counts every bar as four quarters, whatever the bar's length.
-const BAR_QUARTERS: u32 = 4;
-const BAR: u64 = BAR_QUARTERS as u64 * TICKS_PER_QUARTER as u64;
 
 #[derive(Debug)]
 pub struct MusicXmlJob {
@@ -19,15 +16,38 @@ pub struct MusicXmlJob {
     pub(crate) moved: usize,
 }
 
-/// The song's notes as a score on the sixteenth grid, and the number of notes that moved onto it.
+/// Every bar line from 0 to the end of bar 400, in ticks.
+fn bar_lines(bar_sixteenths: &[u32]) -> Vec<u64> {
+    let mut lines = vec![0];
+    for &sixteenths in bar_sixteenths {
+        lines.push(lines[lines.len() - 1] + u64::from(sixteenths) * SIXTEENTH);
+    }
+    lines
+}
+
+/// The song's notes as a score on the sixteenth grid in the timeline's bars, and the number of
+/// notes that moved onto it. A sequence counts every bar as 16 sixteenths: a note starting in a
+/// bar's unplayed rest is left out, and one ending there ends at the bar's end, as they play.
 pub(crate) fn job(song: &Song, path: PathBuf) -> MusicXmlJob {
+    let timeline = &song.transport.timeline;
+    let bar_sixteenths: Vec<u32> = (0..BARS)
+        .map(|bar| u32::from(timeline.bar_length(bar)))
+        .collect();
+    let lines = bar_lines(&bar_sixteenths);
+    // From 4/4 sixteenths of the song to ticks in its bars.
+    let place = |sixteenth: u64| {
+        let bar = usize::try_from(sixteenth / 16).unwrap_or(BARS).min(BARS);
+        let rest = (sixteenth % 16).min(u64::from(bar_sixteenths.get(bar).copied().unwrap_or(0)));
+        lines[bar] + rest * SIXTEENTH
+    };
     let mut moved = 0;
     let mut parts = Vec::new();
     for track in &song.tracks {
         let mut notes = Vec::new();
         for sequence in &track.sequences {
             let resolution = u64::from(sequence.resolution());
-            let first = u64::from(sequence.first_bar()) * BAR;
+            let first = 16 * u64::from(sequence.first_bar());
+            let held = u64::from(sequence.bars()) * 4 * resolution;
             // Rounded to the nearest sixteenth, half up.
             let sixteenths = |tick: u64| (4 * tick + resolution / 2) / resolution;
             for event in sequence.events() {
@@ -44,6 +64,13 @@ pub(crate) fn job(song: &Song, path: PathBuf) -> MusicXmlJob {
                     u64::from(event.tick),
                     u64::from(event.tick) + u64::from(length),
                 );
+                let played = first + 4 * start / resolution;
+                if (start >= held)
+                    || (played >= 16 * BARS as u64)
+                    || ((played % 16) >= u64::from(timeline.bar_length((played / 16) as usize)))
+                {
+                    continue;
+                }
                 let grid_start = sixteenths(start);
                 let grid_end = sixteenths(end).max(grid_start + 1);
                 if ((grid_start * resolution) != (4 * start))
@@ -52,9 +79,11 @@ pub(crate) fn job(song: &Song, path: PathBuf) -> MusicXmlJob {
                     moved += 1;
                 }
                 let ticks = |ticks: u64| u32::try_from(ticks).unwrap_or(u32::MAX);
+                let note_start = place(first + grid_start);
+                let note_end = place(first + grid_end).max(note_start + SIXTEENTH);
                 notes.push(Note {
-                    start: ticks(first + (grid_start * SIXTEENTH)),
-                    length: ticks((grid_end - grid_start) * SIXTEENTH),
+                    start: ticks(note_start),
+                    length: ticks(note_end - note_start),
                     key,
                     velocity,
                 });
@@ -74,8 +103,8 @@ pub(crate) fn job(song: &Song, path: PathBuf) -> MusicXmlJob {
         score: Score {
             title: song.info.name.clone(),
             parts,
-            bar_quarters: BAR_QUARTERS,
-            tempo: song.transport.timeline.tempo_at(0),
+            bar_sixteenths,
+            tempo: timeline.tempo_at(0),
             key: Key {
                 tonic: PitchClass::of_midi_key(step.key),
                 minor: step.minor,
@@ -93,10 +122,12 @@ pub(crate) fn write(job: MusicXmlJob) -> Result<Option<Rendered>, Error> {
         moved,
     } = job;
     let text = cleo_theory::musicxml::write(&score).map_err(|error| {
+        let lines = bar_lines(&score.bar_sixteenths);
         let at = |part: usize, note: Note| {
+            let bar = lines.partition_point(|&line| line <= u64::from(note.start)) - 1;
             (
                 score.parts[part].name.clone(),
-                u16::try_from(u64::from(note.start) / BAR).unwrap_or(u16::MAX),
+                u16::try_from(bar).unwrap_or(u16::MAX),
                 note.key,
             )
         };
@@ -111,7 +142,9 @@ pub(crate) fn write(job: MusicXmlJob) -> Result<Option<Rendered>, Error> {
                 Error::BelowC0 { track, bar, key }
             }
             MusicXmlError::EmptyBar | MusicXmlError::OffGrid { .. } => {
-                unreachable!("four quarters a bar, every note on the grid and at least a sixteenth")
+                unreachable!(
+                    "bars of the timeline, every note on the grid and at least a sixteenth"
+                )
             }
         }
     })?;
@@ -210,6 +243,23 @@ mod tests {
             PitchClass::of_midi_key(5),
             "bar 0's pattern"
         );
+    }
+
+    #[test]
+    fn notes_take_the_timeline_bars_and_leave_their_unplayed_rest() {
+        let sixteenth = u32::from(RESOLUTION) / 4;
+        let into_the_rest = (0, 16 * sixteenth, 60);
+        let in_the_rest = (13 * sixteenth, sixteenth, 62);
+        let next_bar = (16 * sixteenth, 4 * sixteenth, 64);
+        let mut song = song(vec![sequence(0, &[into_the_rest, in_the_rest, next_bar])]);
+        song.transport.timeline.bar_lengths[0] = 12;
+        let job = job(&song, PathBuf::new());
+        let notes: Vec<_> = (job.score.parts[0].notes.iter())
+            .map(|note| (note.start, note.length, note.key))
+            .collect();
+        assert_eq!(notes, [(0, 1440, 60), (1440, 480, 64)]);
+        assert_eq!(job.moved, 0);
+        assert_eq!(job.score.bar_sixteenths[..2], [12, 16]);
     }
 
     #[test]

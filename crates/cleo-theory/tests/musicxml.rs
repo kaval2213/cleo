@@ -8,7 +8,7 @@ fn score(notes: Vec<Note>) -> Score {
             name: "piano".to_owned(),
             notes,
         }],
-        bar_quarters: 4,
+        bar_sixteenths: vec![16],
         tempo: 120,
         key: Key {
             tonic: PitchClass::of_midi_key(0),
@@ -130,12 +130,43 @@ fn the_key_signature_counts_fifths() {
 }
 
 #[test]
+fn bar_lengths_are_written_where_they_change_and_the_last_holds() {
+    let mut input = score(vec![note(1200, 1200, 60)]);
+    input.bar_sixteenths = vec![12, 6];
+    let xml = musicxml::write(&input).expect("on the grid");
+    let times: Vec<_> = (xml.match_indices("<time>"))
+        .map(|(at, _)| &xml[at..at + 48])
+        .collect();
+    assert_eq!(
+        times,
+        [
+            "<time><beats>3</beats><beat-type>4</beat-type></",
+            "<time><beats>3</beats><beat-type>8</beat-type></",
+        ],
+    );
+    assert_eq!(xml.matches("<measure ").count(), 3, "3/4, 3/8, 3/8");
+    assert_eq!(
+        summary(&xml),
+        [
+            "rest 960 half",
+            "rest 240 eighth",
+            "240 eighth start",
+            "720 quarter dot stop start",
+            "240 eighth stop",
+            "rest 480 quarter",
+        ],
+    );
+}
+
+#[test]
 fn each_error_names_its_note() {
     let mut no_parts = score(Vec::new());
     no_parts.parts.clear();
     assert_eq!(musicxml::write(&no_parts), Err(MusicXmlError::NoParts));
     let mut empty_bar = score(Vec::new());
-    empty_bar.bar_quarters = 0;
+    empty_bar.bar_sixteenths = vec![16, 0];
+    assert_eq!(musicxml::write(&empty_bar), Err(MusicXmlError::EmptyBar));
+    empty_bar.bar_sixteenths.clear();
     assert_eq!(musicxml::write(&empty_bar), Err(MusicXmlError::EmptyBar));
     let cases = [
         (
