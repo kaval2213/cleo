@@ -1,12 +1,14 @@
 mod mp3;
 mod sample;
 mod wav;
+mod write;
 
 use std::fmt;
 use std::io;
 use std::path::{Path, PathBuf};
 
 pub use sample::{Acid, SampleFile};
+pub use write::{AudioWriter, Container, encode_mp3, find_mp3_encoder, write_flac, write_wav};
 
 /// A file format found from a file's first bytes, never from its name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -66,6 +68,13 @@ pub enum Error {
         format: Format,
         coding: String,
     },
+    /// No `lame` or `ffmpeg` found, nor one at the path set.
+    NoMp3Encoder,
+    /// The MP3 encoder did not start or failed.
+    Encoder {
+        program: PathBuf,
+        reason: String,
+    },
 }
 
 impl fmt::Display for Error {
@@ -93,6 +102,12 @@ impl fmt::Display for Error {
                 "{}: {format} file in unsupported {coding}",
                 path.display()
             ),
+            Error::NoMp3Encoder => {
+                f.write_str("no MP3 encoder: install lame or ffmpeg, or set the path to one")
+            }
+            Error::Encoder { program, reason } => {
+                write!(f, "{} failed: {reason}", program.display())
+            }
         }
     }
 }
