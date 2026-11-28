@@ -1,7 +1,7 @@
 //! The `.cleo` song: a zip archive of `song.ron` deflated beside its picture stored.
 
 use crate::file::{picture_entry, song_from_ron, song_to_ron};
-use crate::samples::{SaveMode, Stored, stored};
+use crate::samples::{SaveMode, Stored, export_embedded, stored};
 use crate::{Error, Location, Song, write_file};
 use std::fs::File;
 use std::io::{self, BufReader, Read, Write};
@@ -13,8 +13,12 @@ use zip::{CompressionMethod, ZipArchive, ZipWriter};
 const SONG: &str = "song.ron";
 
 /// Writes the song as a whole new file, so a failed save keeps the old one; the samples it
-/// includes are then the song's own.
+/// includes are then the song's own. By path, the song's own samples are first exported beside
+/// it and are then those files'.
 pub fn save_song(path: &Path, song: &mut Song, mode: SaveMode) -> Result<(), Error> {
+    if mode == SaveMode::ByPath {
+        export_embedded(song, path)?;
+    }
     let options = |method| SimpleFileOptions::default().compression_method(method);
     let dir = std::path::absolute(path)
         .ok()

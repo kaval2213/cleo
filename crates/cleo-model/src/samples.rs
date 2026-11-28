@@ -1,12 +1,13 @@
 //! The song's samples: the user's files and embedded audio, each file held once in memory.
 
-use crate::{Error, Song};
+use crate::{Error, Song, write_file};
 use cleo_engine::NodeId;
 use cleo_formats::{Acid, read_sample, read_sample_bytes, write_flac, write_wav};
 use cleo_module::{Depth, SampleData, Samples};
 use serde::{Deserialize, Serialize};
 use std::any::Any;
 use std::collections::BTreeMap;
+use std::ffi::{OsStr, OsString};
 use std::io::{self, Cursor, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex, Weak};
@@ -128,6 +129,22 @@ impl Song {
             mp3: None,
             broken: None,
         })
+    }
+
+    /// Writes the sample as a new file at `path`, its extension the content's (WAV, or an MP3's
+    /// own bytes), `_2`, `_3`, … appended past any file of that name; the sample is then that
+    /// file's. Returns the file written.
+    pub fn export_sample(&mut self, id: u32, path: &Path) -> Result<PathBuf, Error> {
+        let sample = &self.samples[&id];
+        let path = free_name(path, extension(sample.encoding(SaveMode::Include)));
+        write_file(&path, |file| sample.write_entry(SaveMode::Include, file))?;
+        let canonical = path.canonicalize().map_err(|source| Error::Write {
+            path: path.clone(),
+            source,
+        })?;
+        self.samples.get_mut(&id).expect("written above").location =
+            Location::File(canonical.clone());
+        Ok(canonical)
     }
 
     fn add_sample(&mut self, sample: Sample) -> u32 {
@@ -278,12 +295,83 @@ pub(crate) fn stored(song: &Song, mode: SaveMode, dir: Option<&Path>) -> BTreeMa
 }
 
 fn entry_name(id: u32, encoding: Encoding) -> String {
-    let extension = match encoding {
+    format!("samples/{id}.{}", extension(encoding))
+}
+
+fn extension(encoding: Encoding) -> &'static str {
+    match encoding {
         Encoding::Wav => "wav",
         Encoding::Flac => "flac",
         Encoding::Mp3 => "mp3",
+    }
+}
+
+/// The extensions an exported name must not meet, besides the bare name.
+const AUDIO_EXTENSIONS: [&str; 4] = ["wav", "aif", "aiff", "mp3"];
+
+/// `path` without its audio extension, `_2`, `_3`, … appended while that name exists bare or
+/// with any audio extension, then `.extension`.
+fn free_name(path: &Path, extension: &str) -> PathBuf {
+    let audio = (path.extension().and_then(OsStr::to_str)).is_some_and(|found| {
+        (AUDIO_EXTENSIONS.iter()).any(|known| known.eq_ignore_ascii_case(found))
+    });
+    let base = if audio {
+        path.with_extension("")
+    } else {
+        path.to_owned()
     };
-    format!("samples/{id}.{extension}")
+    let with = |base: &OsStr, suffix: &str| {
+        let mut name = OsString::from(base);
+        name.push(suffix);
+        PathBuf::from(name)
+    };
+    let taken = |base: &Path| {
+        base.exists()
+            || (AUDIO_EXTENSIONS.iter())
+                .any(|known| with(base.as_os_str(), &format!(".{known}")).exists())
+    };
+    let base = std::iter::once(base.clone())
+        .chain((2..=u32::MAX).map(|n| with(base.as_os_str(), &format!("_{n}"))))
+        .find(|candidate| !taken(candidate))
+        .expect("fewer files than numbers");
+    with(base.as_os_str(), &format!(".{extension}"))
+}
+
+/// By path's first part: every embedded sample that has audio exported into `<song> samples/`
+/// beside the song at `song_path`, named after the sample.
+pub(crate) fn export_embedded(song: &mut Song, song_path: &Path) -> Result<(), Error> {
+    let ids: Vec<u32> = (song.samples.iter())
+        .filter(|(_, sample)| (sample.location == Location::Embedded) && sample.broken.is_none())
+        .map(|(&id, _)| id)
+        .collect();
+    if ids.is_empty() {
+        return Ok(());
+    }
+    let mut folder = song_path.file_stem().unwrap_or_default().to_owned();
+    folder.push(" samples");
+    let folder = song_path.with_file_name(folder);
+    std::fs::create_dir_all(&folder).map_err(|source| Error::Write {
+        path: folder.clone(),
+        source,
+    })?;
+    for id in ids {
+        let name = file_name_of(&song.samples[&id].name);
+        song.export_sample(id, &folder.join(name))?;
+    }
+    Ok(())
+}
+
+/// The sample's name with every character no system takes in a file name as `_`.
+// shortcut: Windows' reserved names (`CON`, `NUL`, …) and trailing dots or spaces are kept, so
+// such a sample fails to save by path there; upgrade when a user names a sample so.
+fn file_name_of(name: &str) -> String {
+    name.chars()
+        .map(|c| match c {
+            '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '_',
+            c if c.is_control() => '_',
+            c => c,
+        })
+        .collect()
 }
 
 /// `path` from `dir`, both absolute, with `/` separators; `None` on another Windows drive.
@@ -752,6 +840,77 @@ pub(crate) mod tests {
         let ids: Vec<u32> = opened.missing_samples().iter().map(|row| row.id).collect();
         assert_eq!(ids, [0, 2]);
         assert_eq!(opened.samples[&1].broken, None);
+    }
+
+    #[test]
+    fn export_never_deletes_the_users_file() {
+        let dir = TempDir::new();
+        let (first, second) = (dir.0.join("first.wav"), dir.0.join("second.wav"));
+        write_sample(&first, 0.25, 100);
+        write_sample(&second, 0.5, 100);
+        let mut song = Song::new(120);
+        let (first_id, _) = song.import_sample(&first).unwrap();
+        let (second_id, _) = song.import_sample(&second).unwrap();
+        let path = dir.0.join("song.cleo");
+        crate::save_song(&path, &mut song, SaveMode::Include).unwrap();
+        let written = std::fs::read(&second).unwrap();
+
+        let exported = song.export_sample(second_id, &second).unwrap();
+        assert_eq!(exported, dir.0.join("second_2.wav").canonicalize().unwrap());
+        crate::save_song(&path, &mut song, SaveMode::ByPath).unwrap();
+        assert_eq!(std::fs::read(&second).unwrap(), written);
+        assert!(first.exists());
+        let first_export = dir.0.join("song samples/first.wav").canonicalize().unwrap();
+        assert_eq!(
+            song.samples[&first_id].location,
+            Location::File(first_export)
+        );
+    }
+
+    #[test]
+    fn a_song_saved_by_path_holds_no_audio_and_loads_its_samples_from_beside_it() {
+        let dir = TempDir::new();
+        let mut song = Song::new(120);
+        song.create_sample("Take", data(0.25, 100));
+        song.create_sample("Bass: A/B", ramp(48000.0, Depth::Int(24), 8_388_608.0));
+        song.import_sample(&mp3_path()).unwrap();
+        let path = dir.0.join("My song.cleo");
+        crate::save_song(&path, &mut song, SaveMode::Include).unwrap();
+        crate::save_song(&path, &mut song, SaveMode::ByPath).unwrap();
+        assert_eq!(entry_names(&path), [""; 0]);
+        let folder = dir.0.join("My song samples");
+        let mut files: Vec<String> = (std::fs::read_dir(&folder).unwrap())
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        files.sort();
+        assert_eq!(files, ["Bass_ A_B.wav", "Take.wav", "mono-44100-128k.mp3"]);
+
+        let (opened, _) = crate::open_song(&path).unwrap();
+        assert_eq!(opened.missing_samples(), []);
+        assert_eq!(opened.samples, song.samples);
+        assert!(
+            (opened.samples.values()).all(|sample| matches!(
+                &sample.location,
+                Location::File(file) if file.starts_with(folder.canonicalize().unwrap()),
+            )),
+            "every sample from the song's folder",
+        );
+    }
+
+    #[test]
+    fn an_export_is_named_past_every_audio_file_of_its_name() {
+        let dir = TempDir::new();
+        std::fs::write(dir.0.join("Take"), b"").unwrap();
+        std::fs::write(dir.0.join("Take_2.aif"), b"").unwrap();
+        std::fs::write(dir.0.join("Take_3.txt"), b"").unwrap();
+        assert_eq!(
+            free_name(&dir.0.join("Take.Wav"), "mp3"),
+            dir.0.join("Take_3.mp3")
+        );
+        assert_eq!(
+            free_name(&dir.0.join("Kick.v2"), "wav"),
+            dir.0.join("Kick.v2.wav")
+        );
     }
 
     #[test]

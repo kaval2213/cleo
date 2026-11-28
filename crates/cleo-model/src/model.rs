@@ -324,6 +324,17 @@ impl Model {
         self.song.create_sample(name, data)
     }
 
+    /// Writes the sample as a new file, which it then plays from; returns the file written.
+    pub fn export_sample(
+        &mut self,
+        id: u32,
+        path: &std::path::Path,
+    ) -> Result<std::path::PathBuf, crate::Error> {
+        let written = self.song.export_sample(id, path)?;
+        self.edited = true;
+        Ok(written)
+    }
+
     /// Removes the sample and stops its users playing it; the UI asks first when it has any.
     pub fn delete_sample(&mut self, id: u32) {
         for (node, edit) in self.song.delete_sample(id) {
@@ -1240,7 +1251,7 @@ mod tests {
 
     #[test]
     fn every_edit_marks_modified() {
-        let edits: [NamedEdit; 15] = [
+        let edits: [NamedEdit; 16] = [
             ("bar pattern", |model, uid| {
                 model.set_bar_pattern(uid, 2, Some(3));
             }),
@@ -1289,6 +1300,12 @@ mod tests {
             }),
             ("sample created", |model, _| {
                 model.create_sample("Take", data(0.5, 10));
+            }),
+            ("sample exported", |model, _| {
+                let id = model.create_sample("Take", data(0.5, 10));
+                let dir = crate::writing::tests::TempDir::new();
+                model.saved();
+                model.export_sample(id, &dir.0.join("Take.wav")).unwrap();
             }),
             ("sample deleted", |model, _| {
                 let id = model.create_sample("Take", data(0.5, 10));
