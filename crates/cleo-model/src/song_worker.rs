@@ -2,6 +2,7 @@
 
 use crate::export::{ExportJob, Rendered, render};
 use crate::midi_import::import_midi;
+use crate::musicxml::{self, MusicXmlJob};
 use crate::{Error, Location, MidiImport, SaveMode, Song, open_song, save_song};
 use cleo_formats::Format;
 use std::path::PathBuf;
@@ -17,6 +18,8 @@ pub enum SongJob {
     ImportMidi(PathBuf),
     /// [`Files::export`](crate::Files::export)'s.
     Export(ExportJob),
+    /// [`Files::export_musicxml`](crate::Files::export_musicxml)'s.
+    ExportMusicXml(MusicXmlJob),
     /// Comes back in its turn, for the UI to start the new song after the jobs before it.
     New,
     /// Comes back in its turn, for the shell to quit after the jobs before it.
@@ -155,6 +158,7 @@ fn run(job: SongJob) -> SongDone {
         }
         SongJob::ImportMidi(path) => SongDone::ImportedMidi(import_midi(&path)),
         SongJob::Export(job) => SongDone::Exported(render(job)),
+        SongJob::ExportMusicXml(job) => SongDone::Exported(musicxml::write(job)),
         SongJob::New => SongDone::New,
         SongJob::Quit => SongDone::Quit,
     }

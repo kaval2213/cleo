@@ -163,6 +163,13 @@ impl Files {
         progress
     }
 
+    /// Writes the song's MIDI sequences as they are now as a `MusicXML` score, after the jobs
+    /// before it; a name without an extension gets `.musicxml`.
+    pub fn export_musicxml(&mut self, model: &Model, path: PathBuf) {
+        let job = crate::musicxml::job(model.song(), path);
+        self.worker.submit(vec![SongJob::ExportMusicXml(job)]);
+    }
+
     pub fn save(&mut self, model: &Model) {
         self.save_then(model, None);
     }
@@ -336,6 +343,10 @@ impl Files {
                 SongDone::Exported(Ok(Some(Rendered::Stems(stems, settings)))) => {
                     let ids = model.add_stems(stems, settings);
                     self.events.push(Event::Exported(Exported::Stems(ids)));
+                }
+                SongDone::Exported(Ok(Some(Rendered::MusicXml { path, moved }))) => {
+                    self.events
+                        .push(Event::Exported(Exported::MusicXml { path, moved }));
                 }
                 SongDone::Exported(Ok(None)) => self.events.push(Event::ExportCancelled),
                 SongDone::New => self.start(model, samples, None, false),

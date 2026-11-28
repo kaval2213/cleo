@@ -7,6 +7,7 @@ mod file;
 mod files;
 mod midi_import;
 mod model;
+mod musicxml;
 mod overview;
 mod preset;
 mod samples;
@@ -22,6 +23,7 @@ pub use export::{AudioFormat, Export, ExportJob, Exported, Rendered};
 pub use files::{Answer, Event, FilePreferences, Files, Request};
 pub use midi_import::{DRUM_BANK, DRUM_CHANNEL, ImportedKey, ImportedTrack, MidiImport};
 pub use model::Model;
+pub use musicxml::MusicXmlJob;
 pub use overview::{BLOCK, Overview};
 pub use preset::{open_preset, save_preset};
 pub use samples::{Broken, Imported, Location, Missing, Sample, SaveMode, Settings};
@@ -75,6 +77,20 @@ pub enum Error {
     },
     /// A sample or MIDI file's.
     Format(cleo_formats::Error),
+    /// A `MusicXML` export of a song without notes.
+    NoNotes,
+    /// A `MusicXML` export's note that would need a fifth voice in its track's part.
+    FifthVoice {
+        track: String,
+        bar: u16,
+        key: u8,
+    },
+    /// A `MusicXML` export's note below C0 (key 12), which `MusicXML` cannot write.
+    BelowC0 {
+        track: String,
+        bar: u16,
+        key: u8,
+    },
 }
 
 impl fmt::Display for Error {
@@ -106,6 +122,14 @@ impl fmt::Display for Error {
             ),
             Self::Damaged { path, reason } => write!(f, "{}: damaged: {reason}", path.display()),
             Self::Format(error) => error.fmt(f),
+            Self::NoNotes => f.write_str("the song has no notes to export"),
+            Self::FifthVoice { track, bar, key } => write!(
+                f,
+                "{track}: the note {key} in bar {bar} would need a fifth voice",
+            ),
+            Self::BelowC0 { track, bar, key } => {
+                write!(f, "{track}: the note {key} in bar {bar} is below C0")
+            }
         }
     }
 }
@@ -120,7 +144,10 @@ impl std::error::Error for Error {
             | Self::NotAPreset { .. }
             | Self::OtherModule { .. }
             | Self::NewerVersion { .. }
-            | Self::Damaged { .. } => None,
+            | Self::Damaged { .. }
+            | Self::NoNotes
+            | Self::FifthVoice { .. }
+            | Self::BelowC0 { .. } => None,
         }
     }
 }

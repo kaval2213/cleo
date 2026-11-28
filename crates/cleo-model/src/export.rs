@@ -48,6 +48,11 @@ pub enum Exported {
     File(PathBuf),
     /// The new samples' ids, in the order asked.
     Stems(Vec<u32>),
+    /// `moved` notes were moved to the nearest sixteenth.
+    MusicXml {
+        path: PathBuf,
+        moved: usize,
+    },
 }
 
 #[derive(Debug)]
@@ -65,6 +70,10 @@ pub enum Rendered {
     File(PathBuf),
     /// Each stem's name and audio; the settings are every stem's file settings.
     Stems(Vec<(String, SampleData)>, Settings),
+    MusicXml {
+        path: PathBuf,
+        moved: usize,
+    },
 }
 
 /// `None` when cancelled: no file is left of it, and an existing one is kept.
