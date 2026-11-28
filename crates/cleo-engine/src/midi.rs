@@ -81,7 +81,7 @@ impl MidiInput {
     /// A short channel message, a clock, start, continue, stop or song position received at
     /// `at`; anything else is dropped. When a queue is full the newest is dropped and counted.
     pub fn push(&mut self, at: Instant, bytes: &[u8]) {
-        let full = if let Some(message) = decode(bytes) {
+        let full = if let Some(message) = Midi::decode(bytes) {
             self.channel.push(Received { at, message }).is_err()
         } else if let Some(message) = decode_sync(bytes) {
             self.sync.push(Received { at, message }).is_err()
@@ -108,101 +108,9 @@ fn decode_sync(bytes: &[u8]) -> Option<SyncMessage> {
     Some(message)
 }
 
-fn decode(bytes: &[u8]) -> Option<Midi> {
-    let (&status, data) = bytes.split_first()?;
-    let channel = status & 0x0f;
-    let byte = |i: usize| data.get(i).map(|&byte| byte & 0x7f);
-    let midi = match status & 0xf0 {
-        0x80 => Midi::NoteOff {
-            channel,
-            key: byte(0)?,
-            velocity: byte(1)?,
-        },
-        // A note on of velocity 0 is a note off of the default velocity.
-        0x90 if byte(1)? == 0 => Midi::NoteOff {
-            channel,
-            key: byte(0)?,
-            velocity: 64,
-        },
-        0x90 => Midi::NoteOn {
-            channel,
-            key: byte(0)?,
-            velocity: byte(1)?,
-        },
-        0xa0 => Midi::KeyPressure {
-            channel,
-            key: byte(0)?,
-            pressure: byte(1)?,
-        },
-        0xb0 => Midi::Control {
-            channel,
-            controller: byte(0)?,
-            value: byte(1)?,
-        },
-        0xc0 => Midi::Program {
-            channel,
-            program: byte(0)?,
-        },
-        0xd0 => Midi::ChannelPressure {
-            channel,
-            pressure: byte(0)?,
-        },
-        0xe0 => Midi::PitchBend {
-            channel,
-            value: u16::from(byte(0)?) | (u16::from(byte(1)?) << 7),
-        },
-        _ => return None,
-    };
-    Some(midi)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn decodes_channel_messages_and_drops_the_rest() {
-        assert_eq!(
-            decode(&[0x93, 60, 0]),
-            Some(Midi::NoteOff {
-                channel: 3,
-                key: 60,
-                velocity: 64,
-            }),
-        );
-        assert_eq!(
-            decode(&[0x90, 60, 100]),
-            Some(Midi::NoteOn {
-                channel: 0,
-                key: 60,
-                velocity: 100,
-            }),
-        );
-        assert_eq!(
-            decode(&[0xef, 0x7f, 0x7f]),
-            Some(Midi::PitchBend {
-                channel: 15,
-                value: 16383,
-            }),
-        );
-        assert_eq!(
-            decode(&[0xe0, 0x00, 0x40]),
-            Some(Midi::PitchBend {
-                channel: 0,
-                value: 8192,
-            }),
-        );
-        assert_eq!(
-            decode(&[0xc1, 5]),
-            Some(Midi::Program {
-                channel: 1,
-                program: 5,
-            }),
-        );
-        for dropped in [&[0xf0, 1, 2, 0xf7][..], &[0xf8], &[0xfa], &[0x90, 60], &[]] {
-            assert_eq!(decode(dropped), None, "{dropped:?}");
-        }
-    }
 
     #[test]
     fn decodes_clock_transport_and_song_position() {

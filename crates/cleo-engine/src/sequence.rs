@@ -60,6 +60,11 @@ impl Sequence {
         self.resolution
     }
 
+    /// By tick.
+    pub fn events(&self) -> &[SeqEvent] {
+        &self.events
+    }
+
     /// Keeps the events sorted; after those of its tick.
     pub fn insert(&mut self, event: SeqEvent) {
         let at = self.events.partition_point(|held| held.tick <= event.tick);

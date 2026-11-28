@@ -30,4 +30,4 @@ pub use strip::{Band, StripControl, StripSettings, StripValues};
 pub use sync::{SyncMessage, SyncMode, SyncOut};
 pub use tap::{Beat, CHUNK, Chunk, TapId, TapPoint, TapRings};
 pub use track::{MuteScore, PatternScore};
-pub use transport::{BARS, Tick, Timeline, TransportValues};
+pub use transport::{BARS, TEMPO, Tick, Timeline, TransportValues};

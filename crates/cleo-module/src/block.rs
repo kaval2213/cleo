@@ -140,6 +140,86 @@ pub enum Midi {
 }
 
 impl Midi {
+    /// A channel message from its bytes; anything else is `None`.
+    pub fn decode(bytes: &[u8]) -> Option<Self> {
+        let (&status, data) = bytes.split_first()?;
+        let channel = status & 0x0f;
+        let byte = |i: usize| data.get(i).map(|&byte| byte & 0x7f);
+        let midi = match status & 0xf0 {
+            0x80 => Midi::NoteOff {
+                channel,
+                key: byte(0)?,
+                velocity: byte(1)?,
+            },
+            // A note on of velocity 0 is a note off of the default velocity.
+            0x90 if byte(1)? == 0 => Midi::NoteOff {
+                channel,
+                key: byte(0)?,
+                velocity: 64,
+            },
+            0x90 => Midi::NoteOn {
+                channel,
+                key: byte(0)?,
+                velocity: byte(1)?,
+            },
+            0xa0 => Midi::KeyPressure {
+                channel,
+                key: byte(0)?,
+                pressure: byte(1)?,
+            },
+            0xb0 => Midi::Control {
+                channel,
+                controller: byte(0)?,
+                value: byte(1)?,
+            },
+            0xc0 => Midi::Program {
+                channel,
+                program: byte(0)?,
+            },
+            0xd0 => Midi::ChannelPressure {
+                channel,
+                pressure: byte(0)?,
+            },
+            0xe0 => Midi::PitchBend {
+                channel,
+                value: u16::from(byte(0)?) | (u16::from(byte(1)?) << 7),
+            },
+            _ => return None,
+        };
+        Some(midi)
+    }
+
+    /// The status and data bytes; a message of one data byte has 0 as its second.
+    pub fn bytes(self) -> [u8; 3] {
+        match self {
+            Self::NoteOff {
+                channel,
+                key,
+                velocity,
+            } => [0x80 | channel, key, velocity],
+            Self::NoteOn {
+                channel,
+                key,
+                velocity,
+            } => [0x90 | channel, key, velocity],
+            Self::KeyPressure {
+                channel,
+                key,
+                pressure,
+            } => [0xa0 | channel, key, pressure],
+            Self::Control {
+                channel,
+                controller,
+                value,
+            } => [0xb0 | channel, controller, value],
+            Self::Program { channel, program } => [0xc0 | channel, program, 0],
+            Self::ChannelPressure { channel, pressure } => [0xd0 | channel, pressure, 0],
+            Self::PitchBend { channel, value } => {
+                [0xe0 | channel, (value & 0x7f) as u8, (value >> 7) as u8]
+            }
+        }
+    }
+
     /// 0–15.
     pub fn channel(self) -> u8 {
         match self {
@@ -185,6 +265,71 @@ mod tests {
         Event {
             frame,
             kind: EventKind::Midi(midi),
+        }
+    }
+
+    #[test]
+    fn decodes_channel_messages_and_drops_the_rest() {
+        assert_eq!(
+            Midi::decode(&[0x93, 60, 0]),
+            Some(Midi::NoteOff {
+                channel: 3,
+                key: 60,
+                velocity: 64,
+            }),
+        );
+        assert_eq!(
+            Midi::decode(&[0x90, 60, 100]),
+            Some(Midi::NoteOn {
+                channel: 0,
+                key: 60,
+                velocity: 100,
+            }),
+        );
+        assert_eq!(
+            Midi::decode(&[0xef, 0x7f, 0x7f]),
+            Some(Midi::PitchBend {
+                channel: 15,
+                value: 16383,
+            }),
+        );
+        assert_eq!(
+            Midi::decode(&[0xe0, 0x00, 0x40]),
+            Some(Midi::PitchBend {
+                channel: 0,
+                value: 8192,
+            }),
+        );
+        assert_eq!(
+            Midi::decode(&[0xc1, 5]),
+            Some(Midi::Program {
+                channel: 1,
+                program: 5,
+            }),
+        );
+        for dropped in [&[0xf0, 1, 2, 0xf7][..], &[0xf8], &[0xfa], &[0x90, 60], &[]] {
+            assert_eq!(Midi::decode(dropped), None, "{dropped:?}");
+        }
+    }
+
+    #[test]
+    fn bytes_decode_back() {
+        for midi in [
+            Midi::NoteOff {
+                channel: 2,
+                key: 60,
+                velocity: 0,
+            },
+            Midi::Program {
+                channel: 15,
+                program: 5,
+            },
+            Midi::PitchBend {
+                channel: 0,
+                value: 16383,
+            },
+        ] {
+            assert_eq!(Midi::decode(&midi.bytes()), Some(midi));
         }
     }
 

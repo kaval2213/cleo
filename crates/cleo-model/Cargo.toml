@@ -11,6 +11,8 @@ publish = false
 cleo-engine = { path = "../cleo-engine" }
 cleo-module = { path = "../cleo-module" }
 cleo-modules = { path = "../cleo-modules" }
+ron.workspace = true
+serde.workspace = true
 
 [dev-dependencies]
 cleo-theory = { path = "../cleo-theory" }

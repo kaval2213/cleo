@@ -7,7 +7,7 @@ mod probe;
 pub use probe::{ProbeEffectState, ProbeState};
 
 use cleo_module::{Module, ModuleType, Setup};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use std::any::Any;
 
 /// A pattern module's pattern count.
@@ -21,8 +21,10 @@ pub static MODULE_TYPES: &[&ModuleType] = &[
     &probe::PROBE_EFFECT,
 ];
 
-/// A module's saved state: its parameters' values and its own data.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+/// A module's saved state: its parameters' values and its own data. Serialised as its data
+/// alone, without the module's id or the parameters, which the song writes beside it.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+#[serde(untagged)]
 pub enum ModuleState {
     #[cfg(any(test, feature = "test-module"))]
     Probe(probe::ProbeState),
@@ -73,6 +75,24 @@ impl ModuleState {
 
     pub fn module_type(&self) -> &'static ModuleType {
         self.state().module_type()
+    }
+
+    /// A new module's state with the data its `Serialize` wrote, `None` for an id no module has.
+    /// A field missing takes the new module's default, an unknown one is ignored.
+    pub fn read<'de, D: Deserializer<'de>>(
+        id: &str,
+        deserializer: D,
+    ) -> Result<Option<Self>, D::Error> {
+        Ok(match id {
+            #[cfg(any(test, feature = "test-module"))]
+            "probe" => Some(Self::Probe(Deserialize::deserialize(deserializer)?)),
+            #[cfg(any(test, feature = "test-module"))]
+            "probe-effect" => Some(Self::ProbeEffect(Deserialize::deserialize(deserializer)?)),
+            _ => {
+                serde::de::IgnoredAny::deserialize(deserializer)?;
+                None
+            }
+        })
     }
 
     pub fn params(&self) -> &[f32] {

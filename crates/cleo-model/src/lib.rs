@@ -1,11 +1,13 @@
 //! Cleo's song, the truth the engine and the UI follow, and the rules that edit it.
 
 pub mod clipboard;
+mod file;
 mod model;
 mod song;
 pub mod undo;
 mod writing;
 
+pub use file::{song_from_ron, song_to_ron};
 pub use model::Model;
 pub use writing::write_file;
 
@@ -22,7 +24,24 @@ pub enum Error {
     /// The effect reaches the sending module through its own sends.
     SendLoop,
     /// The file as it was is kept.
-    Write { path: PathBuf, source: io::Error },
+    Write {
+        path: PathBuf,
+        source: io::Error,
+    },
+    NotASong {
+        path: PathBuf,
+    },
+    /// Written by a newer Cleo: `found` is past the newest version this one reads.
+    NewerVersion {
+        path: PathBuf,
+        found: u32,
+        supported: u32,
+    },
+    /// Not RON, or a value of the wrong type.
+    Damaged {
+        path: PathBuf,
+        reason: String,
+    },
 }
 
 impl fmt::Display for Error {
@@ -30,6 +49,17 @@ impl fmt::Display for Error {
         match self {
             Self::SendLoop => f.write_str("the send would close a loop"),
             Self::Write { path, source } => write!(f, "{}: {source}", path.display()),
+            Self::NotASong { path } => write!(f, "{}: not a Cleo song", path.display()),
+            Self::NewerVersion {
+                path,
+                found,
+                supported,
+            } => write!(
+                f,
+                "{}: a song of version {found}, newer than this Cleo reads ({supported})",
+                path.display(),
+            ),
+            Self::Damaged { path, reason } => write!(f, "{}: damaged: {reason}", path.display()),
         }
     }
 }
@@ -38,7 +68,10 @@ impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Write { source, .. } => Some(source),
-            Self::SendLoop => None,
+            Self::SendLoop
+            | Self::NotASong { .. }
+            | Self::NewerVersion { .. }
+            | Self::Damaged { .. } => None,
         }
     }
 }

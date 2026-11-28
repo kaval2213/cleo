@@ -7,7 +7,7 @@ pub const BARS: usize = 400;
 /// Playing past the last bar goes on from here, so the last group of four repeats.
 const END_JUMP: u16 = 396;
 const TICKS: u8 = 6;
-const TEMPO: std::ops::RangeInclusive<u16> = 10..=400;
+pub const TEMPO: std::ops::RangeInclusive<u16> = 10..=400;
 /// How close to the next tick a slave's ticks run before its clock.
 const EDGE: f64 = 1e-6;
 
