@@ -1307,7 +1307,7 @@ pub(crate) mod tests {
     use crate::remote::Remote;
     use crate::tap::{Chunk, TapRings};
     use crate::{Band, MidiInput, Recorded, SeqEvent, SeqKind, Sequence};
-    use cleo_module::{EventKind, Kind, Midi, SampleData, Samples};
+    use cleo_module::{Depth, EventKind, Kind, Midi, SampleData, Samples};
     use std::any::Any;
     use std::f32::consts::FRAC_1_SQRT_2;
 
@@ -3183,21 +3183,21 @@ pub(crate) mod tests {
 
     /// Each channel constant at its value, so a read away from the ends gives it back.
     fn constant_sample(fs: f64, values: &[f32], frames: usize, i16_data: bool) -> Arc<SampleData> {
-        let samples = if i16_data {
+        let (depth, samples) = if i16_data {
             let scale = 1.0 / 32768.0;
             let channels = values
                 .iter()
                 .map(|&v| vec![(v / scale) as i16; frames].into_boxed_slice())
                 .collect();
-            Samples::I16 { channels, scale }
+            (Depth::Int(16), Samples::I16 { channels, scale })
         } else {
             let channels = values
                 .iter()
                 .map(|&v| vec![v; frames].into_boxed_slice())
                 .collect();
-            Samples::F32(channels)
+            (Depth::Float, Samples::F32(channels))
         };
-        Arc::new(SampleData::new(fs, samples))
+        Arc::new(SampleData::new(fs, depth, samples))
     }
 
     fn listen(remote: &mut Remote, sample: Arc<SampleData>, rate: f64, gain: f32) {

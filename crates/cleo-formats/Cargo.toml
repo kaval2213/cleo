@@ -1,0 +1,15 @@
+[package]
+name = "cleo-formats"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Cleo's file formats: samples, audio export, MIDI files, SoundFont banks"
+publish = false
+
+[dependencies]
+cleo-module = { path = "../cleo-module" }
+symphonia.workspace = true
+
+[lints]
+workspace = true

@@ -4,7 +4,16 @@
 pub struct SampleData {
     fs: f64,
     frames: usize,
+    depth: Depth,
     samples: Samples,
+}
+
+/// How the source coded its samples, so a song that includes the sample writes it back alike.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Depth {
+    /// Integer samples of this many valid bits.
+    Int(u8),
+    Float,
 }
 
 #[derive(Debug)]
@@ -18,7 +27,7 @@ pub enum Samples {
 }
 
 impl SampleData {
-    pub fn new(fs: f64, samples: Samples) -> Self {
+    pub fn new(fs: f64, depth: Depth, samples: Samples) -> Self {
         let lengths: Vec<usize> = match &samples {
             Samples::I16 { channels, .. } => channels.iter().map(|c| c.len()).collect(),
             Samples::F32(channels) => channels.iter().map(|c| c.len()).collect(),
@@ -31,6 +40,7 @@ impl SampleData {
         Self {
             fs,
             frames,
+            depth,
             samples,
         }
     }
@@ -41,6 +51,10 @@ impl SampleData {
 
     pub fn frames(&self) -> usize {
         self.frames
+    }
+
+    pub fn depth(&self) -> Depth {
+        self.depth
     }
 
     pub fn channel_count(&self) -> usize {

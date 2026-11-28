@@ -6,7 +6,7 @@ mod block;
 mod sample;
 
 pub use block::{Block, Chord, Event, EventKind, Midi, Transport};
-pub use sample::{SampleData, Samples};
+pub use sample::{Depth, SampleData, Samples};
 
 use std::any::Any;
 use std::sync::Arc;
