@@ -134,6 +134,10 @@ impl State for ProbeState {
         Some(Box::new(SampleEdit(None)))
     }
 
+    fn sample_loaded(&self, id: u32, data: Arc<SampleData>) -> Option<Box<dyn Any + Send>> {
+        (self.sample == Some(id)).then(|| Box::new(SampleEdit(Some(data))) as Box<dyn Any + Send>)
+    }
+
     fn pattern(&self, index: u8) -> Option<Pattern> {
         Some(Pattern::Probe(self.patterns[usize::from(index)]))
     }

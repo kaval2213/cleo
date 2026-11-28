@@ -1,8 +1,11 @@
 //! The sample worker: the slow work on samples, one job at a time, off the UI thread.
 
 use crate::overview::{Overview, overview_of};
+use cleo_formats::{SampleFile, read_sample_by_blocks};
 use cleo_module::SampleData;
 use std::collections::BTreeMap;
+use std::ops::ControlFlow;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
 use std::thread::{self, JoinHandle};
@@ -10,13 +13,21 @@ use std::thread::{self, JoinHandle};
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct JobId(u64);
 
+#[derive(Debug, PartialEq)]
 pub enum Job {
     Overview(Arc<SampleData>),
+    /// Decodes a sample file, an MP3 reporting as it goes.
+    Decode(PathBuf),
 }
 
-#[derive(Debug, PartialEq)]
+#[derive(Debug)]
 pub enum Done {
     Overview(Overview),
+    /// The share of a decoding file read.
+    Progress(f32),
+    /// The next frames of a decoding file, a `Vec` per channel, for its growing overview.
+    Frames(Vec<Vec<f32>>),
+    Decoded(Result<SampleFile, cleo_formats::Error>),
 }
 
 enum Message {
@@ -124,19 +135,36 @@ impl Drop for SampleWorker {
 
 fn run(id: JobId, cancel: &AtomicBool, job: Job, send: &mpsc::Sender<Message>) {
     let cancelled = || cancel.load(Ordering::Relaxed);
+    // The UI gone, the next loop turn ends the thread.
+    let report = |done| {
+        let _ = send.send(Message::Done(id, done));
+    };
     let done = match job {
         Job::Overview(data) => overview_of(&data, &cancelled).map(Done::Overview),
+        Job::Decode(path) => {
+            let mut on_block = |share, block: &[Vec<f32>]| {
+                if cancelled() {
+                    return ControlFlow::Break(());
+                }
+                report(Done::Frames(block.to_vec()));
+                report(Done::Progress(share));
+                ControlFlow::Continue(())
+            };
+            read_sample_by_blocks(&path, &mut on_block)
+                .transpose()
+                .map(Done::Decoded)
+        }
     };
     if let Some(done) = done {
-        // The UI gone, the next loop turn ends the thread.
-        let _ = send.send(Message::Done(id, done));
+        report(done);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::samples::tests::data;
+    use crate::samples::tests::{data, mp3_path};
+    use cleo_formats::read_sample;
     use std::time::{Duration, Instant};
 
     /// Drains until the job ends, or fails after 10 s.
@@ -161,9 +189,58 @@ mod tests {
         let next = worker.submit(Job::Overview(Arc::new(data(0.25, 1000))));
         let done = wait(&mut worker, next);
         assert_eq!(done.len(), 1);
-        let (id, Done::Overview(overview)) = &done[0];
+        let (id, Done::Overview(overview)) = &done[0] else {
+            panic!("an overview: {done:?}");
+        };
         assert_eq!(*id, next);
         assert_eq!(overview.frames(), 1000);
         assert!(worker.running.is_empty(), "no job left");
+    }
+
+    #[test]
+    fn decoding_mp3_overview_grows_to_complete() {
+        let path = mp3_path().with_file_name("stereo-44100-32k.mp3");
+        let mut worker = SampleWorker::new();
+        let id = worker.submit(Job::Decode(path.clone()));
+        let mut growing = Overview::default();
+        let mut shares = Vec::new();
+        let mut decoded = None;
+        for (from, done) in wait(&mut worker, id) {
+            assert_eq!(from, id);
+            match done {
+                Done::Frames(frames) => growing.push(&frames, |x: f32| x),
+                Done::Progress(share) => shares.push(share),
+                Done::Decoded(file) => decoded = Some(file.unwrap()),
+                Done::Overview(_) => panic!("a decode sends no overview"),
+            }
+        }
+        let decoded = decoded.expect("the decode ends in its data");
+        assert_eq!(decoded.data, read_sample(&path).unwrap().data);
+        let whole = overview_of(&decoded.data, &|| false).unwrap();
+        assert_eq!(growing.channel_count(), 2);
+        assert_eq!(growing, whole);
+        assert!(shares.windows(2).all(|w| w[0] <= w[1]), "{shares:?}");
+        assert!(shares.len() > 10, "{shares:?}");
+    }
+
+    #[test]
+    fn a_cancelled_decode_sends_no_decoded() {
+        let mut worker = SampleWorker::new();
+        let decode = worker.submit(Job::Decode(mp3_path()));
+        // Cancelled once it sends frames, or before it starts when the test thread is slow.
+        let start = Instant::now();
+        while !(worker.drain().iter()).any(|(_, done)| matches!(done, Done::Frames(_))) {
+            if start.elapsed() > Duration::from_millis(100) {
+                break;
+            }
+            thread::yield_now();
+        }
+        worker.cancel(decode);
+        let next = worker.submit(Job::Overview(Arc::new(data(0.25, 1000))));
+        let done = wait(&mut worker, next);
+        assert!(
+            done.iter().all(|(id, _)| *id == next),
+            "nothing of the decode after its cancel: {done:?}"
+        );
     }
 }

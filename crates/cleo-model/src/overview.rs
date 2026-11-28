@@ -32,13 +32,13 @@ impl Overview {
 
     /// Adds the next frames of a growing source, a slice per channel of one length; `value`
     /// turns an element into its sample value.
-    pub fn push<T: Copy>(&mut self, chunk: &[&[T]], value: impl Fn(T) -> f32) {
+    pub fn push<T: Copy>(&mut self, chunk: &[impl AsRef<[T]>], value: impl Fn(T) -> f32) {
         if self.channels.is_empty() {
             self.channels = vec![Vec::new(); chunk.len()];
         }
         let partial = self.frames % BLOCK;
         for (blocks, samples) in self.channels.iter_mut().zip(chunk) {
-            let mut rest = *samples;
+            let mut rest = samples.as_ref();
             if partial != 0 {
                 let (head, tail) = rest.split_at((BLOCK - partial).min(rest.len()));
                 let (min, max) = min_max(head, &value);
@@ -48,7 +48,7 @@ impl Overview {
             }
             blocks.extend(rest.chunks(BLOCK).map(|block| min_max(block, &value)));
         }
-        self.frames += chunk.first().map_or(0, |samples| samples.len());
+        self.frames += chunk.first().map_or(0, |samples| samples.as_ref().len());
     }
 }
 

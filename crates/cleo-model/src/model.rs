@@ -1,6 +1,6 @@
 use crate::clipboard::{Item, Owner};
 use crate::undo::{self, Edit, History, Step};
-use crate::{Colour, Error, Info, Song, Step as BeatriceStep, Track};
+use crate::{Colour, Error, Imported, Info, Job, Song, Step as BeatriceStep, Track};
 use cleo_engine::{
     BARS, Band, Command, Control, Engine, EngineSetup, Lane, Learned, NodeId, PortId, Recorded,
     Remote, SendSettings, SeqEvent, SeqKind, Sequence, StripControl, StripId, StripSettings,
@@ -311,11 +311,37 @@ impl Model {
         uid
     }
 
-    /// The id of the file's sample in the song, a new one marking the song modified.
-    pub fn import_sample(&mut self, path: &std::path::Path) -> Result<u32, cleo_formats::Error> {
-        let (id, new) = self.song.import_sample(path)?;
-        self.edited |= new;
-        Ok(id)
+    /// The id of the file's sample in the song, a new one marking the song modified, and the
+    /// job to submit when its data is still to decode (an MP3): its `Decoded` goes to
+    /// [`set_sample_data`](Self::set_sample_data).
+    pub fn import_sample(
+        &mut self,
+        path: &std::path::Path,
+    ) -> Result<(u32, Option<Job>), cleo_formats::Error> {
+        let (id, imported) = self.song.import_sample(path)?;
+        Ok(match imported {
+            Imported::Reused => (id, None),
+            Imported::New => {
+                self.edited = true;
+                (id, None)
+            }
+            Imported::Decoding(job) => {
+                self.edited = true;
+                (id, Some(job))
+            }
+        })
+    }
+
+    /// The sample's decoded data, played at once by its users, or the decode's error, which
+    /// makes it broken.
+    pub fn set_sample_data(
+        &mut self,
+        id: u32,
+        file: Result<cleo_formats::SampleFile, cleo_formats::Error>,
+    ) {
+        for (node, edit) in self.song.set_sample_data(id, file) {
+            self.remote.send(Command::Edit { node, edit });
+        }
     }
 
     /// A new embedded sample of recorded or rendered audio.
@@ -911,11 +937,57 @@ mod tests {
         let path = dir.0.join("loop.wav");
         crate::samples::tests::write_sample(&path, 0.5, 10);
         let (mut model, _) = probe_model();
-        let id = model.import_sample(&path).unwrap();
+        let (id, job) = model.import_sample(&path).unwrap();
+        assert_eq!(job, None, "a WAV reads in the call");
         assert!(model.modified());
         model.saved();
-        assert_eq!(model.import_sample(&path).unwrap(), id);
+        assert_eq!(model.import_sample(&path).unwrap(), (id, None));
         assert!(!model.modified());
+    }
+
+    #[test]
+    fn an_imported_mp3s_probe_plays_its_first_value_once_the_data_is_set() {
+        // A file of its own, so no other test's copy of it is in memory.
+        let dir = crate::writing::tests::TempDir::new();
+        let path = dir.0.join("loop.mp3");
+        std::fs::copy(crate::samples::tests::mp3_path(), &path).unwrap();
+        let (mut song, uid) = song(100);
+        if let ModuleState::Probe(probe) = &mut song.track_mut(uid).module {
+            probe.sample = Some(0);
+        }
+        let (mut model, mut engine) = Model::new(song, setup());
+        let (id, job) = model.import_sample(&path).unwrap();
+        assert_eq!(id, 0);
+        assert_eq!(job, Some(Job::Decode(path.canonicalize().unwrap())));
+        assert!(model.modified());
+        let before = play(&mut model, &mut engine, StripId::Master);
+        let file = cleo_formats::read_sample(&path).unwrap();
+        let cleo_module::Samples::F32(planes) = file.data.samples() else {
+            panic!("an MP3 decodes to f32");
+        };
+        let first = planes[0][0];
+        model.set_sample_data(id, Ok(file));
+        let after = play(&mut model, &mut engine, StripId::Master);
+        let gain = after[NOTE.start] / before[NOTE.start];
+        let expected = first / (64.0 / 127.0);
+        assert!(
+            (gain / expected - 1.0).abs() < 1e-3,
+            "{gain}, first value {first}"
+        );
+    }
+
+    #[test]
+    fn a_failed_decode_makes_the_sample_broken() {
+        let dir = crate::writing::tests::TempDir::new();
+        let path = dir.0.join("loop.mp3");
+        std::fs::copy(crate::samples::tests::mp3_path(), &path).unwrap();
+        let (mut model, _) = probe_model();
+        let (id, _) = model.import_sample(&path).unwrap();
+        std::fs::write(&path, [0xFF, 0xFB, 0, 0]).unwrap();
+        model.set_sample_data(id, cleo_formats::read_sample(&path));
+        let sample = &model.song().samples[&id];
+        assert!(sample.broken.is_some());
+        assert_eq!(model.song().missing_samples().len(), 1);
     }
 
     #[test]

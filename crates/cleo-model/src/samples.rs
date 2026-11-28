@@ -1,14 +1,16 @@
 //! The song's samples: the user's files and embedded audio, each file held once in memory.
 
-use crate::{Error, Song, write_file};
+use crate::{Error, Job, Song, write_file};
 use cleo_engine::NodeId;
-use cleo_formats::{Acid, read_sample, read_sample_bytes, write_flac, write_wav};
+use cleo_formats::{
+    Acid, Format, SampleFile, read_sample, read_sample_bytes, sniff, write_flac, write_wav,
+};
 use cleo_module::{Depth, SampleData, Samples};
 use serde::{Deserialize, Serialize};
 use std::any::Any;
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
-use std::io::{self, Cursor, Write};
+use std::io::{self, Cursor, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::SystemTime;
@@ -49,6 +51,16 @@ pub struct Missing {
     pub file_name: String,
 }
 
+/// How [`Song::import_sample`] came by the file's sample.
+#[derive(Debug, PartialEq)]
+pub enum Imported {
+    /// The song had it.
+    Reused,
+    New,
+    /// New, its data to come from the job.
+    Decoding(Job),
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SaveMode {
     /// The song holds the user's files by path.
@@ -85,8 +97,9 @@ pub enum Location {
 
 impl Song {
     /// The id of the sample of the file: the song's own when it has one, else a new sample
-    /// named after the file, `true` then.
-    pub fn import_sample(&mut self, path: &Path) -> Result<(u32, bool), cleo_formats::Error> {
+    /// named after the file. A new MP3 not yet in memory comes with no data and the job that
+    /// decodes it, whose result goes to [`set_sample_data`](Self::set_sample_data).
+    pub fn import_sample(&mut self, path: &Path) -> Result<(u32, Imported), cleo_formats::Error> {
         let io_error = |source| cleo_formats::Error::Io {
             path: path.to_owned(),
             source,
@@ -96,20 +109,75 @@ impl Song {
         if let Some((&id, _)) =
             (self.samples.iter()).find(|(_, sample)| sample.location == location)
         {
-            return Ok((id, false));
+            return Ok((id, Imported::Reused));
         }
-        let file = load(&path)?;
         let stem = path.file_stem().unwrap_or(path.as_os_str());
+        let name = stem.to_string_lossy().into_owned();
+        let metadata = metadata(&path)?;
+        let (loaded, imported) = match shared(&path, &metadata) {
+            Some(loaded) => (loaded, Imported::New),
+            None if is_mp3(&path)? => {
+                // Its bytes at once, so a save while it decodes still includes it.
+                let bytes = std::fs::read(&path).map_err(io_error)?;
+                let loaded = Loaded {
+                    data: silence(),
+                    mp3: Some(bytes.into()),
+                    acid: Acid::default(),
+                };
+                (loaded, Imported::Decoding(Job::Decode(path.clone())))
+            }
+            None => (load(&path)?, Imported::New),
+        };
         let sample = Sample {
-            name: stem.to_string_lossy().into_owned(),
+            name,
             settings: Settings::default(),
-            file_settings: Settings::from(file.acid),
+            file_settings: Settings::from(loaded.acid),
             location,
-            data: file.data,
-            mp3: file.mp3,
+            data: loaded.data,
+            mp3: loaded.mp3,
             broken: None,
         };
-        Ok((self.add_sample(sample), true))
+        Ok((self.add_sample(sample), imported))
+    }
+
+    /// Puts a decoded file's data into the sample, or makes it broken by the error; returns
+    /// each user's edit that plays the data. A sample deleted meanwhile is left alone.
+    pub fn set_sample_data(
+        &mut self,
+        id: u32,
+        file: Result<SampleFile, cleo_formats::Error>,
+    ) -> Vec<(NodeId, Box<dyn Any + Send>)> {
+        let Some(sample) = self.samples.get_mut(&id) else {
+            return Vec::new();
+        };
+        let file = match file {
+            Ok(file) => file,
+            Err(error) => {
+                sample.data = silence();
+                sample.mp3 = None;
+                sample.broken = Some(Broken {
+                    cause: error.to_string(),
+                    relative: None,
+                });
+                return Vec::new();
+            }
+        };
+        let loaded = Loaded::from(file);
+        if let Location::File(path) = &sample.location
+            && let Ok(metadata) = metadata(path)
+        {
+            share(path, &metadata, &loaded);
+        }
+        sample.file_settings = Settings::from(loaded.acid);
+        sample.data = Arc::clone(&loaded.data);
+        sample.mp3 = loaded.mp3;
+        sample.broken = None;
+        (self.tracks.iter_mut())
+            .filter_map(|track| {
+                let edit = track.module.sample_loaded(id, Arc::clone(&loaded.data))?;
+                Some((track.uid, edit))
+            })
+            .collect()
     }
 
     /// An embedded sample of recorded or rendered audio, named `name`, or `name_2`, `name_3`, …
@@ -548,40 +616,71 @@ impl Held {
 /// or time) is read anew.
 static FILES: Mutex<BTreeMap<PathBuf, Held>> = Mutex::new(BTreeMap::new());
 
-fn load(canonical: &Path) -> Result<Loaded, cleo_formats::Error> {
-    let metadata = std::fs::metadata(canonical).map_err(|source| cleo_formats::Error::Io {
-        path: canonical.to_owned(),
+fn metadata(path: &Path) -> Result<std::fs::Metadata, cleo_formats::Error> {
+    std::fs::metadata(path).map_err(|source| cleo_formats::Error::Io {
+        path: path.to_owned(),
         source,
-    })?;
-    let modified = metadata.modified().unwrap_or(SystemTime::UNIX_EPOCH);
-    let files = || FILES.lock().expect("no panic while holding the map");
-    let held = files()
-        .get(canonical)
-        .filter(|held| (held.len == metadata.len()) && (held.modified == modified))
-        .and_then(Held::upgrade);
-    if let Some(loaded) = held {
+    })
+}
+
+fn is_mp3(path: &Path) -> Result<bool, cleo_formats::Error> {
+    let mut head = Vec::with_capacity(12);
+    (std::fs::File::open(path).and_then(|file| file.take(12).read_to_end(&mut head))).map_err(
+        |source| cleo_formats::Error::Io {
+            path: path.to_owned(),
+            source,
+        },
+    )?;
+    Ok(sniff(&head) == Some(Format::Mp3))
+}
+
+fn load(canonical: &Path) -> Result<Loaded, cleo_formats::Error> {
+    let metadata = metadata(canonical)?;
+    if let Some(loaded) = shared(canonical, &metadata) {
         return Ok(loaded);
     }
     // Read unlocked: another song's long read must not wait for this one.
-    let file = read_sample(canonical)?;
-    let loaded = Loaded {
-        data: Arc::new(file.data),
-        mp3: file.mp3.map(Arc::from),
-        acid: file.acid,
-    };
+    let loaded = Loaded::from(read_sample(canonical)?);
+    share(canonical, &metadata, &loaded);
+    Ok(loaded)
+}
+
+fn files() -> std::sync::MutexGuard<'static, BTreeMap<PathBuf, Held>> {
+    FILES.lock().expect("no panic while holding the map")
+}
+
+/// The file's data while any song or module still holds it and the file is unchanged.
+fn shared(canonical: &Path, metadata: &std::fs::Metadata) -> Option<Loaded> {
+    let modified = metadata.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+    files()
+        .get(canonical)
+        .filter(|held| (held.len == metadata.len()) && (held.modified == modified))
+        .and_then(Held::upgrade)
+}
+
+fn share(canonical: &Path, metadata: &std::fs::Metadata, loaded: &Loaded) {
     let mut files = files();
     files.retain(|_, held| held.data.strong_count() > 0);
     files.insert(
         canonical.to_owned(),
         Held {
             len: metadata.len(),
-            modified,
+            modified: metadata.modified().unwrap_or(SystemTime::UNIX_EPOCH),
             data: Arc::downgrade(&loaded.data),
             mp3: loaded.mp3.as_ref().map(Arc::downgrade),
             acid: loaded.acid,
         },
     );
-    Ok(loaded)
+}
+
+impl From<SampleFile> for Loaded {
+    fn from(file: SampleFile) -> Self {
+        Self {
+            data: Arc::new(file.data),
+            mp3: file.mp3.map(Arc::from),
+            acid: file.acid,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -608,6 +707,15 @@ pub(crate) mod tests {
         cleo_formats::write_wav(File::create(path).unwrap(), &data(value, frames)).unwrap();
     }
 
+    /// Imports the file, an MP3 decoded in the call as the worker would.
+    pub(crate) fn import_now(song: &mut Song, path: &Path) -> u32 {
+        let (id, imported) = song.import_sample(path).unwrap();
+        if let Imported::Decoding(Job::Decode(path)) = imported {
+            assert!(song.set_sample_data(id, read_sample(&path)).is_empty());
+        }
+        id
+    }
+
     pub(crate) fn probe_of(song: &mut Song, sample: u32) -> NodeId {
         let mut state = ProbeState::default();
         state.sample = Some(sample);
@@ -620,7 +728,7 @@ pub(crate) mod tests {
         SampleData::new(fs, depth, Samples::F32([ramp].into()))
     }
 
-    fn mp3_path() -> PathBuf {
+    pub(crate) fn mp3_path() -> PathBuf {
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../cleo-formats/tests/data/mono-44100-128k.mp3")
     }
 
@@ -650,7 +758,7 @@ pub(crate) mod tests {
         song.samples.get_mut(&file).unwrap().file_settings.tempo_bpm = Some(128.0);
         song.create_sample("deep", ramp(48000.0, Depth::Int(24), 8_388_608.0));
         song.create_sample("float", ramp(96000.0, Depth::Float, 1000.0));
-        song.import_sample(&mp3_path()).unwrap();
+        import_now(&mut song, &mp3_path());
         let fast = Samples::I16 {
             channels: [vec![1000; 100].into()].into(),
             scale: 1.0 / 32768.0,
@@ -873,7 +981,7 @@ pub(crate) mod tests {
         let mut song = Song::new(120);
         song.create_sample("Take", data(0.25, 100));
         song.create_sample("Bass: A/B", ramp(48000.0, Depth::Int(24), 8_388_608.0));
-        song.import_sample(&mp3_path()).unwrap();
+        import_now(&mut song, &mp3_path());
         let path = dir.0.join("My song.cleo");
         crate::save_song(&path, &mut song, SaveMode::Include).unwrap();
         crate::save_song(&path, &mut song, SaveMode::ByPath).unwrap();
@@ -919,10 +1027,13 @@ pub(crate) mod tests {
         let path = dir.0.join("Loop.wav");
         write_sample(&path, 0.25, 100);
         let mut first = Song::new(120);
-        let (id, new) = first.import_sample(&path).unwrap();
-        assert!(new);
+        let (id, imported) = first.import_sample(&path).unwrap();
+        assert_eq!(imported, Imported::New);
         let same_file = dir.0.join(".").join("Loop.wav");
-        assert_eq!(first.import_sample(&same_file).unwrap(), (id, false));
+        assert_eq!(
+            first.import_sample(&same_file).unwrap(),
+            (id, Imported::Reused)
+        );
         assert_eq!(first.samples.len(), 1);
         let sample = &first.samples[&id];
         assert_eq!(sample.name, "Loop");

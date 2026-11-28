@@ -6,9 +6,10 @@ mod probe;
 #[cfg(any(test, feature = "test-module"))]
 pub use probe::{ProbeEffectState, ProbeState};
 
-use cleo_module::{Module, ModuleType, Setup};
+use cleo_module::{Module, ModuleType, SampleData, Setup};
 use serde::{Deserialize, Deserializer, Serialize};
 use std::any::Any;
+use std::sync::Arc;
 
 /// A pattern module's pattern count.
 pub const PATTERNS: u8 = 64;
@@ -63,6 +64,12 @@ trait State {
     /// Forgets the song sample; returns the module's edit that stops it playing, `None` when
     /// the module does not use it.
     fn drop_sample(&mut self, _id: u32) -> Option<Box<dyn Any + Send>> {
+        None
+    }
+
+    /// Returns the module's edit that plays the song sample's data arrived late (a decoded
+    /// MP3), `None` when the module does not use it.
+    fn sample_loaded(&self, _id: u32, _data: Arc<SampleData>) -> Option<Box<dyn Any + Send>> {
         None
     }
 
@@ -133,6 +140,12 @@ impl ModuleState {
     /// `None` when it does not use it.
     pub fn drop_sample(&mut self, id: u32) -> Option<Box<dyn Any + Send>> {
         self.state_mut().drop_sample(id)
+    }
+
+    /// The edit that plays a song sample's data arrived late, `None` when the module does not
+    /// use the sample.
+    pub fn sample_loaded(&self, id: u32, data: Arc<SampleData>) -> Option<Box<dyn Any + Send>> {
+        self.state().sample_loaded(id, data)
     }
 
     /// One of the `PATTERNS`, `None` for a module without patterns.

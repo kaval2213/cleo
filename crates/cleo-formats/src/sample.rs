@@ -10,7 +10,7 @@ use symphonia::core::io::{MediaSourceStream, MediaSourceStreamOptions};
 use symphonia::core::packet::Packet;
 use symphonia::default::formats::{AiffReader, FlacReader};
 
-use crate::{Format, Problem, be_u32, mp3, wav};
+use crate::{Format, OnBlock, Problem, be_u32, mp3, wav};
 
 /// A sample file as read: its data (at most two channels) and what the file says about it.
 #[derive(Debug)]
@@ -35,18 +35,20 @@ pub struct Acid {
 
 const I16_SCALE: f32 = 1.0 / 32768.0;
 
+/// The file's data; only an MP3 hands its blocks to `on_block` as it decodes, and `None` is
+/// its decode broken off.
 pub(crate) fn decode(
     format: Format,
     bytes: &[u8],
-    progress: &mut dyn FnMut(f32),
-) -> Result<SampleFile, Problem> {
-    match format {
+    on_block: OnBlock<'_>,
+) -> Result<Option<SampleFile>, Problem> {
+    let file = match format {
         Format::Wav => {
             let wav = wav::parse(bytes)?;
             let mut packets = wav.packets();
             let mut file = decode_packets(&wav.params, wav.frames, || Ok(packets.next()))?;
             file.acid = wav.acid;
-            Ok(file)
+            file
         }
         Format::Aiff => {
             let reader =
@@ -59,14 +61,15 @@ pub(crate) fn decode(
                         damaged @ Problem::Damaged(_) => damaged,
                     }
                 })?;
-            decode_reader(reader)
+            decode_reader(reader)?
         }
         Format::Flac => decode_reader(
             FlacReader::try_new(stream(bytes), FormatOptions::default()).map_err(problem)?,
-        ),
-        Format::Mp3 => mp3::decode(bytes, progress),
-        Format::Midi => Err(Problem::Unsupported("MIDI, not audio".into())),
-    }
+        )?,
+        Format::Mp3 => return mp3::decode(bytes, on_block),
+        Format::Midi => return Err(Problem::Unsupported("MIDI, not audio".into())),
+    };
+    Ok(Some(file))
 }
 
 pub(crate) fn stream(bytes: &[u8]) -> MediaSourceStream<'_> {

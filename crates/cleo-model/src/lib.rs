@@ -16,7 +16,7 @@ pub use archive::{open_song, save_song};
 pub use model::Model;
 pub use overview::{BLOCK, Overview};
 pub use preset::{open_preset, save_preset};
-pub use samples::{Broken, Location, Missing, Sample, SaveMode, Settings};
+pub use samples::{Broken, Imported, Location, Missing, Sample, SaveMode, Settings};
 pub use worker::{Done, Job, JobId, SampleWorker};
 pub use writing::write_file;
 

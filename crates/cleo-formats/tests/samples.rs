@@ -1,9 +1,8 @@
+use std::ops::ControlFlow;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use cleo_formats::{
-    Acid, Error, Format, SampleFile, read_sample, read_sample_with_progress, sniff,
-};
+use cleo_formats::{Acid, Error, Format, SampleFile, read_sample, read_sample_by_blocks, sniff};
 use cleo_module::{Depth, Samples};
 
 /// Writes `bytes` to a file of its own in the temp folder, reads it and deletes it.
@@ -800,15 +799,44 @@ fn gapless_trim_cuts_delay_and_padding() {
 fn decode_progress_is_byte_position() {
     for name in ["stereo-44100-32k.mp3", "stereo-44100-320k.mp3"] {
         let mut shares = Vec::new();
-        read_sample_with_progress(&fixture_path(name), &mut |share| shares.push(share)).unwrap();
-        assert_eq!(shares.first(), Some(&0.0), "{name}");
-        assert_eq!(shares.last(), Some(&1.0), "{name}");
+        let mut blocks = vec![Vec::new(); 2];
+        let file = read_sample_by_blocks(&fixture_path(name), &mut |share, block| {
+            shares.push(share);
+            for (all, block) in blocks.iter_mut().zip(block) {
+                all.extend_from_slice(block);
+            }
+            ControlFlow::Continue(())
+        })
+        .unwrap()
+        .unwrap();
         assert!(
             shares.windows(2).all(|w| w[0] <= w[1]),
             "{name}: {shares:?}"
         );
         assert!(shares.len() > 10, "{name}: progress during the decode");
+        assert!((0.0..=1.0).contains(&shares[0]), "{name}: {shares:?}");
+        // The reader's skipped bytes and the Xing frame are not counted: a frame short.
+        assert!(shares[shares.len() - 1] > 0.85, "{name}: {shares:?}");
+        let Samples::F32(planes) = file.data.samples() else {
+            panic!("{name}: an MP3 decodes to f32");
+        };
+        assert_eq!(
+            blocks,
+            planes.iter().map(|p| p.to_vec()).collect::<Vec<_>>()
+        );
     }
+}
+
+#[test]
+fn a_decode_stops_when_its_block_handler_breaks() {
+    let mut calls = 0;
+    let file = read_sample_by_blocks(&fixture_path("stereo-44100-320k.mp3"), &mut |_, _| {
+        calls += 1;
+        ControlFlow::Break(())
+    })
+    .unwrap();
+    assert!(file.is_none());
+    assert_eq!(calls, 1);
 }
 
 #[test]

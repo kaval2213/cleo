@@ -6,6 +6,7 @@ mod write;
 
 use std::fmt;
 use std::io;
+use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 
 pub use midi::{MidiFile, MidiTrack, Timed, read_midi};
@@ -130,43 +131,47 @@ enum Problem {
     Unsupported(String),
 }
 
+/// Called with the share of the file read so far and the block just decoded, a `Vec` per
+/// channel; `Break` stops the decode.
+pub type OnBlock<'a> = &'a mut dyn FnMut(f32, &[Vec<f32>]) -> ControlFlow<()>;
+
 /// Reads a WAV, AIFF, FLAC or MP3 file whole into memory.
 pub fn read_sample(path: &Path) -> Result<SampleFile, Error> {
-    read_sample_with_progress(path, &mut |_| {})
+    let file = read_sample_by_blocks(path, &mut |_, _| ControlFlow::Continue(()))?;
+    Ok(file.expect("only `on_block` stops a decode"))
 }
 
-/// [`read_sample`], reporting the share of the file decoded from 0 to 1 as it goes.
-pub fn read_sample_with_progress(
+/// [`read_sample`], an MP3 handing `on_block` each block as it decodes; `None` when `on_block`
+/// stopped it. Other formats decode in one go and hand no block.
+pub fn read_sample_by_blocks(
     path: &Path,
-    progress: &mut dyn FnMut(f32),
-) -> Result<SampleFile, Error> {
-    progress(0.0);
+    on_block: OnBlock<'_>,
+) -> Result<Option<SampleFile>, Error> {
     // shortcut: the file's bytes are held while it decodes (twice a 16-bit file's size at the
     // peak); upgrade to a streaming read if loading long samples runs out of memory.
     let bytes = std::fs::read(path).map_err(|source| Error::Io {
         path: path.to_owned(),
         source,
     })?;
-    let file = decode_bytes(path, bytes, progress)?;
-    progress(1.0);
-    Ok(file)
+    decode_bytes(path, bytes, on_block)
 }
 
 /// [`read_sample`] of a file held in memory, such as a song's entry; `path` names it in the
 /// errors.
 pub fn read_sample_bytes(path: &Path, bytes: Vec<u8>) -> Result<SampleFile, Error> {
-    decode_bytes(path, bytes, &mut |_| {})
+    let file = decode_bytes(path, bytes, &mut |_, _| ControlFlow::Continue(()))?;
+    Ok(file.expect("only `on_block` stops a decode"))
 }
 
 fn decode_bytes(
     path: &Path,
     bytes: Vec<u8>,
-    progress: &mut dyn FnMut(f32),
-) -> Result<SampleFile, Error> {
+    on_block: OnBlock<'_>,
+) -> Result<Option<SampleFile>, Error> {
     let format = sniff(&bytes).ok_or_else(|| Error::UnknownFormat {
         path: path.to_owned(),
     })?;
-    let mut file = sample::decode(format, &bytes, progress).map_err(|problem| match problem {
+    let file = sample::decode(format, &bytes, on_block).map_err(|problem| match problem {
         Problem::Damaged(reason) => Error::Damaged {
             path: path.to_owned(),
             format,
@@ -178,10 +183,12 @@ fn decode_bytes(
             coding,
         },
     })?;
-    if format == Format::Mp3 {
-        file.mp3 = Some(bytes);
-    }
-    Ok(file)
+    Ok(file.map(|mut file| {
+        if format == Format::Mp3 {
+            file.mp3 = Some(bytes);
+        }
+        file
+    }))
 }
 
 fn le_u16(bytes: &[u8], at: usize) -> Option<u16> {
