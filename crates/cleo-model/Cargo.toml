@@ -9,9 +9,11 @@ publish = false
 
 [dependencies]
 cleo-engine = { path = "../cleo-engine" }
+cleo-module = { path = "../cleo-module" }
 cleo-modules = { path = "../cleo-modules" }
 
 [dev-dependencies]
+cleo-theory = { path = "../cleo-theory" }
 cleo-modules = { path = "../cleo-modules", features = ["test-module"] }
 
 [lints]

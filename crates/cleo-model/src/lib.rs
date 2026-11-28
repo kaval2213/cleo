@@ -1,6 +1,9 @@
 //! Cleo's song, the truth the engine and the UI follow, and the rules that edit it.
 
+mod model;
 mod song;
+
+pub use model::Model;
 
 pub use song::{
     Beatrice, Colour, Info, LearnedControl, Loop, Master, Routing, Song, Step, Track, Transport,
