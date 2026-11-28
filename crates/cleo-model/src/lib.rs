@@ -3,6 +3,7 @@
 mod archive;
 pub mod clipboard;
 mod file;
+mod files;
 mod model;
 mod overview;
 mod preset;
@@ -15,6 +16,7 @@ mod worker;
 mod writing;
 
 pub use archive::{open_song, save_song};
+pub use files::{Answer, Event, FilePreferences, Files, Request};
 pub use model::Model;
 pub use overview::{BLOCK, Overview};
 pub use preset::{open_preset, save_preset};

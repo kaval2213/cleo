@@ -121,10 +121,11 @@ impl Model {
         (self.edits != self.saved_edits) || (self.history.place() != self.saved_place)
     }
 
-    /// Open's model: [`new`](Self::new)'s, its song in `path`.
-    pub fn opened(song: Song, path: PathBuf, setup: EngineSetup) -> (Self, Engine) {
-        let (mut model, engine) = Self::new(song, setup);
-        model.file = Some(path);
+    /// New's or Open's model on this one's stream and preferences, its song in `file`.
+    pub(crate) fn renewed(&self, song: Song, file: Option<PathBuf>) -> (Self, Engine) {
+        let (mut model, engine) = Self::new(song, self.setup);
+        model.file = file;
+        model.clear_new_patterns = self.clear_new_patterns;
         (model, engine)
     }
 
@@ -1413,13 +1414,15 @@ mod tests {
         model.copy(1);
         assert!(model.undo_name().is_some() && model.can_paste());
 
-        let (new, _engine) = Model::new(Song::new(120), setup());
+        model.set_clear_new_patterns(true);
+        let (new, _engine) = model.renewed(Song::new(120), None);
         assert_eq!(new.undo_name(), None);
         assert!(!new.modified());
         assert_eq!(new.file(), None);
+        assert!(new.clear_new_patterns, "a preference, kept");
 
         let path = PathBuf::from("song.cleo");
-        let (mut opened, _engine) = Model::opened(model.song().clone(), path.clone(), setup());
+        let (mut opened, _engine) = model.renewed(model.song().clone(), Some(path.clone()));
         opened.set_owner(Some(Owner::Module(uid)));
         assert!(!opened.can_paste(), "the clipboard is empty");
         assert_eq!(opened.undo_name(), None);
