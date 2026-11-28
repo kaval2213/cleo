@@ -364,13 +364,56 @@ pub(crate) fn song_to_ron(song: &Song) -> String {
         },
         routing: RoutingFile::from(&song.routing),
     };
+    to_ron(&file)
+}
+
+/// The pretty form every Cleo RON file is written in, ending in a new line.
+pub(crate) fn to_ron(file: &impl Serialize) -> String {
     let config = ron::ser::PrettyConfig::new()
         .compact_arrays(true)
         .new_line("\n");
-    let mut text = ron::ser::to_string_pretty(&file, config)
-        .expect("the song's types serialise to RON, floats included");
+    let mut text =
+        ron::ser::to_string_pretty(file, config).expect("Cleo's file types serialise to RON");
     text.push('\n');
     text
+}
+
+/// `text` parsed as a Cleo RON file of `format` and its version, which is at most `newest`
+/// (a missing one reads as `newest`); `other_format` is the error for any other file.
+pub(crate) fn parse(
+    path: &Path,
+    text: &str,
+    format: &str,
+    newest: u32,
+    other_format: impl FnOnce() -> Error,
+) -> Result<(Value, u32), Error> {
+    let damaged = |reason: String| Error::Damaged {
+        path: path.to_owned(),
+        reason,
+    };
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+    let value: Value = ron::from_str(text).map_err(|error| damaged(error.to_string()))?;
+    let field = |name: &str| match &value {
+        Value::Map(map) => map.get(&Value::String(name.to_owned())),
+        _ => None,
+    };
+    if field("format") != Some(&Value::String(format.to_owned())) {
+        return Err(other_format());
+    }
+    let version = match field("version") {
+        Some(version) => {
+            u32::deserialize(version.clone()).map_err(|error| damaged(error.to_string()))?
+        }
+        None => newest,
+    };
+    if version > newest {
+        return Err(Error::NewerVersion {
+            path: path.to_owned(),
+            found: version,
+            supported: newest,
+        });
+    }
+    Ok((value, version))
 }
 
 /// The song in `text` and the ids of the modules it skipped, which this build does not know.
@@ -385,30 +428,9 @@ pub(crate) fn song_from_ron(
         path: path.to_owned(),
         reason,
     };
-    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
-    let value: Value = ron::from_str(text).map_err(|error| damaged(error.to_string()))?;
-    let field = |name: &str| match &value {
-        Value::Map(map) => map.get(&Value::String(name.to_owned())),
-        _ => None,
-    };
-    if field("format") != Some(&Value::String(FORMAT.to_owned())) {
-        return Err(Error::NotASong {
-            path: path.to_owned(),
-        });
-    }
-    let version = match field("version") {
-        Some(version) => {
-            u32::deserialize(version.clone()).map_err(|error| damaged(error.to_string()))?
-        }
-        None => VERSION,
-    };
-    if version > VERSION {
-        return Err(Error::NewerVersion {
-            path: path.to_owned(),
-            found: version,
-            supported: VERSION,
-        });
-    }
+    let (value, version) = parse(path, text, FORMAT, VERSION, || Error::NotASong {
+        path: path.to_owned(),
+    })?;
     let file = SongFile::<StateIn>::deserialize(migrate(value, version))
         .map_err(|error| damaged(error.to_string()))?;
     let picture = file.info.picture.clone();

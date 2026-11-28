@@ -4,12 +4,14 @@ mod archive;
 pub mod clipboard;
 mod file;
 mod model;
+mod preset;
 mod song;
 pub mod undo;
 mod writing;
 
 pub use archive::{open_song, save_song};
 pub use model::Model;
+pub use preset::{open_preset, save_preset};
 pub use writing::write_file;
 
 pub use song::{
@@ -36,6 +38,15 @@ pub enum Error {
     NotASong {
         path: PathBuf,
     },
+    NotAPreset {
+        path: PathBuf,
+    },
+    /// A preset of the module `found` opened for the module `expected`.
+    OtherModule {
+        path: PathBuf,
+        found: String,
+        expected: String,
+    },
     /// Written by a newer Cleo: `found` is past the newest version this one reads.
     NewerVersion {
         path: PathBuf,
@@ -57,13 +68,23 @@ impl fmt::Display for Error {
                 write!(f, "{}: {source}", path.display())
             }
             Self::NotASong { path } => write!(f, "{}: not a Cleo song", path.display()),
+            Self::NotAPreset { path } => write!(f, "{}: not a Cleo preset", path.display()),
+            Self::OtherModule {
+                path,
+                found,
+                expected,
+            } => write!(
+                f,
+                "{}: a preset of {found}, not of {expected}",
+                path.display(),
+            ),
             Self::NewerVersion {
                 path,
                 found,
                 supported,
             } => write!(
                 f,
-                "{}: a song of version {found}, newer than this Cleo reads ({supported})",
+                "{}: a file of version {found}, newer than this Cleo reads ({supported})",
                 path.display(),
             ),
             Self::Damaged { path, reason } => write!(f, "{}: damaged: {reason}", path.display()),
@@ -77,6 +98,8 @@ impl std::error::Error for Error {
             Self::Write { source, .. } | Self::Read { source, .. } => Some(source),
             Self::SendLoop
             | Self::NotASong { .. }
+            | Self::NotAPreset { .. }
+            | Self::OtherModule { .. }
             | Self::NewerVersion { .. }
             | Self::Damaged { .. } => None,
         }
