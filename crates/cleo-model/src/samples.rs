@@ -492,17 +492,30 @@ pub(crate) fn export_embedded(song: &mut Song, song_path: &Path) -> Result<(), E
     Ok(())
 }
 
-/// The sample's name with every character no system takes in a file name as `_`.
-// shortcut: Windows' reserved names (`CON`, `NUL`, …) and trailing dots or spaces are kept, so
-// such a sample fails to save by path there; upgrade when a user names a sample so.
+/// The sample's name with every character no system takes in a file name as `_`, and `_` after a
+/// Windows device name (`AUX`, `com1.v2`), which Windows opens as the device whatever follows its
+/// first dot. Trailing dots and spaces stay: the export's extension follows them.
 fn file_name_of(name: &str) -> String {
-    name.chars()
+    let mut file: String = name
+        .chars()
         .map(|c| match c {
             '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '_',
             c if c.is_control() => '_',
             c => c,
         })
-        .collect()
+        .collect();
+    let base = file.split('.').next().unwrap_or_default();
+    let device = base.trim_end().to_ascii_uppercase();
+    let numbered = |prefix: &str| {
+        let mut digit = device.strip_prefix(prefix).unwrap_or_default().chars();
+        matches!((digit.next(), digit.next()), (Some(c), None) if "0123456789¹²³".contains(c))
+    };
+    let named = ["CON", "PRN", "AUX", "NUL"].contains(&device.as_str());
+    if named || numbered("COM") || numbered("LPT") {
+        let end = base.len();
+        file.insert(end, '_');
+    }
+    file
 }
 
 /// `path` from `dir`, both absolute, with `/` separators; `None` on another Windows drive.
@@ -1228,6 +1241,23 @@ pub(crate) mod tests {
             free_name(&dir.0.join("Kick.v2"), "wav"),
             dir.0.join("Kick.v2.wav")
         );
+    }
+
+    #[test]
+    fn a_windows_device_name_gets_an_underscore() {
+        for (name, file) in [
+            ("Aux", "Aux_"),
+            ("con.v2", "con_.v2"),
+            ("NUL .x", "NUL _.x"),
+            ("COM1", "COM1_"),
+            ("lpt¹", "lpt¹_"),
+            ("COM10", "COM10"),
+            ("Console", "Console"),
+            ("Kick.", "Kick."),
+            ("A/B:c", "A_B_c"),
+        ] {
+            assert_eq!(file_name_of(name), file, "{name}");
+        }
     }
 
     #[test]
