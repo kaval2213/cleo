@@ -4,16 +4,20 @@ mod archive;
 pub mod clipboard;
 mod file;
 mod model;
+mod overview;
 mod preset;
 mod samples;
 mod song;
 pub mod undo;
+mod worker;
 mod writing;
 
 pub use archive::{open_song, save_song};
 pub use model::Model;
+pub use overview::{BLOCK, Overview};
 pub use preset::{open_preset, save_preset};
 pub use samples::{Broken, Location, Missing, Sample, SaveMode, Settings};
+pub use worker::{Done, Job, JobId, SampleWorker};
 pub use writing::write_file;
 
 pub use song::{
