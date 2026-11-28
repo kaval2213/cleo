@@ -13,6 +13,7 @@ cleo-module = { path = "../cleo-module" }
 cleo-modules = { path = "../cleo-modules" }
 ron.workspace = true
 serde.workspace = true
+zip.workspace = true
 
 [dev-dependencies]
 cleo-theory = { path = "../cleo-theory" }

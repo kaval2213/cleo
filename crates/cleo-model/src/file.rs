@@ -87,6 +87,8 @@ struct InfoFile {
     email: String,
     website: String,
     year: String,
+    /// The picture's entry in the song's archive.
+    picture: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -316,8 +318,21 @@ struct OutputFile {
     channel: usize,
 }
 
+/// `picture.<png|jpg|gif>` by the picture's content.
+pub(crate) fn picture_entry(picture: &[u8]) -> String {
+    let extension = if picture.starts_with(b"\x89PNG") {
+        "png"
+    } else if picture.starts_with(b"GIF8") {
+        "gif"
+    } else {
+        // The UI sets only PNG, JPEG or GIF pictures.
+        "jpg"
+    };
+    format!("picture.{extension}")
+}
+
 /// The song's `song.ron`, ending in a new line.
-pub fn song_to_ron(song: &Song) -> String {
+pub(crate) fn song_to_ron(song: &Song) -> String {
     let timeline = &song.transport.timeline;
     let bars = (0..BARS)
         .filter(|&bar| {
@@ -359,8 +374,13 @@ pub fn song_to_ron(song: &Song) -> String {
 }
 
 /// The song in `text` and the ids of the modules it skipped, which this build does not know.
-/// `path` names the file in the errors.
-pub fn song_from_ron(path: &Path, text: &str) -> Result<(Song, Vec<String>), Error> {
+/// `path` names the file in the errors; `entry` reads an entry of the song's archive by name,
+/// `None` when there is none.
+pub(crate) fn song_from_ron(
+    path: &Path,
+    text: &str,
+    mut entry: impl FnMut(&str) -> Result<Option<Vec<u8>>, Error>,
+) -> Result<(Song, Vec<String>), Error> {
     let damaged = |reason: String| Error::Damaged {
         path: path.to_owned(),
         reason,
@@ -391,7 +411,12 @@ pub fn song_from_ron(path: &Path, text: &str) -> Result<(Song, Vec<String>), Err
     }
     let file = SongFile::<StateIn>::deserialize(migrate(value, version))
         .map_err(|error| damaged(error.to_string()))?;
-    song(file).map_err(|error| damaged(error.to_string()))
+    let picture = file.info.picture.clone();
+    let (mut song, unknown) = song(file).map_err(|error| damaged(error.to_string()))?;
+    if let Some(picture) = picture {
+        song.info.picture = entry(&picture)?;
+    }
+    Ok((song, unknown))
 }
 
 /// A song of an older version brought to `VERSION`, one version at a time.
@@ -716,6 +741,7 @@ impl From<&Info> for InfoFile {
             email: info.email.clone(),
             website: info.website.clone(),
             year: info.year.clone(),
+            picture: info.picture.as_deref().map(picture_entry),
         }
     }
 }
@@ -832,7 +858,7 @@ impl From<&Routing> for RoutingFile {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use cleo_modules::{Pattern, ProbeState};
 
@@ -841,7 +867,7 @@ mod tests {
     }
 
     fn read(text: &str) -> (Song, Vec<String>) {
-        song_from_ron(path(), text).unwrap()
+        song_from_ron(path(), text, |_| Ok(None)).unwrap()
     }
 
     fn fill_bass(track: &mut Track) {
@@ -903,7 +929,7 @@ mod tests {
     }
 
     /// Every field of the song off its default.
-    fn full_song() -> Song {
+    pub(crate) fn full_song() -> Song {
         let mut song = Song::new(133);
         song.info = Info {
             name: "Night \"drive\"".to_owned(),
@@ -1001,7 +1027,7 @@ mod tests {
     #[test]
     fn newer_version_is_refused_naming_both() {
         let text = song_to_ron(&Song::new(125)).replacen("version: 1,", "version: 7,", 1);
-        let error = song_from_ron(path(), &text).unwrap_err();
+        let error = song_from_ron(path(), &text, |_| Ok(None)).unwrap_err();
         assert!(matches!(
             error,
             Error::NewerVersion {
@@ -1018,12 +1044,15 @@ mod tests {
     fn not_a_song_is_refused() {
         for text in ["(format: \"cleo-preset\")", "[1, 2]", "(version: 1)"] {
             assert!(
-                matches!(song_from_ron(path(), text), Err(Error::NotASong { .. })),
+                matches!(
+                    song_from_ron(path(), text, |_| Ok(None)),
+                    Err(Error::NotASong { .. })
+                ),
                 "{text}",
             );
         }
         assert!(matches!(
-            song_from_ron(path(), "(format: \"cleo-song\", tracks: 3)"),
+            song_from_ron(path(), "(format: \"cleo-song\", tracks: 3)", |_| Ok(None)),
             Err(Error::Damaged { .. }),
         ));
     }

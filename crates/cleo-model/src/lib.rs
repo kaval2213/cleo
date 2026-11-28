@@ -1,5 +1,6 @@
 //! Cleo's song, the truth the engine and the UI follow, and the rules that edit it.
 
+mod archive;
 pub mod clipboard;
 mod file;
 mod model;
@@ -7,7 +8,7 @@ mod song;
 pub mod undo;
 mod writing;
 
-pub use file::{song_from_ron, song_to_ron};
+pub use archive::{open_song, save_song};
 pub use model::Model;
 pub use writing::write_file;
 
@@ -25,6 +26,10 @@ pub enum Error {
     SendLoop,
     /// The file as it was is kept.
     Write {
+        path: PathBuf,
+        source: io::Error,
+    },
+    Read {
         path: PathBuf,
         source: io::Error,
     },
@@ -48,7 +53,9 @@ impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::SendLoop => f.write_str("the send would close a loop"),
-            Self::Write { path, source } => write!(f, "{}: {source}", path.display()),
+            Self::Write { path, source } | Self::Read { path, source } => {
+                write!(f, "{}: {source}", path.display())
+            }
             Self::NotASong { path } => write!(f, "{}: not a Cleo song", path.display()),
             Self::NewerVersion {
                 path,
@@ -67,7 +74,7 @@ impl fmt::Display for Error {
 impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::Write { source, .. } => Some(source),
+            Self::Write { source, .. } | Self::Read { source, .. } => Some(source),
             Self::SendLoop
             | Self::NotASong { .. }
             | Self::NewerVersion { .. }
