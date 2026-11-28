@@ -340,14 +340,14 @@ mod tests {
         let first = add(&mut song, "probe-effect");
         let second = add(&mut song, "probe-effect");
         song.set_send(first, 0, Some(send_to(second))).unwrap();
-        assert_eq!(
+        assert!(matches!(
             song.set_send(second, 2, Some(send_to(first))),
             Err(Error::SendLoop),
-        );
-        assert_eq!(
+        ));
+        assert!(matches!(
             song.set_send(first, 1, Some(send_to(first))),
-            Err(Error::SendLoop)
-        );
+            Err(Error::SendLoop),
+        ));
         assert_eq!(song.track(second).sends, [None; 3]);
         assert_eq!(song.track(first).sends, [Some(send_to(second)), None, None]);
     }
