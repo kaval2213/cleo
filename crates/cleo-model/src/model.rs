@@ -344,6 +344,21 @@ impl Model {
         }
     }
 
+    /// The file found for a missing sample, by [`Song::locate_sample`], played at once by its
+    /// users; returns its tempo job, as an import's.
+    pub fn locate_sample(
+        &mut self,
+        id: u32,
+        path: &std::path::Path,
+        file: cleo_formats::SampleFile,
+    ) -> Option<Job> {
+        for (node, edit) in self.song.locate_sample(id, path, file) {
+            self.remote.send(Command::Edit { node, edit });
+        }
+        self.edited = true;
+        self.song.tempo_job(id)
+    }
+
     /// A tempo job's result, by [`Song::set_detected_tempo`]. Not a modification: a load
     /// detects it again.
     pub fn set_detected_tempo(&mut self, id: u32, bpm: f32) {
@@ -1332,7 +1347,7 @@ mod tests {
 
     #[test]
     fn every_edit_marks_modified() {
-        let edits: [NamedEdit; 16] = [
+        let edits: [NamedEdit; 17] = [
             ("bar pattern", |model, uid| {
                 model.set_bar_pattern(uid, 2, Some(3));
             }),
@@ -1387,6 +1402,14 @@ mod tests {
                 let dir = crate::writing::tests::TempDir::new();
                 model.saved();
                 model.export_sample(id, &dir.0.join("Take.wav")).unwrap();
+            }),
+            ("sample located", |model, _| {
+                let id = model.create_sample("Take", data(0.5, 10));
+                let dir = crate::writing::tests::TempDir::new();
+                let path = dir.0.join("Take.wav");
+                crate::samples::tests::write_sample(&path, 0.25, 10);
+                model.saved();
+                model.locate_sample(id, &path, cleo_formats::read_sample(&path).unwrap());
             }),
             ("sample deleted", |model, _| {
                 let id = model.create_sample("Take", data(0.5, 10));

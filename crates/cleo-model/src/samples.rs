@@ -187,6 +187,26 @@ impl Song {
             .collect()
     }
 
+    /// The file found for a missing sample becomes its data, as
+    /// [`set_sample_data`](Self::set_sample_data) puts it; a user's file sample is then of that
+    /// file, an embedded one stays embedded.
+    pub fn locate_sample(
+        &mut self,
+        id: u32,
+        path: &Path,
+        file: SampleFile,
+    ) -> Vec<(NodeId, Box<dyn Any + Send>)> {
+        if let Some(Sample {
+            location: Location::File(stored),
+            ..
+        }) = self.samples.get_mut(&id)
+        {
+            // Gone since it was read: kept as found.
+            *stored = path.canonicalize().unwrap_or_else(|_| path.to_owned());
+        }
+        self.set_sample_data(id, Ok(file))
+    }
+
     /// The job that detects the sample's tempo, for a WAV with none in the song or the file.
     pub fn tempo_job(&self, id: u32) -> Option<Job> {
         let sample = self.samples.get(&id)?;
@@ -1003,6 +1023,25 @@ pub(crate) mod tests {
         let ids: Vec<u32> = opened.missing_samples().iter().map(|row| row.id).collect();
         assert_eq!(ids, [0, 2]);
         assert_eq!(opened.samples[&1].broken, None);
+    }
+
+    #[test]
+    fn a_located_sample_keeps_its_location_type() {
+        let dir = TempDir::new();
+        let wav = dir.0.join("Hit.wav");
+        write_sample(&wav, 0.25, 10);
+        let (mut song, _) =
+            song_from_ron(Path::new("/nowhere/song.cleo"), BROKEN, |_| Ok(None)).unwrap();
+        for id in [0, 2] {
+            song.locate_sample(id, &wav, read_sample(&wav).unwrap());
+        }
+        assert_eq!(
+            song.samples[&0].location,
+            Location::File(wav.canonicalize().unwrap())
+        );
+        assert_eq!(song.samples[&2].location, Location::Embedded);
+        let ids: Vec<u32> = song.missing_samples().iter().map(|row| row.id).collect();
+        assert_eq!(ids, [1]);
     }
 
     fn detect(song: &Song, id: u32) -> f32 {
