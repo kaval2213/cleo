@@ -1163,6 +1163,57 @@ pub(crate) mod tests {
         );
     }
 
+    fn by_path_fixture() -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/by-path/Song.cleo")
+    }
+
+    fn by_path_fixture_song() -> Song {
+        let mut song = Song::new(120);
+        song.create_sample("Take", data(0.25, 100));
+        song.create_sample("Bass", ramp(48000.0, Depth::Int(24), 8_388_608.0));
+        import_now(&mut song, &mp3_path());
+        song
+    }
+
+    fn names_and_data(song: &Song) -> Vec<(&str, &SampleData)> {
+        (song.samples.values())
+            .map(|sample| (sample.name.as_str(), &*sample.data))
+            .collect()
+    }
+
+    /// The fixture was saved on Linux and is checked out on every system, so this is the song
+    /// copied with its samples folder to another one, where the stored absolute paths are gone.
+    #[test]
+    fn a_song_saved_by_path_on_linux_loads_with_its_samples_folder() {
+        let (opened, _) = crate::open_song(&by_path_fixture()).unwrap();
+        assert_eq!(opened.missing_samples(), []);
+        assert_eq!(
+            names_and_data(&opened),
+            names_and_data(&by_path_fixture_song())
+        );
+    }
+
+    #[test]
+    #[ignore = "writes the committed fixture"]
+    fn write_by_path_fixture() {
+        let dir = TempDir::new();
+        let path = dir.0.join("Song.cleo");
+        let mut song = by_path_fixture_song();
+        crate::save_song(&path, &mut song, SaveMode::Include).unwrap();
+        crate::save_song(&path, &mut song, SaveMode::ByPath).unwrap();
+        let target = by_path_fixture().parent().unwrap().to_path_buf();
+        std::fs::create_dir_all(target.join("Song samples")).unwrap();
+        std::fs::copy(&path, by_path_fixture()).unwrap();
+        for entry in std::fs::read_dir(dir.0.join("Song samples")).unwrap() {
+            let entry = entry.unwrap();
+            std::fs::copy(
+                entry.path(),
+                target.join("Song samples").join(entry.file_name()),
+            )
+            .unwrap();
+        }
+    }
+
     #[test]
     fn an_export_is_named_past_every_audio_file_of_its_name() {
         let dir = TempDir::new();
