@@ -1,12 +1,14 @@
 //! The song's samples: the user's files and embedded audio, each file held once in memory.
 
-use crate::Song;
+use crate::{Error, Song};
 use cleo_engine::NodeId;
-use cleo_formats::{Acid, read_sample};
+use cleo_formats::{Acid, read_sample, read_sample_bytes, write_flac, write_wav};
 use cleo_module::{Depth, SampleData, Samples};
+use serde::{Deserialize, Serialize};
 use std::any::Any;
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::io::{self, Cursor, Write};
+use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::SystemTime;
 
@@ -21,9 +23,43 @@ pub struct Sample {
     pub data: Arc<SampleData>,
     /// An MP3's own bytes, which a song including the sample writes as they are.
     pub mp3: Option<Arc<[u8]>>,
+    /// Set when the song's load found no audio for it: the data is then empty.
+    pub broken: Option<Broken>,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+/// Why a sample plays nothing, and what it keeps so that a save writes its references back.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Broken {
+    /// The error's message, naming the file.
+    pub cause: String,
+    /// The path from the song's folder as the song stored it.
+    pub relative: Option<String>,
+}
+
+/// A row of the missing samples dialog.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Missing {
+    pub id: u32,
+    /// The sample's name in the song.
+    pub name: String,
+    /// The path the song stored; `None` for audio the song itself lacked.
+    pub path: Option<PathBuf>,
+    /// The stored path's last element split at `/` and `\` on any system, the name searched for.
+    pub file_name: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SaveMode {
+    /// The song holds the user's files by path.
+    ByPath,
+    /// Every sample travels in the song.
+    Include,
+    /// As `Include`, integer samples as FLAC.
+    Compress,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Settings {
     pub tempo_bpm: Option<f32>,
     /// Beats × 4.
@@ -66,15 +102,11 @@ impl Song {
         let sample = Sample {
             name: stem.to_string_lossy().into_owned(),
             settings: Settings::default(),
-            file_settings: Settings {
-                tempo_bpm: file.acid.tempo_bpm,
-                steps: file.acid.beats.map(|beats| beats as f32 * 4.0),
-                key: file.acid.key,
-                ..Settings::default()
-            },
+            file_settings: Settings::from(file.acid),
             location,
             data: file.data,
             mp3: file.mp3,
+            broken: None,
         };
         Ok((self.add_sample(sample), true))
     }
@@ -94,6 +126,7 @@ impl Song {
             location: Location::Embedded,
             data: Arc::new(data),
             mp3: None,
+            broken: None,
         })
     }
 
@@ -125,14 +158,273 @@ impl Song {
         ids.iter()
             .map(|id| match self.samples.get(id) {
                 Some(sample) => Arc::clone(&sample.data),
-                None => Arc::new(SampleData::new(
-                    44100.0,
-                    Depth::Float,
-                    Samples::F32([].into()),
-                )),
+                None => silence(),
             })
             .collect()
     }
+
+    /// Every broken sample, one row each: what locating or listening to any one of them shows.
+    pub fn missing_samples(&self) -> Vec<Missing> {
+        (self.samples.iter())
+            .filter(|(_, sample)| sample.broken.is_some())
+            .map(|(&id, sample)| {
+                let path = match &sample.location {
+                    Location::File(path) => Some(path.clone()),
+                    Location::Embedded => None,
+                };
+                let file_name = match &path {
+                    Some(path) => file_name(&path.to_string_lossy()).to_owned(),
+                    None => sample.name.clone(),
+                };
+                Missing {
+                    id,
+                    name: sample.name.clone(),
+                    path,
+                    file_name,
+                }
+            })
+            .collect()
+    }
+}
+
+/// The last element of a stored path, split at `/` and `\` whatever the system, so a song made
+/// on Windows finds its files by name on Linux.
+fn file_name(path: &str) -> &str {
+    path.rsplit(['/', '\\']).next().unwrap_or(path)
+}
+
+fn silence() -> Arc<SampleData> {
+    Arc::new(SampleData::new(
+        44100.0,
+        Depth::Float,
+        Samples::F32([].into()),
+    ))
+}
+
+impl From<Acid> for Settings {
+    fn from(acid: Acid) -> Self {
+        Self {
+            tempo_bpm: acid.tempo_bpm,
+            steps: acid.beats.map(|beats| beats as f32 * 4.0),
+            key: acid.key,
+            ..Self::default()
+        }
+    }
+}
+
+impl Settings {
+    /// The edge rule on values read from a file: clamped to their ranges, a NaN or a tempo or
+    /// length of 0 and below none.
+    pub(crate) fn clamped(self) -> Self {
+        let positive = |value: Option<f32>| value.filter(|value| *value > 0.0);
+        let within = |value: Option<f32>, low: f32, high: f32| {
+            value
+                .filter(|value| !value.is_nan())
+                .map(|value| value.clamp(low, high))
+        };
+        Self {
+            tempo_bpm: positive(self.tempo_bpm),
+            steps: positive(self.steps),
+            key: self.key.map(|key| key.min(11)),
+            fine_tune_cents: within(self.fine_tune_cents, -100.0, 100.0),
+            gain_db: within(self.gain_db, -36.0, 12.0),
+            ..self
+        }
+    }
+}
+
+/// Where a sample's audio is in a song file.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum Stored {
+    /// An entry of the song's archive, by its name.
+    Entry(String),
+    /// The user's file: its path as the saving system writes it, and from the song's folder with
+    /// `/`.
+    File {
+        path: String,
+        relative: Option<String>,
+    },
+    /// A broken embedded sample: the song has no audio for it.
+    Nothing,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Encoding {
+    Wav,
+    Flac,
+    Mp3,
+}
+
+/// Where each sample's audio goes when the song is saved in `mode` into the folder `dir`
+/// (canonical; `None` when unknown, then no path from it).
+pub(crate) fn stored(song: &Song, mode: SaveMode, dir: Option<&Path>) -> BTreeMap<u32, Stored> {
+    (song.samples.iter())
+        .map(|(&id, sample)| {
+            let stored = match (&sample.location, &sample.broken) {
+                (Location::Embedded, Some(_)) => Stored::Nothing,
+                (Location::File(path), Some(broken)) => Stored::File {
+                    path: path.to_string_lossy().into_owned(),
+                    relative: broken.relative.clone(),
+                },
+                (Location::File(path), None) if mode == SaveMode::ByPath => Stored::File {
+                    path: path.to_string_lossy().into_owned(),
+                    relative: dir.and_then(|dir| relative(dir, path)),
+                },
+                _ => Stored::Entry(entry_name(id, sample.encoding(mode))),
+            };
+            (id, stored)
+        })
+        .collect()
+}
+
+fn entry_name(id: u32, encoding: Encoding) -> String {
+    let extension = match encoding {
+        Encoding::Wav => "wav",
+        Encoding::Flac => "flac",
+        Encoding::Mp3 => "mp3",
+    };
+    format!("samples/{id}.{extension}")
+}
+
+/// `path` from `dir`, both absolute, with `/` separators; `None` on another Windows drive.
+// shortcut: on Linux and macOS a path to another volume goes through `..` up to `/`, so a song
+// moved without that volume tries a path that most likely does not exist, then `path`; upgrade to
+// a device check if such a path ever finds a wrong file.
+fn relative(dir: &Path, path: &Path) -> Option<String> {
+    let dir: Vec<Component> = dir.components().collect();
+    let path: Vec<Component> = path.components().collect();
+    if dir.first() != path.first() {
+        return None;
+    }
+    let common = (dir.iter().zip(&path)).take_while(|(a, b)| a == b).count();
+    let ups = std::iter::repeat_n("..".into(), dir.len() - common);
+    let downs = path[common..]
+        .iter()
+        .map(|part| part.as_os_str().to_string_lossy());
+    Some(ups.chain(downs).collect::<Vec<_>>().join("/"))
+}
+
+impl Sample {
+    fn encoding(&self, mode: SaveMode) -> Encoding {
+        let flac = matches!(self.data.depth(), Depth::Int(bits) if bits <= 24)
+            && (self.data.fs() <= 96000.0);
+        if self.mp3.is_some() {
+            Encoding::Mp3
+        } else if (mode == SaveMode::Compress) && flac {
+            Encoding::Flac
+        } else {
+            Encoding::Wav
+        }
+    }
+
+    /// Writes the sample's entry of a song saved in `mode`.
+    pub(crate) fn write_entry(&self, mode: SaveMode, out: &mut impl Write) -> io::Result<()> {
+        match (self.encoding(mode), &self.mp3) {
+            (Encoding::Mp3, Some(mp3)) => out.write_all(mp3),
+            (Encoding::Flac, _) => write_flac(out, &self.data),
+            _ => {
+                // The zip's writer cannot seek back to the WAV header's sizes.
+                let mut wav = Cursor::new(Vec::new());
+                write_wav(&mut wav, &self.data)?;
+                out.write_all(wav.get_ref())
+            }
+        }
+    }
+
+    /// The sample stored in the song at `song_path`, broken when its audio cannot be read; the
+    /// file settings are the song's for audio in the song, the file's own for a user's file.
+    pub(crate) fn open(
+        song_path: &Path,
+        name: String,
+        settings: Settings,
+        file_settings: Settings,
+        stored: Stored,
+        entry: &mut impl FnMut(&str) -> Result<Option<Vec<u8>>, Error>,
+    ) -> Self {
+        let (location, loaded, relative) = match stored {
+            Stored::Entry(entry_name) => {
+                let named = song_path.join(&entry_name);
+                let loaded = match entry(&entry_name) {
+                    Ok(Some(bytes)) => read_sample_bytes(&named, bytes)
+                        .map(|file| Loaded {
+                            data: Arc::new(file.data),
+                            mp3: file.mp3.map(Arc::from),
+                            acid: Acid::default(),
+                        })
+                        .map_err(|error| error.to_string()),
+                    Ok(None) => Err(format!("{}: missing from the song", named.display())),
+                    Err(error) => Err(error.to_string()),
+                };
+                (Location::Embedded, loaded, None)
+            }
+            Stored::File { path, relative } => {
+                let dir = song_path.parent().unwrap_or(Path::new(""));
+                match open_file(dir, &path, relative.as_deref()) {
+                    Ok((canonical, loaded)) => (Location::File(canonical), Ok(loaded), None),
+                    Err(error) => (
+                        Location::File(path.into()),
+                        Err(error.to_string()),
+                        relative,
+                    ),
+                }
+            }
+            Stored::Nothing => (
+                Location::Embedded,
+                Err(format!("{}: no audio for {name}", song_path.display())),
+                None,
+            ),
+        };
+        let (data, mp3, file_settings, broken) = match loaded {
+            Ok(loaded) => {
+                let file_settings = match location {
+                    Location::Embedded => file_settings,
+                    // The user's file may have changed since the save.
+                    Location::File(_) => Settings::from(loaded.acid),
+                };
+                (loaded.data, loaded.mp3, file_settings, None)
+            }
+            Err(cause) => (
+                silence(),
+                None,
+                file_settings,
+                Some(Broken { cause, relative }),
+            ),
+        };
+        Self {
+            name,
+            settings,
+            file_settings,
+            location,
+            data,
+            mp3,
+            broken,
+        }
+    }
+}
+
+/// The user's file by `relative` from `dir` (a song moved with its samples), else by `path`;
+/// the error is the first existing candidate's, or the stored path's when none exists.
+fn open_file(
+    dir: &Path,
+    path: &str,
+    relative: Option<&str>,
+) -> Result<(PathBuf, Loaded), cleo_formats::Error> {
+    let by_relative = relative.map(|relative| {
+        (relative.split(['/', '\\'])).fold(dir.to_owned(), |path, part| path.join(part))
+    });
+    let mut missing = None;
+    for candidate in by_relative.into_iter().chain([PathBuf::from(path)]) {
+        match candidate.canonicalize() {
+            Ok(canonical) => return Ok((canonical.clone(), load(&canonical)?)),
+            Err(source) => {
+                missing = Some(cleo_formats::Error::Io {
+                    path: candidate,
+                    source,
+                });
+            }
+        }
+    }
+    Err(missing.expect("the stored path is a candidate"))
 }
 
 struct Loaded {
@@ -207,6 +499,7 @@ fn load(canonical: &Path) -> Result<Loaded, cleo_formats::Error> {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::file::{song_from_ron, song_to_ron};
     use crate::writing::tests::TempDir;
     use cleo_modules::{ModuleState, ProbeState};
     use std::fs::File;
@@ -231,6 +524,234 @@ pub(crate) mod tests {
         let mut state = ProbeState::default();
         state.sample = Some(sample);
         song.add(ModuleState::Probe(state), "Probe")
+    }
+
+    fn ramp(fs: f64, depth: Depth, full: f32) -> SampleData {
+        // Whole steps of the depth, so every form writes them back exactly.
+        let ramp = (0..100).map(|i| (i as f32 - 50.0) * 7.0 / full).collect();
+        SampleData::new(fs, depth, Samples::F32([ramp].into()))
+    }
+
+    fn mp3_path() -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../cleo-formats/tests/data/mono-44100-128k.mp3")
+    }
+
+    fn entry_names(path: &Path) -> Vec<String> {
+        let mut archive = zip::ZipArchive::new(File::open(path).unwrap()).unwrap();
+        (0..archive.len())
+            .map(|index| {
+                archive
+                    .by_index(index)
+                    .unwrap()
+                    .name()
+                    .unwrap()
+                    .into_owned()
+            })
+            .filter(|name| name.starts_with("samples/"))
+            .collect()
+    }
+
+    /// A 16-bit file, a 24-bit and a float recording, an MP3 and a 16-bit recording at
+    /// 192000 Hz, saved in `mode`: the entries written, and the song as saved and as opened.
+    fn saved(mode: SaveMode) -> (Vec<String>, Song, Song) {
+        let dir = TempDir::new();
+        let wav = dir.0.join("Loop.wav");
+        write_sample(&wav, 0.25, 100);
+        let mut song = Song::new(120);
+        let (file, _) = song.import_sample(&wav).unwrap();
+        song.samples.get_mut(&file).unwrap().file_settings.tempo_bpm = Some(128.0);
+        song.create_sample("deep", ramp(48000.0, Depth::Int(24), 8_388_608.0));
+        song.create_sample("float", ramp(96000.0, Depth::Float, 1000.0));
+        song.import_sample(&mp3_path()).unwrap();
+        let fast = Samples::I16 {
+            channels: [vec![1000; 100].into()].into(),
+            scale: 1.0 / 32768.0,
+        };
+        song.create_sample("fast", SampleData::new(192000.0, Depth::Int(16), fast));
+        let path = dir.0.join("song.cleo");
+        crate::save_song(&path, &mut song, mode).unwrap();
+        let (opened, _) = crate::open_song(&path).unwrap();
+        (entry_names(&path), song, opened)
+    }
+
+    #[test]
+    fn include_then_load_gives_the_same_samples() {
+        let (entries, song, opened) = saved(SaveMode::Include);
+        assert_eq!(
+            entries,
+            [
+                "samples/0.wav",
+                "samples/1.wav",
+                "samples/2.wav",
+                "samples/3.mp3",
+                "samples/4.wav"
+            ],
+        );
+        assert!(
+            (song.samples.values()).all(|sample| sample.location == Location::Embedded),
+            "included samples are the song's own",
+        );
+        assert_eq!(opened.samples, song.samples);
+        assert_eq!(opened.samples[&0].file_settings.tempo_bpm, Some(128.0));
+        assert_eq!(
+            opened.samples[&3].mp3.as_deref(),
+            Some(&*std::fs::read(mp3_path()).unwrap()),
+        );
+    }
+
+    #[test]
+    fn compress_writes_integers_as_flac_and_the_rest_as_include() {
+        let (entries, song, opened) = saved(SaveMode::Compress);
+        assert_eq!(
+            entries,
+            [
+                "samples/0.flac",
+                "samples/1.flac",
+                "samples/2.wav",
+                "samples/3.mp3",
+                "samples/4.wav"
+            ],
+        );
+        assert_eq!(opened.samples, song.samples);
+    }
+
+    #[test]
+    fn a_moved_song_finds_its_samples_by_the_path_from_its_folder() {
+        let dir = TempDir::new();
+        let before = dir.0.join("before");
+        std::fs::create_dir_all(before.join("sounds")).unwrap();
+        let wav = before.join("sounds/Loop.wav");
+        write_sample(&wav, 0.25, 100);
+        let mut song = Song::new(120);
+        let (id, _) = song.import_sample(&wav).unwrap();
+        let canonical = before.canonicalize().unwrap();
+        let text = song_to_ron(&song, &stored(&song, SaveMode::ByPath, Some(&canonical)));
+        assert!(
+            text.contains(r#"relative: Some("sounds/Loop.wav")"#),
+            "{text}"
+        );
+        // As saved on Windows.
+        let stored_path = format!("{:?}", wav.canonicalize().unwrap().to_str().unwrap());
+        let text = text.replacen(&stored_path, r#""C:\\Users\\ada\\Loop.wav""#, 1);
+        assert!(text.contains(r"C:\\Users\\ada"), "{text}");
+        let after = dir.0.join("after");
+        std::fs::rename(&before, &after).unwrap();
+
+        let (opened, _) = song_from_ron(&after.join("song.cleo"), &text, |_| Ok(None)).unwrap();
+        let sample = &opened.samples[&id];
+        assert_eq!(sample.broken, None);
+        let moved = after.join("sounds/Loop.wav").canonicalize().unwrap();
+        assert_eq!(sample.location, Location::File(moved));
+        assert_eq!(sample.data, song.samples[&id].data);
+    }
+
+    #[test]
+    fn the_path_from_the_folder_goes_up_where_needed() {
+        let path = |text: &str| PathBuf::from(text);
+        assert_eq!(
+            relative(&path("/a/songs"), &path("/a/sounds/x.wav")).as_deref(),
+            Some("../sounds/x.wav"),
+        );
+        assert_eq!(
+            relative(&path("/a/songs"), &path("/a/songs/x.wav")).as_deref(),
+            Some("x.wav"),
+        );
+    }
+
+    /// Two samples of the user's files that are gone, of one file name, and one whose entry the
+    /// song lacks.
+    const BROKEN: &str = r#"(
+        format: "cleo-song",
+        samples: {
+            0: (name: "Kick", path: Some("C:\\kit\\Hit.wav"), relative: Some("../kit/Hit.wav")),
+            1: (name: "Snare", path: Some("/home/ada/Hit.wav")),
+            2: (name: "Take", entry: Some("samples/2.wav")),
+        },
+    )"#;
+
+    #[test]
+    fn missing_samples_are_one_row_each() {
+        let (song, _) =
+            song_from_ron(Path::new("/nowhere/song.cleo"), BROKEN, |_| Ok(None)).unwrap();
+        let row = |id, name: &str, path: Option<&str>, file_name: &str| Missing {
+            id,
+            name: name.to_owned(),
+            path: path.map(PathBuf::from),
+            file_name: file_name.to_owned(),
+        };
+        assert_eq!(
+            song.missing_samples(),
+            [
+                row(0, "Kick", Some(r"C:\kit\Hit.wav"), "Hit.wav"),
+                row(1, "Snare", Some("/home/ada/Hit.wav"), "Hit.wav"),
+                row(2, "Take", None, "Take"),
+            ],
+        );
+        assert!(
+            (song.samples.values()).all(|sample| sample.data.frames() == 0),
+            "a broken sample plays nothing",
+        );
+    }
+
+    #[test]
+    fn a_broken_sample_is_saved_with_its_references() {
+        let (song, _) =
+            song_from_ron(Path::new("/nowhere/song.cleo"), BROKEN, |_| Ok(None)).unwrap();
+        let text = song_to_ron(
+            &song,
+            &stored(&song, SaveMode::Include, Some(Path::new("/elsewhere"))),
+        );
+        let (again, _) =
+            song_from_ron(Path::new("/nowhere/song.cleo"), &text, |_| Ok(None)).unwrap();
+        assert_eq!(again.missing_samples(), song.missing_samples());
+        assert!(
+            text.contains(r#"relative: Some("../kit/Hit.wav")"#),
+            "{text}"
+        );
+        assert_eq!(again.samples[&2].broken.as_ref().unwrap().relative, None);
+    }
+
+    #[test]
+    fn failed_decode_makes_the_sample_broken() {
+        let dir = TempDir::new();
+        let wav = dir.0.join("Loop.wav");
+        write_sample(&wav, 0.25, 100);
+        let mut song = Song::new(120);
+        song.import_sample(&wav).unwrap();
+        let path = dir.0.join("song.cleo");
+        crate::save_song(&path, &mut song, SaveMode::ByPath).unwrap();
+        std::fs::write(&wav, b"RIFF\x04\0\0\0WAVE").unwrap();
+
+        let (opened, _) = crate::open_song(&path).unwrap();
+        let missing = opened.missing_samples();
+        assert_eq!(missing.len(), 1);
+        assert_eq!(missing[0].file_name, "Loop.wav");
+        let cause = &opened.samples[&0].broken.as_ref().unwrap().cause;
+        assert!(
+            cause.contains("Loop.wav") && cause.contains("damaged"),
+            "{cause}"
+        );
+        assert_eq!(opened.samples[&0].data.frames(), 0);
+    }
+
+    #[test]
+    fn locate_lists_every_broken_sample() {
+        let dir = TempDir::new();
+        let mut song = Song::new(120);
+        for name in ["a", "b", "c"] {
+            let wav = dir.0.join(format!("{name}.wav"));
+            write_sample(&wav, 0.25, 10);
+            song.import_sample(&wav).unwrap();
+        }
+        let path = dir.0.join("song.cleo");
+        crate::save_song(&path, &mut song, SaveMode::ByPath).unwrap();
+        for name in ["a", "c"] {
+            std::fs::remove_file(dir.0.join(format!("{name}.wav"))).unwrap();
+        }
+        let (opened, _) = crate::open_song(&path).unwrap();
+        let ids: Vec<u32> = opened.missing_samples().iter().map(|row| row.id).collect();
+        assert_eq!(ids, [0, 2]);
+        assert_eq!(opened.samples[&1].broken, None);
     }
 
     #[test]

@@ -147,6 +147,22 @@ pub fn read_sample_with_progress(
         path: path.to_owned(),
         source,
     })?;
+    let file = decode_bytes(path, bytes, progress)?;
+    progress(1.0);
+    Ok(file)
+}
+
+/// [`read_sample`] of a file held in memory, such as a song's entry; `path` names it in the
+/// errors.
+pub fn read_sample_bytes(path: &Path, bytes: Vec<u8>) -> Result<SampleFile, Error> {
+    decode_bytes(path, bytes, &mut |_| {})
+}
+
+fn decode_bytes(
+    path: &Path,
+    bytes: Vec<u8>,
+    progress: &mut dyn FnMut(f32),
+) -> Result<SampleFile, Error> {
     let format = sniff(&bytes).ok_or_else(|| Error::UnknownFormat {
         path: path.to_owned(),
     })?;
@@ -162,7 +178,6 @@ pub fn read_sample_with_progress(
             coding,
         },
     })?;
-    progress(1.0);
     if format == Format::Mp3 {
         file.mp3 = Some(bytes);
     }

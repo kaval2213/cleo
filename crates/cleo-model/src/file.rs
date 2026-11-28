@@ -4,6 +4,7 @@
 //! the reader, which parses to a `Value` first, finds enums written as names (`"volume"`).
 
 use crate::Error;
+use crate::samples::{Sample, Settings, Stored};
 use crate::song::{
     Beatrice, Colour, Info, LearnedControl, Loop, Master, Routing, Song, Step, Track, Transport,
 };
@@ -57,6 +58,7 @@ struct SongFile<S> {
     tracks: Vec<TrackFile<S>>,
     beatrice: BeatriceFile,
     master: MasterFile,
+    samples: BTreeMap<u32, SampleFile>,
     routing: RoutingFile,
 }
 
@@ -71,6 +73,7 @@ impl<S> Default for SongFile<S> {
             tracks: Vec::new(),
             beatrice: BeatriceFile::default(),
             master: MasterFile::default(),
+            samples: BTreeMap::new(),
             routing: RoutingFile::default(),
         }
     }
@@ -89,6 +92,20 @@ struct InfoFile {
     year: String,
     /// The picture's entry in the song's archive.
     picture: Option<String>,
+}
+
+/// One of `entry` (audio in the song) and `path` (the user's file); neither for a broken
+/// sample whose audio the song lacked.
+#[derive(Default, Serialize, Deserialize)]
+#[serde(default)]
+struct SampleFile {
+    name: String,
+    settings: Settings,
+    /// The song keeps them for audio in the song, which carries no `acid` chunk.
+    file_settings: Settings,
+    entry: Option<String>,
+    path: Option<String>,
+    relative: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -331,8 +348,8 @@ pub(crate) fn picture_entry(picture: &[u8]) -> String {
     format!("picture.{extension}")
 }
 
-/// The song's `song.ron`, ending in a new line.
-pub(crate) fn song_to_ron(song: &Song) -> String {
+/// The song's `song.ron` with its samples where `stored` says, ending in a new line.
+pub(crate) fn song_to_ron(song: &Song, stored: &BTreeMap<u32, Stored>) -> String {
     let timeline = &song.transport.timeline;
     let bars = (0..BARS)
         .filter(|&bar| {
@@ -362,6 +379,24 @@ pub(crate) fn song_to_ron(song: &Song) -> String {
                 .map(|learned| learned_file(learned, None))
                 .collect(),
         },
+        samples: (song.samples.iter())
+            .map(|(id, sample)| {
+                let (entry, path, relative) = match &stored[id] {
+                    Stored::Entry(entry) => (Some(entry.clone()), None, None),
+                    Stored::File { path, relative } => (None, Some(path.clone()), relative.clone()),
+                    Stored::Nothing => (None, None, None),
+                };
+                let file = SampleFile {
+                    name: sample.name.clone(),
+                    settings: sample.settings,
+                    file_settings: sample.file_settings,
+                    entry,
+                    path,
+                    relative,
+                };
+                (*id, file)
+            })
+            .collect(),
         routing: RoutingFile::from(&song.routing),
     };
     to_ron(&file)
@@ -431,13 +466,35 @@ pub(crate) fn song_from_ron(
     let (value, version) = parse(path, text, FORMAT, VERSION, || Error::NotASong {
         path: path.to_owned(),
     })?;
-    let file = SongFile::<StateIn>::deserialize(migrate(value, version))
+    let mut file = SongFile::<StateIn>::deserialize(migrate(value, version))
         .map_err(|error| damaged(error.to_string()))?;
     let picture = file.info.picture.clone();
+    let samples = std::mem::take(&mut file.samples);
     let (mut song, unknown) = song(file).map_err(|error| damaged(error.to_string()))?;
     if let Some(picture) = picture {
         song.info.picture = entry(&picture)?;
     }
+    song.samples = (samples.into_iter())
+        .map(|(id, file)| {
+            let stored = match (file.entry, file.path) {
+                (Some(entry), _) => Stored::Entry(entry),
+                (None, Some(path)) => Stored::File {
+                    path,
+                    relative: file.relative,
+                },
+                (None, None) => Stored::Nothing,
+            };
+            let sample = Sample::open(
+                path,
+                file.name,
+                file.settings.clamped(),
+                file.file_settings.clamped(),
+                stored,
+                &mut entry,
+            );
+            (id, sample)
+        })
+        .collect();
     Ok((song, unknown))
 }
 
@@ -1018,10 +1075,10 @@ pub(crate) mod tests {
     #[test]
     fn song_round_trip_gives_the_same_ron() {
         let song = full_song();
-        let text = song_to_ron(&song);
+        let text = song_to_ron(&song, &BTreeMap::new());
         let (read, unknown) = read(&text);
         assert_eq!(unknown, Vec::<String>::new());
-        assert_eq!(song_to_ron(&read), text);
+        assert_eq!(song_to_ron(&read, &BTreeMap::new()), text);
         assert_eq!(read, song);
         assert!(!text.contains('\r'));
         assert!(text.ends_with(")\n"));
@@ -1029,7 +1086,7 @@ pub(crate) mod tests {
 
     #[test]
     fn a_new_song_writes_only_what_it_has() {
-        let text = song_to_ron(&Song::new(125));
+        let text = song_to_ron(&Song::new(125), &BTreeMap::new());
         assert_eq!(read(&text).0, Song::new(125));
         assert!(text.contains("bars: {}"), "{text}");
     }
@@ -1038,7 +1095,7 @@ pub(crate) mod tests {
     fn unknown_module_is_skipped_and_listed() {
         let mut song = full_song();
         let effect = song.tracks[0].uid;
-        let mut text = song_to_ron(&song);
+        let mut text = song_to_ron(&song, &BTreeMap::new());
         text = text.replacen("module: \"probe-effect\"", "module: \"from-the-future\"", 1);
         let (read, unknown) = self::read(&text);
         assert_eq!(unknown, ["from-the-future"]);
@@ -1048,7 +1105,11 @@ pub(crate) mod tests {
 
     #[test]
     fn newer_version_is_refused_naming_both() {
-        let text = song_to_ron(&Song::new(125)).replacen("version: 1,", "version: 7,", 1);
+        let text = song_to_ron(&Song::new(125), &BTreeMap::new()).replacen(
+            "version: 1,",
+            "version: 7,",
+            1,
+        );
         let error = song_from_ron(path(), &text, |_| Ok(None)).unwrap_err();
         assert!(matches!(
             error,
@@ -1129,7 +1190,10 @@ pub(crate) mod tests {
     #[test]
     fn bom_and_crlf_are_read() {
         let song = full_song();
-        let text = format!("\u{feff}{}", song_to_ron(&song).replace('\n', "\r\n"));
+        let text = format!(
+            "\u{feff}{}",
+            song_to_ron(&song, &BTreeMap::new()).replace('\n', "\r\n")
+        );
         assert_eq!(read(&text).0, song);
     }
 
@@ -1174,6 +1238,6 @@ pub(crate) mod tests {
             })
             .collect();
         song.track_mut(uid).sequences = vec![Sequence::new(0, 2, 960, events)];
-        assert_eq!(read(&song_to_ron(&song)).0, song);
+        assert_eq!(read(&song_to_ron(&song, &BTreeMap::new())).0, song);
     }
 }

@@ -1,7 +1,8 @@
 //! The `.cleo` song: a zip archive of `song.ron` deflated beside its picture stored.
 
 use crate::file::{picture_entry, song_from_ron, song_to_ron};
-use crate::{Error, Song, write_file};
+use crate::samples::{SaveMode, Stored, stored};
+use crate::{Error, Location, Song, write_file};
 use std::fs::File;
 use std::io::{self, BufReader, Read, Write};
 use std::path::Path;
@@ -11,21 +12,41 @@ use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
 const SONG: &str = "song.ron";
 
-/// Writes the song as a whole new file, so a failed save keeps the old one.
-pub fn save_song(path: &Path, song: &Song) -> Result<(), Error> {
+/// Writes the song as a whole new file, so a failed save keeps the old one; the samples it
+/// includes are then the song's own.
+pub fn save_song(path: &Path, song: &mut Song, mode: SaveMode) -> Result<(), Error> {
     let options = |method| SimpleFileOptions::default().compression_method(method);
+    let dir = std::path::absolute(path)
+        .ok()
+        .and_then(|path| path.parent()?.canonicalize().ok());
+    let stored = stored(song, mode, dir.as_deref());
     write_file(path, |file| {
         let mut zip = ZipWriter::new(file);
         zip.start_file(SONG, options(CompressionMethod::Deflated))?;
-        zip.write_all(song_to_ron(song).as_bytes())?;
+        zip.write_all(song_to_ron(song, &stored).as_bytes())?;
+        // Pictures and audio are compressed already, or barely deflate.
         if let Some(picture) = &song.info.picture {
-            // Pictures are compressed already.
             zip.start_file(picture_entry(picture), options(CompressionMethod::Stored))?;
             zip.write_all(picture)?;
         }
+        for (id, stored) in &stored {
+            if let Stored::Entry(name) = stored {
+                zip.start_file(name, options(CompressionMethod::Stored))?;
+                song.samples[id].write_entry(mode, &mut zip)?;
+            }
+        }
         zip.finish()?;
         Ok(())
-    })
+    })?;
+    for (id, stored) in &stored {
+        if let Stored::Entry(_) = stored {
+            song.samples
+                .get_mut(id)
+                .expect("stored is by the song's ids")
+                .location = Location::Embedded;
+        }
+    }
+    Ok(())
 }
 
 /// The song in the file and the ids of the modules it skipped, which this build does not know.
@@ -77,6 +98,7 @@ mod tests {
     use super::*;
     use crate::file::tests::full_song;
     use crate::writing::tests::TempDir;
+    use std::collections::BTreeMap;
     use std::path::PathBuf;
 
     const PNG: &[u8] = b"\x89PNG\r\n\x1a\n and the rest";
@@ -110,7 +132,7 @@ mod tests {
     fn saved_song_opens_as_it_was() {
         let dir = TempDir::new();
         let path = dir.0.join("song.cleo");
-        save_song(&path, &fixture_song()).unwrap();
+        save_song(&path, &mut fixture_song(), SaveMode::Include).unwrap();
         assert_eq!(open_song(&path).unwrap(), (fixture_song(), Vec::new()));
         let mut archive = ZipArchive::new(File::open(&path).unwrap()).unwrap();
         let methods: Vec<(String, CompressionMethod)> = (0..archive.len())
@@ -139,7 +161,11 @@ mod tests {
     fn backslash_entry_names_are_read() {
         let dir = TempDir::new();
         let path = dir.0.join("song.cleo");
-        let text = song_to_ron(&fixture_song()).replacen("picture.png", "art/picture.png", 1);
+        let text = song_to_ron(&fixture_song(), &BTreeMap::new()).replacen(
+            "picture.png",
+            "art/picture.png",
+            1,
+        );
         write_zip(
             &path,
             &[
@@ -156,7 +182,7 @@ mod tests {
     fn not_a_zip_is_not_a_cleo_song() {
         let dir = TempDir::new();
         let text = dir.0.join("text.cleo");
-        std::fs::write(&text, song_to_ron(&Song::new(120))).unwrap();
+        std::fs::write(&text, song_to_ron(&Song::new(120), &BTreeMap::new())).unwrap();
         let no_song = dir.0.join("no-song.cleo");
         write_zip(&no_song, &[("picture.png", PNG)]);
         for path in [text, no_song] {
@@ -184,6 +210,6 @@ mod tests {
     #[ignore = "writes the committed fixture"]
     fn write_version_1_fixture() {
         std::fs::create_dir_all(fixture_path().parent().unwrap()).unwrap();
-        save_song(&fixture_path(), &fixture_song()).unwrap();
+        save_song(&fixture_path(), &mut fixture_song(), SaveMode::Include).unwrap();
     }
 }

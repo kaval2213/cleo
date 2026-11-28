@@ -13,7 +13,7 @@ mod writing;
 pub use archive::{open_song, save_song};
 pub use model::Model;
 pub use preset::{open_preset, save_preset};
-pub use samples::{Location, Sample, Settings};
+pub use samples::{Broken, Location, Missing, Sample, SaveMode, Settings};
 pub use writing::write_file;
 
 pub use song::{
