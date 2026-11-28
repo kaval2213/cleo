@@ -10,7 +10,7 @@ publish = false
 [dependencies]
 
 [dev-dependencies]
-midly = { version = "=0.5.3", default-features = false, features = ["std"] }
+midly.workspace = true
 
 [lints]
 workspace = true

@@ -246,6 +246,7 @@ dependencies = [
  "cleo-module",
  "flacenc",
  "hound",
+ "midly",
  "symphonia",
  "which",
 ]

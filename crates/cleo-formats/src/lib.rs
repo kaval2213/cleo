@@ -1,3 +1,4 @@
+mod midi;
 mod mp3;
 mod sample;
 mod wav;
@@ -7,6 +8,7 @@ use std::fmt;
 use std::io;
 use std::path::{Path, PathBuf};
 
+pub use midi::{MidiFile, MidiTrack, Timed, read_midi};
 pub use sample::{Acid, SampleFile};
 pub use write::{AudioWriter, Container, encode_mp3, find_mp3_encoder, write_flac, write_wav};
 

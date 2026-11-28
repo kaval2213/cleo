@@ -11,6 +11,7 @@ publish = false
 cleo-module = { path = "../cleo-module" }
 flacenc.workspace = true
 hound.workspace = true
+midly.workspace = true
 symphonia.workspace = true
 which.workspace = true
 
