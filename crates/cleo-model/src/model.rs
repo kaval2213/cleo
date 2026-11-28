@@ -1,8 +1,9 @@
 use crate::undo::{self, Edit, History, Step};
-use crate::{Error, Song, Track};
+use crate::{Colour, Error, Info, Song, Step as BeatriceStep, Track};
 use cleo_engine::{
     BARS, Band, Command, Control, Engine, EngineSetup, Lane, Learned, NodeId, PortId, Recorded,
-    Remote, SendSettings, SeqEvent, SeqKind, StripControl, StripId, StripSettings,
+    Remote, SendSettings, SeqEvent, SeqKind, Sequence, StripControl, StripId, StripSettings,
+    Timeline,
 };
 use cleo_module::{Midi, Setup};
 use cleo_modules::{ModuleState, PATTERNS, Pattern};
@@ -15,6 +16,10 @@ pub struct Model {
     /// Recorded note ons waiting for their offs.
     held: Vec<HeldNote>,
     history: History,
+    /// The history's place at the last save.
+    saved_place: Option<u64>,
+    /// An edit outside undo since the last save.
+    edited: bool,
     clear_new_patterns: bool,
 }
 
@@ -47,6 +52,8 @@ impl Model {
                 setup,
                 held: Vec::new(),
                 history: History::default(),
+                saved_place: None,
+                edited: false,
                 clear_new_patterns: false,
             },
             engine,
@@ -94,6 +101,17 @@ impl Model {
 
     pub fn song(&self) -> &Song {
         &self.song
+    }
+
+    /// Whether quit, New and Open ask to save first.
+    pub fn modified(&self) -> bool {
+        self.edited || (self.history.place() != self.saved_place)
+    }
+
+    /// The song as it is now is in its file.
+    pub fn saved(&mut self) {
+        self.saved_place = self.history.place();
+        self.edited = false;
     }
 
     /// Transport, taps, MIDI inputs and the frame's flush, which change no song.
@@ -189,6 +207,7 @@ impl Model {
                 } => learnt = Some((port, channel, controller)),
             }
         }
+        self.edited |= !(lanes.is_empty() && scores.is_empty() && sequences.is_empty());
         for (strip, control) in lanes {
             let strip_lanes = lanes_mut(&mut self.song, strip).expect("written above");
             let lane = lane_mut(strip_lanes, control).clone();
@@ -278,6 +297,7 @@ impl Model {
         let track = self.song.track(uid);
         add_node(&mut self.remote, &self.setup, track);
         send_track(&mut self.remote, &self.song, track);
+        self.edited = true;
         let has_patterns = track.module.pattern(0).is_some();
         self.send_mutes();
         if self.clear_new_patterns && has_patterns {
@@ -297,6 +317,7 @@ impl Model {
         self.remote.send(Command::Remove(uid));
         self.send_mutes();
         self.history.clear();
+        self.edited = true;
     }
 
     /// The catalogue key of the step Undo takes back, `None` when there is none.
@@ -312,6 +333,7 @@ impl Model {
         if let Some(step) = self.history.undo.pop() {
             let edit = self.apply(step.edit);
             self.history.redo.push(Step {
+                id: step.id,
                 name: step.name,
                 edit,
             });
@@ -322,6 +344,7 @@ impl Model {
         if let Some(step) = self.history.redo.pop() {
             let edit = self.apply(step.edit);
             self.history.undo.push(Step {
+                id: step.id,
                 name: step.name,
                 edit,
             });
@@ -404,6 +427,7 @@ impl Model {
             slot,
             send,
         });
+        self.edited = true;
         Ok(())
     }
 
@@ -425,11 +449,68 @@ impl Model {
             (StripId::Node(_), StripControl::Mute(_)) => self.send_mutes(),
             _ => self.remote.send(Command::Strip { strip, control }),
         }
+        self.edited = true;
     }
 
     pub fn set_solo(&mut self, uid: NodeId, solo: bool) {
         self.song.track_mut(uid).solo = solo;
         self.send_mutes();
+        self.edited = true;
+    }
+
+    /// The pattern the module selects at the bar's start, `None` to keep the bar before's.
+    pub fn set_bar_pattern(&mut self, uid: NodeId, bar: usize, pattern: Option<u8>) {
+        let track = self.song.track_mut(uid);
+        track.pattern_score[bar] = pattern;
+        self.remote.send(Command::PatternScore {
+            node: uid,
+            score: track.pattern_score.clone(),
+        });
+        self.edited = true;
+    }
+
+    pub fn set_bar_mute(&mut self, uid: NodeId, bar: usize, muted: bool) {
+        let track = self.song.track_mut(uid);
+        track.mute_score[bar] = muted;
+        self.remote.send(Command::MuteScore {
+            node: uid,
+            score: track.mute_score.clone(),
+        });
+        self.edited = true;
+    }
+
+    /// The song's tempo, its bar tempos and its bar lengths.
+    pub fn set_timeline(&mut self, timeline: Timeline) {
+        self.remote
+            .send(Command::Timeline(Box::new(timeline.clone())));
+        self.song.transport.timeline = timeline;
+        self.edited = true;
+    }
+
+    /// The song's alone: the engine plays bars of any colour.
+    pub fn set_colour(&mut self, uid: NodeId, bar: usize, colour: Option<Colour>) {
+        self.song.track_mut(uid).colours[bar] = colour;
+        self.edited = true;
+    }
+
+    pub fn set_sequences(&mut self, uid: NodeId, sequences: Vec<Sequence>) {
+        self.remote.send(Command::Sequences {
+            node: uid,
+            sequences: sequences.clone().into_boxed_slice(),
+        });
+        self.song.track_mut(uid).sequences = sequences;
+        self.edited = true;
+    }
+
+    pub fn set_info(&mut self, info: Info) {
+        self.song.info = info;
+        self.edited = true;
+    }
+
+    // shortcut: the song's alone until Beatrice's engine part (her module's step) sends it.
+    pub fn set_beatrice_step(&mut self, pattern: usize, step: usize, value: BeatriceStep) {
+        self.song.beatrice.patterns[pattern][step] = value;
+        self.edited = true;
     }
 
     fn send_mutes(&mut self) {
@@ -565,6 +646,9 @@ mod tests {
     const NOTE: std::ops::Range<usize> = BAR..BAR + BAR / 4;
     const PROBE: f32 = 0.5 * 64.0 / 127.0;
 
+    /// An edit of the probe track's model, named for the failure message.
+    type NamedEdit = (&'static str, fn(&mut Model, NodeId));
+
     fn setup() -> EngineSetup {
         EngineSetup {
             fs: FS,
@@ -687,6 +771,33 @@ mod tests {
         let edited = play(&mut model, &mut engine, StripId::Master);
         assert_eq!(edited, played(sent, StripId::Master));
         assert_ne!(edited, played(song, StripId::Master));
+    }
+
+    #[test]
+    fn timeline_sequence_and_bar_mute_edits_after_the_build_play_as_if_built_with_them() {
+        let edits: [NamedEdit; 3] = [
+            ("a shorter bar 0", |model, _| {
+                let mut timeline = model.song().transport.timeline.clone();
+                timeline.bar_lengths[0] = 8;
+                model.set_timeline(timeline);
+            }),
+            ("no sequence", |model, uid| {
+                model.set_sequences(uid, Vec::new());
+            }),
+            ("bar 1 muted", |model, uid| model.set_bar_mute(uid, 1, true)),
+        ];
+        for (name, edit) in edits {
+            let (song, uid) = song(100);
+            let (mut model, mut engine) = Model::new(song.clone(), setup());
+            edit(&mut model, uid);
+            let edited = play(&mut model, &mut engine, StripId::Master);
+            assert_eq!(
+                edited,
+                played(model.song().clone(), StripId::Master),
+                "{name}"
+            );
+            assert_ne!(edited, played(song, StripId::Master), "{name}");
+        }
     }
 
     #[test]
@@ -936,5 +1047,95 @@ mod tests {
         assert_eq!(model.undo_name(), None, "an effect has no patterns");
         model.add(ModuleState::new("probe").unwrap(), "Probe");
         assert_eq!(model.undo_name(), Some(undo::CLEAR_ALL_PATTERNS));
+    }
+
+    #[test]
+    fn undo_after_save_is_modified() {
+        let (mut model, uid) = probe_model();
+        assert!(!model.modified(), "a new model");
+        model.reset_pattern(uid, 1);
+        assert!(model.modified());
+        model.saved();
+        assert!(!model.modified());
+        model.undo();
+        assert!(model.modified(), "undone after the save");
+        model.redo();
+        assert!(!model.modified(), "redone to the saved place");
+        model.undo();
+        model.reset_pattern(uid, 2);
+        assert!(model.modified(), "another step in the saved one's place");
+    }
+
+    #[test]
+    fn every_edit_marks_modified() {
+        let edits: [NamedEdit; 13] = [
+            ("bar pattern", |model, uid| {
+                model.set_bar_pattern(uid, 2, Some(3));
+            }),
+            ("tempo", |model, _| {
+                let mut timeline = model.song().transport.timeline.clone();
+                timeline.bar_tempos[4] = Some(90);
+                model.set_timeline(timeline);
+            }),
+            ("length", |model, _| {
+                let mut timeline = model.song().transport.timeline.clone();
+                timeline.bar_lengths[4] = 12;
+                model.set_timeline(timeline);
+            }),
+            ("colour", |model, uid| {
+                model.set_colour(uid, 4, Some(crate::Colour::Red));
+            }),
+            ("bar mute", |model, uid| model.set_bar_mute(uid, 4, true)),
+            ("sequence", |model, uid| {
+                model.set_sequences(uid, Vec::new());
+            }),
+            ("module added", |model, _| {
+                model.add(ModuleState::new("probe-effect").unwrap(), "Effect");
+            }),
+            ("removal", |model, uid| model.remove(uid)),
+            ("send", |model, uid| {
+                let effect = model.add(ModuleState::new("probe-effect").unwrap(), "Effect");
+                model.saved();
+                model.set_send(uid, 0, Some(send_to(effect))).unwrap();
+            }),
+            ("mute", |model, uid| {
+                model.set_strip(StripId::Node(uid), StripControl::Mute(true));
+            }),
+            ("solo", |model, uid| model.set_solo(uid, true)),
+            ("info", |model, _| {
+                let mut info = model.song().info.clone();
+                info.author = "A".to_owned();
+                model.set_info(info);
+            }),
+            ("Beatrice step", |model, _| {
+                let step = crate::Step {
+                    key: 7,
+                    minor: true,
+                    octave: false,
+                };
+                model.set_beatrice_step(0, 1, step);
+            }),
+        ];
+        for (name, edit) in edits {
+            let (mut model, uid) = probe_model();
+            edit(&mut model, uid);
+            assert!(model.modified(), "{name}");
+            model.saved();
+            assert!(!model.modified(), "{name} saved");
+        }
+    }
+
+    #[test]
+    fn a_recording_marks_modified() {
+        let (song, _) = song(100);
+        let (mut model, mut engine) = Model::new(song, setup());
+        model.remote().send(Command::Play);
+        run(&mut model, &mut engine, BAR);
+        model.drain_recorded();
+        assert!(!model.modified(), "played without recording");
+        record(&mut model);
+        run(&mut model, &mut engine, BAR);
+        model.drain_recorded();
+        assert!(model.modified());
     }
 }

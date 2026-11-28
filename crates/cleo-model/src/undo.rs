@@ -18,6 +18,8 @@ pub enum Edit {
 
 /// One finished gesture: its catalogue key and the edit that takes it back or forth.
 pub(crate) struct Step {
+    /// Never reused, so the saved place is told apart from a step made after undoing it.
+    pub(crate) id: u64,
     pub(crate) name: &'static str,
     pub(crate) edit: Edit,
 }
@@ -27,13 +29,24 @@ pub(crate) struct Step {
 pub(crate) struct History {
     pub(crate) undo: Vec<Step>,
     pub(crate) redo: Vec<Step>,
+    next_id: u64,
 }
 
 impl History {
     /// A new step: the redo list goes.
     pub(crate) fn push(&mut self, name: &'static str, undo: Edit) {
-        self.undo.push(Step { name, edit: undo });
+        self.undo.push(Step {
+            id: self.next_id,
+            name,
+            edit: undo,
+        });
+        self.next_id += 1;
         self.redo.clear();
+    }
+
+    /// The newest done step's id, `None` before the first.
+    pub(crate) fn place(&self) -> Option<u64> {
+        self.undo.last().map(|step| step.id)
     }
 
     pub(crate) fn clear(&mut self) {
