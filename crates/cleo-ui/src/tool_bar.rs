@@ -450,7 +450,7 @@ fn position_name(position: f64) -> String {
 
 /// `group:bar` or `group:bar.sixteenth` (group from 1, bar 1–4, sixteenth 1–16), or a time
 /// `m:ss` when the seconds are two digits; each part clamped, past the end the last sixteenth.
-fn parse_position(text: &str, timeline: &Timeline) -> Option<f64> {
+pub(crate) fn parse_position(text: &str, timeline: &Timeline) -> Option<f64> {
     let number = |part: &str| part.trim().parse::<u32>().ok();
     let (left, right) = text.trim().split_once(':')?;
     let left = number(left)?;

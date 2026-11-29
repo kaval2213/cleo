@@ -5,6 +5,7 @@ mod app;
 mod browser;
 mod connections;
 pub mod dialogs;
+mod export;
 pub mod file_dialog;
 pub mod keys;
 mod missing_samples;

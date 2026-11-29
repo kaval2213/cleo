@@ -84,6 +84,19 @@ connections-input-right = Input right
 connections-none = None
 connections-gain = Input gains
 connections-input = Input { $channel }
+export-audio-title = Export audio
+export-stems-title = Export stems
+export-start = Start
+export-end = End
+export-format = Format
+export-depth = Depth
+export-bits = { $bits } bits
+export-rate = Rate
+export-rate-device = { $rate } Hz (the device's)
+export-hz = { $rate } Hz
+export-tracks = Tracks
+export-export = Export
+export-rendering = Rendering…
 
 ## Tool bar
 

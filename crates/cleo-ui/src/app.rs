@@ -1,6 +1,7 @@
 use crate::browser::{self, Browser, Listened, SampleAsked};
 use crate::connections;
 use crate::dialogs::{self, Buttons, Kind, Notice};
+use crate::export::ExportDialog;
 use crate::file_dialog::{FileDialog, FileKind, Mode};
 use crate::keys;
 use crate::missing_samples::{self, MissingSamples};
@@ -9,16 +10,16 @@ use crate::rack::{self, Rack};
 use crate::sample_properties;
 use crate::shortcuts::{Action, KeyMapEditor, Shortcuts};
 use crate::song_properties::{self, SongProperties};
-use crate::state::{PanelLayout, Tab, UiState};
+use crate::state::{BrowserTab, PanelLayout, Tab, UiState};
 use crate::strings::Strings;
 use crate::tool_bar::{self, ToolBar};
 use crate::widgets::{self, Scope, ScopeSettings};
-use cleo_engine::{BARS, Command, NodeId, StripId, TapPoint};
+use cleo_engine::{BARS, Command, NodeId, RenderProgress, StripId, TapPoint};
 use cleo_formats::SampleFile;
 use cleo_model::clipboard::Owner;
 use cleo_model::{
-    Answer, Done, Event, FilePreferences, Files, Job, JobId, Loop, Model, Request, SampleWorker,
-    SaveMode, Settings,
+    Answer, Done, Event, Export, Exported, FilePreferences, Files, Job, JobId, Loop, Model,
+    Request, SampleWorker, SaveMode, Settings,
 };
 use cleo_module::ModuleType;
 use cleo_modules::ModuleState;
@@ -30,6 +31,7 @@ use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::Ordering::Relaxed;
 use std::task::Poll;
 use std::time::Duration;
 
@@ -81,6 +83,9 @@ pub struct App {
     save_mode: Option<SaveMode>,
     missing: Option<MissingSamples>,
     connections: bool,
+    export: Option<ExportDialog>,
+    /// The export rendering, its progress shown until it ends.
+    rendering: Option<Arc<RenderProgress>>,
 }
 
 /// A floating scope window.
@@ -126,6 +131,8 @@ impl App {
             save_mode: None,
             missing: None,
             connections: false,
+            export: None,
+            rendering: None,
         };
         for scope in saved {
             app.open_scope(scope.point, scope.settings, scope.rect);
@@ -420,7 +427,6 @@ impl App {
         self.song_info = Some(SongProperties::new(&self.model, &self.state, false));
     }
 
-    /// The key map editor, for the shell's Settings.
     /// The Missing samples dialog, for the File menu.
     pub fn missing_samples(&mut self) {
         self.missing.get_or_insert_default();
@@ -431,6 +437,22 @@ impl App {
         self.connections = true;
     }
 
+    /// File > Export audio; MP3 is offered when `encoder` (the preferences' path) or one on
+    /// the system is found.
+    pub fn export_audio(&mut self, encoder: Option<&Path>) {
+        let mp3 = cleo_formats::find_mp3_encoder(encoder).ok();
+        self.export = Some(ExportDialog::new(&self.model, None, mp3));
+    }
+
+    /// File > Export stems, the selected track checked.
+    pub fn export_stems(&mut self) {
+        // shortcut: one track checked and the loop's bars, until the track view's selection of
+        // tracks and bars (its editors' step) gives both.
+        let checked = self.selected.map(StripId::Node).into_iter().collect();
+        self.export = Some(ExportDialog::new(&self.model, Some(checked), None));
+    }
+
+    /// The key map editor, for the shell's Settings.
     pub fn edit_keys(&mut self) {
         self.key_map_editor = Some(KeyMapEditor::default());
     }
@@ -532,7 +554,11 @@ impl App {
     fn poll_files(&mut self, ctx: &Context) {
         for event in self.files.poll(&mut self.model, &mut self.samples) {
             match event {
-                Event::Failed(error) => self.notices.push(Notice::failure(&self.strings, &error)),
+                Event::Failed(error) => {
+                    // The export is the last job while its progress shows.
+                    self.rendering = None;
+                    self.notices.push(Notice::failure(&self.strings, &error));
+                }
                 Event::Quit => {
                     self.quitting = true;
                     ctx.send_viewport_cmd(ViewportCommand::Close);
@@ -551,10 +577,16 @@ impl App {
                     self.imports = tempo_jobs.into_iter().collect();
                     self.reopen_scopes();
                 }
+                Event::Exported(Exported::Stems(_)) => {
+                    self.rendering = None;
+                    self.state.browser_tab = BrowserTab::Samples;
+                }
+                Event::Exported(Exported::File(_)) | Event::ExportCancelled => {
+                    self.rendering = None;
+                }
                 Event::MidiImported { .. }
                 | Event::RomanTextImported { .. }
-                | Event::Exported(_)
-                | Event::ExportCancelled => {}
+                | Event::Exported(Exported::MusicXml { .. }) => {}
             }
         }
     }
@@ -578,6 +610,13 @@ impl App {
             ((FileKind::Sample, Mode::Folder), Some(path)) => {
                 if !self.state.favourites.contains(&path) {
                     self.state.favourites.push(path);
+                }
+            }
+            ((FileKind::Export, Mode::Save), chosen) => {
+                let dialog = self.export.take().expect("an export dialog's choices");
+                if let Some(path) = chosen {
+                    let format = dialog.format();
+                    self.render(&dialog, Export::File { path, format });
                 }
             }
             ((FileKind::SampleExport, Mode::Save), Some(path)) => {
@@ -647,6 +686,7 @@ impl App {
             || self.song_properties_dialog(ctx, frame)
             || self.missing_samples_dialog(ctx, frame)
             || self.connections_dialog(ctx)
+            || self.export_dialog(ctx, frame)
         {
             return true;
         }
@@ -844,6 +884,51 @@ impl App {
         });
         self.connections = closed.is_none();
         true
+    }
+
+    /// Export audio or stems, then the file dialog for audio, then the render's progress, which
+    /// cancels when closed; true while one shows.
+    fn export_dialog(&mut self, ctx: &Context, frame: &eframe::Frame) -> bool {
+        let strings = &self.strings;
+        if let Some(progress) = &self.rendering {
+            let total = progress.total.load(Relaxed);
+            let done = match total {
+                0 => 0.0,
+                total => progress.frames.load(Relaxed) as f32 / total as f32,
+            };
+            let text = strings.get(keys::EXPORT_RENDERING);
+            let id = Id::unique("export progress");
+            if dialogs::progress(ctx, strings, id, &text, done, true) {
+                progress.cancel.store(true, Relaxed);
+                self.rendering = None;
+            }
+            ctx.request_repaint_after(FRAME);
+            return true;
+        }
+        let Some(dialog) = &mut self.export else {
+            return false;
+        };
+        match dialog.show(ctx, strings, &self.model) {
+            Some(true) => {
+                if let Some(stems) = dialog.stems(&self.model, strings) {
+                    let dialog = self.export.take().expect("the dialog shown");
+                    self.render(&dialog, Export::Stems(stems));
+                } else {
+                    let (kind, mode) = (FileKind::Export, Mode::Save);
+                    let file = FileDialog::new(strings, &self.state, frame, kind, mode);
+                    self.file_dialog = Some(file);
+                }
+            }
+            Some(false) => self.export = None,
+            None => {}
+        }
+        true
+    }
+
+    fn render(&mut self, dialog: &ExportDialog, export: Export) {
+        let bars = dialog.start..dialog.end;
+        let progress = self.files.export(&self.model, dialog.fs, bars, export);
+        self.rendering = Some(progress);
     }
 
     /// Missing samples, while it is open; true while it shows.
@@ -1691,14 +1776,16 @@ pub(crate) mod tests {
             harness.run();
             assert_eq!(harness.state().files.request(), Some(Request::SaveMode));
             answer(&mut harness);
-            harness.run();
+            // Steps, not `run`: a save ending meanwhile retitles the window, more passes than
+            // `run` allows.
+            harness.run_steps(2);
             assert!(harness.query_by_label("Save mode").is_none(), "{how}");
             assert!(harness.state().files.request().is_none(), "{how}: answered");
             for _ in 0..200 {
                 if harness.state().model.save_mode().is_some() {
                     break;
                 }
-                harness.run();
+                harness.step();
                 std::thread::sleep(Duration::from_millis(5));
             }
             assert_eq!(song.exists(), saved, "{how}");
@@ -1820,5 +1907,92 @@ pub(crate) mod tests {
         harness.key_press(egui::Key::Enter);
         harness.run();
         assert!(harness.state().notices.is_empty(), "OK dismisses it");
+    }
+
+    #[test]
+    fn export_offers_mp3() {
+        let dir = crate::browser::tests::TempDir::new();
+        let encoder = dir.0.join("lame");
+        std::fs::write(&encoder, "").unwrap();
+        let mut engine = None;
+        let mut harness = harness(&mut engine, UiState::default());
+        harness.state_mut().export_audio(Some(&encoder));
+        harness.run();
+        harness.get_by_label("Format").click();
+        harness.run();
+        harness.get_by_label("MP3").click();
+        harness.run();
+        let format = harness.state().export.as_ref().unwrap().format();
+        assert_eq!(format, cleo_model::AudioFormat::Mp3 { encoder });
+    }
+
+    #[test]
+    fn closing_export_progress_cancels_the_export() {
+        let dir = crate::browser::tests::TempDir::new();
+        let file = dir.0.join("mix.wav");
+        let mut engine = None;
+        let mut harness = harness(&mut engine, UiState::default());
+        let close = |harness: &mut Harness<App>| harness.get_by_label("Close").click();
+        let escape = |harness: &mut Harness<App>| harness.key_press(egui::Key::Escape);
+        for (how, cancel) in [
+            ("the close button", close as fn(&mut Harness<App>)),
+            ("Escape", escape),
+        ] {
+            let app = harness.state_mut();
+            app.export_audio(None);
+            let dialog = app.export.as_mut().unwrap();
+            // All 400 bars: the cancel comes long before the render's end.
+            (dialog.start, dialog.end) = (0, 400);
+            app.file_chosen((FileKind::Export, Mode::Save), Some(file.clone()));
+            harness.run();
+            assert!(harness.query_by_label("Rendering…").is_some(), "{how}");
+            let progress = Arc::clone(harness.state().rendering.as_ref().unwrap());
+            cancel(&mut harness);
+            harness.run();
+            assert!(progress.cancel.load(Relaxed), "{how}: the cancel sent");
+            assert!(harness.query_by_label("Rendering…").is_none(), "{how}");
+            // The render drops its share once it has deleted what it wrote.
+            for _ in 0..200 {
+                if Arc::strong_count(&progress) == 1 {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert_eq!(Arc::strong_count(&progress), 1, "{how}: the render ended");
+            assert!(!file.exists(), "{how}: no file left");
+        }
+    }
+
+    #[test]
+    fn exported_stems_join_the_songs_samples() {
+        let mut engine = None;
+        let mut harness = harness(&mut engine, UiState::default());
+        let uid = harness.state().model.song().tracks[0].uid;
+        let app = harness.state_mut();
+        app.selected = Some(uid);
+        app.export_stems();
+        harness.run();
+        harness
+            .get_by_role_and_label(Role::CheckBox, "Master")
+            .click();
+        harness.run();
+        harness
+            .get_by_role_and_label(Role::Button, "Export")
+            .click();
+        for _ in 0..200 {
+            harness.run();
+            if harness.state().rendering.is_none() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let samples = &harness.state().model.song().samples;
+        let mut names: Vec<&str> = samples
+            .values()
+            .map(|sample| sample.name.as_str())
+            .collect();
+        names.sort_unstable();
+        assert_eq!(names, ["Master", "Probe"]);
+        assert_eq!(harness.state().state.browser_tab, BrowserTab::Samples);
     }
 }
