@@ -34,7 +34,8 @@ pub use worker::{Done, Job, JobId, SampleWorker};
 pub use writing::write_file;
 
 pub use song::{
-    Beatrice, Colour, Info, LearnedControl, Loop, Master, Routing, Song, Step, Track, Transport,
+    Beatrice, Colour, Info, LearnedControl, Loop, Master, Preset, PresetId, Routing, Song, Step,
+    Track, Transport,
 };
 
 use std::fmt;

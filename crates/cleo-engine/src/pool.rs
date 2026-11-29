@@ -343,6 +343,7 @@ mod tests {
         params: &[],
         indicators: &[],
         uses_patterns: false,
+        presets: &[],
     };
 
     static EFFECT: ModuleType = ModuleType {
@@ -352,6 +353,7 @@ mod tests {
         params: &[],
         indicators: &[],
         uses_patterns: false,
+        presets: &[],
     };
 
     /// A ramp of its own step into its bus.

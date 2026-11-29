@@ -74,6 +74,42 @@ pub struct Track {
     /// The pattern last selected, which a loaded song plays until its score selects another.
     pub pattern: u8,
     pub sequences: Vec<Sequence>,
+    pub presets: Vec<Preset>,
+    /// The preset last selected, which the preset chooser names.
+    pub preset: Option<PresetId>,
+}
+
+impl Track {
+    /// A factory preset as a user preset holds it.
+    pub fn preset_of(&self, id: PresetId) -> Preset {
+        match id {
+            PresetId::Factory(index) => {
+                let preset = &self.module.module_type().presets[index];
+                Preset {
+                    name: preset.name.to_owned(),
+                    values: (preset.values.iter())
+                        .map(|&(id, value)| (id.to_owned(), value))
+                        .collect(),
+                }
+            }
+            PresetId::User(index) => self.presets[index].clone(),
+        }
+    }
+}
+
+/// A user preset: the module's values by parameter id.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Preset {
+    pub name: String,
+    pub values: BTreeMap<String, f32>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PresetId {
+    /// An index in `ModuleType::presets`.
+    Factory(usize),
+    /// An index in `Track::presets`.
+    User(usize),
 }
 
 /// A controller that moves one control of its track or of the master.
@@ -219,6 +255,8 @@ impl Song {
             pattern_score: Box::new([None; BARS]),
             pattern: 0,
             sequences: Vec::new(),
+            presets: Vec::new(),
+            preset: None,
         });
         uid
     }

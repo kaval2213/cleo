@@ -6,7 +6,7 @@ use crate::state::{PanelLayout, Tab, UiState};
 use crate::strings::Strings;
 use crate::tool_bar::{self, ToolBar};
 use crate::widgets;
-use cleo_engine::{BARS, Command, StripId};
+use cleo_engine::{BARS, Command, NodeId, StripId};
 use cleo_model::clipboard::Owner;
 use cleo_model::{Answer, Event, FilePreferences, Files, Loop, Model, Request, SampleWorker};
 use egui::{CentralPanel, Context, Id, Panel, Response, Role, Ui, ViewportCommand, WidgetInfo};
@@ -29,6 +29,8 @@ pub struct App {
     /// Shown one at a time, the oldest first.
     notices: Vec<Notice>,
     file_dialog: Option<FileDialog>,
+    /// The track a preset file dialog is for.
+    preset_track: Option<NodeId>,
     key_map_editor: Option<KeyMapEditor>,
     shortcuts: Shortcuts,
     /// The file actions let the window close.
@@ -51,6 +53,7 @@ impl App {
             strings: Strings::english(),
             notices: Vec::new(),
             file_dialog: None,
+            preset_track: None,
             key_map_editor: None,
             shortcuts: Shortcuts::default(),
             quitting: false,
@@ -78,6 +81,13 @@ impl App {
             Mode::Open,
         );
         self.file_dialog = Some(dialog);
+    }
+
+    /// The preset chooser's Save preset file or Load preset file for the track.
+    pub fn preset_file(&mut self, frame: &eframe::Frame, uid: NodeId, mode: Mode) {
+        let dialog = FileDialog::new(&self.strings, &self.state, frame, FileKind::Preset, mode);
+        self.file_dialog = Some(dialog);
+        self.preset_track = Some(uid);
     }
 
     /// The device's xruns since its streams opened, for the tool bar's counter; the shell sets
@@ -230,6 +240,16 @@ impl App {
                     }
                     ((FileKind::Song, Mode::Open), Some(path)) => {
                         self.files.open(&self.model, path);
+                    }
+                    ((FileKind::Preset, mode), Some(path)) => {
+                        let uid = self.preset_track.expect("a preset dialog's track");
+                        let done = match mode {
+                            Mode::Save => self.model.save_preset_file(uid, path),
+                            Mode::Open => self.model.load_preset_file(uid, &path),
+                        };
+                        if let Err(error) = done {
+                            self.notices.push(Notice::failure(strings, &error));
+                        }
                     }
                     (_, _) => {}
                 }
@@ -854,7 +874,10 @@ mod tests {
         assert!(harness.get_by_label("Undo").accesskit_node().is_disabled());
         assert!(harness.query_by_label("Redo Clear pattern A22").is_some());
         let app = harness.state();
-        assert_eq!(redo_label(&app.strings, &app.model), "Redo Clear pattern A22");
+        assert_eq!(
+            redo_label(&app.strings, &app.model),
+            "Redo Clear pattern A22"
+        );
     }
 
     #[test]

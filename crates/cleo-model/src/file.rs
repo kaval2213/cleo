@@ -6,7 +6,8 @@
 use crate::Error;
 use crate::samples::{Sample, Settings, Stored};
 use crate::song::{
-    Beatrice, Colour, Info, LearnedControl, Loop, Master, Routing, Song, Step, Track, Transport,
+    Beatrice, Colour, Info, LearnedControl, Loop, Master, Preset, PresetId, Routing, Song, Step,
+    Track, Transport,
 };
 use cleo_engine::{
     BARS, Band, Control, Lane, NodeId, SendSettings, SeqEvent, SeqKind, Sequence, StripId,
@@ -27,6 +28,8 @@ const SIXTEENTHS: usize = 16;
 /// A lane's sixteenth without an entry.
 const EMPTY: i16 = -1;
 const PARAM: &str = "param:";
+const FACTORY: &str = "factory:";
+const USER: &str = "user:";
 const STRIP_CONTROLS: [(Control, &str); 9] = [
     (Control::Volume, "volume"),
     (Control::Pan, "pan"),
@@ -165,7 +168,17 @@ struct TrackFile<S> {
     pattern_score: BTreeMap<u16, u8>,
     pattern: u8,
     sequences: Vec<SequenceFile>,
+    presets: Vec<PresetFile>,
+    /// `factory:` or `user:` and its index.
+    preset: Option<String>,
     state: S,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+#[serde(default)]
+struct PresetFile {
+    name: String,
+    values: BTreeMap<String, f32>,
 }
 
 /// `Song::add`'s track, of no module.
@@ -187,6 +200,8 @@ impl<S: Default> Default for TrackFile<S> {
             pattern_score: BTreeMap::new(),
             pattern: 0,
             sequences: Vec::new(),
+            presets: Vec::new(),
+            preset: None,
             state: S::default(),
         }
     }
@@ -620,6 +635,25 @@ fn fill_track(track: &mut Track, file: &TrackFile<StateIn>) {
     }
     track.pattern = file.pattern.min(PATTERNS - 1);
     track.sequences = file.sequences.iter().map(sequence).collect();
+    track.presets = (file.presets.iter())
+        .map(|preset| Preset {
+            name: preset.name.clone(),
+            values: preset.values.clone(),
+        })
+        .collect();
+    track.preset = (file.preset.as_deref())
+        .and_then(|name| preset_id(name, module.presets.len(), track.presets.len()));
+}
+
+/// The preset `factory:` or `user:` and an index names, `None` for an index past the presets.
+fn preset_id(name: &str, factory: usize, user: usize) -> Option<PresetId> {
+    let (index, count, id): (_, _, fn(usize) -> PresetId) =
+        if let Some(index) = name.strip_prefix(FACTORY) {
+            (index, factory, PresetId::Factory)
+        } else {
+            (name.strip_prefix(USER)?, user, PresetId::User)
+        };
+    index.parse().ok().filter(|&index| index < count).map(id)
 }
 
 fn track_file(track: &Track) -> TrackFile<StateOut<'_>> {
@@ -660,6 +694,16 @@ fn track_file(track: &Track) -> TrackFile<StateOut<'_>> {
             .collect(),
         pattern: track.pattern,
         sequences: track.sequences.iter().map(sequence_file).collect(),
+        presets: (track.presets.iter())
+            .map(|preset| PresetFile {
+                name: preset.name.clone(),
+                values: preset.values.clone(),
+            })
+            .collect(),
+        preset: track.preset.map(|preset| match preset {
+            PresetId::Factory(index) => format!("{FACTORY}{index}"),
+            PresetId::User(index) => format!("{USER}{index}"),
+        }),
         state: StateOut {
             params: (module.params.iter())
                 .map(|desc| desc.id)
@@ -990,6 +1034,17 @@ pub(crate) mod tests {
         track.pattern_score[1] = Some(5);
         track.pattern_score[2] = Some(0);
         track.pattern = 7;
+        track.presets = vec![
+            Preset {
+                name: "Soft \"pad\"".to_owned(),
+                values: BTreeMap::from([("level".to_owned(), 0.2)]),
+            },
+            Preset {
+                name: "Full".to_owned(),
+                values: BTreeMap::from([("level".to_owned(), 1.0), ("shape".to_owned(), 1.0)]),
+            },
+        ];
+        track.preset = Some(PresetId::User(1));
         let note = |tick, channel| SeqEvent {
             tick,
             kind: SeqKind::Note {
@@ -1158,11 +1213,13 @@ pub(crate) mod tests {
                 sends: [Some((effect: 4))],
                 lanes: { "pan": { 0: [200, -5] }, "no-such": { 0: [1] } },
                 pattern: 70,
+                preset: Some("factory:9"),
                 state: (params: { "level": NaN, "unknown": 1.0 }, data: (sample: Some(3))),
             ), (
                 uid: 4,
                 name: "Delay",
                 module: "probe-effect",
+                preset: Some("user:0"),
                 state: (params: { "level": 7.5 }),
             )],
             master: (strip: (pan: 0)),

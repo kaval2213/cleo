@@ -25,6 +25,7 @@ pub enum FileKind {
     Song,
     Sample,
     Export,
+    Preset,
 }
 
 impl FileKind {
@@ -34,20 +35,22 @@ impl FileKind {
             Self::Song => &["cleo"],
             Self::Sample => &["wav", "wave", "aif", "aiff", "aifc", "mp3", "flac"],
             Self::Export => &["wav", "aif", "mp3"],
+            Self::Preset => &["cleopreset"],
         }
     }
 
     fn name_key(self) -> &'static str {
         match self {
             Self::Song => keys::FILES_SONG,
+            Self::Preset => keys::FILES_PRESET,
             Self::Sample | Self::Export => keys::FILES_AUDIO,
         }
     }
 
-    /// The first time's folder: Documents for songs, Music for audio.
+    /// The first time's folder: Documents for songs and presets, Music for audio.
     fn first_folder(self) -> Option<PathBuf> {
         match self {
-            Self::Song => dirs::document_dir(),
+            Self::Song | Self::Preset => dirs::document_dir(),
             Self::Sample | Self::Export => dirs::audio_dir(),
         }
     }

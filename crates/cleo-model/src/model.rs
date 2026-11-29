@@ -3,8 +3,8 @@ use crate::export::{Export, ExportJob};
 use crate::song_worker::{SaveJob, SavePoint, Saved, SongJob};
 use crate::undo::{self, Edit, History, Step, StepName};
 use crate::{
-    Colour, Error, Imported, Info, Job, LearnedControl, Loop, SaveMode, Settings, Song,
-    Step as BeatriceStep, Track,
+    Colour, Error, Imported, Info, Job, LearnedControl, Loop, Preset, PresetId, SaveMode, Settings,
+    Song, Step as BeatriceStep, Track, open_preset, save_preset,
 };
 use cleo_engine::{
     BARS, Band, Command, Control, Engine, EngineSetup, Lane, Learned, NodeId, PortId, Recorded,
@@ -816,6 +816,74 @@ impl Model {
         self.edits += 1;
     }
 
+    /// Sets the preset's values (an id the module lacks is ignored); not an undo step.
+    pub fn select_preset(&mut self, uid: NodeId, id: PresetId) {
+        let track = self.song.track(uid);
+        let params = track.module.module_type().params;
+        let values: Vec<(usize, f32)> = (track.preset_of(id).values.iter())
+            .filter_map(|(id, &value)| Some((params.iter().position(|desc| desc.id == id)?, value)))
+            .collect();
+        for (index, value) in values {
+            self.set_param(uid, index, value);
+        }
+        self.song.track_mut(uid).preset = Some(id);
+        self.edits += 1;
+    }
+
+    /// Adds the module's current values as a user preset and selects it.
+    pub fn save_user_preset(&mut self, uid: NodeId, name: &str) {
+        let track = self.song.track_mut(uid);
+        let params = track.module.module_type().params;
+        let values = (params.iter().map(|desc| desc.id.to_owned()))
+            .zip(track.module.params().iter().copied())
+            .collect();
+        track.presets.push(Preset {
+            name: name.to_owned(),
+            values,
+        });
+        track.preset = Some(PresetId::User(track.presets.len() - 1));
+        self.edits += 1;
+    }
+
+    pub fn rename_preset(&mut self, uid: NodeId, index: usize, name: &str) {
+        name.clone_into(&mut self.song.track_mut(uid).presets[index].name);
+        self.edits += 1;
+    }
+
+    /// Deleting the selected user preset leaves none selected; the values stay.
+    pub fn delete_preset(&mut self, uid: NodeId, index: usize) {
+        let track = self.song.track_mut(uid);
+        track.presets.remove(index);
+        track.preset = match track.preset {
+            Some(PresetId::User(selected)) if selected == index => None,
+            Some(PresetId::User(selected)) if selected > index => {
+                Some(PresetId::User(selected - 1))
+            }
+            selected => selected,
+        };
+        self.edits += 1;
+    }
+
+    /// Load preset file: adds the file's preset to the user presets and selects it.
+    pub fn load_preset_file(&mut self, uid: NodeId, path: &Path) -> Result<(), Error> {
+        let module = self.song.track(uid).module.module_type().id;
+        let (name, values) = open_preset(path, module)?;
+        let track = self.song.track_mut(uid);
+        track.presets.push(Preset { name, values });
+        let id = PresetId::User(track.presets.len() - 1);
+        self.select_preset(uid, id);
+        Ok(())
+    }
+
+    /// Save preset file: writes the selected preset, its extension added to a name without one.
+    pub fn save_preset_file(&self, uid: NodeId, path: PathBuf) -> Result<(), Error> {
+        let track = self.song.track(uid);
+        let preset = track.preset_of(track.preset.expect("a selected preset"));
+        let path = crate::writing::with_extension(path, "cleopreset");
+        let module = track.module.module_type().id;
+        save_preset(&path, module, &preset.name, &preset.values)
+    }
+
     /// The pattern the module selects at the bar's start, `None` to keep the bar before's.
     pub fn set_bar_pattern(&mut self, uid: NodeId, bar: usize, pattern: Option<u8>) {
         let track = self.song.track_mut(uid);
@@ -1050,6 +1118,7 @@ mod tests {
     use crate::samples::tests::data;
     use cleo_engine::{RENDER_BLOCK, RenderProgress, SeqEvent, SeqKind, Sequence};
     use cleo_theory::{TICKS_PER_QUARTER, tiny};
+    use std::collections::BTreeMap;
 
     const FS: f64 = 8000.0;
     /// A bar at 120 BPM.
@@ -1556,6 +1625,101 @@ mod tests {
         let (mut loaded, mut engine) = Model::new(model.song().clone(), setup());
         run(&mut loaded, &mut engine, RENDER_BLOCK);
         assert_eq!(playing(&loaded), 63);
+    }
+
+    #[test]
+    fn a_preset_selection_sets_its_values_and_marks_modified() {
+        let (song, uid) = song(100);
+        let (mut model, mut engine) = Model::new(song, setup());
+        model.select_preset(uid, PresetId::Factory(1));
+        assert!(model.modified());
+        assert_eq!(model.undo_name(), None, "not an undo step");
+        assert_eq!(model.song().track(uid).preset, Some(PresetId::Factory(1)));
+        assert_eq!(model.song().track(uid).module.params(), [1.0, 2.0]);
+        run(&mut model, &mut engine, RENDER_BLOCK);
+        let values = model.values(StripId::Node(uid)).unwrap();
+        assert_eq!(
+            (values.param(0), values.param(1)),
+            (1.0, 2.0),
+            "the engine has them"
+        );
+        model.select_preset(uid, PresetId::Factory(0));
+        assert_eq!(
+            model.song().track(uid).module.params(),
+            [0.25, 2.0],
+            "a value the preset lacks stays",
+        );
+    }
+
+    #[test]
+    fn user_presets_are_saved_renamed_and_deleted() {
+        let (mut model, uid) = probe_model();
+        let presets = |model: &Model| {
+            let track = model.song().track(uid);
+            let names: Vec<String> = (track.presets.iter())
+                .map(|preset| preset.name.clone())
+                .collect();
+            (names, track.preset)
+        };
+        model.set_param(uid, 0, 0.75);
+        model.save_user_preset(uid, "Mine");
+        model.set_param(uid, 0, 0.0);
+        model.save_user_preset(uid, "Silent");
+        assert_eq!(
+            model.song().track(uid).presets[0].values,
+            BTreeMap::from([("level".to_owned(), 0.75), ("shape".to_owned(), 0.0)]),
+        );
+        assert_eq!(
+            presets(&model),
+            (
+                vec!["Mine".into(), "Silent".into()],
+                Some(PresetId::User(1))
+            ),
+        );
+        model.select_preset(uid, PresetId::User(0));
+        assert_eq!(model.song().track(uid).module.params()[0], 0.75);
+        model.rename_preset(uid, 1, "Quiet");
+        model.select_preset(uid, PresetId::User(1));
+        model.delete_preset(uid, 0);
+        assert_eq!(
+            presets(&model),
+            (vec!["Quiet".into()], Some(PresetId::User(0))),
+            "the selection follows its preset",
+        );
+        model.delete_preset(uid, 0);
+        assert_eq!(presets(&model), (Vec::new(), None));
+        assert_eq!(model.undo_name(), None, "not undo steps");
+    }
+
+    #[test]
+    fn a_preset_file_moves_a_preset_to_another_song() {
+        let dir = crate::writing::tests::TempDir::new();
+        let (mut model, uid) = probe_model();
+        model.select_preset(uid, PresetId::Factory(1));
+        model.save_preset_file(uid, dir.0.join("saw")).unwrap();
+        let path = dir.0.join("saw.cleopreset");
+        let (mut other, uid) = probe_model();
+        other.load_preset_file(uid, &path).unwrap();
+        let track = other.song().track(uid);
+        assert_eq!(track.preset, Some(PresetId::User(0)));
+        assert_eq!(track.presets[0].name, "Loud saw");
+        assert_eq!(track.module.params(), [1.0, 2.0]);
+    }
+
+    #[test]
+    fn load_preset_file_of_another_module_is_refused_naming_both() {
+        let dir = crate::writing::tests::TempDir::new();
+        let path = dir.0.join("echo.cleopreset");
+        save_preset(&path, "probe-effect", "Echo", &BTreeMap::new()).unwrap();
+        let (mut model, uid) = probe_model();
+        let error = model.load_preset_file(uid, &path).unwrap_err();
+        assert!(
+            matches!(&error, Error::OtherModule { found, expected, .. }
+                if (found == "probe-effect") && (expected == "probe")),
+            "{error:?}",
+        );
+        assert_eq!(model.song().track(uid).presets, Vec::new());
+        assert!(!model.modified());
     }
 
     #[test]

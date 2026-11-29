@@ -50,6 +50,13 @@ pattern-second-digit = Second digit { $digit }
 pattern-number = Pattern { $number }
 pattern-clear = Clear
 pattern-restore = Restore
+preset-none = No preset
+preset-save-as = Save as user preset…
+preset-rename = Rename…
+preset-delete = Delete
+preset-save-file = Save preset file…
+preset-load-file = Load preset file…
+preset-name = Preset name
 
 ## Dialogs
 
@@ -71,6 +78,7 @@ unknown-modules-open = Open without them
 
 files-song = Cleo song
 files-audio = Audio file
+files-preset = Cleo preset
 files-all = All files
 files-path = Path
 files-open = Open

@@ -3,7 +3,8 @@
 
 use crate::{PATTERNS, Pattern, State};
 use cleo_module::{
-    Block, EventKind, Kind, Midi, Module, ModuleType, ParamDesc, SampleData, Samples, Setup, Steps,
+    Block, EventKind, FactoryPreset, Kind, Midi, Module, ModuleType, ParamDesc, SampleData,
+    Samples, Setup, Steps,
 };
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::any::Any;
@@ -42,6 +43,18 @@ pub(crate) static PROBE: ModuleType = ModuleType {
     params: &[LEVEL, SHAPE],
     indicators: &[],
     uses_patterns: true,
+    presets: &[
+        FactoryPreset {
+            group: "Levels",
+            name: "Quiet",
+            values: &[("level", 0.25)],
+        },
+        FactoryPreset {
+            group: "Levels",
+            name: "Loud saw",
+            values: &[("level", 1.0), ("shape", 2.0)],
+        },
+    ],
 };
 
 pub(crate) static PROBE_EFFECT: ModuleType = ModuleType {
@@ -51,6 +64,7 @@ pub(crate) static PROBE_EFFECT: ModuleType = ModuleType {
     params: &[LEVEL],
     indicators: &[],
     uses_patterns: false,
+    presets: &[],
 };
 
 pub const STEPS: usize = 16;

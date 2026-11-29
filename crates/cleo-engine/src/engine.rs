@@ -1364,6 +1364,7 @@ pub(crate) mod tests {
         params: &[],
         indicators: &[],
         uses_patterns: false,
+        presets: &[],
     };
 
     static EFFECT: ModuleType = ModuleType {
@@ -1373,6 +1374,7 @@ pub(crate) mod tests {
         params: &[],
         indicators: &[],
         uses_patterns: false,
+        presets: &[],
     };
 
     /// Plays a constant on both outputs; an `f32` edit replaces it.
@@ -1439,6 +1441,7 @@ pub(crate) mod tests {
         params: &[],
         indicators: &[],
         uses_patterns: true,
+        presets: &[],
     };
 
     type Heard = Arc<std::sync::Mutex<Vec<(usize, EventKind)>>>;
@@ -2311,6 +2314,7 @@ pub(crate) mod tests {
         }],
         indicators: &[],
         uses_patterns: false,
+        presets: &[],
     };
 
     /// Each sixteenth of bar 0 holds `value(sixteenth)`.

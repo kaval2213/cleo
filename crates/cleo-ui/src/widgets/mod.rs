@@ -8,6 +8,7 @@ mod learn;
 mod led;
 mod meter;
 mod pattern_chooser;
+mod preset_chooser;
 mod selector;
 mod slider;
 mod stepper;
@@ -20,6 +21,7 @@ pub use learn::learnt;
 pub use led::{Lit, led};
 pub use meter::{METER_RANGE, meter};
 pub use pattern_chooser::{Layout, pattern_chooser, pattern_name};
+pub use preset_chooser::preset_chooser;
 pub use selector::selector;
 pub use slider::slider;
 pub use stepper::stepper;
@@ -1666,5 +1668,46 @@ mod tests {
         assert_eq!(label, "Undo Clear pattern A11");
         harness.state_mut().model.undo();
         assert_eq!(pattern(&harness), factory);
+    }
+
+    #[test]
+    fn preset_menu_selects_a_factory_preset_and_saves_a_named_one() {
+        let mut harness = harness_showing(|ui, bench| {
+            let uid = bench.uid();
+            preset_chooser(ui, &mut bench.model, &bench.strings, uid);
+        });
+        harness.run();
+        harness.get_by_label("No preset").click();
+        harness.run();
+        harness.get_by_label("Levels").hover();
+        harness.run();
+        harness.get_by_label("Loud saw").click();
+        harness.run();
+        let uid = harness.state().uid();
+        let track = harness.state().model.song().track(uid);
+        assert_eq!(track.module.params(), [1.0, 2.0]);
+        assert!(
+            harness.query_by_label("Loud saw").is_some(),
+            "the button names it"
+        );
+
+        harness.get_by_label("Loud saw").click();
+        harness.run();
+        harness.get_by_label("Save as user preset…").click();
+        harness.run();
+        harness.key_press(Key::Enter);
+        harness.run();
+        assert!(
+            harness.query_by_label("Preset name").is_some(),
+            "a blank name is no answer"
+        );
+        harness.get_by_label("Preset name").type_text(" Mine ");
+        harness.run();
+        harness.key_press(Key::Enter);
+        harness.run();
+        let track = harness.state().model.song().track(uid);
+        assert_eq!(track.presets[0].name, "Mine");
+        assert_eq!(track.preset, Some(cleo_model::PresetId::User(0)));
+        assert!(harness.query_by_label("Mine").is_some());
     }
 }

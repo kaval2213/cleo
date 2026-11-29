@@ -32,6 +32,7 @@ keys! {
     OPEN_WITHOUT = "unknown-modules-open",
     FILES_SONG = "files-song",
     FILES_AUDIO = "files-audio",
+    FILES_PRESET = "files-preset",
     FILES_ALL = "files-all",
     FILES_PATH = "files-path",
     FILES_OPEN = "files-open",
@@ -125,6 +126,13 @@ keys! {
     PATTERN_NUMBER = "pattern-number",
     PATTERN_CLEAR = "pattern-clear",
     PATTERN_RESTORE = "pattern-restore",
+    PRESET_NONE = "preset-none",
+    PRESET_SAVE_AS = "preset-save-as",
+    PRESET_RENAME = "preset-rename",
+    PRESET_DELETE = "preset-delete",
+    PRESET_SAVE_FILE = "preset-save-file",
+    PRESET_LOAD_FILE = "preset-load-file",
+    PRESET_NAME = "preset-name",
 }
 
 /// The names of the model's undo steps.

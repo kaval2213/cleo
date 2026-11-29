@@ -22,6 +22,18 @@ pub struct ModuleType {
     pub indicators: &'static [IndicatorDesc],
     /// Whether the module plays a pattern score and shows its patterns in the bars.
     pub uses_patterns: bool,
+    /// The module's own presets, a group's together; a song names one by its index here.
+    pub presets: &'static [FactoryPreset],
+}
+
+/// A preset built into the binary.
+#[derive(Debug)]
+pub struct FactoryPreset {
+    /// The preset menu's submenu.
+    pub group: &'static str,
+    pub name: &'static str,
+    /// By parameter id; the module's other parameters keep their values.
+    pub values: &'static [(&'static str, f32)],
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
