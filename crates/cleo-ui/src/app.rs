@@ -1,6 +1,7 @@
 use crate::browser::{self, Browser, Listened, SampleAsked};
 use crate::connections;
 use crate::dialogs::{self, Buttons, Kind, Notice};
+use crate::editors::track_view::{self, TrackView};
 use crate::export::ExportDialog;
 use crate::file_dialog::{FileDialog, FileKind, Mode};
 use crate::keys;
@@ -63,6 +64,7 @@ pub struct App {
     /// Numbers the scopes' windows.
     next_scope: u64,
     rack: Rack,
+    pub(crate) track_view: TrackView,
     /// The rack's selection; the track headers show and set it too.
     pub(crate) selected: Option<NodeId>,
     /// The module the Remove module question is about.
@@ -119,6 +121,7 @@ impl App {
             scopes: Vec::new(),
             next_scope: 0,
             rack: Rack::default(),
+            track_view: TrackView::default(),
             selected: None,
             removing: None,
             browser: Browser::default(),
@@ -576,6 +579,7 @@ impl App {
                     self.listened = None;
                     self.imports = tempo_jobs.into_iter().collect();
                     self.reopen_scopes();
+                    self.track_view.forget_cells();
                 }
                 Event::Exported(Exported::Stems(_)) => {
                     self.rendering = None;
@@ -1175,7 +1179,10 @@ impl eframe::App for App {
         }
         self.import(browsed.dropped);
         let strings = &self.strings;
-        let tracks = CentralPanel::default().show(ui, |_| {});
+        let (song, view, state) = (self.model.song(), &mut self.track_view, &mut self.state);
+        let tracks = CentralPanel::default().show(ui, |ui| {
+            track_view::show(ui, song, strings, view, state);
+        });
         name(&tracks.response, &strings.get(keys::TRACKS));
         self.scope_windows(&ctx);
         // After every widget, so a focused one takes its keys first.

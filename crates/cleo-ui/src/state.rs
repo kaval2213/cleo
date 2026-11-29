@@ -29,6 +29,10 @@ pub struct UiState {
     pub scopes: Vec<ScopeState>,
     /// View > Equaliser rows: every mixer strip's equaliser.
     pub equaliser_rows: bool,
+    /// The track view's cell width over 10 points.
+    pub track_zoom: u8,
+    /// The track view's row height in points.
+    pub row_height: f32,
     /// The browser's sample folders, in the order added.
     pub favourites: Vec<PathBuf>,
     /// The last author, e-mail and website confirmed in Song properties, for a new song's
@@ -83,6 +87,8 @@ impl Default for UiState {
             folders: BTreeMap::new(),
             scopes: Vec::new(),
             equaliser_rows: true,
+            track_zoom: 2,
+            row_height: 15.0,
             favourites: Vec::new(),
             last_author: String::new(),
             last_email: String::new(),

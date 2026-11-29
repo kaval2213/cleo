@@ -3,6 +3,11 @@
 panel-browser = Browser
 panel-rack = Rack
 panel-tracks = Tracks
+track-beatrice = Beatrice
+track-time-in = Zoom in (Alt+wheel)
+track-time-out = Zoom out (Alt+wheel)
+track-rows-in = Taller rows (Alt+Shift+wheel)
+track-rows-out = Lower rows (Alt+Shift+wheel)
 tab-mixer = Mixer
 tab-piano-roll = Piano roll
 window-title = { $song } — Cleo

@@ -1,0 +1,89 @@
+//! The views that edit time, each one custom widget drawn through the painter, only what is
+//! visible.
+
+pub(crate) mod track_view;
+
+use egui::{Rect, Ui, Vec2};
+
+/// A drawn item's least width: a narrower one takes its room from the gap after it.
+pub(crate) const MIN_WIDTH: f32 = 3.0;
+/// The wheel's points a zoom step.
+const NOTCH: f32 = 40.0;
+/// A row height step's factor.
+const ROW_STEP: f32 = 1.25;
+
+/// Alt+wheel over an editor: the zoom steps it asks, the rest kept for the next frame.
+#[derive(Default)]
+pub(crate) struct ZoomWheel {
+    rest: f32,
+}
+
+/// Steps of one axis, positive in.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Zoom {
+    Time(i32),
+    Rows(i32),
+}
+
+impl ZoomWheel {
+    /// Takes the wheel from the scroll while Alt is held over `rect`; Shift zooms the rows.
+    pub(crate) fn take(&mut self, ui: &Ui, rect: Rect) -> Option<Zoom> {
+        let hovered = ui.rect_contains_pointer(rect);
+        let taken = ui.input_mut(|input| {
+            ((hovered) && (input.modifiers.alt)).then(|| {
+                let delta = input.smooth_scroll_delta;
+                input.smooth_scroll_delta = Vec2::ZERO;
+                (delta.x + delta.y, input.modifiers.shift)
+            })
+        });
+        let Some((delta, rows)) = taken else {
+            self.rest = 0.0;
+            return None;
+        };
+        self.rest += delta;
+        let steps = (self.rest / NOTCH).trunc();
+        self.rest -= steps * NOTCH;
+        match (steps as i32, rows) {
+            (0, _) => None,
+            (steps, true) => Some(Zoom::Rows(steps)),
+            (steps, false) => Some(Zoom::Time(steps)),
+        }
+    }
+}
+
+/// A row height `steps` × or ÷ 1.25 on, each step rounded to a point and clamped.
+pub(crate) fn row_height(height: f32, steps: i32, range: (f32, f32)) -> f32 {
+    let factor = if steps > 0 { ROW_STEP } else { 1.0 / ROW_STEP };
+    (0..steps.unsigned_abs()).fold(height, |height, _| {
+        (height * factor).round().clamp(range.0, range.1)
+    })
+}
+
+/// The content offset that keeps the content under `anchor` (from the view's start) there
+/// when the content's scale goes from `old` to `new`.
+pub(crate) fn zoomed_offset(offset: f32, anchor: f32, old: f32, new: f32) -> f32 {
+    ((offset + anchor) * new / old - anchor).max(0.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn row_height_steps_round_and_clamp() {
+        let range = (15.0, 150.0);
+        assert_eq!(row_height(15.0, 1, range), 19.0);
+        assert_eq!(row_height(19.0, -1, range), 15.0);
+        assert_eq!(row_height(15.0, -3, range), 15.0);
+        assert_eq!(row_height(140.0, 1, range), 150.0);
+        assert_eq!(row_height(150.0, -1, range), 120.0);
+    }
+
+    #[test]
+    fn zoom_keeps_the_anchor_in_place() {
+        // A cell of 20 points at 100 content points under the pointer 40 points in.
+        let offset = zoomed_offset(60.0, 40.0, 20.0, 30.0);
+        assert_eq!(offset, 110.0);
+        assert_eq!(zoomed_offset(0.0, 40.0, 30.0, 20.0), 0.0);
+    }
+}
