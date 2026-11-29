@@ -5,6 +5,7 @@ use super::{Axis, Param, Rules, bipolar, fraction};
 use crate::strings::Strings;
 use crate::theme;
 use cleo_model::Model;
+use cleo_module::ParamDesc;
 use egui::{Pos2, Response, Sense, Shape, Stroke, Ui, Vec2};
 use std::f32::consts::PI;
 
@@ -41,12 +42,15 @@ pub fn knob(
     let (_, rect) = ui.allocate_space(Vec2::splat(size.points()));
     let response = ui.interact(rect, rules.id, Sense::click_and_drag());
     rules.operate(ui, &response, Some(Axis::Vertical));
-    let (desc, value) = (rules.desc, rules.value);
-    let response = rules.finish(ui, response);
-    if !ui.is_rect_visible(rect) {
-        return response;
+    if ui.is_rect_visible(rect) {
+        draw(ui, &response, rules.desc, rules.value);
     }
-    let visuals = ui.style().interact(&response);
+    rules.finish(ui, response)
+}
+
+fn draw(ui: &Ui, response: &Response, desc: &ParamDesc, value: f32) {
+    let rect = response.rect;
+    let visuals = ui.style().interact(response);
     let centre = rect.center();
     let width = (rect.width() / 10.0).max(2.0);
     let radius = rect.width() / 2.0 - width;
@@ -63,7 +67,6 @@ pub fn knob(
     if response.has_focus() {
         painter.circle_stroke(centre, rect.width() / 2.0, ui.visuals().selection.stroke);
     }
-    response
 }
 
 /// From `from` to `to` of the track, 0 to 1.

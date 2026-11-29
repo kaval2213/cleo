@@ -3,7 +3,8 @@ use crate::export::{Export, ExportJob};
 use crate::song_worker::{SaveJob, SavePoint, Saved, SongJob};
 use crate::undo::{self, Edit, History, Step};
 use crate::{
-    Colour, Error, Imported, Info, Job, Loop, SaveMode, Settings, Song, Step as BeatriceStep, Track,
+    Colour, Error, Imported, Info, Job, LearnedControl, Loop, SaveMode, Settings, Song,
+    Step as BeatriceStep, Track,
 };
 use cleo_engine::{
     BARS, Band, Command, Control, Engine, EngineSetup, Lane, Learned, NodeId, PortId, Recorded,
@@ -34,6 +35,8 @@ pub struct Model {
     clear_new_patterns: bool,
     clipboard: Option<Item>,
     owner: Option<Owner>,
+    /// The shell's open MIDI inputs, by name.
+    inputs: Vec<(PortId, String)>,
 }
 
 struct HeldNote {
@@ -73,6 +76,7 @@ impl Model {
                 clear_new_patterns: false,
                 clipboard: None,
                 owner: None,
+                inputs: Vec::new(),
             },
             engine,
         )
@@ -206,9 +210,37 @@ impl Model {
         &mut self.remote
     }
 
-    /// The learned controls of the song for the shell's open MIDI inputs, by name; one naming
-    /// an input that is not open moves nothing.
+    /// The shell's open MIDI inputs, by name: the song's learned controls are sent for them,
+    /// and one naming an input that is not open moves nothing.
     pub fn send_learned(&mut self, ports: &[(PortId, String)]) {
+        self.inputs = ports.to_vec();
+        self.resend_learned();
+    }
+
+    /// The open MIDI inputs `send_learned` last named.
+    pub fn inputs(&self) -> &[(PortId, String)] {
+        &self.inputs
+    }
+
+    /// The controller moving `control` of `strip`, `None` for none; not an undo step.
+    pub fn set_learned(
+        &mut self,
+        strip: StripId,
+        control: Control,
+        learned: Option<LearnedControl>,
+    ) {
+        let all = match strip {
+            StripId::Master => &mut self.song.master.learned,
+            StripId::Node(uid) => &mut self.song.track_mut(uid).learned,
+        };
+        all.retain(|held| held.control != control);
+        all.extend(learned);
+        self.resend_learned();
+        self.edits += 1;
+    }
+
+    fn resend_learned(&mut self) {
+        let ports = &self.inputs;
         let tracks = self.song.tracks.iter().flat_map(|track| {
             track
                 .learned
@@ -1630,7 +1662,7 @@ mod tests {
 
     #[test]
     fn every_edit_marks_modified() {
-        let edits: [NamedEdit; 19] = [
+        let edits: [NamedEdit; 20] = [
             ("bar pattern", |model, uid| {
                 model.set_bar_pattern(uid, 2, Some(3));
             }),
@@ -1672,6 +1704,15 @@ mod tests {
             }),
             ("solo", |model, uid| model.set_solo(uid, true)),
             ("parameter", |model, uid| model.set_param(uid, 0, 0.25)),
+            ("learned", |model, uid| {
+                let learned = LearnedControl {
+                    port: None,
+                    channel: None,
+                    controller: 7,
+                    control: Control::Volume,
+                };
+                model.set_learned(StripId::Node(uid), Control::Volume, Some(learned));
+            }),
             ("info", |model, _| {
                 let mut info = model.song().info.clone();
                 info.author = "A".to_owned();

@@ -6,7 +6,8 @@ use crate::strings::Strings;
 use crate::theme;
 use cleo_model::Model;
 use cleo_module::Steps;
-use egui::{Align2, Rect, Response, Sense, StrokeKind, TextStyle, Ui, pos2, vec2};
+use egui::{Align2, Galley, Rect, Response, Sense, StrokeKind, TextStyle, Ui, pos2, vec2};
+use std::sync::Arc;
 
 const POSITIONS: usize = 5;
 const LED: f32 = 8.0;
@@ -42,7 +43,7 @@ pub fn switch(ui: &mut Ui, model: &mut Model, strings: &Strings, param: Param<'_
     let height = ui.spacing().interact_size.y;
     let (_, rect) = ui.allocate_space(vec2(segment * galleys.len() as f32, height));
     let response = ui.interact(rect, rules.id, Sense::click_and_drag());
-    if response.clicked() {
+    if response.clicked() && !rules.learning {
         let next = match response.interact_pointer_pos() {
             Some(pos) if !on_off => (((pos.x - rect.left()) / segment) as usize).min(positions - 1),
             // A key's click, or the on and off button: the next position.
@@ -51,14 +52,27 @@ pub fn switch(ui: &mut Ui, model: &mut Model, strings: &Strings, param: Param<'_
         rules.edit(at_step(desc, next as f32, positions));
     }
     rules.operate(ui, &response, None);
-    let selected = step_of(desc, rules.value, positions);
-    let response = rules.finish(ui, response);
-    if !ui.is_rect_visible(rect) {
-        return response;
+    if ui.is_rect_visible(rect) {
+        let selected = step_of(desc, rules.value, positions);
+        draw(ui, &response, galleys, selected, on_off, segment);
     }
+    rules.finish(ui, response)
+}
 
+fn draw(
+    ui: &Ui,
+    response: &Response,
+    galleys: Vec<Arc<Galley>>,
+    selected: usize,
+    on_off: bool,
+    segment: f32,
+) {
+    let rect = response.rect;
+    let height = rect.height();
+    let padding = ui.spacing().button_padding.x;
+    let led = if on_off { LED + padding } else { 0.0 };
     let painter = ui.painter();
-    let visuals = ui.style().interact(&response);
+    let visuals = ui.style().interact(response);
     for (index, galley) in galleys.into_iter().enumerate() {
         let left = rect.left() + segment * index as f32;
         let cell = Rect::from_min_size(pos2(left, rect.top()), vec2(segment, height));
@@ -90,5 +104,4 @@ pub fn switch(ui: &mut Ui, model: &mut Model, strings: &Strings, param: Param<'_
         let focus = ui.visuals().selection.stroke;
         painter.rect_stroke(rect, 2.0, focus, StrokeKind::Outside);
     }
-    response
 }

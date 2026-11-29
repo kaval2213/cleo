@@ -3,6 +3,7 @@
 //! keys by the same rules, whatever it draws.
 
 mod knob;
+mod learn;
 mod led;
 mod meter;
 mod selector;
@@ -11,6 +12,7 @@ mod stepper;
 mod switch;
 
 pub use knob::{Size, knob};
+pub use learn::learnt;
 pub use led::{Lit, led};
 pub use meter::{METER_RANGE, meter};
 pub use selector::selector;
@@ -20,14 +22,15 @@ pub use switch::switch;
 
 use crate::shortcuts::Repeat;
 use crate::strings::Strings;
+use crate::{keys, theme};
 use cleo_engine::{Control, NodeId, StripId};
 use cleo_model::Model;
 use cleo_module::{ParamDesc, Steps, Unit};
 use egui::accesskit::Action;
 use egui::text::CCursorRange;
 use egui::{
-    Context, Event, EventFilter, Id, Key, Modifiers, PointerButton, Rect, Response, TextEdit, Ui,
-    Vec2, WidgetInfo, vec2,
+    Context, Event, EventFilter, Id, Key, Modifiers, PointerButton, Popup, Rect, Response, Stroke,
+    StrokeKind, TextEdit, Ui, Vec2, WidgetInfo, vec2,
 };
 use std::time::{Duration, Instant};
 
@@ -50,6 +53,8 @@ const SILENT_DB: f32 = -90.0;
 /// Enter value's field is at least this wide, over a narrower control.
 const TYPED_WIDTH: f32 = 72.0;
 const RACK_SCROLLED: &str = "rack scrolled";
+/// A learned control's corner dot.
+const DOT: f32 = 2.5;
 
 /// The module parameter a control edits, and the panel's group it stands in.
 #[derive(Clone, Copy, Debug)]
@@ -96,6 +101,8 @@ pub(crate) struct Rules<'m> {
     model: &'m mut Model,
     strings: &'m Strings,
     param: Param<'m>,
+    strip: StripId,
+    control: Control,
     pub desc: &'static ParamDesc,
     pub id: Id,
     label: String,
@@ -103,8 +110,10 @@ pub(crate) struct Rules<'m> {
     gesture: Gesture,
     /// The held, the sent or the published value.
     pub value: f32,
-    /// Enter on the focused control, taken before its response would read it as a click.
+    /// Enter on the focused control, or the context menu's Enter value.
     enter: bool,
+    /// A press or a click opens the learn popup rather than acting.
+    pub learning: bool,
 }
 
 impl<'m> Rules<'m> {
@@ -135,10 +144,13 @@ impl<'m> Rules<'m> {
         };
         let enter = ui.memory(|memory| memory.has_focus(id))
             && ui.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Enter));
+        let learning = desc.automated && learn::takes_clicks(ui);
         Self {
             model,
             strings,
             param,
+            strip: StripId::Node(param.uid),
+            control: Control::Param(param.index as u16),
             desc,
             id,
             label,
@@ -146,6 +158,7 @@ impl<'m> Rules<'m> {
             gesture,
             value,
             enter,
+            learning,
         }
     }
 
@@ -155,23 +168,44 @@ impl<'m> Rules<'m> {
         self.pointer(ui, response, axis);
         self.wheel(ui, response);
         self.keys(ui, response);
+        self.context_menu(response);
         self.typed(ui, response);
     }
 
-    /// Keeps the state, describes the control to AccessKit, shows its tooltip.
+    /// Keeps the state, describes the control to AccessKit, shows its tooltip and the learn
+    /// popup; after the widget's own drawing, which the learn marks go over.
     pub(crate) fn finish(self, ui: &Ui, response: Response) -> Response {
         let Self {
+            model,
+            strings,
+            strip,
+            control,
             desc,
             id,
             label,
             gesture,
             value,
+            learning,
             ..
         } = self;
         if gesture.sent.is_some() {
             ui.ctx().request_repaint_after(FRAME);
         }
-        let text = value_text(self.strings, desc, value);
+        learn::popup(ui.ctx(), model, strings, &response, strip, control);
+        if learning && response.clicked() {
+            learn::open_on(ui.ctx(), model, id, strip, control);
+        }
+        let accent = theme::palette(ui).accent;
+        if learn::is_open_on(ui.ctx(), id) {
+            let outline = Stroke::new(2.0, accent);
+            (ui.painter()).rect_stroke(
+                response.rect.expand(2.0),
+                2.0,
+                outline,
+                StrokeKind::Outside,
+            );
+        }
+        let mut text = value_text(strings, desc, value);
         let held = gesture.held.is_some();
         ui.data_mut(|data| data.insert_temp(id, gesture));
         response.widget_info(|| {
@@ -187,9 +221,41 @@ impl<'m> Rules<'m> {
         });
         if held {
             response.show_tooltip_text(&text);
-            response
-        } else {
-            response.on_hover_text(format!("{label}\n{text}"))
+            return response;
+        }
+        if let Some(learned) = learn::learned(model, strip, control) {
+            let corner = response.rect.right_top() + vec2(-DOT, DOT);
+            ui.painter().circle_filled(corner, DOT, accent);
+            text = format!("{text}, {}", learned_text(strings, learned));
+        }
+        response.on_hover_text(format!("{label}\n{text}"))
+    }
+
+    /// Default, Enter value…, Learn MIDI…, and Forget MIDI when learned.
+    fn context_menu(&mut self, response: &Response) {
+        let learned = learn::learned(self.model, self.strip, self.control).is_some();
+        let mut chosen = None;
+        // Its own id: the default is a combo box's list's, which its click would close.
+        let menu = Popup::context_menu(response).id(response.id.with("context menu"));
+        menu.show(|ui| {
+            let mut item = |key, shown| {
+                if shown && ui.button(self.strings.get(key)).clicked() {
+                    chosen = Some(key);
+                }
+            };
+            item(keys::CONTROL_DEFAULT, true);
+            item(keys::CONTROL_ENTER_VALUE, true);
+            item(keys::CONTROL_LEARN, self.desc.automated);
+            item(keys::CONTROL_FORGET, learned);
+        });
+        match chosen {
+            Some(keys::CONTROL_DEFAULT) => self.edit(self.desc.default),
+            Some(keys::CONTROL_ENTER_VALUE) => self.enter = true,
+            Some(keys::CONTROL_LEARN) => {
+                learn::open_on(&response.ctx, self.model, self.id, self.strip, self.control);
+            }
+            Some(keys::CONTROL_FORGET) => self.model.set_learned(self.strip, self.control, None),
+            _ => {}
         }
     }
 
@@ -214,8 +280,10 @@ impl<'m> Rules<'m> {
 
     /// The press touches the control; the drag moves it from the pressed value.
     fn pointer(&mut self, ui: &Ui, response: &Response, axis: Option<Axis>) {
-        let strip = StripId::Node(self.param.uid);
-        let control = Control::Param(self.param.index as u16);
+        if self.learning && self.gesture.held.is_none() {
+            return;
+        }
+        let (strip, control) = (self.strip, self.control);
         let pressed = response.is_pointer_button_down_on()
             && ui.input(|input| input.pointer.button_down(PointerButton::Primary));
         match (pressed, self.gesture.held) {
@@ -374,6 +442,18 @@ impl<'m> Rules<'m> {
             self.edit(new);
         }
         ui.memory_mut(|memory| memory.request_focus(response.id));
+    }
+}
+
+/// "CC 74 on any channel", for a tooltip.
+fn learned_text(strings: &Strings, learned: &cleo_model::LearnedControl) -> String {
+    let controller = ("controller", i64::from(learned.controller).into());
+    match learned.channel {
+        None => strings.format(keys::LEARNED_ANY_CHANNEL, &[controller]),
+        Some(channel) => strings.format(
+            keys::LEARNED_CHANNEL,
+            &[controller, ("channel", i64::from(channel + 1).into())],
+        ),
     }
 }
 
@@ -1074,6 +1154,125 @@ mod tests {
             harness.run();
             assert!(harness.state().model.modified(), "{name}");
         }
+    }
+
+    #[test]
+    fn learn_popup_fills_its_row_from_a_learned_controller() {
+        let mut harness = harness();
+        let bench = harness.state_mut();
+        let (port, mut input) = bench.model.remote().add_midi_input().unwrap();
+        bench.model.send_learned(&[(port, "Keys".to_owned())]);
+        harness.run();
+        harness
+            .get_by_label(KNOB)
+            .click_modifiers(Modifiers::COMMAND);
+        harness.run();
+        assert_eq!(harness.state().value(), 64, "Mod+click moves nothing");
+        harness.get_by_label("Learn").click();
+        harness.run();
+        input.push(Instant::now(), &[0xb2, 74, 10]);
+        let ctx = harness.ctx.clone();
+        let bench = harness.state_mut();
+        bench.process();
+        bench.process();
+        learnt(
+            &ctx,
+            bench
+                .model
+                .drain_recorded()
+                .expect("the learned controller"),
+        );
+        harness.run();
+        let learned = cleo_model::LearnedControl {
+            port: Some("Keys".to_owned()),
+            channel: Some(2),
+            controller: 74,
+            control: Control::Param(0),
+        };
+        assert_eq!(harness.state().model.song().tracks[0].learned, [learned]);
+        assert!(harness.state().model.modified());
+        assert_eq!(
+            harness.get_by_label("On").accesskit_node().toggled(),
+            Some(egui::accesskit::Toggled::True)
+        );
+        assert_eq!(
+            harness.get_by_role(Role::SpinButton).value().as_deref(),
+            Some("74")
+        );
+        harness.get_by_label("Channel").click();
+        harness.run();
+        harness.get_by_label("5").click();
+        harness.run();
+        let learned = &harness.state().model.song().tracks[0].learned;
+        assert_eq!(learned[0].channel, Some(4), "a pick in the popup's list");
+    }
+
+    #[test]
+    fn a_click_while_open_moves_the_popup_and_escape_closes_it() {
+        let mut harness = harness_showing(every_widget);
+        harness.run();
+        harness
+            .get_by_label("Probe · Knob · Level")
+            .click_modifiers(Modifiers::COMMAND);
+        harness.run();
+        assert!(harness.query_by_label("Learn").is_some());
+        let before = harness.state().value();
+        harness.get_by_label("Probe · Stepper · Level").click();
+        harness.run();
+        assert_eq!(
+            harness.state().value(),
+            before,
+            "the click opens, not steps"
+        );
+        harness.get_by_label("Learn").click();
+        harness.run();
+        harness.key_press(Key::Escape);
+        harness.run();
+        assert!(harness.query_by_label("Learn").is_none(), "Escape closes");
+        harness.get_by_label("Probe · Stepper · Level").click();
+        harness.run();
+        assert!(
+            harness.query_by_label("Learn").is_none(),
+            "closed, a click acts"
+        );
+    }
+
+    /// The accent dot at a control's corner.
+    fn dots(harness: &Harness<'_, Bench>) -> usize {
+        (harness.output().shapes.iter())
+            .filter(|clipped| matches!(&clipped.shape, egui::Shape::Circle(circle) if circle.radius == DOT))
+            .count()
+    }
+
+    #[test]
+    fn forget_midi_removes_the_row_and_the_dot() {
+        let mut harness = harness();
+        let bench = harness.state_mut();
+        let uid = bench.uid();
+        let learned = cleo_model::LearnedControl {
+            port: None,
+            channel: None,
+            controller: 74,
+            control: Control::Param(0),
+        };
+        bench
+            .model
+            .set_learned(StripId::Node(uid), Control::Param(0), Some(learned));
+        harness.run();
+        assert_eq!(dots(&harness), 1, "learned");
+        harness.get_by_label(KNOB).click_secondary();
+        harness.run();
+        harness.get_by_label("Forget MIDI").click();
+        harness.run();
+        assert_eq!(harness.state().model.song().tracks[0].learned, []);
+        assert_eq!(dots(&harness), 0);
+        harness.get_by_label(KNOB).click_secondary();
+        harness.run();
+        assert!(
+            harness.query_by_label("Forget MIDI").is_none(),
+            "not learned"
+        );
+        assert!(harness.query_by_label("Learn MIDI…").is_some());
     }
 
     #[test]

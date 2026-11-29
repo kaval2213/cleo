@@ -5,6 +5,7 @@ use crate::shortcuts::{Action, KeyMapEditor, Shortcuts};
 use crate::state::{PanelLayout, Tab, UiState};
 use crate::strings::Strings;
 use crate::tool_bar::{self, ToolBar};
+use crate::widgets;
 use cleo_engine::{BARS, Command};
 use cleo_model::clipboard::Owner;
 use cleo_model::{Answer, Event, FilePreferences, Files, Loop, Model, Request, SampleWorker};
@@ -325,8 +326,9 @@ fn song_name(model: &Model, strings: &Strings) -> String {
 impl eframe::App for App {
     /// Runs while the window is hidden too, as long as a repaint is asked.
     fn logic(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
-        // shortcut: the learned controller it returns is dropped until the learn popup takes it.
-        self.model.drain_recorded();
+        if let Some(controller) = self.model.drain_recorded() {
+            widgets::learnt(ctx, controller);
+        }
         if ctx.input(|input| input.viewport().close_requested()) && !self.quitting {
             self.close_requested(ctx);
         }

@@ -28,6 +28,21 @@ tool-cpu-worker = Worker { $worker }: { $percent } %
 tool-xruns = Dropouts: { $count }
 tool-xruns-reset = Click to count from zero
 
+## Controls
+
+control-default = Default
+control-enter-value = Enter value…
+control-learn = Learn MIDI…
+control-forget = Forget MIDI
+learned-any-channel = CC { $controller } on any channel
+learned-channel = CC { $controller } on channel { $channel }
+learn-on = On
+learn-any = Any
+learn-port = Input
+learn-channel = Channel
+learn-controller = Controller
+learn-learn = Learn
+
 ## Dialogs
 
 dialog-close = Close

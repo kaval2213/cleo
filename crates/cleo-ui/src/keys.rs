@@ -105,6 +105,18 @@ keys! {
     CPU_WORKER = "tool-cpu-worker",
     XRUNS = "tool-xruns",
     XRUNS_RESET = "tool-xruns-reset",
+    CONTROL_DEFAULT = "control-default",
+    CONTROL_ENTER_VALUE = "control-enter-value",
+    CONTROL_LEARN = "control-learn",
+    CONTROL_FORGET = "control-forget",
+    LEARNED_ANY_CHANNEL = "learned-any-channel",
+    LEARNED_CHANNEL = "learned-channel",
+    LEARN_ON = "learn-on",
+    LEARN_ANY = "learn-any",
+    LEARN_PORT = "learn-port",
+    LEARN_CHANNEL = "learn-channel",
+    LEARN_CONTROLLER = "learn-controller",
+    LEARN = "learn-learn",
 }
 
 /// The names of the model's undo steps.

@@ -6,7 +6,7 @@ use crate::shortcuts::Repeat;
 use crate::strings::Strings;
 use cleo_model::Model;
 use cleo_module::{ParamDesc, Steps};
-use egui::{Align2, Rect, Response, Sense, StrokeKind, TextStyle, Ui, Vec2, pos2, vec2};
+use egui::{Align2, FontId, Rect, Response, Sense, StrokeKind, TextStyle, Ui, Vec2, pos2, vec2};
 use std::time::Instant;
 
 /// A button held: its direction and its repeat.
@@ -35,8 +35,9 @@ pub fn stepper(ui: &mut Ui, model: &mut Model, strings: &Strings, param: Param<'
 
     let press_id = rules.id.with("press");
     let mut press: Option<Press> = ui.data(|data| data.get_temp(press_id));
-    let pressed =
-        response.is_pointer_button_down_on() && ui.input(|input| input.pointer.primary_pressed());
+    let pressed = (response.is_pointer_button_down_on())
+        && (ui.input(|input| input.pointer.primary_pressed()))
+        && (!rules.learning);
     let sign = (response.interact_pointer_pos())
         .filter(|_| pressed)
         .and_then(|pos| {
@@ -61,12 +62,16 @@ pub fn stepper(ui: &mut Ui, model: &mut Model, strings: &Strings, param: Param<'
     }
     ui.data_mut(|data| data.insert_temp(press_id, press));
     rules.operate(ui, &response, (!own).then_some(Axis::Vertical));
-    let value = rules.value;
-    let response = rules.finish(ui, response);
-    if !ui.is_rect_visible(rect) {
-        return response;
+    if ui.is_rect_visible(rect) {
+        let value_text = value_text(strings, desc, rules.value);
+        draw(ui, &response, [minus, plus], &value_text, font);
     }
+    rules.finish(ui, response)
+}
 
+fn draw(ui: &Ui, response: &Response, [minus, plus]: [Rect; 2], text: &str, font: FontId) {
+    let rect = response.rect;
+    let colour = ui.visuals().text_color();
     let painter = ui.painter();
     let hover = response.hover_pos();
     for (button, symbol) in [(minus, "−"), (plus, "+")] {
@@ -87,13 +92,11 @@ pub fn stepper(ui: &mut Ui, model: &mut Model, strings: &Strings, param: Param<'
     }
     let field = Rect::from_min_max(minus.right_top(), plus.left_bottom());
     painter.rect_filled(field, 0.0, ui.visuals().extreme_bg_color);
-    let text = value_text(strings, desc, value);
     painter.text(field.center(), Align2::CENTER_CENTER, text, font, colour);
     if response.has_focus() {
         let focus = ui.visuals().selection.stroke;
         painter.rect_stroke(rect, 2.0, focus, StrokeKind::Outside);
     }
-    response
 }
 
 /// The longest value text, in characters.

@@ -5,6 +5,7 @@ use super::{Axis, Param, Rules, bipolar, fraction};
 use crate::strings::Strings;
 use crate::theme;
 use cleo_model::Model;
+use cleo_module::ParamDesc;
 use egui::{Pos2, Rect, Response, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
 
 /// Across the axis.
@@ -30,11 +31,14 @@ pub fn slider(
     let (_, rect) = ui.allocate_space(size);
     let response = ui.interact(rect, rules.id, Sense::click_and_drag());
     rules.operate(ui, &response, Some(axis));
-    let (desc, value) = (rules.desc, rules.value);
-    let response = rules.finish(ui, response);
-    if !ui.is_rect_visible(rect) {
-        return response;
+    if ui.is_rect_visible(rect) {
+        draw(ui, &response, rules.desc, rules.value, axis);
     }
+    rules.finish(ui, response)
+}
+
+fn draw(ui: &Ui, response: &Response, desc: &ParamDesc, value: f32, axis: Axis) {
+    let rect = response.rect;
     // The thumb's centre at `at` of the travel, 0 at the minimum's end.
     let travel = |at: f32| -> Pos2 {
         match axis {
@@ -55,7 +59,7 @@ pub fn slider(
     let at = fraction(desc, value);
     let accent = Stroke::new(GROOVE, theme::palette(ui).accent);
     painter.line_segment([travel(origin), travel(at)], accent);
-    let visuals = ui.style().interact(&response);
+    let visuals = ui.style().interact(response);
     let thumb = match axis {
         Axis::Vertical => vec2(WIDTH, THUMB),
         Axis::Horizontal => vec2(THUMB, WIDTH),
@@ -72,5 +76,4 @@ pub fn slider(
         let focus = ui.visuals().selection.stroke;
         painter.rect_stroke(rect.expand(2.0), 2.0, focus, StrokeKind::Outside);
     }
-    response
 }

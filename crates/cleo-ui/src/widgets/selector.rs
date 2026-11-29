@@ -3,7 +3,7 @@
 use super::{Param, Rules, at_step, count, salt, step_of, value_text};
 use crate::strings::Strings;
 use cleo_model::Model;
-use egui::{ComboBox, Response, Ui};
+use egui::{ComboBox, Popup, Response, Ui};
 
 pub fn selector(ui: &mut Ui, model: &mut Model, strings: &Strings, param: Param<'_>) -> Response {
     let mut rules = Rules::new(ui, model, strings, param);
@@ -19,7 +19,10 @@ pub fn selector(ui: &mut Ui, model: &mut Model, strings: &Strings, param: Param<
                 .filter(|&step| ui.selectable_label(step == selected, text(step)).clicked())
                 .last()
         });
-    if let Some(Some(step)) = shown.inner {
+    if rules.learning && shown.response.clicked() {
+        // The learn popup opens instead of the list.
+        Popup::close_all(ui.ctx());
+    } else if let Some(Some(step)) = shown.inner {
         rules.edit(at_step(desc, step as f32, positions));
     }
     rules.operate(ui, &shown.response, None);
