@@ -31,6 +31,11 @@ pub struct UiState {
     pub equaliser_rows: bool,
     /// The browser's sample folders, in the order added.
     pub favourites: Vec<PathBuf>,
+    /// The last author, e-mail and website confirmed in Song properties, for a new song's
+    /// empty fields.
+    pub last_author: String,
+    pub last_email: String,
+    pub last_website: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -79,6 +84,9 @@ impl Default for UiState {
             scopes: Vec::new(),
             equaliser_rows: true,
             favourites: Vec::new(),
+            last_author: String::new(),
+            last_email: String::new(),
+            last_website: String::new(),
         }
     }
 }

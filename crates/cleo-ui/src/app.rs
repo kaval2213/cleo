@@ -6,6 +6,7 @@ use crate::mixer;
 use crate::rack::{self, Rack};
 use crate::sample_properties;
 use crate::shortcuts::{Action, KeyMapEditor, Shortcuts};
+use crate::song_properties::{self, SongProperties};
 use crate::state::{PanelLayout, Tab, UiState};
 use crate::strings::Strings;
 use crate::tool_bar::{self, ToolBar};
@@ -71,6 +72,7 @@ pub struct App {
     deleting: Option<u32>,
     /// The sample the Sample properties dialog is open for.
     properties: Option<u32>,
+    song_info: Option<SongProperties>,
 }
 
 /// A floating scope window.
@@ -112,6 +114,7 @@ impl App {
             sample_dialog: None,
             deleting: None,
             properties: None,
+            song_info: None,
         };
         for scope in saved {
             app.open_scope(scope.point, scope.settings, scope.rect);
@@ -357,6 +360,11 @@ impl App {
         &mut self.model
     }
 
+    /// File > Song properties.
+    pub fn song_properties(&mut self) {
+        self.song_info = Some(SongProperties::new(&self.model, &self.state, false));
+    }
+
     /// The key map editor, for the shell's Settings.
     pub fn edit_keys(&mut self) {
         self.key_map_editor = Some(KeyMapEditor::default());
@@ -416,15 +424,14 @@ impl App {
             Action::Delete => self.removing = self.selected,
             Action::Up => self.move_selection(false),
             Action::Down => self.move_selection(true),
+            Action::SongProperties => self.song_properties(),
             // shortcut: these keys do nothing until the steps that draw what they act on: the
-            // track view's bars, static mode, the editors, Song properties, and the shell's
-            // Settings and help.
+            // track view's bars, static mode, the editors, and the shell's Settings and help.
             Action::MuteBars
             | Action::Static
             | Action::Left
             | Action::Right
             | Action::SelectAll
-            | Action::SongProperties
             | Action::Settings
             | Action::Help => {}
         }
@@ -486,7 +493,7 @@ impl App {
     }
 
     /// A file dialog's answer, by what the dialog was for.
-    fn file_chosen(&mut self, purpose: (FileKind, Mode), chosen: Option<PathBuf>) {
+    pub(crate) fn file_chosen(&mut self, purpose: (FileKind, Mode), chosen: Option<PathBuf>) {
         match (purpose, chosen) {
             ((FileKind::Song, Mode::Save), chosen) => {
                 self.files.answer_save_file(&self.model, chosen);
@@ -516,6 +523,16 @@ impl App {
                     Err(error) => {
                         (self.notices).push(Notice::format_failure(&self.strings, &error));
                     }
+                }
+            }
+            ((FileKind::Picture, Mode::Open), Some(path)) => {
+                let dialog = self
+                    .song_info
+                    .as_mut()
+                    .expect("a picture dialog's song properties");
+                match song_properties::read_picture(&self.strings, &path) {
+                    Ok(picture) => dialog.set_picture(picture),
+                    Err(notice) => self.notices.push(notice),
                 }
             }
             ((FileKind::Preset, mode), Some(path)) => {
@@ -554,7 +571,7 @@ impl App {
             }
             return true;
         }
-        if self.sample_properties(ctx) {
+        if self.sample_properties(ctx) || self.song_properties_dialog(ctx, frame) {
             return true;
         }
         let strings = &self.strings;
@@ -605,12 +622,9 @@ impl App {
                 }
                 true
             }
-            // shortcut: Save As keeps the song's info and a save mode cancels the save and what
-            // it guards, until Song properties' and Save mode's dialogs exist.
             Some(Request::SongInfo) => {
-                let info = self.model.song().info.clone();
-                self.files.answer_song_info(&mut self.model, Some(info));
-                false
+                self.song_info = Some(SongProperties::new(&self.model, &self.state, true));
+                true
             }
             Some(Request::SaveFile) => {
                 let dialog =
@@ -618,6 +632,8 @@ impl App {
                 self.file_dialog = Some(dialog);
                 true
             }
+            // shortcut: a save mode cancels the save and what it guards until Save mode's
+            // dialog exists.
             Some(Request::SaveMode) => {
                 self.files.answer_save_mode(&self.model, None);
                 false
@@ -705,6 +721,46 @@ impl App {
             Some(sample_properties::Asked::Listen) => self.listen(Some(Listened::Sample(id))),
             Some(sample_properties::Asked::Stop) => self.listen(None),
             Some(sample_properties::Asked::Close) => self.properties = None,
+            None => {}
+        }
+        true
+    }
+}
+
+impl App {
+    /// Song properties, answering Save As's request or editing the song; true while it shows.
+    fn song_properties_dialog(&mut self, ctx: &Context, frame: &eframe::Frame) -> bool {
+        let Some(dialog) = &mut self.song_info else {
+            return false;
+        };
+        match dialog.show(ctx, &self.strings) {
+            Some(song_properties::Asked::ChoosePicture) => {
+                let kind = FileKind::Picture;
+                let picture = FileDialog::new(&self.strings, &self.state, frame, kind, Mode::Open);
+                self.file_dialog = Some(picture);
+            }
+            Some(song_properties::Asked::Closed { confirmed }) => {
+                let dialog = self.song_info.take().expect("the dialog shown");
+                let info = confirmed.then_some(dialog.info);
+                if let Some(info) = &info {
+                    let state = &mut self.state;
+                    let lasts = [
+                        (&mut state.last_author, &info.author),
+                        (&mut state.last_email, &info.email),
+                        (&mut state.last_website, &info.website),
+                    ];
+                    for (last, field) in lasts {
+                        if !field.is_empty() {
+                            field.clone_into(last);
+                        }
+                    }
+                }
+                if dialog.answering {
+                    self.files.answer_song_info(&mut self.model, info);
+                } else if let Some(info) = info.filter(|info| *info != self.model.song().info) {
+                    self.model.set_info(info);
+                }
+            }
             None => {}
         }
         true
@@ -915,7 +971,7 @@ fn name(panel: &Response, label: &str) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::tool_bar::redo_label;
     use cleo_engine::{Engine, EngineSetup};
@@ -947,7 +1003,7 @@ mod tests {
     }
 
     /// The engine is kept, not driven.
-    fn harness(engine: &mut Option<Engine>, state: UiState) -> Harness<'static, App> {
+    pub(crate) fn harness(engine: &mut Option<Engine>, state: UiState) -> Harness<'static, App> {
         let (model, built) = model();
         *engine = Some(built);
         Harness::builder()
@@ -1424,6 +1480,26 @@ mod tests {
             harness.state().title,
             "• Untitled — Cleo",
             "an edit, not a step"
+        );
+    }
+
+    #[test]
+    fn cancelled_song_properties_cancel_save_as() {
+        let mut engine = None;
+        let mut harness = harness(&mut engine, UiState::default());
+        harness.run();
+        let shift_command = egui::Modifiers::COMMAND | egui::Modifiers::SHIFT;
+        harness.key_press_modifiers(shift_command, egui::Key::S);
+        harness.run();
+        assert!(harness.query_by_label("Song properties").is_some(), "asked");
+        harness.key_press(egui::Key::Escape);
+        harness.run();
+        assert!(harness.query_by_label("Song properties").is_none());
+        let app = harness.state();
+        assert!(app.files.request().is_none(), "answered");
+        assert!(
+            app.file_dialog.is_none(),
+            "no file dialog: the save cancelled"
         );
     }
 

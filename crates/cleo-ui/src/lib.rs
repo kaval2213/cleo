@@ -11,6 +11,7 @@ mod panels;
 mod rack;
 mod sample_properties;
 pub mod shortcuts;
+mod song_properties;
 mod state;
 mod strings;
 pub mod theme;

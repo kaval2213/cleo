@@ -50,6 +50,22 @@ sample-channels = Channels
 sample-duration = Duration
 sample-seconds = { $seconds } s
 
+## Song properties
+
+song-properties-title = Song properties
+song-title = Title
+song-author = Author
+song-author-info = About the author
+song-email = E-mail
+song-website = Website
+song-style = Style
+song-year = Year
+song-comment = Comments
+song-picture = Picture
+song-picture-choose = Choose…
+song-picture-remove = Remove
+song-picture-refused = { $file } is not a PNG, JPEG or GIF picture; the song keeps its picture.
+
 ## Tool bar
 
 edit-undo-step = Undo { $step }
@@ -173,6 +189,7 @@ delete-sample = Delete the sample { $sample }? { $tracks } will no longer play i
 files-song = Cleo song
 files-audio = Audio file
 files-preset = Cleo preset
+files-picture = Picture
 files-all = All files
 files-path = Path
 files-open = Open
