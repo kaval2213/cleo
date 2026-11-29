@@ -86,6 +86,19 @@ keys! {
     KEY_MAP_TAKEN = "key-map-taken",
     KEY_MAP_RESET = "key-map-reset",
     CLIPBOARD_PATTERN = "clipboard-pattern",
+    TITLE = "window-title",
+    TITLE_MODIFIED = "window-title-modified",
+    UNDO_STEP = "edit-undo-step",
+    REDO_STEP = "edit-redo-step",
+    POSITION = "tool-position",
+    TEMPO = "tool-tempo",
+    COLOUR = "tool-colour",
+    COLOUR_NONE = "colour-none",
+    COLOUR_BLUE = "colour-blue",
+    COLOUR_RED = "colour-red",
+    COLOUR_GREEN = "colour-green",
+    COLOUR_YELLOW = "colour-yellow",
+    COLOUR_PURPLE = "colour-purple",
 }
 
 /// The names of the model's undo steps.

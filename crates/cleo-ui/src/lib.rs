@@ -9,6 +9,7 @@ pub mod shortcuts;
 mod state;
 mod strings;
 pub mod theme;
+pub mod tool_bar;
 
 pub use app::App;
 pub use state::{PanelLayout, Tab, UiState, WindowLayout, viewport};

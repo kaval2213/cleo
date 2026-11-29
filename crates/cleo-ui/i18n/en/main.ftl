@@ -5,6 +5,22 @@ panel-rack = Rack
 panel-tracks = Tracks
 tab-mixer = Mixer
 tab-piano-roll = Piano roll
+window-title = { $song } — Cleo
+window-title-modified = • { $song } — Cleo
+
+## Tool bar
+
+edit-undo-step = Undo { $step }
+edit-redo-step = Redo { $step }
+tool-position = Position
+tool-tempo = Tempo
+tool-colour = Recording colour: { $colour }
+colour-none = None
+colour-blue = Blue
+colour-red = Red
+colour-green = Green
+colour-yellow = Yellow
+colour-purple = Purple
 
 ## Dialogs
 

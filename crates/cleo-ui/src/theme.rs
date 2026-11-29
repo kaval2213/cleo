@@ -18,6 +18,8 @@ pub struct Palette {
     pub error: Color32,
     /// An editor's selected items.
     pub selection: Color32,
+    /// A bar's colour, in `Colour`'s order.
+    pub bars: [Color32; 5],
 }
 
 pub const DARK: Palette = Palette {
@@ -30,6 +32,13 @@ pub const DARK: Palette = Palette {
     warning: Color32::from_rgb(0xe6, 0xa8, 0x17),
     error: Color32::from_rgb(0xff, 0x5a, 0x4f),
     selection: Color32::from_rgb(0x7a, 0xb8, 0xff),
+    bars: [
+        Color32::from_rgb(0x5c, 0x9c, 0xff),
+        Color32::from_rgb(0xff, 0x6b, 0x6b),
+        Color32::from_rgb(0x4c, 0xc2, 0x5c),
+        Color32::from_rgb(0xe6, 0xc2, 0x29),
+        Color32::from_rgb(0xc5, 0x8c, 0xff),
+    ],
 };
 
 pub const LIGHT: Palette = Palette {
@@ -42,6 +51,13 @@ pub const LIGHT: Palette = Palette {
     warning: Color32::from_rgb(0x9a, 0x5b, 0x00),
     error: Color32::from_rgb(0xc6, 0x28, 0x28),
     selection: Color32::from_rgb(0x00, 0x4f, 0xa8),
+    bars: [
+        Color32::from_rgb(0x1a, 0x5f, 0xd0),
+        Color32::from_rgb(0xc6, 0x28, 0x28),
+        Color32::from_rgb(0x1b, 0x7a, 0x2a),
+        Color32::from_rgb(0x8a, 0x6a, 0x00),
+        Color32::from_rgb(0x7b, 0x3f, 0xc4),
+    ],
 };
 
 /// The palette of the theme `ui` is drawn in.
@@ -88,6 +104,11 @@ mod tests {
                 ("warning", palette.warning),
                 ("error", palette.error),
                 ("selection", palette.selection),
+                ("blue", palette.bars[0]),
+                ("red", palette.bars[1]),
+                ("green", palette.bars[2]),
+                ("yellow", palette.bars[3]),
+                ("purple", palette.bars[4]),
             ];
             let backgrounds = [
                 visuals.panel_fill,

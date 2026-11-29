@@ -184,41 +184,45 @@ pub fn progress(
 /// `label` and a number field that takes a typed value on Enter or when it loses focus: a
 /// non-number restores `value`, a number out of `range` is clamped. True when `value` changed.
 pub fn value_field(ui: &mut Ui, label: &str, value: &mut f64, range: RangeInclusive<f64>) -> bool {
-    ui.horizontal(|ui| {
-        let label = ui.label(label);
-        let id = ui.make_persistent_id(label.id);
-        let typed = ui.data(|data| data.get_temp::<String>(id));
-        let mut text = typed.unwrap_or_else(|| value.to_string());
-        let field = TextEdit::singleline(&mut text).id(id).desired_width(80.0);
-        let response = ui.add(field).labelled_by(label.id);
-        confirm(ui, id, &response, text, value, range)
-    })
-    .inner
-}
-
-fn confirm(
-    ui: &Ui,
-    id: Id,
-    response: &Response,
-    text: String,
-    value: &mut f64,
-    range: RangeInclusive<f64>,
-) -> bool {
-    if response.has_focus() {
-        ui.data_mut(|data| data.insert_temp(id, text));
-        return false;
-    }
-    ui.data_mut(|data| data.remove::<String>(id));
-    if !response.lost_focus() {
-        return false;
-    }
-    let Ok(typed) = text.trim().replace(',', ".").parse::<f64>() else {
+    let parse = |text: &str| text.trim().replace(',', ".").parse::<f64>().ok();
+    let Some(typed) = typed_field(ui, label, value.to_string(), 80.0, parse) else {
         return false;
     };
     let typed = typed.clamp(*range.start(), *range.end());
     let changed = typed.total_cmp(value).is_ne();
     *value = typed;
     changed
+}
+
+/// `label` and a field showing `shown`, keeping the typed text while it has focus; the typed
+/// text parsed when it loses focus (Enter included), `None` when it does not parse, which
+/// restores `shown`.
+pub(crate) fn typed_field<T>(
+    ui: &mut Ui,
+    label: &str,
+    shown: String,
+    width: f32,
+    parse: impl FnOnce(&str) -> Option<T>,
+) -> Option<T> {
+    ui.horizontal(|ui| {
+        let label = ui.label(label);
+        let id = ui.make_persistent_id(label.id);
+        let typed = ui.data(|data| data.get_temp::<String>(id));
+        let mut text = typed.unwrap_or(shown);
+        let field = TextEdit::singleline(&mut text).id(id).desired_width(width);
+        let response = ui.add(field).labelled_by(label.id);
+        if response.has_focus() {
+            ui.data_mut(|data| data.insert_temp(id, text));
+            return None;
+        }
+        // Kept through the frame that loses focus: egui may run that frame's pass twice.
+        if !response.lost_focus() {
+            ui.data_mut(|data| data.remove::<String>(id));
+            return None;
+        }
+        parse(&text)
+    })
+    .inner
 }
 
 /// `(label, answer, default)` from left to right: the affirmative first on Windows, last
@@ -405,7 +409,7 @@ fn format_failure(strings: &Strings, error: &cleo_formats::Error) -> (String, Op
 }
 
 /// A bar counted from 0 as the sequencer shows it, `group:bar` from `1:1`.
-fn bar_name(bar: u16) -> String {
+pub(crate) fn bar_name(bar: u16) -> String {
     format!("{}:{}", bar / 4 + 1, bar % 4 + 1)
 }
 

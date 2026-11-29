@@ -4,9 +4,12 @@ use crate::keys;
 use crate::shortcuts::{Action, KeyMapEditor, Shortcuts};
 use crate::state::{PanelLayout, Tab, UiState};
 use crate::strings::Strings;
+use crate::tool_bar;
 use cleo_engine::{BARS, Command};
 use cleo_model::clipboard::Owner;
-use cleo_model::{Answer, Event, FilePreferences, Files, Loop, Model, Request, SampleWorker};
+use cleo_model::{
+    Answer, Colour, Event, FilePreferences, Files, Loop, Model, Request, SampleWorker,
+};
 use egui::{CentralPanel, Context, Id, Panel, Response, Role, Ui, ViewportCommand, WidgetInfo};
 use std::path::Path;
 use std::task::Poll;
@@ -31,6 +34,10 @@ pub struct App {
     shortcuts: Shortcuts,
     /// The file actions let the window close.
     quitting: bool,
+    /// The colour bars take while recording; not saved.
+    colour: Option<Colour>,
+    /// The window's title as last sent.
+    title: String,
 }
 
 impl App {
@@ -49,6 +56,8 @@ impl App {
             key_map_editor: None,
             shortcuts: Shortcuts::default(),
             quitting: false,
+            colour: None,
+            title: String::new(),
         }
     }
 
@@ -287,6 +296,16 @@ impl App {
     }
 }
 
+/// "• name — Cleo", the bullet while the song is modified.
+fn title(model: &Model, strings: &Strings) -> String {
+    let key = if model.modified() {
+        keys::TITLE_MODIFIED
+    } else {
+        keys::TITLE
+    };
+    strings.format(key, &[("song", song_name(model, strings).into())])
+}
+
 /// The song's file name, or Untitled.
 fn song_name(model: &Model, strings: &Strings) -> String {
     (model.file().and_then(Path::file_stem)).map_or_else(
@@ -304,6 +323,11 @@ impl eframe::App for App {
             self.close_requested(ctx);
         }
         self.poll_files(ctx);
+        let title = title(&self.model, &self.strings);
+        if title != self.title {
+            ctx.send_viewport_cmd(ViewportCommand::Title(title.clone()));
+            self.title = title;
+        }
         let remote = self.model.remote();
         remote.flush();
         let transport = remote.transport();
@@ -329,6 +353,11 @@ impl eframe::App for App {
     }
 
     fn ui(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        let asked = tool_bar::show(ui, &self.strings, &mut self.model, &mut self.colour);
+        for action in asked {
+            self.act(&ctx, frame, action);
+        }
         let strings = &self.strings;
         let state = &mut self.state;
         // First, so it spans the side panels too.
@@ -357,7 +386,6 @@ impl eframe::App for App {
         });
         let tracks = CentralPanel::default().show(ui, |_| {});
         name(&tracks.response, &strings.get(keys::TRACKS));
-        let ctx = ui.ctx().clone();
         // After every widget, so a focused one takes its keys first.
         if !self.dialogs(&ctx, frame) {
             for action in self.shortcuts.take(&ctx, &self.state.keys) {
@@ -388,12 +416,13 @@ fn name(panel: &Response, label: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tool_bar::redo_label;
     use cleo_engine::{Engine, EngineSetup};
     use cleo_model::Song;
     use cleo_modules::ModuleState;
     use egui::{ViewportEvent, ViewportId};
     use egui_kittest::Harness;
-    use egui_kittest::kittest::Queryable;
+    use egui_kittest::kittest::{NodeT, Queryable};
     use std::path::PathBuf;
 
     const PREFERENCES: FilePreferences = FilePreferences {
@@ -574,6 +603,208 @@ mod tests {
         let named = egui::OutputCommand::CopyText("Probe pattern".to_owned());
         assert!(commands.contains(&named), "{commands:?}");
         assert!(harness.state().model.can_paste());
+    }
+
+    /// Applies the queued commands, so the transport's atomics follow them.
+    fn process(engine: &mut Option<Engine>) {
+        let mut outputs = [[0.0; 256]; 2];
+        let mut slices: Vec<&mut [f32]> = outputs.iter_mut().map(|o| &mut o[..]).collect();
+        let engine = engine.as_mut().unwrap();
+        engine.process(&[], &mut slices, 256, std::time::Instant::now());
+    }
+
+    fn toggled(harness: &Harness<'_, App>, label: &str) -> bool {
+        let node = harness.get_by_role_and_label(Role::Button, label);
+        node.accesskit_node().toggled() == Some(egui::accesskit::Toggled::True)
+    }
+
+    fn fixture() -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../cleo-model/tests/data/song-v1.cleo")
+    }
+
+    #[test]
+    fn transport_buttons_draw_the_model_state() {
+        let mut engine = None;
+        let mut harness = harness(&mut engine, UiState::default());
+        harness.run();
+        assert!(!toggled(&harness, "Loop"));
+
+        let app = harness.state_mut();
+        app.files.open(&app.model, fixture());
+        settle(&mut harness);
+        assert!(harness.state().model.song().transport.looping.on);
+        assert!(toggled(&harness, "Loop"), "Open");
+
+        let app = harness.state_mut();
+        app.files.new_song(&app.model);
+        settle(&mut harness);
+        assert!(!toggled(&harness, "Loop"), "New");
+
+        harness.key_press(egui::Key::L);
+        harness.run();
+        assert!(toggled(&harness, "Loop"), "the L key");
+
+        // A new song's engine is dropped (`Event::Started`), so record on the first one.
+        let mut engine = None;
+        let mut harness = self::harness(&mut engine, UiState::default());
+        harness.run();
+        harness.get_by_label("Record on or off").click();
+        harness.run();
+        process(&mut engine);
+        harness.run();
+        assert!(toggled(&harness, "Record on or off"), "recording");
+        assert!(!toggled(&harness, "Play or stop"));
+    }
+
+    #[test]
+    fn only_a_left_click_toggles() {
+        let mut engine = None;
+        let mut harness = harness(&mut engine, UiState::default());
+        harness.run();
+        harness.get_by_label("Loop").click_secondary();
+        harness.run();
+        assert!(
+            !harness.state().model.song().transport.looping.on,
+            "a right click"
+        );
+
+        let centre = harness.get_by_label("Loop").rect().center();
+        harness.hover_at(centre);
+        let press = |pressed| egui::Event::PointerButton {
+            pos: centre,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::default(),
+        };
+        // Steps, not runs: a press held past 0.8 s is no click.
+        harness.event(press(true));
+        harness.step();
+        let app = harness.state_mut();
+        let looping = app.model.song().transport.looping;
+        app.model.set_loop(Loop {
+            on: true,
+            ..looping
+        });
+        harness.step();
+        assert!(toggled(&harness, "Loop"), "drawn on while held");
+        harness.event(press(false));
+        harness.step();
+        assert!(
+            !harness.state().model.song().transport.looping.on,
+            "one toggle"
+        );
+        harness.run();
+        assert!(!toggled(&harness, "Loop"), "drawn off at the next frame");
+    }
+
+    fn type_into(harness: &mut Harness<'_, App>, label: &str, text: &str) {
+        harness
+            .get_by_role_and_label(Role::TextInput, label)
+            .focus();
+        harness.run();
+        harness.key_press_modifiers(egui::Modifiers::COMMAND, egui::Key::A);
+        harness
+            .get_by_role_and_label(Role::TextInput, label)
+            .type_text(text);
+        harness.run();
+        harness.key_press(egui::Key::Enter);
+        harness.run();
+    }
+
+    #[test]
+    fn typed_tempo_is_clamped_and_a_non_number_restores() {
+        let mut engine = None;
+        let mut harness = harness(&mut engine, UiState::default());
+        harness.run();
+        for (typed, tempo) in [("5", 10), ("500", 400), ("abc", 400), ("133", 133)] {
+            type_into(&mut harness, "Tempo", typed);
+            let timeline = &harness.state().model.song().transport.timeline;
+            assert_eq!(timeline.tempo, tempo, "{typed:?}");
+            let shown = harness
+                .get_by_role_and_label(Role::TextInput, "Tempo")
+                .value();
+            assert_eq!(shown, Some(tempo.to_string()), "{typed:?} shown");
+        }
+    }
+
+    #[test]
+    fn position_entry_reaches_the_last_bar() {
+        let mut engine = None;
+        let mut harness = harness(&mut engine, UiState::default());
+        harness.run();
+        // 120 BPM: a bar is 2 s.
+        for (typed, position) in [
+            ("100:4.1", 399.0),
+            ("2:1.3", 4.125),
+            ("0:06", 3.0),
+            ("200:1", 399.0 + 15.0 / 16.0),
+            ("99:00", 399.0 + 15.0 / 16.0),
+        ] {
+            type_into(&mut harness, "Position", typed);
+            process(&mut engine);
+            harness.run();
+            let position_now = harness.state_mut().model.remote().transport().position();
+            assert_eq!(position_now, position, "{typed:?}");
+        }
+        let shown = harness
+            .get_by_role_and_label(Role::TextInput, "Position")
+            .value();
+        assert_eq!(shown.as_deref(), Some("100:4.16"));
+    }
+
+    #[test]
+    fn colour_button_steps_once_a_click() {
+        let mut engine = None;
+        let mut harness = harness(&mut engine, UiState::default());
+        harness.run();
+        for colour in [Some(Colour::Blue), Some(Colour::Red), Some(Colour::Green)] {
+            harness.get_by_label_contains("Recording colour").click();
+            harness.run();
+            assert_eq!(harness.state().colour, colour);
+        }
+        assert!(harness.query_by_label("Recording colour: Green").is_some());
+    }
+
+    #[test]
+    fn undo_buttons_name_the_step_and_are_disabled_when_empty() {
+        let mut engine = None;
+        let mut harness = harness(&mut engine, UiState::default());
+        harness.run();
+        assert!(harness.get_by_label("Undo").accesskit_node().is_disabled());
+        assert!(harness.get_by_label("Redo").accesskit_node().is_disabled());
+
+        let app = harness.state_mut();
+        let uid = app.model.song().tracks[0].uid;
+        app.model.clear_pattern(uid, 0);
+        harness.run();
+        let undo = harness.get_by_label("Undo Clear pattern");
+        assert!(!undo.accesskit_node().is_disabled());
+        undo.click();
+        harness.run();
+        assert!(harness.get_by_label("Undo").accesskit_node().is_disabled());
+        assert!(harness.query_by_label("Redo Clear pattern").is_some());
+        let app = harness.state();
+        assert_eq!(redo_label(&app.strings, &app.model), "Redo Clear pattern");
+    }
+
+    #[test]
+    fn title_marks_a_modified_song() {
+        let mut engine = None;
+        let mut harness = harness(&mut engine, UiState::default());
+        harness.run();
+        assert_eq!(harness.state().title, "Untitled — Cleo");
+        modify(harness.state_mut());
+        harness.step();
+        let commands = &harness.output().viewport_output[&ViewportId::ROOT].commands;
+        let title = ViewportCommand::Title("• Untitled — Cleo".to_owned());
+        assert!(commands.contains(&title), "{commands:?}");
+        harness.state_mut().model.undo();
+        harness.run();
+        assert_eq!(
+            harness.state().title,
+            "• Untitled — Cleo",
+            "an edit, not a step"
+        );
     }
 
     #[test]
