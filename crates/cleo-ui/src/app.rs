@@ -2,6 +2,7 @@ use crate::dialogs::{self, Buttons, Kind, Notice};
 use crate::file_dialog::{FileDialog, FileKind, Mode};
 use crate::keys;
 use crate::mixer;
+use crate::rack::{self, Rack};
 use crate::shortcuts::{Action, KeyMapEditor, Shortcuts};
 use crate::state::{PanelLayout, Tab, UiState};
 use crate::strings::Strings;
@@ -10,6 +11,8 @@ use crate::widgets::{self, Scope, ScopeSettings};
 use cleo_engine::{BARS, Command, NodeId, StripId, TapPoint};
 use cleo_model::clipboard::Owner;
 use cleo_model::{Answer, Event, FilePreferences, Files, Loop, Model, Request, SampleWorker};
+use cleo_module::ModuleType;
+use cleo_modules::ModuleState;
 use egui::{
     CentralPanel, Context, Id, Panel, Rect, Response, Role, Ui, ViewportCommand, WidgetInfo,
     Window, pos2, vec2,
@@ -45,6 +48,11 @@ pub struct App {
     scopes: Vec<ScopeWindow>,
     /// Numbers the scopes' windows.
     next_scope: u64,
+    rack: Rack,
+    /// The rack's selection; the track headers show and set it too.
+    pub(crate) selected: Option<NodeId>,
+    /// The module the Remove module question is about.
+    removing: Option<NodeId>,
 }
 
 /// A floating scope window.
@@ -77,6 +85,9 @@ impl App {
             title: String::new(),
             scopes: Vec::new(),
             next_scope: 0,
+            rack: Rack::default(),
+            selected: None,
+            removing: None,
         };
         for scope in saved {
             app.open_scope(scope.point, scope.settings, scope.rect);
@@ -175,6 +186,35 @@ impl App {
         self.state.equaliser_rows = !self.state.equaliser_rows;
     }
 
+    /// Studio > Add instrument or Add effect, or a module dropped on the rack: its track goes
+    /// before the one at `index`, selected and scrolled into view.
+    pub fn add_module(&mut self, module_type: &'static ModuleType, index: usize) {
+        let module = ModuleState::new(module_type.id).expect("a type of the list");
+        // shortcut: the new track is named by its type's id until the module names are in the
+        // catalogue with the browser.
+        let uid = self.model.add(module, module_type.id);
+        self.model.move_track(uid, index);
+        rack::select(&mut self.model, &mut self.selected, uid);
+        self.rack.scroll_to = Some(uid);
+    }
+
+    /// The arrows: the next or previous module, the first when none is selected.
+    fn move_selection(&mut self, down: bool) {
+        let tracks = &self.model.song().tracks;
+        let at = (self.selected).and_then(|uid| tracks.iter().position(|track| track.uid == uid));
+        let index = match at {
+            None => 0,
+            Some(at) if down => (at + 1).min(tracks.len() - 1),
+            Some(at) => at.saturating_sub(1),
+        };
+        let Some(track) = tracks.get(index) else {
+            return;
+        };
+        let uid = track.uid;
+        rack::select(&mut self.model, &mut self.selected, uid);
+        self.rack.scroll_to = Some(uid);
+    }
+
     /// For the shell's menus and the widgets the panels place.
     pub fn model_mut(&mut self) -> &mut Model {
         &mut self.model
@@ -236,16 +276,16 @@ impl App {
             Action::Undo => self.model.undo(),
             Action::Redo => self.model.redo(),
             Action::Cut | Action::Copy | Action::Paste => self.clipboard(ctx, action),
+            Action::Delete => self.removing = self.selected,
+            Action::Up => self.move_selection(false),
+            Action::Down => self.move_selection(true),
             // shortcut: these keys do nothing until the steps that draw what they act on: the
-            // track view's bars, static mode, the rack and the editors, Song properties, and
-            // the shell's Settings and help.
+            // track view's bars, static mode, the editors, Song properties, and the shell's
+            // Settings and help.
             Action::MuteBars
             | Action::Static
-            | Action::Delete
             | Action::Left
             | Action::Right
-            | Action::Up
-            | Action::Down
             | Action::SelectAll
             | Action::SongProperties
             | Action::Settings
@@ -290,7 +330,11 @@ impl App {
                 }
                 // shortcut: a new song's engine is dropped, so it plays nowhere, and the other
                 // results are ignored, until the shell takes the engine and their dialogs exist.
-                Event::Started { .. } => self.reopen_scopes(),
+                Event::Started { .. } => {
+                    self.selected = None;
+                    self.removing = None;
+                    self.reopen_scopes();
+                }
                 Event::MidiImported { .. }
                 | Event::RomanTextImported { .. }
                 | Event::Exported(_)
@@ -299,9 +343,13 @@ impl App {
         }
     }
 
-    /// A notice first, then an open file dialog, the key map editor, then the question a file
-    /// action waits for; true while one shows.
+    /// Remove module's question first (it waits on nothing else), then a notice, an open file
+    /// dialog, the key map editor, then the question a file action waits for; true while one
+    /// shows.
     fn dialogs(&mut self, ctx: &Context, frame: &eframe::Frame) -> bool {
+        if self.remove_question(ctx) {
+            return true;
+        }
         let strings = &self.strings;
         if let Some(notice) = self.notices.first() {
             if notice.show(ctx, strings).is_some() {
@@ -401,6 +449,36 @@ impl App {
             }
             None => false,
         }
+    }
+}
+
+impl App {
+    /// Remove module: removal clears the history, so the window asks first; true while it
+    /// shows.
+    fn remove_question(&mut self, ctx: &Context) -> bool {
+        let Some(uid) = self.removing else {
+            return false;
+        };
+        let strings = &self.strings;
+        let module = self.model.song().track(uid).name.clone();
+        let text = strings.format(keys::REMOVE_MODULE, &[("module", module.into())]);
+        // Removal is destructive, so Cancel is the default.
+        let buttons = Buttons {
+            affirmative: (strings.get(keys::CANCEL), false),
+            others: vec![(strings.get(keys::REMOVE), true)],
+            cancel: false,
+        };
+        let id = Id::unique("remove module");
+        if let Some(remove) =
+            dialogs::message(ctx, strings, id, Kind::Warning, &text, None, &buttons)
+        {
+            self.removing = None;
+            if remove {
+                self.model.remove(uid);
+                self.selected = None;
+            }
+        }
+        true
     }
 }
 
@@ -518,12 +596,29 @@ impl eframe::App for App {
                 });
             state.bottom.size = shown.response.rect.height();
         }
-        side(ui, Panel::left("browser"), &mut state.browser, || {
-            strings.get(keys::BROWSER)
+        let browser = strings.get(keys::BROWSER);
+        side(
+            ui,
+            Panel::left("browser"),
+            &mut state.browser,
+            &browser,
+            |ui| {
+                ui.take_available_space();
+            },
+        );
+        let mut asked = rack::Asked::default();
+        let (rack, selected) = (&mut self.rack, &mut self.selected);
+        let label = strings.get(keys::RACK);
+        side(ui, Panel::right("rack"), &mut state.rack, &label, |ui| {
+            asked = rack::show(ui, model, strings, rack, selected);
         });
-        side(ui, Panel::right("rack"), &mut state.rack, || {
-            strings.get(keys::RACK)
-        });
+        if let Some((uid, mode)) = asked.preset_file {
+            self.preset_file(frame, uid, mode);
+        }
+        if let Some((module_type, index)) = asked.dropped {
+            self.add_module(module_type, index);
+        }
+        let strings = &self.strings;
         let tracks = CentralPanel::default().show(ui, |_| {});
         name(&tracks.response, &strings.get(keys::TRACKS));
         self.scope_windows(&ctx);
@@ -536,17 +631,23 @@ impl eframe::App for App {
     }
 }
 
-fn side(ui: &mut Ui, panel: Panel, layout: &mut PanelLayout, label: impl FnOnce() -> String) {
+/// `content` fills the panel: a panel shrinks to its contents.
+fn side(
+    ui: &mut Ui,
+    panel: Panel,
+    layout: &mut PanelLayout,
+    label: &str,
+    content: impl FnOnce(&mut Ui),
+) {
     if !layout.shown {
         return;
     }
     let shown = panel
         .resizable(true)
         .default_size(layout.size)
-        // A panel shrinks to its contents.
-        .show(ui, Ui::take_available_space);
+        .show(ui, content);
     layout.size = shown.response.rect.width();
-    name(&shown.response, &label());
+    name(&shown.response, label);
 }
 
 /// A screen reader's name of a panel.

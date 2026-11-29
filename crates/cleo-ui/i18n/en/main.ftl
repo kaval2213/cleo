@@ -122,6 +122,8 @@ save-first-save = Save
 save-first-dont-save = Don't save
 unknown-modules = The song holds modules this version of Cleo does not know: { $modules }. Open it without them?
 unknown-modules-open = Open without them
+remove-module = Remove { $module }? Removing a module clears the undo history.
+remove-module-remove = Remove
 
 ## File dialogs
 

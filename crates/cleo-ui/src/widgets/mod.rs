@@ -42,7 +42,7 @@ use crate::strings::Strings;
 use crate::{keys, theme};
 use cleo_engine::{Control, NodeId, StripId};
 use cleo_model::Model;
-use cleo_module::{ParamDesc, Steps, Unit};
+use cleo_module::{ModuleType, ParamDesc, Steps, Unit};
 use egui::accesskit::Action;
 use egui::text::CCursorRange;
 use egui::{
@@ -574,6 +574,10 @@ pub fn rack_scrolled(ctx: &Context) {
     let now = ctx.input(|input| input.time);
     ctx.data_mut(|data| data.insert_temp(Id::unique(RACK_SCROLLED), now));
 }
+
+/// The `egui::DragAndDrop` payload of a module type dragged onto the rack.
+#[derive(Clone, Copy, Debug)]
+pub struct ModuleDrag(pub &'static ModuleType);
 
 fn latched(ctx: &Context, now: f64) -> bool {
     let scrolled = ctx.data(|data| data.get_temp::<f64>(Id::unique(RACK_SCROLLED)));

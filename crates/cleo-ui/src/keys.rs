@@ -30,6 +30,8 @@ keys! {
     DONT_SAVE = "save-first-dont-save",
     UNKNOWN_MODULES = "unknown-modules",
     OPEN_WITHOUT = "unknown-modules-open",
+    REMOVE_MODULE = "remove-module",
+    REMOVE = "remove-module-remove",
     FILES_SONG = "files-song",
     FILES_AUDIO = "files-audio",
     FILES_PRESET = "files-preset",

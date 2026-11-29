@@ -6,6 +6,8 @@ pub mod dialogs;
 pub mod file_dialog;
 pub mod keys;
 mod mixer;
+mod panels;
+mod rack;
 pub mod shortcuts;
 mod state;
 mod strings;

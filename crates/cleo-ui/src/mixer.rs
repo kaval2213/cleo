@@ -243,7 +243,7 @@ mod tests {
     use egui_kittest::Harness;
     use egui_kittest::kittest::Queryable;
 
-    /// Probe, then the effects Echo and Hall.
+    /// Probe, then the effects Echo and Hall; the rack hidden, so each name shows once.
     fn harness(engine: &mut Option<Engine>) -> Harness<'static, App> {
         let mut song = Song::new(120);
         song.add(ModuleState::new("probe").unwrap(), "Probe");
@@ -264,10 +264,12 @@ mod tests {
             autoplay: false,
             save_mode: None,
         };
+        let mut state = UiState::default();
+        state.rack.shown = false;
         let mut harness = Harness::builder()
             .with_size(MIN_WINDOW)
             .with_step_dt(1.0 / 60.0)
-            .build_eframe(|cc| App::new(&cc.egui_ctx, model, preferences, UiState::default()));
+            .build_eframe(|cc| App::new(&cc.egui_ctx, model, preferences, state));
         harness.run();
         harness
     }
