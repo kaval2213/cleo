@@ -71,6 +71,8 @@ pub struct Track {
     /// A control without entries has none.
     pub lanes: Vec<(Control, Box<Lane>)>,
     pub pattern_score: Box<PatternScore>,
+    /// The pattern last selected, which a loaded song plays until its score selects another.
+    pub pattern: u8,
     pub sequences: Vec<Sequence>,
 }
 
@@ -215,6 +217,7 @@ impl Song {
             mute_score: Box::new([false; BARS]),
             lanes: Vec::new(),
             pattern_score: Box::new([None; BARS]),
+            pattern: 0,
             sequences: Vec::new(),
         });
         uid

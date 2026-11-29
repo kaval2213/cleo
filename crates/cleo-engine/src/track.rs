@@ -119,6 +119,11 @@ impl Track {
         taken
     }
 
+    /// The playing pattern and the selection waiting for its bar start.
+    pub(crate) fn patterns(&self) -> (u8, Option<u8>) {
+        (self.pattern, self.selection)
+    }
+
     /// At once while stopped, at the next bar start while playing.
     pub(crate) fn select(&mut self, pattern: u8, playing: bool) {
         if playing {

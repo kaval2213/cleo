@@ -681,7 +681,10 @@ mod tests {
             shell.model.song().beatrice.score[..5],
             [Some(0), None, None, None, None]
         );
-        assert_eq!(shell.model.undo_name(), Some(undo::IMPORT_KEY));
+        assert_eq!(
+            shell.model.undo_name().map(|name| name.key),
+            Some(undo::IMPORT_KEY)
+        );
         let song = shell.model.song().clone();
         shell.model.undo();
         assert_eq!(shell.model.song().beatrice, Song::new(120).beatrice);

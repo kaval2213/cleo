@@ -163,6 +163,7 @@ struct TrackFile<S> {
     mute_score: BTreeSet<u16>,
     lanes: Lanes,
     pattern_score: BTreeMap<u16, u8>,
+    pattern: u8,
     sequences: Vec<SequenceFile>,
     state: S,
 }
@@ -184,6 +185,7 @@ impl<S: Default> Default for TrackFile<S> {
             mute_score: BTreeSet::new(),
             lanes: Lanes::new(),
             pattern_score: BTreeMap::new(),
+            pattern: 0,
             sequences: Vec::new(),
             state: S::default(),
         }
@@ -616,6 +618,7 @@ fn fill_track(track: &mut Track, file: &TrackFile<StateIn>) {
     for (bar, pattern) in file.pattern_score.range(..BARS as u16) {
         track.pattern_score[usize::from(*bar)] = Some((*pattern).min(PATTERNS - 1));
     }
+    track.pattern = file.pattern.min(PATTERNS - 1);
     track.sequences = file.sequences.iter().map(sequence).collect();
 }
 
@@ -655,6 +658,7 @@ fn track_file(track: &Track) -> TrackFile<StateOut<'_>> {
         pattern_score: (track.pattern_score.iter().enumerate())
             .filter_map(|(bar, pattern)| Some((bar as u16, (*pattern)?)))
             .collect(),
+        pattern: track.pattern,
         sequences: track.sequences.iter().map(sequence_file).collect(),
         state: StateOut {
             params: (module.params.iter())
@@ -985,6 +989,7 @@ pub(crate) mod tests {
         track.lanes = vec![(Control::Pan, lane.clone()), (Control::Param(0), lane)];
         track.pattern_score[1] = Some(5);
         track.pattern_score[2] = Some(0);
+        track.pattern = 7;
         let note = |tick, channel| SeqEvent {
             tick,
             kind: SeqKind::Note {
@@ -1152,6 +1157,7 @@ pub(crate) mod tests {
                 strip: (volume: 200),
                 sends: [Some((effect: 4))],
                 lanes: { "pan": { 0: [200, -5] }, "no-such": { 0: [1] } },
+                pattern: 70,
                 state: (params: { "level": NaN, "unknown": 1.0 }, data: (sample: Some(3))),
             ), (
                 uid: 4,
@@ -1174,6 +1180,7 @@ pub(crate) mod tests {
         let mut lane = Box::new([None; BARS * SIXTEENTHS]);
         lane[0] = Some(127);
         expected.track_mut(NodeId(4)).lanes = vec![(Control::Pan, lane)];
+        expected.track_mut(NodeId(4)).pattern = 63;
         // A repeated uid gets `add`'s.
         let mut effect = ModuleState::new("probe-effect").unwrap();
         effect.set_param(0, 1.0);

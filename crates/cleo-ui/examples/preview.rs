@@ -2,13 +2,14 @@
 //! audio device. The song starts modified, so closing the window asks "save first". Open… and
 //! Keys… stand for the menu bar; the first track is the focused editor, so a copy names its
 //! pattern on the system clipboard. A knob a parameter and a row of the other controls over
-//! the first track, with a latch keyboard, stand for the rack's panels.
+//! the first track, with a latch keyboard and the two layouts of the pattern chooser, stand for
+//! the rack's panels.
 
 use cleo_engine::{Engine, EngineSetup, StripId};
 use cleo_model::clipboard::Owner;
 use cleo_model::{FilePreferences, Info, Model, Song};
 use cleo_modules::ModuleState;
-use cleo_ui::widgets::{self, Axis, Lit, Param, Size};
+use cleo_ui::widgets::{self, Axis, Layout, Lit, Param, Size};
 use cleo_ui::{App, Strings, UiState};
 use std::collections::BTreeSet;
 use std::time::Instant;
@@ -83,6 +84,9 @@ impl eframe::App for Preview {
                 widgets::meter(ui, &peaks, widgets::METER_RANGE, Axis::Horizontal, 120.0);
                 let keys = widgets::Keys::Latch(&mut self.chord);
                 widgets::keyboard(ui, "Chord", 2, keys, egui::vec2(180.0, 40.0));
+                widgets::pattern_chooser(ui, model, strings, uid, Layout::Banks);
+                let second = model.song().tracks[1].uid;
+                widgets::pattern_chooser(ui, model, strings, second, Layout::Row);
             });
         });
         self.app.ui(ui, frame);

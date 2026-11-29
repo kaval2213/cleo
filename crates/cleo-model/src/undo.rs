@@ -11,6 +11,13 @@ pub const PASTE: &str = "undo-paste";
 pub const IMPORT_KEY: &str = "undo-import-key";
 pub const IMPORT_ROMANTEXT: &str = "undo-import-romantext";
 
+/// An undo step's name: its catalogue key and the pattern the key's `$pattern` names.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StepName {
+    pub key: &'static str,
+    pub pattern: Option<u8>,
+}
+
 /// A change of the song that undo can apply; applying one gives its inverse.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Edit {
@@ -32,7 +39,7 @@ pub enum Edit {
 pub(crate) struct Step {
     /// Never reused, so the saved place is told apart from a step made after undoing it.
     pub(crate) id: u64,
-    pub(crate) name: &'static str,
+    pub(crate) name: StepName,
     pub(crate) edit: Edit,
 }
 
@@ -46,7 +53,7 @@ pub(crate) struct History {
 
 impl History {
     /// A new step: the redo list goes.
-    pub(crate) fn push(&mut self, name: &'static str, undo: Edit) {
+    pub(crate) fn push(&mut self, name: StepName, undo: Edit) {
         self.undo.push(Step {
             id: self.next_id,
             name,
@@ -66,11 +73,11 @@ impl History {
         self.redo.clear();
     }
 
-    pub(crate) fn undo_name(&self) -> Option<&'static str> {
+    pub(crate) fn undo_name(&self) -> Option<StepName> {
         self.undo.last().map(|step| step.name)
     }
 
-    pub(crate) fn redo_name(&self) -> Option<&'static str> {
+    pub(crate) fn redo_name(&self) -> Option<StepName> {
         self.redo.last().map(|step| step.name)
     }
 }

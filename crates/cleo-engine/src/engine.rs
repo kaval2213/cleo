@@ -249,6 +249,14 @@ impl Node {
         self.id
     }
 
+    /// The block's strip, parameters and patterns, for the UI.
+    fn publish(&self) {
+        self.values.publish(&self.strip, self.send_levels());
+        self.values.publish_params(&self.track.events);
+        let (pattern, queued) = self.track.patterns();
+        self.values.publish_pattern(pattern, queued);
+    }
+
     pub(crate) fn values(&self) -> &Arc<StripValues> {
         &self.values
     }
@@ -570,8 +578,7 @@ impl Engine {
             }
         }
         for node in &self.nodes {
-            node.values.publish(&node.strip, node.send_levels());
-            node.values.publish_params(&node.track.events);
+            node.publish();
         }
         self.master.values.publish(&self.master.strip, [0; 3]);
         self.transport.publish(&self.playhead.transport());
@@ -1925,6 +1932,7 @@ pub(crate) mod tests {
     fn selection_plays_from_the_next_bar_start_while_playing() {
         let (mut engine, mut remote) = engine(0, 2);
         let heard = recorder(&mut remote, 0, &PATTERNS);
+        let values = Arc::clone(remote.values(StripId::Node(NodeId(0))).unwrap());
         tempo(&mut remote, 120);
         remote.send(Command::Play);
         run(&mut engine, 0.0, BAR / 2);
@@ -1932,8 +1940,11 @@ pub(crate) mod tests {
             node: NodeId(0),
             pattern: 5,
         });
-        run(&mut engine, 0.0, BAR);
+        run(&mut engine, 0.0, BLOCK);
+        assert_eq!((values.pattern(), values.queued()), (0, Some(5)), "queued");
+        run(&mut engine, 0.0, BAR - BLOCK);
         assert_eq!(patterns_heard(&heard), [(0, 0), (BAR, 5)]);
+        assert_eq!((values.pattern(), values.queued()), (5, None), "playing");
         let at_bar: Vec<_> = heard
             .lock()
             .expect("the engine holds no lock")

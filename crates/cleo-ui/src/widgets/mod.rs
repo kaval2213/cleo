@@ -7,6 +7,7 @@ mod knob;
 mod learn;
 mod led;
 mod meter;
+mod pattern_chooser;
 mod selector;
 mod slider;
 mod stepper;
@@ -18,6 +19,7 @@ pub use knob::{Size, knob};
 pub use learn::learnt;
 pub use led::{Lit, led};
 pub use meter::{METER_RANGE, meter};
+pub use pattern_chooser::{Layout, pattern_chooser, pattern_name};
 pub use selector::selector;
 pub use slider::slider;
 pub use stepper::stepper;
@@ -737,12 +739,13 @@ fn parse_value(desc: &ParamDesc, strings: &Strings, text: &str) -> Option<f32> {
 mod tests {
     use super::*;
     use crate::keys;
-    use cleo_engine::{Engine, EngineSetup};
+    use cleo_engine::{Command, Engine, EngineSetup};
     use cleo_model::Song;
     use cleo_modules::ModuleState;
     use egui::{MouseWheelUnit, Pos2, Role, ScrollArea, pos2};
     use egui_kittest::Harness;
     use egui_kittest::kittest::{NodeT, Queryable};
+    use std::collections::BTreeSet;
 
     const KNOB: &str = "Probe · Body · Level";
 
@@ -1562,5 +1565,106 @@ mod tests {
             Some("Saw"),
             "Y's own node"
         );
+    }
+
+    fn chooser_harness(layout: Layout) -> Harness<'static, Bench> {
+        let show = match layout {
+            Layout::Banks => |ui: &mut Ui, bench: &mut Bench| {
+                let uid = bench.uid();
+                pattern_chooser(ui, &mut bench.model, &bench.strings, uid, Layout::Banks);
+            },
+            Layout::Row => |ui: &mut Ui, bench: &mut Bench| {
+                let uid = bench.uid();
+                pattern_chooser(ui, &mut bench.model, &bench.strings, uid, Layout::Row);
+            },
+        };
+        let mut harness = harness_showing(show);
+        harness.run();
+        harness
+    }
+
+    fn lit(harness: &Harness<'_, Bench>, label: &str) -> bool {
+        let toggled = harness.get_by_label(label).accesskit_node().toggled();
+        toggled == Some(egui::accesskit::Toggled::True)
+    }
+
+    /// Clicks `label` while playing and lets the engine queue it.
+    fn queue(harness: &mut Harness<'_, Bench>, label: &str) {
+        harness.state_mut().model.remote().send(Command::Play);
+        harness.state_mut().process();
+        harness.get_by_label(label).click();
+        harness.run();
+        harness.state_mut().process();
+        harness.run();
+        let uid = harness.state().uid();
+        let values = harness.state().model.values(StripId::Node(uid)).unwrap();
+        assert!(values.queued().is_some(), "{label} queued");
+    }
+
+    /// `seen` over half a second of frames, two blink periods and more.
+    fn frames(harness: &mut Harness<'_, Bench>, mut seen: impl FnMut(&Harness<'_, Bench>)) {
+        for _ in 0..30 {
+            harness.step();
+            seen(harness);
+        }
+    }
+
+    #[test]
+    fn queued_pattern_blinks_with_its_own_name() {
+        let mut harness = chooser_harness(Layout::Banks);
+        queue(&mut harness, "Second digit 2");
+        let mut names = BTreeSet::new();
+        frames(&mut harness, |harness| {
+            let queued_lit = lit(harness, "Second digit 2");
+            let name = if queued_lit { "A12" } else { "A11" };
+            assert!(
+                harness.query_by_label(name).is_some(),
+                "{name} with its digit"
+            );
+            names.insert(name);
+        });
+        assert_eq!(names, BTreeSet::from(["A11", "A12"]), "it blinks");
+    }
+
+    #[test]
+    fn playing_pattern_stays_lit_while_one_is_queued() {
+        for (layout, queued, playing) in [
+            (
+                Layout::Banks,
+                "Letter C",
+                &["Letter A", "First digit 1", "Second digit 1"][..],
+            ),
+            (Layout::Row, "Pattern 3", &["Pattern 1"][..]),
+        ] {
+            let mut harness = chooser_harness(layout);
+            queue(&mut harness, queued);
+            let mut queued_lit = BTreeSet::new();
+            frames(&mut harness, |harness| {
+                for label in playing {
+                    assert!(lit(harness, label), "{layout:?}: {label}");
+                }
+                queued_lit.insert(lit(harness, queued));
+            });
+            assert_eq!(queued_lit, BTreeSet::from([false, true]), "{layout:?}");
+        }
+    }
+
+    #[test]
+    fn clear_then_undo_restores_the_pattern() {
+        let mut harness = chooser_harness(Layout::Banks);
+        let uid = harness.state().uid();
+        let pattern = |harness: &Harness<'_, Bench>| {
+            harness.state().model.song().track(uid).module.pattern(0)
+        };
+        harness.state_mut().model.reset_pattern(uid, 0);
+        let factory = pattern(&harness);
+        harness.get_by_label("Clear").click();
+        harness.run();
+        assert_ne!(pattern(&harness), factory, "cleared");
+        let bench = harness.state();
+        let label = crate::tool_bar::undo_label(&bench.strings, &bench.model);
+        assert_eq!(label, "Undo Clear pattern A11");
+        harness.state_mut().model.undo();
+        assert_eq!(pattern(&harness), factory);
     }
 }

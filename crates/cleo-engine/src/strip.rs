@@ -9,6 +9,7 @@ const RAMP_S: f64 = 50.0 / 44100.0;
 const GAIN_SNAP: f32 = 1e-6;
 const EQUALISER_SNAP: f64 = 1e-4;
 const METER_FALL_DB_PER_S: f64 = 72.0;
+const NO_PATTERN: u8 = u8::MAX;
 
 const BASS_HZ: f64 = 160.0;
 const TREBLE_HZ: f64 = 5000.0;
@@ -202,6 +203,9 @@ pub struct StripValues {
     bands: [AtomicU8; 3],
     medium_frequency: AtomicU8,
     send_levels: [AtomicU8; 3],
+    pattern: AtomicU8,
+    /// `NO_PATTERN` while no selection waits for its bar start.
+    queued: AtomicU8,
     /// `f32` bits by index: the value the module last got from the UI, a lane or a learned CC.
     params: Box<[AtomicU32]>,
 }
@@ -213,6 +217,7 @@ impl StripValues {
             params: (params.iter())
                 .map(|param| AtomicU32::new(param.default.to_bits()))
                 .collect(),
+            queued: AtomicU8::new(NO_PATTERN),
             ..Self::default()
         }
     }
@@ -229,6 +234,21 @@ impl StripValues {
                 self.params[usize::from(index)].store(value.to_bits(), Relaxed);
             }
         }
+    }
+
+    /// The pattern the module plays; 0 for a module without patterns.
+    pub fn pattern(&self) -> u8 {
+        self.pattern.load(Relaxed)
+    }
+
+    /// The pattern selected while playing, which plays from the next bar start.
+    pub fn queued(&self) -> Option<u8> {
+        Some(self.queued.load(Relaxed)).filter(|&queued| queued != NO_PATTERN)
+    }
+
+    pub(crate) fn publish_pattern(&self, pattern: u8, queued: Option<u8>) {
+        self.pattern.store(pattern, Relaxed);
+        self.queued.store(queued.unwrap_or(NO_PATTERN), Relaxed);
     }
 
     pub fn peaks(&self) -> [f32; 2] {

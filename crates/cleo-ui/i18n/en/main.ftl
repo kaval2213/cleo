@@ -43,6 +43,13 @@ learn-port = Input
 learn-channel = Channel
 learn-controller = Controller
 learn-learn = Learn
+pattern-chooser = { $track } · Pattern
+pattern-letter = Letter { $letter }
+pattern-first-digit = First digit { $digit }
+pattern-second-digit = Second digit { $digit }
+pattern-number = Pattern { $number }
+pattern-clear = Clear
+pattern-restore = Restore
 
 ## Dialogs
 
@@ -127,8 +134,8 @@ clipboard-pattern = { $module } pattern
 
 ## Undo steps
 
-undo-clear-pattern = Clear pattern
-undo-reset-pattern = Reset pattern
+undo-clear-pattern = Clear pattern { $pattern }
+undo-reset-pattern = Restore pattern { $pattern }
 undo-clear-all-patterns = Clear all patterns
 undo-cut = Cut
 undo-paste = Paste

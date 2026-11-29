@@ -5,8 +5,9 @@ use crate::dialogs::{self, bar_name};
 use crate::keys;
 use crate::shortcuts::Action;
 use crate::strings::Strings;
-use crate::theme;
+use crate::{theme, widgets};
 use cleo_engine::{BARS, Command, TEMPO, Timeline};
+use cleo_model::undo::StepName;
 use cleo_model::{Colour, Model, Step};
 use cleo_theory::chordname;
 use egui::{
@@ -53,10 +54,14 @@ pub fn redo_label(strings: &Strings, model: &Model) -> String {
     )
 }
 
-fn step_label(strings: &Strings, bare: &str, named: &str, step: Option<&str>) -> String {
+fn step_label(strings: &Strings, bare: &str, named: &str, step: Option<StepName>) -> String {
     step.map_or_else(
         || strings.get(bare),
-        |step| strings.format(named, &[("step", strings.get(step).into())]),
+        |step| {
+            let pattern = step.pattern.map_or_else(String::new, widgets::pattern_name);
+            let step = strings.format(step.key, &[("pattern", pattern.into())]);
+            strings.format(named, &[("step", step.into())])
+        },
     )
 }
 

@@ -6,7 +6,7 @@ use crate::state::{PanelLayout, Tab, UiState};
 use crate::strings::Strings;
 use crate::tool_bar::{self, ToolBar};
 use crate::widgets;
-use cleo_engine::{BARS, Command};
+use cleo_engine::{BARS, Command, StripId};
 use cleo_model::clipboard::Owner;
 use cleo_model::{Answer, Event, FilePreferences, Files, Loop, Model, Request, SampleWorker};
 use egui::{CentralPanel, Context, Id, Panel, Response, Role, Ui, ViewportCommand, WidgetInfo};
@@ -169,9 +169,9 @@ impl App {
         let Some(Owner::Module(uid)) = self.model.owner() else {
             return;
         };
-        // shortcut: the first pattern stands for the owner's current one until the pattern
-        // chooser shows which it is.
-        let pattern = 0;
+        let pattern = (self.model.values(StripId::Node(uid)))
+            .expect("the owner's strip")
+            .pattern();
         let copied = match action {
             Action::Cut => self.model.cut(pattern),
             Action::Copy => self.model.copy(pattern),
@@ -845,16 +845,16 @@ mod tests {
 
         let app = harness.state_mut();
         let uid = app.model.song().tracks[0].uid;
-        app.model.clear_pattern(uid, 0);
+        app.model.clear_pattern(uid, 5);
         harness.run();
-        let undo = harness.get_by_label("Undo Clear pattern");
+        let undo = harness.get_by_label("Undo Clear pattern A22");
         assert!(!undo.accesskit_node().is_disabled());
         undo.click();
         harness.run();
         assert!(harness.get_by_label("Undo").accesskit_node().is_disabled());
-        assert!(harness.query_by_label("Redo Clear pattern").is_some());
+        assert!(harness.query_by_label("Redo Clear pattern A22").is_some());
         let app = harness.state();
-        assert_eq!(redo_label(&app.strings, &app.model), "Redo Clear pattern");
+        assert_eq!(redo_label(&app.strings, &app.model), "Redo Clear pattern A22");
     }
 
     #[test]

@@ -118,6 +118,13 @@ keys! {
     LEARN_CHANNEL = "learn-channel",
     LEARN_CONTROLLER = "learn-controller",
     LEARN = "learn-learn",
+    PATTERN_CHOOSER = "pattern-chooser",
+    PATTERN_LETTER = "pattern-letter",
+    PATTERN_FIRST_DIGIT = "pattern-first-digit",
+    PATTERN_SECOND_DIGIT = "pattern-second-digit",
+    PATTERN_NUMBER = "pattern-number",
+    PATTERN_CLEAR = "pattern-clear",
+    PATTERN_RESTORE = "pattern-restore",
 }
 
 /// The names of the model's undo steps.

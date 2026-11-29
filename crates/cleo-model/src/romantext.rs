@@ -309,7 +309,10 @@ mod tests {
             Some(0),
             "the first free pattern"
         );
-        assert_eq!(model.undo_name(), Some(undo::IMPORT_ROMANTEXT));
+        assert_eq!(
+            model.undo_name().map(|name| name.key),
+            Some(undo::IMPORT_ROMANTEXT)
+        );
         model.undo();
         assert_eq!(model.song(), &song);
         model.redo();
