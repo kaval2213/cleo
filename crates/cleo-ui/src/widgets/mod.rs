@@ -2,6 +2,7 @@
 //! the engine publishes, edits it through the model, and reads the pointer, the wheel and the
 //! keys by the same rules, whatever it draws.
 
+mod keyboard;
 mod knob;
 mod learn;
 mod led;
@@ -12,6 +13,7 @@ mod stepper;
 mod switch;
 mod xy_pad;
 
+pub use keyboard::{Keys, LATCH_MAX, Played, keyboard};
 pub use knob::{Size, knob};
 pub use learn::learnt;
 pub use led::{Lit, led};
