@@ -1,6 +1,8 @@
 //! The central panel: the song's tracks against its bars.
 
-use super::{MIN_WIDTH, Zoom, ZoomWheel, row_height, visible, zoom_buttons, zoomed_offset};
+use super::{
+    MIN_WIDTH, Zoom, ZoomWheel, edge_scroll, row_height, visible, zoom_buttons, zoomed_offset,
+};
 use crate::dialogs::{self, Buttons, bar_name};
 use crate::shortcuts::Action;
 use crate::state::UiState;
@@ -17,7 +19,7 @@ use cleo_model::{Colour, Loop, Model, Song};
 use cleo_module::Kind;
 use egui::{
     Align, Align2, Button, Color32, ComboBox, Context, FontId, Id, Label, Layout, Painter,
-    PointerButton, Pos2, Rangef, Rect, Response, ScrollArea, Sense, Shape, Stroke, StrokeKind, Ui,
+    PointerButton, Pos2, Rect, Response, ScrollArea, Sense, Shape, Stroke, StrokeKind, Ui,
     UiBuilder, Vec2, WidgetInfo, accesskit::Role, pos2, vec2,
 };
 use std::collections::HashMap;
@@ -41,8 +43,6 @@ const SIXTEENTHS: usize = 16;
 const BAR_NAMES: f32 = 40.0;
 /// The width of a loop end's triangle.
 const LOOP_END: f32 = 8.0;
-/// A drag past the lanes' edge scrolls this share of their width a second.
-const EDGE_SPEED: f32 = 0.4;
 
 /// The song's tracks in its order, then Beatrice, then the master.
 pub(crate) fn rows(song: &Song) -> Vec<Row> {
@@ -740,21 +740,6 @@ fn scroll(
         scroll_to = paged.map(|x| vec2(x, view.offset.y));
     }
     (scroll_to, overview, position)
-}
-
-/// A drag's pointer past the lanes' left or right edge scrolls them by `EDGE_SPEED` of their
-/// width a second: the points since the last frame past it, whose time `since` keeps.
-fn edge_scroll(since: &mut Option<f64>, pointer: Option<f32>, lanes: Rangef, now: f64) -> f32 {
-    let side = match pointer {
-        Some(x) if x < lanes.min => -1.0,
-        Some(x) if x > lanes.max => 1.0,
-        _ => {
-            *since = None;
-            return 0.0;
-        }
-    };
-    let elapsed = since.replace(now).map_or(0.0, |then| now - then);
-    side * EDGE_SPEED * lanes.span() * elapsed as f32
 }
 
 /// The wheel's and the buttons' zoom around its anchor; the scroll that keeps the anchor.

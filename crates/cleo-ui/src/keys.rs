@@ -133,6 +133,9 @@ keys! {
     PIANO_HISTORY = "piano-history",
     PIANO_TRACK = "piano-track",
     PIANO_SEQUENCE = "piano-sequence",
+    PIANO_DRAW = "piano-draw",
+    PIANO_ERASE = "piano-erase",
+    PIANO_SELECT = "piano-select",
     CLOSE = "dialog-close",
     OK = "dialog-ok",
     CANCEL = "dialog-cancel",
@@ -309,4 +312,8 @@ pub const UNDO: &[&str] = &[
     undo::DELETE_BARS,
     undo::IMPORT_KEY,
     undo::IMPORT_ROMANTEXT,
+    undo::DRAW_NOTES,
+    undo::MOVE_NOTES,
+    undo::RESIZE_NOTES,
+    undo::DELETE_NOTES,
 ];

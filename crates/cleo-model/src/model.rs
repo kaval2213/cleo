@@ -618,6 +618,7 @@ impl Model {
         let name = StepName {
             key: name,
             pattern: None,
+            count: None,
         };
         self.named_step(name, edit);
     }
@@ -653,6 +654,15 @@ impl Model {
                 Edit::Beatrice(beatrice)
             }
             Edit::Bars(bars) => Edit::Bars(Box::new(self.write_bars(*bars))),
+            Edit::Sequences { uid, sequences } => {
+                self.remote.send(Command::Sequences {
+                    node: uid,
+                    sequences: sequences.clone().into_boxed_slice(),
+                });
+                let track = self.song.track_mut(uid);
+                let sequences = std::mem::replace(&mut track.sequences, sequences);
+                Edit::Sequences { uid, sequences }
+            }
             Edit::Harmony {
                 mut beatrice,
                 mut bar_lengths,
@@ -675,6 +685,7 @@ impl Model {
         let name = StepName {
             key: undo::CLEAR_PATTERN,
             pattern: Some(index),
+            count: None,
         };
         self.write_patterns(name, uid, index..=index, |module, _| {
             module.cleared_pattern()
@@ -685,6 +696,7 @@ impl Model {
         let name = StepName {
             key: undo::RESET_PATTERN,
             pattern: Some(index),
+            count: None,
         };
         self.write_patterns(name, uid, index..=index, |module, index| {
             module.factory_pattern(index)
@@ -695,6 +707,7 @@ impl Model {
         let name = StepName {
             key: undo::CLEAR_ALL_PATTERNS,
             pattern: None,
+            count: None,
         };
         self.write_patterns(name, uid, 0..PATTERNS, |module, _| module.cleared_pattern());
     }
@@ -742,6 +755,7 @@ impl Model {
             let name = StepName {
                 key: undo::CUT,
                 pattern: None,
+                count: None,
             };
             self.write_patterns(name, uid, pattern..=pattern, |module, _| {
                 module.cleared_pattern()
@@ -1212,6 +1226,11 @@ impl Model {
     pub fn set_colour(&mut self, uid: NodeId, bar: usize, colour: Option<Colour>) {
         self.song.track_mut(uid).colours[bar] = colour;
         self.edits += 1;
+    }
+
+    /// The track's sequences replaced as one step, the piano roll's gesture.
+    pub fn edit_sequences(&mut self, uid: NodeId, name: StepName, sequences: Vec<Sequence>) {
+        self.named_step(name, Edit::Sequences { uid, sequences });
     }
 
     pub fn set_sequences(&mut self, uid: NodeId, sequences: Vec<Sequence>) {
@@ -2198,6 +2217,7 @@ mod tests {
             Some(StepName {
                 key: undo::CLEAR_PATTERN,
                 pattern: Some(3),
+                count: None,
             }),
         );
 

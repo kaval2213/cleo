@@ -5,7 +5,7 @@ pub(crate) mod piano_roll;
 pub(crate) mod track_view;
 
 use crate::{Strings, keys};
-use egui::{Layout, Rect, Ui, UiBuilder, Vec2};
+use egui::{Layout, Rangef, Rect, Ui, UiBuilder, Vec2};
 use std::ops::Range;
 
 /// A drawn item's least width: a narrower one takes its room from the gap after it.
@@ -14,6 +14,8 @@ pub(crate) const MIN_WIDTH: f32 = 3.0;
 const NOTCH: f32 = 40.0;
 /// A row height step's factor.
 const ROW_STEP: f32 = 1.25;
+/// A drag past an editor's edge scrolls this share of its width a second.
+const EDGE_SPEED: f32 = 0.4;
 
 /// Alt+wheel over an editor: the zoom steps it asks, the rest kept for the next frame.
 #[derive(Default)]
@@ -95,6 +97,26 @@ pub(crate) fn zoom_buttons(ui: &mut Ui, strings: &Strings, rect: Rect) -> (Optio
         },
     );
     (zoom, left.inner)
+}
+
+/// A drag's pointer past the view's left or right edge scrolls it by `EDGE_SPEED` of its
+/// width a second: the points since the last frame past it, whose time `since` keeps.
+pub(crate) fn edge_scroll(
+    since: &mut Option<f64>,
+    pointer: Option<f32>,
+    view: Rangef,
+    now: f64,
+) -> f32 {
+    let side = match pointer {
+        Some(x) if x < view.min => -1.0,
+        Some(x) if x > view.max => 1.0,
+        _ => {
+            *since = None;
+            return 0.0;
+        }
+    };
+    let elapsed = since.replace(now).map_or(0.0, |then| now - then);
+    side * EDGE_SPEED * view.span() * elapsed as f32
 }
 
 /// The items of `size` each that a range of points shows, of `count`.

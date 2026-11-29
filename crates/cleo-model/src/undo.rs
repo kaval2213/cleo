@@ -1,6 +1,6 @@
 use crate::Beatrice;
 use crate::clipboard::Bars;
-use cleo_engine::{BARS, NodeId};
+use cleo_engine::{BARS, NodeId, Sequence};
 use cleo_modules::Pattern;
 
 /// The catalogue keys of the model's own steps.
@@ -12,12 +12,19 @@ pub const PASTE: &str = "undo-paste";
 pub const DELETE_BARS: &str = "undo-delete-bars";
 pub const IMPORT_KEY: &str = "undo-import-key";
 pub const IMPORT_ROMANTEXT: &str = "undo-import-romantext";
+/// The piano roll's, named with their `$count` of notes.
+pub const DRAW_NOTES: &str = "undo-draw-notes";
+pub const MOVE_NOTES: &str = "undo-move-notes";
+pub const RESIZE_NOTES: &str = "undo-resize-notes";
+pub const DELETE_NOTES: &str = "undo-delete-notes";
 
-/// An undo step's name: its catalogue key and the pattern the key's `$pattern` names.
+/// An undo step's name: its catalogue key, the pattern the key's `$pattern` names and the
+/// items its `$count` counts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct StepName {
     pub key: &'static str,
     pub pattern: Option<u8>,
+    pub count: Option<usize>,
 }
 
 /// A change of the song that undo can apply; applying one gives its inverse.
@@ -37,6 +44,11 @@ pub enum Edit {
     },
     /// Bars of the track view's rows, written where they were taken.
     Bars(Box<Bars>),
+    /// A track's sequences whole.
+    Sequences {
+        uid: NodeId,
+        sequences: Vec<Sequence>,
+    },
 }
 
 /// One finished gesture: its catalogue key and the edit that takes it back or forth.

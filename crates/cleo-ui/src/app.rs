@@ -582,6 +582,9 @@ impl App {
             Action::Redo => self.model.redo(),
             Action::Cut | Action::Copy | Action::Paste => self.clipboard(ctx, action),
             Action::Delete if self.track_view_focused() => self.clipboard(ctx, action),
+            Action::Delete if self.model.owner() == Some(Owner::Notes) => {
+                piano_roll::delete(&mut self.model, &mut self.piano_roll);
+            }
             Action::Delete => self.removing = self.selected,
             Action::Up | Action::Down | Action::Left | Action::Right
                 if self.track_view_focused() =>
@@ -596,6 +599,9 @@ impl App {
             }
             Action::Up => self.move_selection(false),
             Action::Down => self.move_selection(true),
+            Action::SelectAll if self.model.owner() == Some(Owner::Notes) => {
+                self.piano_roll.select_all(self.model.song());
+            }
             Action::SelectAll => {
                 let rows = track_view::rows(self.model.song());
                 self.track_selection = Some(TrackSelection::all(&rows));
@@ -633,7 +639,8 @@ impl App {
         let uid = match self.model.owner() {
             Some(Owner::Module(uid)) => uid,
             Some(Owner::Bars) => return self.bars_clipboard(ctx, action),
-            None => return,
+            // shortcut: the piano roll copies nothing until notes join the clipboard.
+            Some(Owner::Notes) | None => return,
         };
         let pattern = (self.model.values(StripId::Node(uid)))
             .expect("the owner's strip")
@@ -1370,7 +1377,9 @@ fn bottom(
                     }
                 }
                 Tab::PianoRoll => {
-                    piano_roll::show(ui, model.song(), strings, piano, state);
+                    if piano_roll::show(ui, model, strings, piano, state) {
+                        model.set_owner(Some(Owner::Notes));
+                    }
                     ui.take_available_space();
                 }
             }
@@ -1439,9 +1448,10 @@ pub(crate) mod tests {
             .unwrap_or_else(|| panic!("{label} in {pane}"))
     }
 
-    fn model() -> (Model, Engine) {
+    fn model(song_with: impl FnOnce(&mut Song)) -> (Model, Engine) {
         let mut song = Song::new(120);
         song.add(ModuleState::new("probe").unwrap(), "Probe");
+        song_with(&mut song);
         let setup = EngineSetup {
             fs: 48000.0,
             max_block: 256,
@@ -1455,7 +1465,16 @@ pub(crate) mod tests {
 
     /// The engine is kept, not driven.
     pub(crate) fn harness(engine: &mut Option<Engine>, state: UiState) -> Harness<'static, App> {
-        let (model, built) = model();
+        harness_with(engine, state, |_| {})
+    }
+
+    /// The song changed before the model opens it, so unmodified.
+    pub(crate) fn harness_with(
+        engine: &mut Option<Engine>,
+        state: UiState,
+        song_with: impl FnOnce(&mut Song),
+    ) -> Harness<'static, App> {
+        let (model, built) = model(song_with);
         *engine = Some(built);
         Harness::builder()
             .with_size(crate::state::MIN_WINDOW)

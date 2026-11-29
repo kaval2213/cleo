@@ -42,6 +42,9 @@ piano-next = Next
 piano-history = History
 piano-track = Track
 piano-sequence = { $track } · MIDI { $bar }
+piano-draw = Draw
+piano-erase = Erase
+piano-select = Select
 window-title = { $song } — Cleo
 window-title-modified = • { $song } — Cleo
 
@@ -332,6 +335,22 @@ undo-paste = Paste
 undo-delete-bars = Delete bars
 undo-import-key = Set the imported key
 undo-import-romantext = Import RomanText
+undo-draw-notes = Draw { $count ->
+    [one] 1 note
+   *[other] { $count } notes
+}
+undo-move-notes = Move { $count ->
+    [one] 1 note
+   *[other] { $count } notes
+}
+undo-resize-notes = Resize { $count ->
+    [one] 1 note
+   *[other] { $count } notes
+}
+undo-delete-notes = Delete { $count ->
+    [one] 1 note
+   *[other] { $count } notes
+}
 
 ## Modules for the tests
 

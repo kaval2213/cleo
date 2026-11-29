@@ -20,6 +20,8 @@ pub enum Owner {
     Module(NodeId),
     /// The track view; its selection is passed to each call.
     Bars,
+    /// The piano roll.
+    Notes,
 }
 
 /// A row of the track view.
