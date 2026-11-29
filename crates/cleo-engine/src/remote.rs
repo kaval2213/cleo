@@ -10,7 +10,7 @@ use crate::sync::{SyncMode, SyncOut, Synchroniser};
 use crate::tap::{self, Tap, TapId, TapPoint, TapRings};
 use crate::track::{MuteScore, PatternScore};
 use crate::transport::{Timeline, TransportValues};
-use cleo_module::{Module, ModuleType};
+use cleo_module::{Midi, Module, ModuleType};
 use rtrb::{Consumer, Producer, PushError, RingBuffer};
 use std::any::Any;
 use std::collections::VecDeque;
@@ -124,6 +124,12 @@ pub enum Command {
         node: NodeId,
         index: u16,
         value: f32,
+    },
+    /// A channel message from the UI to one node, at the next block's first frame, whatever the
+    /// track's channel and arming.
+    Midi {
+        node: NodeId,
+        midi: Midi,
     },
     /// An instrument's channel 0–15, `None` for All, which takes MIDI input only while armed.
     TrackMidi {

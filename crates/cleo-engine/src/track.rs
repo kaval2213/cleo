@@ -6,6 +6,9 @@ use crate::sequence::{self, Sequences};
 use crate::transport::{BARS, Tick, Timeline};
 use cleo_module::{Event, EventKind, Kind, Midi, ModuleType, ParamDesc, Transport};
 
+/// The UI's channel messages a track takes in a block.
+pub(crate) const UI_ROOM: usize = 64;
+
 /// Per bar the pattern that starts there; `None` continues the one before.
 pub type PatternScore = [Option<u8>; BARS];
 /// Per bar whether the track is silent.
@@ -33,6 +36,8 @@ pub(crate) struct Track {
     pub(crate) param_lanes: Lanes,
     /// The UI's latest value a parameter, sent at the next block's first frame.
     param_values: Box<[Option<f32>]>,
+    /// The UI's channel messages, sent at the next block's first frame.
+    ui_midi: Vec<Midi>,
     /// Each parameter's value as a lane entry, for recording.
     values: Box<[u8]>,
     pub(crate) strip_lanes: StripLanes,
@@ -64,6 +69,7 @@ impl Track {
             params,
             param_lanes: Lanes::new(params.len(), PARAM_TOUCH_S, fs),
             param_values: vec![None; params.len()].into_boxed_slice(),
+            ui_midi: Vec::with_capacity(UI_ROOM),
             values: params
                 .iter()
                 .map(|param| param.to_midi(param.default))
@@ -76,12 +82,13 @@ impl Track {
             selection: None,
             announce: false,
             // Per sixteenth a pattern, a step and the parameters' lane entries, the first
-            // sixteenth's, play and stop, the UI's values; then the sequences' events and the
-            // MIDI input.
+            // sixteenth's, play and stop, the UI's values and messages; then the sequences' events
+            // and the MIDI input.
             events: Vec::with_capacity(
                 (2 + params.len()) * (max_ticks + 1)
                     + 2
                     + params.len()
+                    + UI_ROOM
                     + sequence::ROOM
                     + midi::ROOM,
             ),
@@ -97,6 +104,15 @@ impl Track {
         if let Some(slot) = self.param_values.get_mut(index) {
             *slot = Some(value);
             self.values[index] = self.params[index].to_midi(value);
+        }
+    }
+
+    /// From the UI, at the next block's first frame.
+    pub(crate) fn send_midi(&mut self, midi: Midi) {
+        // shortcut: past `UI_ROOM` in one block a message is dropped, a note off leaving its note
+        // held; the UI sends a few a frame, so only an engine stalled for many frames gets there.
+        if self.ui_midi.len() < self.ui_midi.capacity() {
+            self.ui_midi.push(midi);
         }
     }
 
@@ -171,6 +187,9 @@ impl Track {
                 let index = index as u16;
                 push(&mut self.events, 0, EventKind::Param { index, value });
             }
+        }
+        for midi in self.ui_midi.drain(..) {
+            push(&mut self.events, 0, EventKind::Midi(midi));
         }
         if transport.playing && cues.start {
             let bar = usize::from(transport.bar);

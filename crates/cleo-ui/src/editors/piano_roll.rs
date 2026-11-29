@@ -365,6 +365,8 @@ struct Editing {
     /// In content points.
     press: Pos2,
     gesture: Gesture,
+    /// The pressed note's index in `before` and `notes`, which Move and Resize keep in order.
+    pressed: Option<usize>,
 }
 
 enum Gesture {
@@ -425,6 +427,15 @@ impl Editing {
                 let framed = in_rectangle(&self.before, (scale, cells), self.press, at);
                 *selection = kept.iter().copied().chain(framed).collect();
             }
+        }
+    }
+
+    /// The note that sounds while the button is held: the one drawn, moved or resized.
+    fn sounding(&self) -> Option<Note> {
+        match self.gesture {
+            Gesture::Draw { .. } => self.notes.last().copied(),
+            Gesture::Move { .. } | Gesture::Resize { .. } => self.pressed.map(|i| self.notes[i]),
+            Gesture::Erase | Gesture::Select { .. } => None,
         }
     }
 
@@ -610,6 +621,8 @@ pub(crate) struct PianoRoll {
     /// What the selection is of: another shown clears it.
     selected_in: Option<Target>,
     editing: Option<Editing>,
+    /// The key the piano roll sounds through a track.
+    sounding: Option<(NodeId, u8)>,
     /// The frame time of the last edge scroll, while a gesture is past the view's edge.
     edge: Option<f64>,
     offset: Vec2,
@@ -800,6 +813,7 @@ pub(crate) fn show(
     });
     view.offset = output.inner.state.clamped_offset();
     let column = Rect::from_x_y_ranges(full.left()..=notes.left(), notes.y_range());
+    let held_key = held_key(ui, column, view.offset.y, zoom.row);
     draw_keys(ui, column, view.offset.y, zoom.row, percussion);
     let ruled = Rect::from_x_y_ranges(notes.x_range(), full.top()..=notes.top());
     if let Some(sequence) = sequence {
@@ -816,7 +830,38 @@ pub(crate) fn show(
     if let Some(commit) = commit {
         commit.apply(model);
     }
+    let playing = model.remote().transport().playing();
+    let placed = (view.editing.as_ref())
+        .filter(|_| !playing)
+        .and_then(Editing::sounding)
+        .map(|note| (note.key, note.velocity));
+    let wanted = target.zip(held_key.map(|key| (key, VELOCITY)).or(placed));
+    sound(model, view, wanted);
     pressed
+}
+
+/// The key column's key under the held button.
+fn held_key(ui: &Ui, column: Rect, offset: f32, row: f32) -> Option<u8> {
+    let response = ui.interact(column, egui::Id::unique("piano keys"), Sense::drag());
+    let pos = response
+        .interact_pointer_pos()
+        .filter(|_| response.is_pointer_button_down_on())?;
+    key_at(((pos.y - column.top() + offset) / row).max(0.0) as usize)
+}
+
+/// Sounds `wanted` through its track, ending the key sounding before when it differs.
+fn sound(model: &mut Model, view: &mut PianoRoll, wanted: Option<(Target, (u8, u8))>) {
+    let wanted = wanted.map(|(Target::Sequence { uid, .. }, (key, velocity))| (uid, key, velocity));
+    if wanted.map(|(uid, key, _)| (uid, key)) == view.sounding {
+        return;
+    }
+    if let Some((uid, key)) = view.sounding.take() {
+        model.release_note(uid, key);
+    }
+    if let Some((uid, key, velocity)) = wanted {
+        model.play_note(uid, key, velocity);
+        view.sounding = Some((uid, key));
+    }
 }
 
 /// The tools' press, drag and release on the notes: whether pressed, and the release's step.
@@ -882,7 +927,9 @@ fn press(
     let (before, others) = split(sequence);
     let mut notes = before.clone();
     let selection = &mut view.selection;
-    let gesture = match (view.tool, hit(&before, scale, at)) {
+    let pointed = hit(&before, scale, at);
+    let pressed = pointed.and_then(|(note, _)| before.iter().position(|held| *held == note));
+    let gesture = match (view.tool, pointed) {
         (Tool::Draw, Some((note, part))) => {
             if !selection.contains(&note) {
                 if !keep {
@@ -929,6 +976,7 @@ fn press(
         notes,
         press: at,
         gesture,
+        pressed,
     }
 }
 
@@ -1891,5 +1939,33 @@ mod tests {
         harness.event(button(to, false));
         harness.run();
         assert!(harness.state().piano_roll.offset.x < scrolled);
+    }
+
+    #[test]
+    fn key_sounds_while_pressed() {
+        let (mut engine, mut harness, _) = editing_harness();
+        let key = screen(&harness, point(0.0, 60)) - vec2(KEYS / 2.0, 0.0);
+        // A UI frame, then a block of the engine: whether the Probe track sounds at its end.
+        let mut sounds = |harness: &mut AppHarness| {
+            harness.run();
+            let mut outputs = [[0.0; 256]; 2];
+            let mut outputs: Vec<&mut [f32]> = outputs.iter_mut().map(|o| &mut o[..]).collect();
+            let engine = engine.as_mut().expect("the harness keeps the engine");
+            engine.process(&[], &mut outputs, 256, std::time::Instant::now());
+            outputs[0][255] != 0.0
+        };
+        harness.event(Event::PointerMoved(key));
+        assert!(!sounds(&mut harness), "silent before the press");
+        harness.event(button(key, true));
+        assert!(sounds(&mut harness), "on at the press");
+        harness.event(button(key, false));
+        assert!(!sounds(&mut harness), "off at the release");
+        harness.event(button(key, true));
+        // Past the original's 1 s note, which the first click's timer ended early.
+        for _ in 0..200 {
+            assert!(sounds(&mut harness), "the second click sounds while held");
+        }
+        harness.event(button(key, false));
+        assert!(!sounds(&mut harness), "off at the second release");
     }
 }

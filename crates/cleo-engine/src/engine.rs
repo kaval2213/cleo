@@ -992,6 +992,7 @@ impl Engine {
                 }
             }
             Command::Param { node, index, value } => self.set_param(node, index, value),
+            Command::Midi { node, midi } => self.send_midi(node, midi),
             Command::TrackMidi {
                 node,
                 channel,
@@ -1124,6 +1125,12 @@ impl Engine {
             None => lane,
         };
         self.discard(Garbage::Lane(replaced));
+    }
+
+    fn send_midi(&mut self, node: NodeId, midi: Midi) {
+        if let Some(i) = self.find(node) {
+            self.nodes[i].track.send_midi(midi);
+        }
     }
 
     fn set_param(&mut self, node: NodeId, index: u16, value: f32) {
@@ -2585,7 +2592,8 @@ pub(crate) mod tests {
         patterns
     }
 
-    /// An input with more waiting than a block takes, into the instrument, which is armed.
+    /// An input with more waiting than a block takes, into the instrument, which is armed; and
+    /// more of the UI's notes than a block takes.
     fn crowded_midi_input(remote: &mut Remote, instrument: NodeId) -> PortId {
         let (port, mut input) = remote.add_midi_input().expect("a port is free");
         remote.send(Command::TrackMidi {
@@ -2599,6 +2607,13 @@ pub(crate) mod tests {
         }
         for key in 0..(midi::ROOM + 44) {
             input.push(Instant::now(), &[0x90, (key % 128) as u8, 100]);
+        }
+        for key in 0..=crate::track::UI_ROOM {
+            let midi = Midi::decode(&[0x90, key as u8, 100]).expect("a note on");
+            remote.send(Command::Midi {
+                node: instrument,
+                midi,
+            });
         }
         port
     }

@@ -982,6 +982,28 @@ impl Model {
         self.edits += 1;
     }
 
+    /// A key the UI sounds through the track, on its MIDI channel (All: channel 1), until
+    /// `release_note`.
+    pub fn play_note(&mut self, uid: NodeId, key: u8, velocity: u8) {
+        let channel = self.song.track(uid).channel.unwrap_or(0);
+        let midi = Midi::NoteOn {
+            channel,
+            key,
+            velocity,
+        };
+        self.remote.send(Command::Midi { node: uid, midi });
+    }
+
+    pub fn release_note(&mut self, uid: NodeId, key: u8) {
+        let channel = self.song.track(uid).channel.unwrap_or(0);
+        let midi = Midi::NoteOff {
+            channel,
+            key,
+            velocity: 64,
+        };
+        self.remote.send(Command::Midi { node: uid, midi });
+    }
+
     /// The mouse pressed or released a control: a held one skips its lane and learned CCs.
     pub fn touch(&mut self, strip: StripId, control: Control, held: bool) {
         self.remote.send(Command::Touch {
