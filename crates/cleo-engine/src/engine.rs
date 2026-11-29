@@ -1385,6 +1385,7 @@ pub(crate) mod tests {
         params: &[],
         indicators: &[],
         uses_patterns: false,
+        sequences: true,
         presets: &[],
     };
 
@@ -1395,6 +1396,7 @@ pub(crate) mod tests {
         params: &[],
         indicators: &[],
         uses_patterns: false,
+        sequences: false,
         presets: &[],
     };
 
@@ -1462,6 +1464,7 @@ pub(crate) mod tests {
         params: &[],
         indicators: &[],
         uses_patterns: true,
+        sequences: true,
         presets: &[],
     };
 
@@ -2337,6 +2340,7 @@ pub(crate) mod tests {
         }],
         indicators: &[],
         uses_patterns: false,
+        sequences: true,
         presets: &[],
     };
 

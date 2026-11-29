@@ -1223,6 +1223,37 @@ impl Model {
         self.edits += 1;
     }
 
+    /// A sequence of 4 ticks a quarter over `bars` on `uid`: empty, or with `convert` holding
+    /// the sequences' events there. It replaces the sequences over the bars, those across an end
+    /// keeping their part outside; its bars without a colour get `colour`. No undo step.
+    pub fn new_sequence(
+        &mut self,
+        uid: NodeId,
+        bars: RangeInclusive<usize>,
+        convert: bool,
+        colour: Option<Colour>,
+    ) {
+        let range = *bars.start() as u16..*bars.end() as u16 + 1;
+        let track = self.song.track_mut(uid);
+        let events = if convert {
+            clipboard::joined(&track.sequences, range.clone(), 4)
+        } else {
+            Vec::new()
+        };
+        let mut sequences = clipboard::without(&track.sequences, range.clone());
+        sequences.push(Sequence::new(
+            range.start,
+            range.end - range.start,
+            4,
+            events,
+        ));
+        sequences.sort_by_key(Sequence::first_bar);
+        for bar in track.colours[bars].iter_mut().filter(|bar| bar.is_none()) {
+            *bar = colour;
+        }
+        self.set_sequences(uid, sequences);
+    }
+
     pub fn set_info(&mut self, info: Info) {
         self.song.info = info;
         self.edits += 1;
@@ -2416,6 +2447,58 @@ mod tests {
         assert_eq!(track.pattern_score[30], None, "only the sequence");
         let copied = &model.song().track(first).sequences[1];
         assert_eq!(copied.bars(), 5, "the copy is untouched");
+    }
+
+    fn spans(model: &Model, uid: NodeId) -> Vec<(u16, u16)> {
+        (model.song().track(uid).sequences.iter())
+            .map(|sequence| (sequence.first_bar(), sequence.bars()))
+            .collect()
+    }
+
+    #[test]
+    fn new_sequence_cuts_the_ones_sticking_out() {
+        let (mut model, first, second) = bars_model();
+        model.new_sequence(first, 3..=6, false, Some(Colour::Blue));
+        assert_eq!(spans(&model, first), [(2, 1), (3, 4), (7, 3)]);
+        let track = model.song().track(first);
+        assert_eq!(track.sequences[1].events(), [], "empty");
+        assert_eq!(track.sequences[1].resolution(), 4);
+        model.new_sequence(second, 9..=10, false, Some(Colour::Blue));
+        let colours = &model.song().track(second).colours[9..=10];
+        assert_eq!(
+            colours,
+            [Some(Colour::Red), Some(Colour::Blue)],
+            "where none"
+        );
+        assert_eq!(model.undo_name(), None, "no undo step");
+    }
+
+    #[test]
+    fn convert_joins_the_sequences_at_the_nearest_sixteenth() {
+        let (mut model, first, _) = bars_model();
+        let note = |tick, length| SeqEvent {
+            tick,
+            kind: SeqKind::Note {
+                channel: 0,
+                key: 60,
+                velocity: 100,
+                length,
+            },
+        };
+        let track = model.song.track_mut(first);
+        track
+            .sequences
+            .push(Sequence::new(12, 1, 960, vec![note(1000, 500)]));
+        model.new_sequence(first, 3..=12, true, None);
+        assert_eq!(spans(&model, first), [(2, 1), (3, 10)]);
+        let events = model.song().track(first).sequences[1].events();
+        let ticks: Vec<u32> = events.iter().map(|event| event.tick).collect();
+        assert_eq!(
+            ticks,
+            [0, 32, 64, 9 * 16 + 4],
+            "bar 3's, two from bar 5, bar 12's"
+        );
+        assert_eq!(events[3], note(9 * 16 + 4, 2));
     }
 
     #[test]

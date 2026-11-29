@@ -343,6 +343,7 @@ mod tests {
         params: &[],
         indicators: &[],
         uses_patterns: false,
+        sequences: true,
         presets: &[],
     };
 
@@ -353,6 +354,7 @@ mod tests {
         params: &[],
         indicators: &[],
         uses_patterns: false,
+        sequences: false,
         presets: &[],
     };
 

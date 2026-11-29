@@ -320,6 +320,10 @@ pub(crate) enum Asked {
     /// Copy, Cut or Paste.
     Clipboard(Action),
     ExportRange,
+    /// Create MIDI sequence, or with `convert` Convert to MIDI.
+    NewSequence {
+        convert: bool,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -479,6 +483,19 @@ fn menu(
             }
         });
     });
+    let takes_sequences =
+        (tracks.iter()).any(|&uid| model.song().track(uid).module.module_type().sequences);
+    for (key, convert) in [
+        (keys::BARS_CREATE_SEQUENCE, false),
+        (keys::BARS_CONVERT, true),
+    ] {
+        if ui
+            .add_enabled(takes_sequences, Button::new(strings.get(key)))
+            .clicked()
+        {
+            asked = Some(Asked::NewSequence { convert });
+        }
+    }
     ui.separator();
     if ui.button(strings.get(keys::BARS_EXPORT_RANGE)).clicked() {
         asked = Some(Asked::ExportRange);
@@ -1483,6 +1500,29 @@ mod tests {
             .undo_name()
             .map(|name| name.key);
         assert_eq!(undo, Some(cleo_model::undo::DELETE_BARS));
+    }
+
+    #[test]
+    fn create_is_disabled_on_a_track_without_sequences() {
+        let (_engine, mut harness) = lanes_harness();
+        let model = harness.state_mut().model_mut();
+        let effect = model.add(ModuleState::new("probe-effect").unwrap(), "Echo");
+        let row = (rows(model.song()).iter())
+            .position(|&row| row == Row::Track(effect))
+            .unwrap();
+        harness.run();
+        for item in ["Create MIDI sequence", "Convert to MIDI"] {
+            let pos = cell_at(&harness, row, 2);
+            right_click(&mut harness, pos);
+            let node = harness.get_by_label(item);
+            assert!(node.accesskit_node().is_disabled(), "{item} on the effect");
+            harness.key_press(Key::Escape);
+            harness.run();
+        }
+        menu_item(&mut harness, (0, 2), "Create MIDI sequence");
+        let uid = probe(&mut harness);
+        let sequences = &harness.state_mut().model_mut().song().track(uid).sequences;
+        assert_eq!(sequences.len(), 1, "on the probe");
     }
 
     #[test]

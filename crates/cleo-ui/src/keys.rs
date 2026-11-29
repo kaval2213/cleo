@@ -117,6 +117,8 @@ keys! {
     BARS_SET_TEMPO = "bars-set-tempo",
     BARS_SET_LENGTH = "bars-set-length",
     BARS_COLOUR = "bars-colour",
+    BARS_CREATE_SEQUENCE = "bars-create-sequence",
+    BARS_CONVERT = "bars-convert",
     BARS_EXPORT_RANGE = "bars-export-range",
     BARS_FIT = "bars-fit",
     BARS_TEMPO = "bars-tempo",

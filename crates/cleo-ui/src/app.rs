@@ -585,6 +585,20 @@ impl App {
 
     /// Cut, copy and paste on the internal clipboard, with the focused editor; Delete on the
     /// track view.
+    /// A new sequence on each selected track that takes them.
+    fn new_sequences(&mut self, selection: TrackSelection, convert: bool) {
+        let rows = track_view::rows(self.model.song());
+        let Some((tracks, bars)) = selection.tracks(&rows) else {
+            return;
+        };
+        for uid in tracks {
+            if self.model.song().track(uid).module.module_type().sequences {
+                let colour = self.tool_bar.colour;
+                self.model.new_sequence(uid, bars.clone(), convert, colour);
+            }
+        }
+    }
+
     fn clipboard(&mut self, ctx: &Context, action: Action) {
         let uid = match self.model.owner() {
             Some(Owner::Module(uid)) => uid,
@@ -1277,6 +1291,9 @@ impl eframe::App for App {
                 self.bar_dialog = BarDialog::new(self.model.song(), value, selection);
             }
             (Some(Asked::ExportRange), _) => self.export_range(),
+            (Some(Asked::NewSequence { convert }), Some(selection)) => {
+                self.new_sequences(selection, convert);
+            }
             (_, _) => {}
         }
         self.scope_windows(&ctx);

@@ -1,5 +1,5 @@
 use crate::Colour;
-use cleo_engine::{BARS, Control, NodeId, Sequence};
+use cleo_engine::{BARS, Control, NodeId, SeqEvent, SeqKind, Sequence};
 use cleo_modules::Pattern;
 use std::ops::Range;
 
@@ -142,7 +142,7 @@ pub(crate) fn cut(sequence: &Sequence, bars: Range<u16>) -> Option<Sequence> {
         .map(|&event| {
             let mut kept = event;
             kept.tick -= from;
-            if let cleo_engine::SeqKind::Note { length, .. } = &mut kept.kind {
+            if let SeqKind::Note { length, .. } = &mut kept.kind {
                 *length = (*length).min(to - event.tick);
             }
             kept
@@ -170,10 +170,35 @@ pub(crate) fn without(sequences: &[Sequence], bars: Range<u16>) -> Vec<Sequence>
         .collect()
 }
 
+/// The sequences' events over `bars`, from its start at `resolution` ticks a quarter, each
+/// start and end at the nearest tick, a note a tick long at least.
+pub(crate) fn joined(sequences: &[Sequence], bars: Range<u16>, resolution: u16) -> Vec<SeqEvent> {
+    let to = u32::from(resolution);
+    (sequences.iter())
+        .filter_map(|sequence| cut(sequence, bars.clone()))
+        .flat_map(|piece| {
+            let from = u32::from(piece.resolution());
+            let offset = u32::from(piece.first_bar() - bars.start) * 4 * to;
+            let at = |tick: u32| offset + (tick * to + from / 2) / from;
+            (piece.events().iter())
+                .map(|&event| {
+                    let mut kind = event.kind;
+                    if let SeqKind::Note { length, .. } = &mut kind {
+                        *length = (at(event.tick + *length) - at(event.tick)).max(1);
+                    }
+                    SeqEvent {
+                        tick: at(event.tick),
+                        kind,
+                    }
+                })
+                .collect::<Vec<_>>()
+        })
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cleo_engine::{SeqEvent, SeqKind};
 
     fn note(tick: u32, length: u32) -> SeqEvent {
         SeqEvent {

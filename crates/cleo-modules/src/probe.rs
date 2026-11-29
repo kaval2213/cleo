@@ -43,6 +43,7 @@ pub(crate) static PROBE: ModuleType = ModuleType {
     params: &[LEVEL, SHAPE],
     indicators: &[],
     uses_patterns: true,
+    sequences: true,
     presets: &[
         FactoryPreset {
             group: "Levels",
@@ -64,6 +65,7 @@ pub(crate) static PROBE_EFFECT: ModuleType = ModuleType {
     params: &[LEVEL],
     indicators: &[],
     uses_patterns: false,
+    sequences: false,
     presets: &[],
 };
 
