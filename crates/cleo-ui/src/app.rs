@@ -2,6 +2,7 @@ use crate::browser::{self, Browser, Listened, SampleAsked};
 use crate::dialogs::{self, Buttons, Kind, Notice};
 use crate::file_dialog::{FileDialog, FileKind, Mode};
 use crate::keys;
+use crate::missing_samples::{self, MissingSamples};
 use crate::mixer;
 use crate::rack::{self, Rack};
 use crate::sample_properties;
@@ -12,6 +13,7 @@ use crate::strings::Strings;
 use crate::tool_bar::{self, ToolBar};
 use crate::widgets::{self, Scope, ScopeSettings};
 use cleo_engine::{BARS, Command, NodeId, StripId, TapPoint};
+use cleo_formats::SampleFile;
 use cleo_model::clipboard::Owner;
 use cleo_model::{
     Answer, Done, Event, FilePreferences, Files, Job, JobId, Loop, Model, Request, SampleWorker,
@@ -24,6 +26,7 @@ use egui::{
     WidgetInfo, Window, pos2, vec2,
 };
 use std::collections::BTreeMap;
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::task::Poll;
@@ -75,6 +78,7 @@ pub struct App {
     song_info: Option<SongProperties>,
     /// The Save mode dialog's choice while it shows.
     save_mode: Option<SaveMode>,
+    missing: Option<MissingSamples>,
 }
 
 /// A floating scope window.
@@ -118,6 +122,7 @@ impl App {
             properties: None,
             song_info: None,
             save_mode: None,
+            missing: None,
         };
         for scope in saved {
             app.open_scope(scope.point, scope.settings, scope.rect);
@@ -317,6 +322,14 @@ impl App {
                 }
                 continue;
             }
+            let search = self
+                .missing
+                .as_ref()
+                .and_then(|missing| missing.search.as_ref());
+            if search.is_some_and(|(search, _)| *search == job) {
+                self.searched(job, done);
+                continue;
+            }
             let Some(&id) = self.imports.get(&job) else {
                 continue;
             };
@@ -338,6 +351,42 @@ impl App {
                 // one (the sample modules' panels).
                 _ => {}
             }
+        }
+        if let Some(missing) = &mut self.missing
+            && let Some((search, _)) = missing.search
+            && !self.samples.is_running(search)
+        {
+            missing.search = None;
+        }
+    }
+
+    /// A search's result: an exact find taken at once, a case-only one kept for Use.
+    fn searched(&mut self, job: JobId, done: Done) {
+        let missing = self.missing.as_mut().expect("a search's dialog");
+        match done {
+            Done::Searching(folder) => missing.search = Some((job, folder)),
+            Done::Found(id, path, file) => {
+                let rows = self.model.song().missing_samples();
+                let Some(row) = rows.iter().find(|row| row.id == id) else {
+                    return;
+                };
+                if path.file_name() == Some(OsStr::new(&row.file_name)) {
+                    self.locate(id, &path, file);
+                } else {
+                    missing.found.insert(id, (path, file));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// The file found for a broken sample becomes its data; its tempo job is submitted.
+    fn locate(&mut self, id: u32, path: &Path, file: SampleFile) {
+        if let Some(missing) = &mut self.missing {
+            missing.found.remove(&id);
+        }
+        if let Some(job) = self.model.locate_sample(id, path, file) {
+            self.imports.insert(self.samples.submit(job), id);
         }
     }
 
@@ -369,6 +418,11 @@ impl App {
     }
 
     /// The key map editor, for the shell's Settings.
+    /// The Missing samples dialog, for the File menu.
+    pub fn missing_samples(&mut self) {
+        self.missing.get_or_insert_default();
+    }
+
     pub fn edit_keys(&mut self) {
         self.key_map_editor = Some(KeyMapEditor::default());
     }
@@ -482,6 +536,8 @@ impl App {
                     self.removing = None;
                     self.deleting = None;
                     self.properties = None;
+                    let missing = !self.model.song().missing_samples().is_empty();
+                    self.missing = missing.then(MissingSamples::default);
                     // The worker's jobs were cancelled with the old song.
                     self.listened = None;
                     self.imports = tempo_jobs.into_iter().collect();
@@ -502,6 +558,15 @@ impl App {
                 self.files.answer_save_file(&self.model, chosen);
             }
             ((FileKind::Song, Mode::Open), Some(path)) => self.files.open(&self.model, path),
+            ((FileKind::Sample, Mode::Folder), Some(folder)) if self.missing.is_some() => {
+                let rows = self.model.song().missing_samples();
+                let job = self.samples.submit(Job::Search {
+                    folder: folder.clone(),
+                    rows,
+                });
+                let missing = self.missing.as_mut().expect("checked above");
+                missing.search = Some((job, folder));
+            }
             ((FileKind::Sample, Mode::Folder), Some(path)) => {
                 if !self.state.favourites.contains(&path) {
                     self.state.favourites.push(path);
@@ -518,11 +583,7 @@ impl App {
             ((FileKind::Sample, Mode::Open), Some(path)) => {
                 let id = self.sample_dialog.expect("a locate dialog's sample");
                 match cleo_formats::read_sample(&path) {
-                    Ok(file) => {
-                        if let Some(job) = self.model.locate_sample(id, &path, file) {
-                            self.imports.insert(self.samples.submit(job), id);
-                        }
-                    }
+                    Ok(file) => self.locate(id, &path, file),
                     Err(error) => {
                         (self.notices).push(Notice::format_failure(&self.strings, &error));
                     }
@@ -574,7 +635,10 @@ impl App {
             }
             return true;
         }
-        if self.sample_properties(ctx) || self.song_properties_dialog(ctx, frame) {
+        if self.sample_properties(ctx)
+            || self.song_properties_dialog(ctx, frame)
+            || self.missing_samples_dialog(ctx, frame)
+        {
             return true;
         }
         let strings = &self.strings;
@@ -753,6 +817,40 @@ impl App {
         if let Some(confirmed) = confirmed {
             let mode = self.save_mode.take().filter(|_| confirmed);
             self.files.answer_save_mode(&self.model, mode);
+        }
+        true
+    }
+
+    /// Missing samples, while it is open; true while it shows.
+    fn missing_samples_dialog(&mut self, ctx: &Context, frame: &eframe::Frame) -> bool {
+        let Some(missing) = &mut self.missing else {
+            return false;
+        };
+        let rows = self.model.song().missing_samples();
+        match missing.show(ctx, &self.strings, &rows) {
+            Some(missing_samples::Asked::Select(id)) => {
+                self.sample_asked(frame, id, SampleAsked::Locate);
+            }
+            Some(missing_samples::Asked::Use(id)) => {
+                let (path, file) = missing.found.remove(&id).expect("a find shown");
+                self.locate(id, &path, file);
+            }
+            Some(missing_samples::Asked::Search) => {
+                let (kind, mode) = (FileKind::Sample, Mode::Folder);
+                let dialog = FileDialog::new(&self.strings, &self.state, frame, kind, mode);
+                self.file_dialog = Some(dialog);
+            }
+            Some(missing_samples::Asked::CancelSearch) => {
+                if let Some((search, _)) = missing.search.take() {
+                    self.samples.cancel(search);
+                }
+            }
+            Some(missing_samples::Asked::Close) => {
+                if let Some((search, _)) = self.missing.take().and_then(|missing| missing.search) {
+                    self.samples.cancel(search);
+                }
+            }
+            None => {}
         }
         true
     }
@@ -1578,6 +1676,50 @@ pub(crate) mod tests {
         }
         let mode = harness.state().model.save_mode();
         assert_eq!(mode, Some(SaveMode::Include), "the mode chosen");
+    }
+
+    #[test]
+    fn case_only_find_is_taken_only_on_use() {
+        let dir = crate::browser::tests::TempDir::new();
+        let (gone, found) = (dir.0.join("gone"), dir.0.join("found"));
+        std::fs::create_dir_all(&gone).unwrap();
+        std::fs::create_dir_all(&found).unwrap();
+        crate::browser::tests::write_wav(&gone.join("Kick.wav"), 0.0, 0.1);
+        let found_wav = found.join("kick.wav");
+        crate::browser::tests::write_wav(&found_wav, 0.0, 0.1);
+        let mut engine = None;
+        let mut harness = harness(&mut engine, UiState::default());
+        let app = harness.state_mut();
+        let (id, _) = app.model.import_sample(&gone.join("Kick.wav")).unwrap();
+        std::fs::remove_dir_all(&gone).unwrap();
+        let unread = cleo_formats::read_sample(&gone.join("Kick.wav"));
+        app.model.set_sample_data(id, unread);
+        app.missing_samples();
+        app.file_chosen((FileKind::Sample, Mode::Folder), Some(found));
+        let broken =
+            |harness: &Harness<App>| harness.state().model.song().samples[&id].broken.is_some();
+        for _ in 0..400 {
+            harness.run();
+            if harness.query_by_label("found as kick.wav").is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(harness.query_by_label("found as kick.wav").is_some());
+        assert!(broken(&harness), "still broken until Use");
+        harness.get_by_label("Use").click();
+        harness.run();
+        assert!(!broken(&harness), "taken on Use");
+        let sample = &harness.state().model.song().samples[&id];
+        assert_eq!(
+            sample.location,
+            cleo_model::Location::File(found_wav.canonicalize().unwrap()),
+        );
+        assert!(
+            harness
+                .query_by_label("Every sample of the song is found.")
+                .is_some()
+        );
     }
 
     #[test]

@@ -109,6 +109,11 @@ impl SampleWorker {
         }
     }
 
+    /// Submitted, and neither ended nor cancelled by the last [`drain`](Self::drain).
+    pub fn is_running(&self, id: JobId) -> bool {
+        self.running.contains_key(&id)
+    }
+
     pub fn cancel_all(&mut self) {
         for cancel in std::mem::take(&mut self.running).into_values() {
             cancel.store(true, Ordering::Relaxed);

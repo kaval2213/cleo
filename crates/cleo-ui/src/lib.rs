@@ -6,6 +6,7 @@ mod browser;
 pub mod dialogs;
 pub mod file_dialog;
 pub mod keys;
+mod missing_samples;
 mod mixer;
 mod panels;
 mod rack;

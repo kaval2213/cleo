@@ -68,6 +68,14 @@ song-picture-refused = { $file } is not a PNG, JPEG or GIF picture; the song kee
 save-mode-title = Save mode
 save-mode-include = Include the samples in the song
 save-mode-compress = Compress them
+missing-samples-title = Missing samples
+missing-samples-none = Every sample of the song is found.
+missing-samples-select = Select the file…
+missing-samples-found-as = found as { $file }
+missing-samples-use = Use
+missing-samples-search = Search a folder…
+missing-samples-searching = Searching { $folder }
+missing-samples-ignore = Ignore
 
 ## Tool bar
 
