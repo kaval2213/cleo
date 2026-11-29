@@ -22,11 +22,24 @@ const LEVEL: ParamDesc = ParamDesc {
     automated: true,
 };
 
+/// Does nothing: a few labelled positions for the widgets' tests.
+const SHAPE: ParamDesc = ParamDesc {
+    id: "shape",
+    name: "probe-shape",
+    min: 0.0,
+    max: 2.0,
+    default: 0.0,
+    steps: Steps::Labels(&["probe-shape-sine", "probe-shape-square", "probe-shape-saw"]),
+    unit: None,
+    smoothing_ms: None,
+    automated: false,
+};
+
 pub(crate) static PROBE: ModuleType = ModuleType {
     id: "probe",
     kind: Kind::Instrument,
     inputs: 0,
-    params: &[LEVEL],
+    params: &[LEVEL, SHAPE],
     indicators: &[],
     uses_patterns: true,
 };
@@ -46,7 +59,7 @@ pub const STEPS: usize = 16;
 #[serde(default)]
 pub struct ProbeState {
     #[serde(skip)]
-    params: [f32; 1],
+    params: [f32; 2],
     /// A value or none a step, for the clipboard's and undo's tests.
     #[serde(with = "patterns")]
     pub patterns: Vec<[Option<u8>; STEPS]>,
@@ -56,7 +69,7 @@ pub struct ProbeState {
 impl Default for ProbeState {
     fn default() -> Self {
         Self {
-            params: [LEVEL.default],
+            params: [LEVEL.default, SHAPE.default],
             patterns: vec![[None; STEPS]; usize::from(PATTERNS)],
             sample: None,
         }

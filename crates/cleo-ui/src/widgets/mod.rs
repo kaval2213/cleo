@@ -3,8 +3,20 @@
 //! keys by the same rules, whatever it draws.
 
 mod knob;
+mod led;
+mod meter;
+mod selector;
+mod slider;
+mod stepper;
+mod switch;
 
 pub use knob::{Size, knob};
+pub use led::{Lit, led};
+pub use meter::{METER_RANGE, meter};
+pub use selector::selector;
+pub use slider::slider;
+pub use stepper::stepper;
+pub use switch::switch;
 
 use crate::shortcuts::Repeat;
 use crate::strings::Strings;
@@ -48,20 +60,11 @@ pub struct Param<'a> {
     pub group: Option<&'a str>,
 }
 
-/// The way a drag moves a value: up or right raises it.
-#[derive(Clone, Copy)]
-pub(crate) enum Axis {
+/// The way a drag moves a value, up or right raising it; a slider's and a meter's direction.
+#[derive(Clone, Copy, Debug)]
+pub enum Axis {
     Vertical,
-    #[expect(dead_code, reason = "the horizontal slider's, step 6c")]
     Horizontal,
-}
-
-/// A control after its rules ran, for it to draw.
-pub(crate) struct Operated {
-    pub response: Response,
-    pub desc: &'static ParamDesc,
-    /// The held, the sent or the published value.
-    pub value: f32,
 }
 
 /// A control's state between frames, by its id.
@@ -87,91 +90,111 @@ struct Held {
     value: f32,
 }
 
-/// The rules every control shares, over `response`, which senses clicks and drags.
-pub(crate) fn operate(
-    ui: &mut Ui,
-    response: Response,
-    model: &mut Model,
-    strings: &Strings,
-    param: Param<'_>,
-    axis: Axis,
-) -> Operated {
-    let track = model.song().track(param.uid);
-    let desc = &track.module.module_type().params[param.index];
-    let label = label(strings, &track.name, param.group, desc);
-    let id = response.id;
-    let now = ui.input(|input| input.time);
-    let mut gesture: Gesture = ui.data(|data| data.get_temp(id)).unwrap_or_default();
-    let published = (model.values(StripId::Node(param.uid)))
-        .expect("a track's strip")
-        .param(param.index);
-    if let Some((sent, at)) = gesture.sent
-        && ((sent.total_cmp(&published).is_eq()) || (now - at > ECHO))
-    {
-        gesture.sent = None;
-    }
-    let value = match (gesture.held, gesture.sent) {
-        (Some(held), _) => held.value,
-        (None, Some((sent, _))) => sent,
-        (None, None) => published,
-    };
-    let mut rules = Rules {
-        model,
-        param,
-        desc,
-        now,
-        gesture,
-        value,
-    };
-    rules.pointer(ui, &response, axis);
-    rules.wheel(ui, &response);
-    let open = rules.keys(ui, &response);
-    rules.typed(ui, &response, strings, &label, open);
-
-    let Rules { gesture, value, .. } = rules;
-    if gesture.sent.is_some() {
-        ui.ctx().request_repaint_after(FRAME);
-    }
-    let text = value_text(strings, desc, value);
-    let held = gesture.held.is_some();
-    ui.data_mut(|data| data.insert_temp(id, gesture));
-    response.widget_info(|| {
-        let mut info = WidgetInfo::slider(true, f64::from(value), &label);
-        info.current_text_value = Some(text.clone());
-        info
-    });
-    ui.ctx().accesskit_node_builder(id, |node| {
-        node.set_min_numeric_value(f64::from(desc.min));
-        node.set_max_numeric_value(f64::from(desc.max));
-        node.add_action(Action::Increment);
-        node.add_action(Action::Decrement);
-    });
-    let response = if held {
-        response.show_tooltip_text(&text);
-        response
-    } else {
-        response.on_hover_text(format!("{label}\n{text}"))
-    };
-    Operated {
-        response,
-        desc,
-        value,
-    }
-}
-
-/// One control's frame: its parameter, its state and the value it shows.
-struct Rules<'m> {
+/// One control's frame: `new` before the widget makes its response under `id`, the widget's
+/// own edits and `operate`'s rules over it, then `finish`.
+pub(crate) struct Rules<'m> {
     model: &'m mut Model,
+    strings: &'m Strings,
     param: Param<'m>,
-    desc: &'static ParamDesc,
+    pub desc: &'static ParamDesc,
+    pub id: Id,
+    label: String,
     now: f64,
     gesture: Gesture,
-    value: f32,
+    /// The held, the sent or the published value.
+    pub value: f32,
+    /// Enter on the focused control, taken before its response would read it as a click.
+    enter: bool,
 }
 
-impl Rules<'_> {
+impl<'m> Rules<'m> {
+    pub(crate) fn new(
+        ui: &mut Ui,
+        model: &'m mut Model,
+        strings: &'m Strings,
+        param: Param<'m>,
+    ) -> Self {
+        let id = ui.make_persistent_id(salt(param));
+        let track = model.song().track(param.uid);
+        let desc = &track.module.module_type().params[param.index];
+        let label = label(strings, &track.name, param.group, desc);
+        let now = ui.input(|input| input.time);
+        let mut gesture: Gesture = ui.data(|data| data.get_temp(id)).unwrap_or_default();
+        let published = (model.values(StripId::Node(param.uid)))
+            .expect("a track's strip")
+            .param(param.index);
+        if let Some((sent, at)) = gesture.sent
+            && ((sent.total_cmp(&published).is_eq()) || (now - at > ECHO))
+        {
+            gesture.sent = None;
+        }
+        let value = match (gesture.held, gesture.sent) {
+            (Some(held), _) => held.value,
+            (None, Some((sent, _))) => sent,
+            (None, None) => published,
+        };
+        let enter = ui.memory(|memory| memory.has_focus(id))
+            && ui.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Enter));
+        Self {
+            model,
+            strings,
+            param,
+            desc,
+            id,
+            label,
+            now,
+            gesture,
+            value,
+            enter,
+        }
+    }
+
+    /// The rules every control shares, over `response`, which senses clicks and drags; a
+    /// drag moves the value only along `axis`.
+    pub(crate) fn operate(&mut self, ui: &mut Ui, response: &Response, axis: Option<Axis>) {
+        self.pointer(ui, response, axis);
+        self.wheel(ui, response);
+        self.keys(ui, response);
+        self.typed(ui, response);
+    }
+
+    /// Keeps the state, describes the control to AccessKit, shows its tooltip.
+    pub(crate) fn finish(self, ui: &Ui, response: Response) -> Response {
+        let Self {
+            desc,
+            id,
+            label,
+            gesture,
+            value,
+            ..
+        } = self;
+        if gesture.sent.is_some() {
+            ui.ctx().request_repaint_after(FRAME);
+        }
+        let text = value_text(self.strings, desc, value);
+        let held = gesture.held.is_some();
+        ui.data_mut(|data| data.insert_temp(id, gesture));
+        response.widget_info(|| {
+            let mut info = WidgetInfo::slider(true, f64::from(value), &label);
+            info.current_text_value = Some(text.clone());
+            info
+        });
+        ui.ctx().accesskit_node_builder(id, |node| {
+            node.set_min_numeric_value(f64::from(desc.min));
+            node.set_max_numeric_value(f64::from(desc.max));
+            node.add_action(Action::Increment);
+            node.add_action(Action::Decrement);
+        });
+        if held {
+            response.show_tooltip_text(&text);
+            response
+        } else {
+            response.on_hover_text(format!("{label}\n{text}"))
+        }
+    }
+
     /// Sends `new` unless it is the shown value, and shows it until the engine publishes it.
-    fn edit(&mut self, new: f32) {
+    pub(crate) fn edit(&mut self, new: f32) {
         if new.total_cmp(&self.value).is_eq() {
             return;
         }
@@ -184,12 +207,13 @@ impl Rules<'_> {
         }
     }
 
-    fn step(&mut self, steps: f32) {
+    /// `steps` of a stepped control's own steps, or of a continuous one's 1/128 of its range.
+    pub(crate) fn step(&mut self, steps: f32) {
         self.edit(stepped(self.desc, self.value, steps));
     }
 
     /// The press touches the control; the drag moves it from the pressed value.
-    fn pointer(&mut self, ui: &Ui, response: &Response, axis: Axis) {
+    fn pointer(&mut self, ui: &Ui, response: &Response, axis: Option<Axis>) {
         let strip = StripId::Node(self.param.uid);
         let control = Control::Param(self.param.index as u16);
         let pressed = response.is_pointer_button_down_on()
@@ -209,7 +233,7 @@ impl Rules<'_> {
             }
             _ => {}
         }
-        if let Some(mut held) = self.gesture.held {
+        if let (Some(mut held), Some(axis)) = (self.gesture.held, axis) {
             let along = ui.input(|input| {
                 let delta = input.pointer.delta();
                 let along = match axis {
@@ -257,11 +281,9 @@ impl Rules<'_> {
         }
     }
 
-    /// The arrows with their repeat, Home, End and a screen reader's steps; true when Enter
-    /// opens Enter value.
-    fn keys(&mut self, ui: &mut Ui, response: &Response) -> bool {
+    /// The arrows with their repeat, Home, End and a screen reader's steps.
+    fn keys(&mut self, ui: &mut Ui, response: &Response) {
         let id = response.id;
-        let mut open = false;
         if response.has_focus() {
             let arrows = EventFilter {
                 horizontal_arrows: true,
@@ -269,7 +291,6 @@ impl Rules<'_> {
                 ..EventFilter::default()
             };
             ui.memory_mut(|memory| memory.set_focus_lock_filter(id, arrows));
-            open = ui.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Enter));
             let (keys, accesskit) = ui.input(|input| {
                 let keys: Vec<_> = (input.events.iter())
                     .filter_map(|event| match event {
@@ -317,22 +338,14 @@ impl Rules<'_> {
                 (ui.ctx()).request_repaint_after(next.saturating_duration_since(clock));
             }
         }
-        open
     }
 
     /// Enter value's field over the control: Enter or a click elsewhere confirms, Escape
     /// cancels, a non-number restores the value.
-    fn typed(
-        &mut self,
-        ui: &mut Ui,
-        response: &Response,
-        strings: &Strings,
-        label: &str,
-        open: bool,
-    ) {
+    fn typed(&mut self, ui: &mut Ui, response: &Response) {
         let typed_id = response.id.with("typed");
-        if open {
-            self.gesture.typed = Some(value_text(strings, self.desc, self.value));
+        if self.enter {
+            self.gesture.typed = Some(value_text(self.strings, self.desc, self.value));
             ui.memory_mut(|memory| memory.request_focus(typed_id));
         }
         let Some(mut typed) = self.gesture.typed.take() else {
@@ -344,7 +357,8 @@ impl Rules<'_> {
         );
         let rect = Rect::from_center_size(response.rect.center(), size);
         let field = ui.put(rect, TextEdit::singleline(&mut typed).id(typed_id));
-        (ui.ctx()).accesskit_node_builder(field.id, |node| node.set_label(label));
+        let label = &self.label;
+        (ui.ctx()).accesskit_node_builder(field.id, |node| node.set_label(label.as_str()));
         if field.gained_focus() {
             let mut state = TextEdit::load_state(ui.ctx(), typed_id).unwrap_or_default();
             (state.cursor).set_char_range(Some(CCursorRange::select_all_str(&typed)));
@@ -355,12 +369,17 @@ impl Rules<'_> {
             return;
         }
         if !ui.input(|input| input.key_pressed(Key::Escape))
-            && let Some(new) = parse_value(self.desc, strings, &typed)
+            && let Some(new) = parse_value(self.desc, self.strings, &typed)
         {
             self.edit(new);
         }
         ui.memory_mut(|memory| memory.request_focus(response.id));
     }
+}
+
+/// A control's id: by its parameter, so it holds while the panel's layout changes.
+pub(crate) fn salt(param: Param<'_>) -> (&'static str, NodeId, usize) {
+    ("control", param.uid, param.index)
 }
 
 /// The rack scrolled: for `SCROLL_LATCH` the wheel steps no control under the pointer.
@@ -384,7 +403,7 @@ fn label(strings: &Strings, track: &str, group: Option<&str>, desc: &ParamDesc) 
 }
 
 /// The values a stepped parameter takes; `None` for a continuous one.
-fn count(desc: &ParamDesc) -> Option<usize> {
+pub(crate) fn count(desc: &ParamDesc) -> Option<usize> {
     match desc.steps {
         Steps::Continuous => None,
         Steps::Count(count) => Some(usize::from(count)),
@@ -402,12 +421,12 @@ pub(crate) fn bipolar(desc: &ParamDesc) -> bool {
     desc.min.total_cmp(&-desc.max).is_eq()
 }
 
-fn step_of(desc: &ParamDesc, value: f32, count: usize) -> usize {
+pub(crate) fn step_of(desc: &ParamDesc, value: f32, count: usize) -> usize {
     let last = count.saturating_sub(1).max(1);
     (fraction(desc, value) * last as f32).round() as usize
 }
 
-fn at_step(desc: &ParamDesc, step: f32, count: usize) -> f32 {
+pub(crate) fn at_step(desc: &ParamDesc, step: f32, count: usize) -> f32 {
     let last = count.saturating_sub(1).max(1) as f32;
     desc.min + (desc.max - desc.min) * step.clamp(0.0, last) / last
 }
@@ -422,7 +441,7 @@ fn dragged(desc: &ParamDesc, pressed: f32, moved: f32) -> f32 {
 }
 
 /// `steps` of a stepped control's own steps, or of a continuous one's 1/128 of its range.
-fn stepped(desc: &ParamDesc, value: f32, steps: f32) -> f32 {
+pub(crate) fn stepped(desc: &ParamDesc, value: f32, steps: f32) -> f32 {
     match count(desc) {
         None => (value + steps * (desc.max - desc.min) / DRAG_RANGE).clamp(desc.min, desc.max),
         Some(count) => at_step(desc, step_of(desc, value, count) as f32 + steps, count),
@@ -559,7 +578,7 @@ mod tests {
     use cleo_engine::{Engine, EngineSetup};
     use cleo_model::Song;
     use cleo_modules::ModuleState;
-    use egui::{MouseWheelUnit, Pos2, Role, ScrollArea};
+    use egui::{MouseWheelUnit, Pos2, Role, ScrollArea, pos2};
     use egui_kittest::Harness;
     use egui_kittest::kittest::{NodeT, Queryable};
 
@@ -588,6 +607,14 @@ mod tests {
     }
 
     impl Bench {
+        fn param(&self, index: usize, group: &'static str) -> Param<'static> {
+            Param {
+                uid: self.uid(),
+                index,
+                group: Some(group),
+            }
+        }
+
         fn uid(&self) -> NodeId {
             self.model.song().tracks[0].uid
         }
@@ -609,6 +636,13 @@ mod tests {
 
     /// A Probe track's Level knob at the default, 64 of 0–127, in a tall scroll area.
     fn harness() -> Harness<'static, Bench> {
+        harness_showing(|ui, bench| {
+            let param = bench.param(0, "Body");
+            knob(ui, &mut bench.model, &bench.strings, param, Size::Large);
+        })
+    }
+
+    fn harness_showing(show: fn(&mut Ui, &mut Bench)) -> Harness<'static, Bench> {
         let mut song = Song::new(120);
         song.add(ModuleState::new("probe").unwrap(), "Probe");
         let setup = EngineSetup {
@@ -631,14 +665,9 @@ mod tests {
             .with_step_dt(1.0 / 60.0)
             .with_max_steps(120)
             .build_ui_state(
-                |ui, bench: &mut Bench| {
+                move |ui, bench: &mut Bench| {
                     let shown = ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
-                        let param = Param {
-                            uid: bench.uid(),
-                            index: 0,
-                            group: Some("Body"),
-                        };
-                        knob(ui, &mut bench.model, &bench.strings, param, Size::Large);
+                        show(ui, bench);
                         ui.add_space(2000.0);
                     });
                     bench.scrolled = shown.state.clamped_offset().y;
@@ -648,7 +677,11 @@ mod tests {
     }
 
     fn centre(harness: &Harness<'_, Bench>) -> Pos2 {
-        harness.get_by_label(KNOB).rect().center()
+        centre_of(harness, KNOB)
+    }
+
+    fn centre_of(harness: &Harness<'_, Bench>, label: &str) -> Pos2 {
+        harness.get_by_label(label).rect().center()
     }
 
     fn button(pos: Pos2, pressed: bool) -> Event {
@@ -661,12 +694,15 @@ mod tests {
     }
 
     fn drag(harness: &mut Harness<'_, Bench>, up: f32, modifiers: Modifiers) {
-        let centre = centre(harness);
+        drag_from(harness, centre(harness), vec2(0.0, -up), modifiers);
+    }
+
+    fn drag_from(harness: &mut Harness<'_, Bench>, centre: Pos2, by: Vec2, modifiers: Modifiers) {
         harness.hover_at(centre);
         harness.event(button(centre, true));
         harness.event(Event::ModifiersChanged(modifiers));
-        harness.event(Event::PointerMoved(centre - vec2(0.0, up)));
-        harness.event(button(centre - vec2(0.0, up), false));
+        harness.event(Event::PointerMoved(centre + by));
+        harness.event(button(centre + by, false));
         harness.event(Event::ModifiersChanged(Modifiers::NONE));
         harness.run();
     }
@@ -800,11 +836,15 @@ mod tests {
     }
 
     fn enter_value(harness: &mut Harness<'_, Bench>, text: &str, confirm: Key) {
-        harness.get_by_label(KNOB).focus();
+        enter_value_in(harness, KNOB, text, confirm);
+    }
+
+    fn enter_value_in(harness: &mut Harness<'_, Bench>, label: &str, text: &str, confirm: Key) {
+        harness.get_by_label(label).focus();
         harness.run();
         harness.key_press(Key::Enter);
         harness.run();
-        let field = harness.get_by_role_and_label(Role::TextInput, KNOB);
+        let field = harness.get_by_role_and_label(Role::TextInput, label);
         assert!(field.is_focused(), "the field takes the focus");
         field.type_text(text);
         harness.run();
@@ -957,5 +997,99 @@ mod tests {
                 .ctx
                 .fonts_mut(|fonts| fonts.has_glyphs(&font, "−∞·"))
         );
+    }
+
+    /// Every widget over the Probe track's two parameters, each in its own id scope.
+    fn every_widget(ui: &mut Ui, bench: &mut Bench) {
+        let Bench { model, strings, .. } = bench;
+        let uid = model.song().tracks[0].uid;
+        let param = |index, group| Param {
+            uid,
+            index,
+            group: Some(group),
+        };
+        ui.push_id("knob", |ui| {
+            knob(ui, model, strings, param(0, "Knob"), Size::Medium)
+        });
+        ui.push_id("slider", |ui| {
+            slider(
+                ui,
+                model,
+                strings,
+                param(0, "Slider"),
+                Axis::Horizontal,
+                100.0,
+            )
+        });
+        ui.push_id("stepper", |ui| {
+            stepper(ui, model, strings, param(0, "Stepper"))
+        });
+        ui.push_id("switch", |ui| {
+            switch(ui, model, strings, param(1, "Switch"))
+        });
+        ui.push_id("selector", |ui| {
+            selector(ui, model, strings, param(1, "Selector"))
+        });
+    }
+
+    #[test]
+    fn every_widget_edit_marks_the_song_modified() {
+        type Gesture = fn(&mut Harness<'_, Bench>);
+        let gestures: [(&str, Gesture); 6] = [
+            ("a knob drag", |harness| {
+                let knob = centre_of(harness, "Probe · Knob · Level");
+                drag_from(harness, knob, vec2(0.0, -10.0), Modifiers::NONE);
+            }),
+            ("a slider drag", |harness| {
+                let slider = centre_of(harness, "Probe · Slider · Level");
+                drag_from(harness, slider, vec2(10.0, 0.0), Modifiers::NONE);
+            }),
+            ("a stepper's +", |harness| {
+                let rect = harness.get_by_label("Probe · Stepper · Level").rect();
+                let plus = pos2(rect.right() - 2.0, rect.center().y);
+                harness.hover_at(plus);
+                harness.event(button(plus, true));
+                harness.event(button(plus, false));
+            }),
+            ("a switch click", |harness| {
+                harness.get_by_label("Probe · Switch · Shape").click();
+            }),
+            ("a selector pick", |harness| {
+                harness.get_by_label("Probe · Selector · Shape").click();
+                harness.run();
+                harness.get_by_label("Saw").click();
+            }),
+            ("a typed value", |harness| {
+                enter_value_in(harness, "Probe · Knob · Level", "100", Key::Enter);
+            }),
+        ];
+        for (name, gesture) in gestures {
+            let mut harness = harness_showing(every_widget);
+            harness.run();
+            assert!(
+                !harness.state().model.modified(),
+                "{name}: unmodified first"
+            );
+            gesture(&mut harness);
+            harness.run();
+            assert!(harness.state().model.modified(), "{name}");
+        }
+    }
+
+    #[test]
+    fn switch_and_selector_set_their_position() {
+        let mut harness = harness_showing(every_widget);
+        harness.run();
+        let shape = |harness: &Harness<'_, Bench>| {
+            harness.state().model.song().tracks[0].module.params()[1]
+        };
+        harness.get_by_label("Probe · Switch · Shape").click();
+        harness.run();
+        assert_eq!(shape(&harness), 1.0, "the middle segment");
+        harness.get_by_label("Probe · Selector · Shape").click();
+        harness.run();
+        harness.get_by_label("Saw").click();
+        harness.run();
+        assert_eq!(shape(&harness), 2.0);
     }
 }

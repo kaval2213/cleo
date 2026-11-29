@@ -1,13 +1,14 @@
 //! The main window over a new song of Probe tracks, its engine run a block a frame with no
 //! audio device. The song starts modified, so closing the window asks "save first". Open… and
 //! Keys… stand for the menu bar; the first track is the focused editor, so a copy names its
-//! pattern on the system clipboard. A knob a track stands for the rack's panels.
+//! pattern on the system clipboard. A knob a parameter and a row of the other controls over
+//! the first track stand for the rack's panels.
 
-use cleo_engine::{Engine, EngineSetup};
+use cleo_engine::{Engine, EngineSetup, StripId};
 use cleo_model::clipboard::Owner;
 use cleo_model::{FilePreferences, Info, Model, Song};
 use cleo_modules::ModuleState;
-use cleo_ui::widgets::{self, Param, Size};
+use cleo_ui::widgets::{self, Axis, Lit, Param, Size};
 use cleo_ui::{App, Strings, UiState};
 use std::time::Instant;
 
@@ -41,7 +42,7 @@ impl eframe::App for Preview {
                 let tracks: Vec<_> = (model.song().tracks.iter())
                     .map(|track| (track.uid, track.module.module_type().params.len()))
                     .collect();
-                for (uid, params) in tracks {
+                for &(uid, params) in &tracks {
                     for index in 0..params {
                         let param = Param {
                             uid,
@@ -51,6 +52,29 @@ impl eframe::App for Preview {
                         widgets::knob(ui, model, &self.strings, param, Size::Medium);
                     }
                 }
+            });
+            ui.horizontal(|ui| {
+                let model = self.app.model_mut();
+                let strings = &self.strings;
+                let uid = model.song().tracks[0].uid;
+                let param = |index| Param {
+                    uid,
+                    index,
+                    group: None,
+                };
+                ui.push_id("slider", |ui| {
+                    widgets::slider(ui, model, strings, param(0), Axis::Horizontal, 120.0)
+                });
+                ui.push_id("stepper", |ui| {
+                    widgets::stepper(ui, model, strings, param(0))
+                });
+                ui.push_id("switch", |ui| widgets::switch(ui, model, strings, param(1)));
+                ui.push_id("selector", |ui| {
+                    widgets::selector(ui, model, strings, param(1))
+                });
+                widgets::led(ui, Lit::Blinking);
+                let peaks = (model.values(StripId::Master)).expect("the master").peaks();
+                widgets::meter(ui, &peaks, widgets::METER_RANGE, Axis::Horizontal, 120.0);
             });
         });
         self.app.ui(ui, frame);

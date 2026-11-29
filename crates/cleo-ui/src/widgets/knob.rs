@@ -1,7 +1,7 @@
 //! A knob: a 270° track from the lower left to the lower right, the value's arc in the accent
 //! colour from the minimum or from the centre of a bipolar range, and a pointer line.
 
-use super::{Axis, Operated, Param, bipolar, fraction, operate};
+use super::{Axis, Param, Rules, bipolar, fraction};
 use crate::strings::Strings;
 use crate::theme;
 use cleo_model::Model;
@@ -37,13 +37,12 @@ pub fn knob(
     param: Param<'_>,
     size: Size,
 ) -> Response {
-    let size = Vec2::splat(size.points());
-    let (rect, response) = ui.allocate_exact_size(size, Sense::click_and_drag());
-    let Operated {
-        response,
-        desc,
-        value,
-    } = operate(ui, response, model, strings, param, Axis::Vertical);
+    let mut rules = Rules::new(ui, model, strings, param);
+    let (_, rect) = ui.allocate_space(Vec2::splat(size.points()));
+    let response = ui.interact(rect, rules.id, Sense::click_and_drag());
+    rules.operate(ui, &response, Some(Axis::Vertical));
+    let (desc, value) = (rules.desc, rules.value);
+    let response = rules.finish(ui, response);
     if !ui.is_rect_visible(rect) {
         return response;
     }

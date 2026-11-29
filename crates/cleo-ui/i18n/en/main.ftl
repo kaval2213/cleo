@@ -122,3 +122,7 @@ undo-import-romantext = Import RomanText
 ## Modules for the tests
 
 probe-level = Level
+probe-shape = Shape
+probe-shape-sine = Sine
+probe-shape-square = Square
+probe-shape-saw = Saw
