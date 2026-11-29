@@ -806,6 +806,12 @@ impl Model {
         self.edits += 1;
     }
 
+    /// Not an undo step; every view reads the track's name from the song.
+    pub fn rename(&mut self, uid: NodeId, name: &str) {
+        name.clone_into(&mut self.song.track_mut(uid).name);
+        self.edits += 1;
+    }
+
     /// Plays the pattern at once while stopped, from the next bar start while playing; not an
     /// undo step.
     pub fn select_pattern(&mut self, uid: NodeId, pattern: u8) {
@@ -1649,6 +1655,15 @@ mod tests {
             [0.25, 2.0],
             "a value the preset lacks stays",
         );
+    }
+
+    #[test]
+    fn rename_marks_modified_without_an_undo_step() {
+        let (mut model, uid) = probe_model();
+        model.rename(uid, "Lead");
+        assert_eq!(model.song().track(uid).name, "Lead");
+        assert!(model.modified());
+        assert_eq!(model.undo_name(), None);
     }
 
     #[test]

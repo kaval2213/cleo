@@ -90,6 +90,7 @@ impl eframe::App for Preview {
                 widgets::pattern_chooser(ui, model, strings, second, Layout::Row);
                 let (_, file) = widgets::preset_chooser(ui, model, strings, uid);
                 preset_file = file.map(|mode| (uid, mode));
+                widgets::name_field(ui, model, strings, uid);
             });
             if let Some((uid, mode)) = preset_file {
                 self.app.preset_file(frame, uid, mode);

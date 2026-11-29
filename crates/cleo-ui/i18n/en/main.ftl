@@ -57,6 +57,7 @@ preset-delete = Delete
 preset-save-file = Save preset file…
 preset-load-file = Load preset file…
 preset-name = Preset name
+name-field = Module name
 
 ## Dialogs
 

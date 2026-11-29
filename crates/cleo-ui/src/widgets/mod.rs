@@ -7,6 +7,7 @@ mod knob;
 mod learn;
 mod led;
 mod meter;
+mod name_field;
 mod pattern_chooser;
 mod preset_chooser;
 mod selector;
@@ -20,6 +21,7 @@ pub use knob::{Size, knob};
 pub use learn::learnt;
 pub use led::{Lit, led};
 pub use meter::{METER_RANGE, meter};
+pub use name_field::name_field;
 pub use pattern_chooser::{Layout, pattern_chooser, pattern_name};
 pub use preset_chooser::preset_chooser;
 pub use selector::selector;
@@ -1709,5 +1711,65 @@ mod tests {
         assert_eq!(track.presets[0].name, "Mine");
         assert_eq!(track.preset, Some(cleo_model::PresetId::User(0)));
         assert!(harness.query_by_label("Mine").is_some());
+    }
+
+    #[test]
+    fn blank_name_restores_the_previous_one() {
+        let mut harness = harness_showing(|ui, bench| {
+            let uid = bench.uid();
+            name_field(ui, &mut bench.model, &bench.strings, uid);
+            ui.label("Elsewhere");
+        });
+        harness.run();
+        let name = |harness: &Harness<'_, Bench>| {
+            let bench = harness.state();
+            bench.model.song().track(bench.uid()).name.clone()
+        };
+        let edit = |harness: &mut Harness<'_, Bench>, text: &str| {
+            // apart from the last gesture's clicks, which would make these a triple click
+            harness.run_steps(30);
+            let shown = name(harness);
+            let label = harness.get_by_label(&shown);
+            label.click();
+            label.click();
+            harness.run();
+            let field = harness.get_by_role_and_label(Role::TextInput, "Module name");
+            assert!(field.is_focused());
+            field.type_text(text);
+            harness.run();
+        };
+
+        edit(&mut harness, "  ");
+        harness.key_press(Key::Enter);
+        harness.run();
+        assert_eq!(name(&harness), "Probe", "a blank name is no rename");
+        assert!(!harness.state().model.modified());
+
+        edit(&mut harness, "Lead");
+        harness.key_press(Key::Escape);
+        harness.run();
+        assert_eq!(name(&harness), "Probe", "Escape cancels");
+        assert!(harness.query_by_role(Role::TextInput).is_none());
+
+        edit(&mut harness, " Lead ");
+        harness.key_press(Key::Enter);
+        harness.run();
+        assert_eq!(name(&harness), "Lead", "Enter confirms, trimmed");
+
+        edit(&mut harness, "Bass");
+        harness.get_by_label("Elsewhere").click();
+        harness.run();
+        assert_eq!(name(&harness), "Bass", "a click elsewhere confirms");
+        assert!(harness.state().model.modified());
+        assert_eq!(harness.state().model.undo_name(), None, "not an undo step");
+
+        harness.get_by_label("Bass").focus();
+        harness.run();
+        harness.key_press(Key::Enter);
+        harness.run();
+        assert!(
+            harness.query_by_role(Role::TextInput).is_some(),
+            "Enter on the focused name edits it"
+        );
     }
 }

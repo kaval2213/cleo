@@ -133,6 +133,7 @@ keys! {
     PRESET_SAVE_FILE = "preset-save-file",
     PRESET_LOAD_FILE = "preset-load-file",
     PRESET_NAME = "preset-name",
+    NAME_FIELD = "name-field",
 }
 
 /// The names of the model's undo steps.
