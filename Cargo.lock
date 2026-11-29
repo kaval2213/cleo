@@ -847,6 +847,7 @@ dependencies = [
  "fluent-bundle",
  "fluent-syntax",
  "rfd",
+ "ron",
  "serde",
 ]
 

@@ -3,7 +3,7 @@ use crate::export::{Export, ExportJob};
 use crate::song_worker::{SaveJob, SavePoint, Saved, SongJob};
 use crate::undo::{self, Edit, History, Step};
 use crate::{
-    Colour, Error, Imported, Info, Job, SaveMode, Settings, Song, Step as BeatriceStep, Track,
+    Colour, Error, Imported, Info, Job, Loop, SaveMode, Settings, Song, Step as BeatriceStep, Track,
 };
 use cleo_engine::{
     BARS, Band, Command, Control, Engine, EngineSetup, Lane, Learned, NodeId, PortId, Recorded,
@@ -626,23 +626,31 @@ impl Model {
         self.owner = owner;
     }
 
-    /// Copies the owner's current pattern `pattern`; nothing for a module without patterns.
-    pub fn copy(&mut self, pattern: u8) {
+    pub fn owner(&self) -> Option<Owner> {
+        self.owner
+    }
+
+    /// Copies the owner's current pattern `pattern`; false, copying nothing, for a module without
+    /// patterns.
+    pub fn copy(&mut self, pattern: u8) -> bool {
         if let Some(Owner::Module(uid)) = self.owner
             && let Some(copied) = self.song.track(uid).module.pattern(pattern)
         {
             self.clipboard = Some(Item::Pattern(copied));
+            return true;
         }
+        false
     }
 
-    /// Copies the owner's current pattern and clears it as one step.
-    pub fn cut(&mut self, pattern: u8) {
-        self.copy(pattern);
-        if let Some(Owner::Module(uid)) = self.owner {
+    /// Copies the owner's current pattern and clears it as one step; false as `copy`.
+    pub fn cut(&mut self, pattern: u8) -> bool {
+        let copied = self.copy(pattern);
+        if copied && let Some(Owner::Module(uid)) = self.owner {
             self.write_patterns(undo::CUT, uid, pattern..=pattern, |module, _| {
                 module.cleared_pattern()
             });
         }
+        copied
     }
 
     /// Whether the owner accepts the clipboard's item; no other editor ever receives it.
@@ -738,6 +746,13 @@ impl Model {
         self.remote
             .send(Command::Timeline(Box::new(timeline.clone())));
         self.song.transport.timeline = timeline;
+        self.edits += 1;
+    }
+
+    pub fn set_loop(&mut self, looping: Loop) {
+        let Loop { on, start, end } = looping;
+        self.remote.send(Command::Loop { on, start, end });
+        self.song.transport.looping = looping;
         self.edits += 1;
     }
 
@@ -1491,7 +1506,7 @@ mod tests {
 
     #[test]
     fn every_edit_marks_modified() {
-        let edits: [NamedEdit; 17] = [
+        let edits: [NamedEdit; 18] = [
             ("bar pattern", |model, uid| {
                 model.set_bar_pattern(uid, 2, Some(3));
             }),
@@ -1509,6 +1524,13 @@ mod tests {
                 model.set_colour(uid, 4, Some(crate::Colour::Red));
             }),
             ("bar mute", |model, uid| model.set_bar_mute(uid, 4, true)),
+            ("loop", |model, _| {
+                let looping = model.song().transport.looping;
+                model.set_loop(Loop {
+                    on: !looping.on,
+                    ..looping
+                });
+            }),
             ("sequence", |model, uid| {
                 model.set_sequences(uid, Vec::new());
             }),

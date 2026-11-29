@@ -1,4 +1,5 @@
 use crate::file_dialog::FileKind;
+use crate::shortcuts::KeyMap;
 use egui::{Pos2, ThemePreference, Vec2, ViewportBuilder, vec2};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -20,6 +21,7 @@ pub struct UiState {
     /// The user's, over the system's scale.
     pub zoom: f32,
     pub theme: ThemePreference,
+    pub keys: KeyMap,
     /// Each file dialog's last folder.
     pub folders: BTreeMap<FileKind, PathBuf>,
 }
@@ -57,6 +59,7 @@ impl Default for UiState {
             tab: Tab::default(),
             zoom: 1.0,
             theme: ThemePreference::System,
+            keys: KeyMap::default(),
             folders: BTreeMap::new(),
         }
     }

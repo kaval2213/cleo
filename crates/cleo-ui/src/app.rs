@@ -1,9 +1,12 @@
 use crate::dialogs::{self, Buttons, Kind, Notice};
 use crate::file_dialog::{FileDialog, FileKind, Mode};
 use crate::keys;
+use crate::shortcuts::{Action, KeyMapEditor, Shortcuts};
 use crate::state::{PanelLayout, Tab, UiState};
 use crate::strings::Strings;
-use cleo_model::{Answer, Event, FilePreferences, Files, Model, Request, SampleWorker};
+use cleo_engine::{BARS, Command};
+use cleo_model::clipboard::Owner;
+use cleo_model::{Answer, Event, FilePreferences, Files, Loop, Model, Request, SampleWorker};
 use egui::{CentralPanel, Context, Id, Panel, Response, Role, Ui, ViewportCommand, WidgetInfo};
 use std::path::Path;
 use std::task::Poll;
@@ -24,6 +27,8 @@ pub struct App {
     /// Shown one at a time, the oldest first.
     notices: Vec<Notice>,
     file_dialog: Option<FileDialog>,
+    key_map_editor: Option<KeyMapEditor>,
+    shortcuts: Shortcuts,
     /// The file actions let the window close.
     quitting: bool,
 }
@@ -41,6 +46,8 @@ impl App {
             strings: Strings::english(),
             notices: Vec::new(),
             file_dialog: None,
+            key_map_editor: None,
+            shortcuts: Shortcuts::default(),
             quitting: false,
         }
     }
@@ -66,12 +73,103 @@ impl App {
         self.file_dialog = Some(dialog);
     }
 
+    /// The key map editor, for the shell's Settings.
+    pub fn edit_keys(&mut self) {
+        self.key_map_editor = Some(KeyMapEditor::default());
+    }
+
     /// Closing the window is Quit: "save first" when the song is modified.
     fn close_requested(&mut self, ctx: &Context) {
         ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+        self.quit();
+    }
+
+    fn quit(&mut self) {
         // An action already waits for its answer.
         if self.files.request().is_none() {
             self.files.quit(&self.model);
+        }
+    }
+
+    fn act(&mut self, ctx: &Context, frame: &eframe::Frame, action: Action) {
+        let remote = self.model.remote();
+        let transport = remote.transport();
+        let bar = transport.position().round();
+        match action {
+            Action::PlayStop => {
+                let command = if transport.playing() {
+                    Command::Stop
+                } else {
+                    Command::Play
+                };
+                remote.send(command);
+            }
+            Action::Record => {
+                let recording = transport.recording();
+                remote.send(Command::Record(!recording));
+            }
+            Action::ToStart => remote.send(Command::Locate(0.0)),
+            Action::Back => remote.send(Command::Locate((bar - 1.0).max(0.0))),
+            Action::Forward => {
+                let last = (BARS - 1) as f64;
+                remote.send(Command::Locate((bar + 1.0).min(last)));
+            }
+            Action::Loop => {
+                let looping = self.model.song().transport.looping;
+                self.model.set_loop(Loop {
+                    on: !looping.on,
+                    ..looping
+                });
+            }
+            Action::New => self.files.new_song(&self.model),
+            Action::Open => self.open_song(frame),
+            Action::Save => self.files.save(&self.model),
+            Action::SaveAs => self.files.save_as(),
+            Action::Quit => self.quit(),
+            Action::Undo => self.model.undo(),
+            Action::Redo => self.model.redo(),
+            Action::Cut | Action::Copy | Action::Paste => self.clipboard(ctx, action),
+            // shortcut: these keys do nothing until the steps that draw what they act on: the
+            // track view's bars, static mode, the rack and the editors, Song properties, and
+            // the shell's Settings and help.
+            Action::MuteBars
+            | Action::Static
+            | Action::Delete
+            | Action::Left
+            | Action::Right
+            | Action::Up
+            | Action::Down
+            | Action::SelectAll
+            | Action::SongProperties
+            | Action::Settings
+            | Action::Help => {}
+        }
+    }
+
+    /// Cut, copy and paste on the internal clipboard, with the focused editor.
+    fn clipboard(&mut self, ctx: &Context, action: Action) {
+        let Some(Owner::Module(uid)) = self.model.owner() else {
+            return;
+        };
+        // shortcut: the first pattern stands for the owner's current one until the pattern
+        // chooser shows which it is.
+        let pattern = 0;
+        let copied = match action {
+            Action::Cut => self.model.cut(pattern),
+            Action::Copy => self.model.copy(pattern),
+            _ => {
+                self.model.paste(pattern);
+                false
+            }
+        };
+        // shortcut: egui-winit sends Paste only while the system clipboard holds something, so
+        // the item's name goes there; when another program empties it, Mod+V does nothing and
+        // Edit > Paste still works. Upgrade to `clipboard_shortcuts` off with the port's own
+        // text paste if users meet it.
+        if copied {
+            let module = self.model.song().track(uid).name.clone();
+            let name = (self.strings).format(keys::CLIPBOARD_PATTERN, &[("module", module.into())]);
+            ctx.copy_text(name);
         }
     }
 
@@ -94,14 +192,15 @@ impl App {
         }
     }
 
-    /// A notice first, then an open file dialog, then the question a file action waits for.
-    fn dialogs(&mut self, ctx: &Context, frame: &eframe::Frame) {
+    /// A notice first, then an open file dialog, the key map editor, then the question a file
+    /// action waits for; true while one shows.
+    fn dialogs(&mut self, ctx: &Context, frame: &eframe::Frame) -> bool {
         let strings = &self.strings;
         if let Some(notice) = self.notices.first() {
             if notice.show(ctx, strings).is_some() {
                 self.notices.remove(0);
             }
-            return;
+            return true;
         }
         if let Some(dialog) = &mut self.file_dialog {
             if let Poll::Ready(chosen) = dialog.show(ctx, strings, &mut self.state) {
@@ -117,7 +216,13 @@ impl App {
                     (_, _) => {}
                 }
             }
-            return;
+            return true;
+        }
+        if let Some(editor) = &mut self.key_map_editor {
+            if editor.show(ctx, strings, &mut self.state.keys) {
+                self.key_map_editor = None;
+            }
+            return true;
         }
         match self.files.request() {
             Some(Request::SaveFirst) => {
@@ -139,6 +244,7 @@ impl App {
                 {
                     self.files.answer_save_first(&self.model, answer);
                 }
+                true
             }
             Some(Request::UnknownModules(skipped)) => {
                 let text = strings.format(
@@ -157,20 +263,26 @@ impl App {
                     let (model, samples) = (&mut self.model, &mut self.samples);
                     self.files.answer_unknown_modules(model, samples, keep);
                 }
+                true
             }
             // shortcut: Save As keeps the song's info and a save mode cancels the save and what
             // it guards, until Song properties' and Save mode's dialogs exist.
             Some(Request::SongInfo) => {
                 let info = self.model.song().info.clone();
                 self.files.answer_song_info(&mut self.model, Some(info));
+                false
             }
             Some(Request::SaveFile) => {
                 let dialog =
                     FileDialog::new(strings, &self.state, frame, FileKind::Song, Mode::Save);
                 self.file_dialog = Some(dialog);
+                true
             }
-            Some(Request::SaveMode) => self.files.answer_save_mode(&self.model, None),
-            None => {}
+            Some(Request::SaveMode) => {
+                self.files.answer_save_mode(&self.model, None);
+                false
+            }
+            None => false,
         }
     }
 }
@@ -245,7 +357,13 @@ impl eframe::App for App {
         });
         let tracks = CentralPanel::default().show(ui, |_| {});
         name(&tracks.response, &strings.get(keys::TRACKS));
-        self.dialogs(&ui.ctx().clone(), frame);
+        let ctx = ui.ctx().clone();
+        // After every widget, so a focused one takes its keys first.
+        if !self.dialogs(&ctx, frame) {
+            for action in self.shortcuts.take(&ctx, &self.state.keys) {
+                self.act(&ctx, frame, action);
+            }
+        }
     }
 }
 
@@ -435,6 +553,27 @@ mod tests {
             closed |= closes(&harness);
         }
         assert!(harness.state().quitting && closed);
+    }
+
+    #[test]
+    fn keys_act_on_the_song_and_the_clipboard() {
+        let mut engine = None;
+        let mut harness = harness(&mut engine, UiState::default());
+        harness.run();
+        harness.key_press(egui::Key::L);
+        harness.run();
+        assert!(harness.state().model.song().transport.looping.on, "L");
+
+        let app = harness.state_mut();
+        let uid = app.model.song().tracks[0].uid;
+        app.model.set_owner(Some(Owner::Module(uid)));
+        harness.event(egui::Event::Copy);
+        // The frame that copies.
+        harness.step();
+        let commands = &harness.output().platform_output.commands;
+        let named = egui::OutputCommand::CopyText("Probe pattern".to_owned());
+        assert!(commands.contains(&named), "{commands:?}");
+        assert!(harness.state().model.can_paste());
     }
 
     #[test]

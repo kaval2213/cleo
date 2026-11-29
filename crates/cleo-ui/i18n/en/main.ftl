@@ -52,6 +52,41 @@ error-unsupported = { $path } is a { $format } file in { $coding }, which Cleo d
 error-no-mp3-encoder = No MP3 encoder found: install lame or ffmpeg, or set the path to one in the settings.
 error-mp3-encoder = The MP3 encoder { $program } failed.
 
+## Keys
+
+action-play-stop = Play or stop
+action-record = Record on or off
+action-to-start = To start
+action-back = Back
+action-forward = Forward
+action-loop = Loop
+action-mute-bars = Mute the selected bars
+action-static = Begin or end static recording
+action-delete = Delete
+action-left = Move left
+action-right = Move right
+action-up = Move up
+action-down = Move down
+action-new = New
+action-open = Open
+action-save = Save
+action-save-as = Save as
+action-song-properties = Song properties
+action-quit = Quit
+action-undo = Undo
+action-redo = Redo
+action-select-all = Select all
+action-settings = Settings
+action-help = Help
+action-cut = Cut
+action-copy = Copy
+action-paste = Paste
+key-map = Keys
+key-map-press = Press a key…
+key-map-taken = { $key } is taken by { $action }.
+key-map-reset = Reset
+clipboard-pattern = { $module } pattern
+
 ## Undo steps
 
 undo-clear-pattern = Clear pattern
