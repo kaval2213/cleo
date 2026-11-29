@@ -812,6 +812,23 @@ impl Model {
         self.edits += 1;
     }
 
+    /// Moves the track before the one now at `index` (`tracks.len()` is last), in the one
+    /// order of the mixer and the track view; not an undo step. The engine's order is the send
+    /// graph's, so it gets nothing.
+    pub fn move_track(&mut self, uid: NodeId, index: usize) {
+        let tracks = &mut self.song.tracks;
+        let from = (tracks.iter())
+            .position(|track| track.uid == uid)
+            .expect("the UI names tracks of the song");
+        let to = if index > from { index - 1 } else { index };
+        if to == from {
+            return;
+        }
+        let track = tracks.remove(from);
+        tracks.insert(to, track);
+        self.edits += 1;
+    }
+
     /// Plays the pattern at once while stopped, from the next bar start while playing; not an
     /// undo step.
     pub fn select_pattern(&mut self, uid: NodeId, pattern: u8) {

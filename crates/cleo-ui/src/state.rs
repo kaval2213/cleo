@@ -26,6 +26,8 @@ pub struct UiState {
     /// Each file dialog's last folder.
     pub folders: BTreeMap<FileKind, PathBuf>,
     pub scopes: Vec<ScopeState>,
+    /// View > Equaliser rows: every mixer strip's equaliser.
+    pub equaliser_rows: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -64,6 +66,7 @@ impl Default for UiState {
             keys: KeyMap::default(),
             folders: BTreeMap::new(),
             scopes: Vec::new(),
+            equaliser_rows: true,
         }
     }
 }

@@ -99,6 +99,13 @@ strip-bass = Bass
 strip-medium = Medium
 strip-treble = Treble
 strip-frequency = Frequency
+strip-group = Strip
+strip-send-effect = { $send } effect
+strip-send-none = None
+strip-pre = Pre
+strip-equaliser = Equaliser
+strip-mute = Mute
+strip-solo = Solo
 
 ## Dialogs
 

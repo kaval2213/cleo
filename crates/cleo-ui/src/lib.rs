@@ -5,6 +5,7 @@ mod app;
 pub mod dialogs;
 pub mod file_dialog;
 pub mod keys;
+mod mixer;
 pub mod shortcuts;
 mod state;
 mod strings;

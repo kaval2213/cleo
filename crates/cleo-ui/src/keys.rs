@@ -169,6 +169,13 @@ keys! {
     STRIP_MEDIUM = "strip-medium",
     STRIP_TREBLE = "strip-treble",
     STRIP_FREQUENCY = "strip-frequency",
+    STRIP_GROUP = "strip-group",
+    STRIP_SEND_EFFECT = "strip-send-effect",
+    STRIP_SEND_NONE = "strip-send-none",
+    STRIP_PRE = "strip-pre",
+    STRIP_EQUALISER = "strip-equaliser",
+    STRIP_MUTE = "strip-mute",
+    STRIP_SOLO = "strip-solo",
 }
 
 /// The names of the model's undo steps.

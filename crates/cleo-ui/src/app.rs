@@ -1,6 +1,7 @@
 use crate::dialogs::{self, Buttons, Kind, Notice};
 use crate::file_dialog::{FileDialog, FileKind, Mode};
 use crate::keys;
+use crate::mixer;
 use crate::shortcuts::{Action, KeyMapEditor, Shortcuts};
 use crate::state::{PanelLayout, Tab, UiState};
 use crate::strings::Strings;
@@ -19,7 +20,7 @@ use std::time::Duration;
 
 /// Meters move and the transport runs at this frame time.
 const FRAME: Duration = Duration::from_millis(33);
-/// −90 dBFS: a master peak above it keeps the meters repainting.
+/// −90 dBFS: a strip's peak above it keeps the meters repainting.
 const SILENT: f32 = 3.1622776e-5;
 
 /// The window over the model: the song is the truth, the window draws it.
@@ -167,6 +168,11 @@ impl App {
     /// them each frame.
     pub fn set_xruns(&mut self, total: u64) {
         self.tool_bar.xruns = total;
+    }
+
+    /// View > Equaliser rows.
+    pub fn toggle_equaliser_rows(&mut self) {
+        self.state.equaliser_rows = !self.state.equaliser_rows;
     }
 
     /// For the shell's menus and the widgets the panels place.
@@ -447,10 +453,13 @@ impl eframe::App for App {
             ctx.send_viewport_cmd(ViewportCommand::Title(title.clone()));
             self.title = title;
         }
-        let remote = self.model.remote();
-        remote.flush();
-        let transport = remote.transport();
-        let sounding = (remote.master().peaks().iter()).any(|&peak| peak > SILENT);
+        self.model.remote().flush();
+        let tracks = self.model.song().tracks.iter();
+        let strips = tracks.map(|track| StripId::Node(track.uid));
+        let sounding = (strips.chain([StripId::Master]))
+            .filter_map(|strip| self.model.values(strip))
+            .any(|values| values.peaks().iter().any(|&peak| peak > SILENT));
+        let transport = self.model.remote().transport();
         if transport.playing() || transport.recording() || sounding {
             ctx.request_repaint_after(FRAME);
         }
@@ -479,6 +488,7 @@ impl eframe::App for App {
         }
         let strings = &self.strings;
         let state = &mut self.state;
+        let (model, notices) = (&mut self.model, &mut self.notices);
         // First, so it spans the side panels too.
         if state.bottom.shown {
             let shown = Panel::bottom("bottom")
@@ -493,7 +503,18 @@ impl eframe::App for App {
                             strings.get(keys::PIANO_ROLL),
                         );
                     });
-                    ui.take_available_space();
+                    match state.tab {
+                        Tab::Mixer => {
+                            let rows = state.equaliser_rows;
+                            if let Some(error) = mixer::show(ui, model, strings, rows) {
+                                notices.push(Notice::failure(strings, &error));
+                            }
+                        }
+                        // shortcut: the piano roll's tab is empty until its step.
+                        Tab::PianoRoll => {
+                            ui.take_available_space();
+                        }
+                    }
                 });
             state.bottom.size = shown.response.rect.height();
         }
