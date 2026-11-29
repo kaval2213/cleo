@@ -105,6 +105,7 @@ keys! {
     TIME_OUT = "track-time-out",
     ROWS_IN = "track-rows-in",
     ROWS_OUT = "track-rows-out",
+    OVERVIEW = "track-overview",
     TRACK_SELECTION = "track-selection",
     TRACK_ARM = "track-arm",
     TRACK_ARM_LABEL = "track-arm-label",

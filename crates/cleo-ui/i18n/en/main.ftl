@@ -8,6 +8,7 @@ track-time-in = Zoom in (Alt+wheel)
 track-time-out = Zoom out (Alt+wheel)
 track-rows-in = Taller rows (Alt+Shift+wheel)
 track-rows-out = Lower rows (Alt+Shift+wheel)
+track-overview = Overview
 track-selection = { $name }, { $bars ->
     [one] bar { $first }
    *[other] bars { $first }–{ $last }

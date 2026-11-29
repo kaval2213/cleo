@@ -522,6 +522,7 @@ impl App {
                 let command = if transport.playing() {
                     Command::Stop
                 } else {
+                    self.track_view.follow = true;
                     Command::Play
                 };
                 remote.send(command);
@@ -1581,7 +1582,7 @@ pub(crate) mod tests {
     }
 
     /// Applies the queued commands, so the transport's atomics follow them.
-    fn process(engine: &mut Option<Engine>) {
+    pub(crate) fn process(engine: &mut Option<Engine>) {
         let mut outputs = [[0.0; 256]; 2];
         let mut slices: Vec<&mut [f32]> = outputs.iter_mut().map(|o| &mut o[..]).collect();
         let engine = engine.as_mut().unwrap();

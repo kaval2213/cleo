@@ -5,11 +5,11 @@ use crate::dialogs::{self, Buttons, bar_name};
 use crate::shortcuts::Action;
 use crate::state::UiState;
 use crate::theme::palette;
-use crate::tool_bar::{COLOURS, colour_key};
+use crate::tool_bar::{COLOURS, LAST, colour_key};
 use crate::widgets::{self, Axis, METER_RANGE, Param, Size, pattern_name};
 use crate::{Strings, keys, mixer};
 use cleo_engine::{
-    BARS, Control, Lane, NodeId, PatternScore, SeqKind, Sequence, StripControl, StripId,
+    BARS, Command, Control, Lane, NodeId, PatternScore, SeqKind, Sequence, StripControl, StripId,
     StripSettings, TEMPO,
 };
 pub(crate) use cleo_model::clipboard::Row;
@@ -28,6 +28,7 @@ use std::ops::RangeInclusive;
 pub(crate) const HEADER: f32 = 100.0;
 const LOOP_BAR: f32 = 8.0;
 const RULER: f32 = 18.0;
+const OVERVIEW: f32 = 15.0;
 /// A cell is `10 × zoom` points wide.
 pub(crate) const ZOOM: (u8, u8) = (2, 15);
 pub(crate) const ROWS: (f32, f32) = (15.0, 150.0);
@@ -282,6 +283,10 @@ pub(crate) struct TrackView {
     seen: HashMap<(Row, usize), (u64, f64)>,
     /// A press in the lanes is extending the selection.
     selecting: bool,
+    /// A right press on the ruler is extending the column selection.
+    columns: bool,
+    /// The view pages after the play position.
+    pub(crate) follow: bool,
 }
 
 impl TrackView {
@@ -342,7 +347,6 @@ pub(crate) fn show(
     selection: &mut Option<TrackSelection>,
     selected: Option<NodeId>,
 ) -> Shown {
-    let song = model.song();
     let full = ui.available_rect_before_wrap();
     let bottom = ui.spacing().interact_size.y;
     let top = full.top() + LOOP_BAR + RULER;
@@ -350,9 +354,10 @@ pub(crate) fn show(
         pos2(full.left() + HEADER, top),
         pos2(full.right(), full.bottom() - bottom),
     );
-    let scroll_to = zoom(ui, strings, view, state, lanes, full);
-    let rows = rows(song);
+    let (scroll_to, overview, position) = scroll(ui, model, strings, view, state, lanes, full);
+    let rows = rows(model.song());
     let size = vec2(cell_width(state), state.row_height);
+    let song = model.song();
     let now = ui.input(|input| input.time);
     let mut area = ScrollArea::both()
         .id_salt("track lanes")
@@ -400,7 +405,11 @@ pub(crate) fn show(
             (released, response)
         })
     });
-    view.offset = output.inner.state.clamped_offset();
+    let offset = output.inner.state.clamped_offset();
+    if (scroll_to.is_none()) && (offset != view.offset) {
+        view.follow = false;
+    }
+    view.offset = offset;
     let (released, response) = output.inner.inner;
     let fit = (lanes.height() / rows.len() as f32).floor();
     let mut asked = None;
@@ -409,7 +418,21 @@ pub(crate) fn show(
             asked = menu(ui, model, strings, state, &rows, current, fit);
         });
     }
-    ruler(ui, full, lanes, view.offset.x, size.x);
+    let ruled = Rect::from_x_y_ranges(lanes.x_range(), full.top() + LOOP_BAR..=lanes.top());
+    let columns = ruler(ui, model, ruled, view, size.x, &rows, selection);
+    let across = ruled.union(lanes);
+    let at = across.left() + position * size.x - view.offset.x;
+    if across.x_range().contains(at) {
+        let stroke = Stroke::new(1.0, palette(ui).accent);
+        ui.painter().vline(at, across.y_range(), stroke);
+    }
+    draw_overview(
+        ui,
+        overview,
+        view.offset.x / size.x,
+        lanes.width() / size.x,
+        position,
+    );
     let column = Rect::from_x_y_ranges(full.left()..=lanes.left(), lanes.y_range());
     let (y, height) = (view.offset.y, size.y);
     let picked = headers(ui, model, strings, &rows, column, y, height, selected);
@@ -417,7 +440,7 @@ pub(crate) fn show(
         *selection = Some(TrackSelection::row(row));
     }
     Shown {
-        focused: released || picked.is_some(),
+        focused: released || columns || picked.is_some(),
         picked: picked.and_then(|row| match row {
             Row::Track(uid) => Some(uid),
             Row::Beatrice | Row::Master => None,
@@ -577,6 +600,45 @@ impl BarDialog {
     }
 }
 
+/// The scroll a zoom, an overview press or follow asks; the overview and the play position.
+fn scroll(
+    ui: &mut Ui,
+    model: &mut Model,
+    strings: &Strings,
+    view: &mut TrackView,
+    state: &mut UiState,
+    lanes: Rect,
+    full: Rect,
+) -> (Option<Vec2>, Rect, f32) {
+    let (mut scroll_to, buttons) = zoom(ui, strings, view, state, lanes, full);
+    let width = cell_width(state);
+    let overview = Rect::from_x_y_ranges(
+        lanes.left()..=buttons - ui.spacing().item_spacing.x,
+        Rect::from_center_size(
+            pos2(0.0, f32::midpoint(lanes.bottom(), full.bottom())),
+            vec2(0.0, OVERVIEW),
+        )
+        .y_range(),
+    );
+    let pressed = ui.interact(
+        overview,
+        Id::unique("track overview"),
+        Sense::click_and_drag(),
+    );
+    pressed.widget_info(|| WidgetInfo::labeled(Role::ScrollBar, true, strings.get(keys::OVERVIEW)));
+    if let (None, Some(x)) = (scroll_to, centred(ui, &pressed, lanes.width(), width)) {
+        view.follow = false;
+        scroll_to = Some(vec2(x, view.offset.y));
+    }
+    let transport = model.remote().transport();
+    let position = transport.position() as f32;
+    if (scroll_to.is_none()) && (view.follow) && (transport.playing()) {
+        let paged = followed(view.offset.x, position * width, lanes.width());
+        scroll_to = paged.map(|x| vec2(x, view.offset.y));
+    }
+    (scroll_to, overview, position)
+}
+
 /// The wheel's and the buttons' zoom around its anchor; the scroll that keeps the anchor.
 fn zoom(
     ui: &mut Ui,
@@ -585,17 +647,18 @@ fn zoom(
     state: &mut UiState,
     lanes: Rect,
     full: Rect,
-) -> Option<Vec2> {
+) -> (Option<Vec2>, f32) {
     let mut zoom = view.wheel.take(ui, lanes).map(|zoom| {
         let pointer = ui.ctx().pointer_hover_pos().unwrap_or(lanes.center());
         (zoom, pointer - lanes.min)
     });
     let buttons = Rect::from_min_max(pos2(lanes.left(), lanes.bottom()), full.max);
-    if let Some(asked) = zoom_buttons(ui, strings, buttons) {
+    let (asked, left) = zoom_buttons(ui, strings, buttons);
+    if let Some(asked) = asked {
         zoom = Some((asked, lanes.size() / 2.0));
     }
     let old = vec2(cell_width(state), state.row_height);
-    match zoom {
+    let offset = match zoom {
         Some((Zoom::Time(steps), anchor)) => {
             let zoomed = i32::from(state.track_zoom) + steps;
             state.track_zoom = zoomed.clamp(ZOOM.0.into(), ZOOM.1.into()) as u8;
@@ -608,7 +671,8 @@ fn zoom(
             Some(vec2(view.offset.x, y))
         }
         None => None,
-    }
+    };
+    (offset, left)
 }
 
 /// The selection's outline over its cells, from the lanes' origin.
@@ -694,10 +758,11 @@ fn select(
     released || right.is_some()
 }
 
-/// The zoom buttons right to left: the rows' out and in, the time's out and in.
-fn zoom_buttons(ui: &mut Ui, strings: &Strings, rect: Rect) -> Option<Zoom> {
+/// The zoom buttons right to left: the rows' out and in, the time's out and in; also their
+/// left edge.
+fn zoom_buttons(ui: &mut Ui, strings: &Strings, rect: Rect) -> (Option<Zoom>, f32) {
     let mut zoom = None;
-    ui.scope_builder(
+    let left = ui.scope_builder(
         UiBuilder::new()
             .max_rect(rect)
             .layout(Layout::right_to_left(egui::Align::Center)),
@@ -716,9 +781,62 @@ fn zoom_buttons(ui: &mut Ui, strings: &Strings, rect: Rect) -> Option<Zoom> {
                     zoom = Some(asked);
                 }
             }
+            ui.min_rect().left()
         },
     );
-    zoom
+    (zoom, left.inner)
+}
+
+/// A press or drag on the overview centres the view on the group under the pointer: the
+/// lanes' offset, `shown` the lanes' width.
+fn centred(ui: &Ui, response: &Response, shown: f32, width: f32) -> Option<f32> {
+    let primary = ui.input(|input| input.pointer.primary_down());
+    let pos = (response.interact_pointer_pos())
+        .filter(|_| (response.is_pointer_button_down_on()) && (primary))?;
+    let rect = response.rect;
+    let groups = BARS / 4;
+    let group = ((pos.x - rect.left()) / rect.width() * groups as f32).max(0.0) as usize;
+    let centre = (group.min(groups - 1) * 4 + 2) as f32 * width;
+    Some((centre - shown / 2.0).max(0.0))
+}
+
+/// The view paged by 5/6 of its width until the cursor is within the first 5/6: the new
+/// offset, `None` when it stays.
+fn followed(offset: f32, cursor: f32, shown: f32) -> Option<f32> {
+    let page = shown * 5.0 / 6.0;
+    let pages = ((cursor - offset) / page).floor() as i32;
+    (pages != 0).then_some(offset + pages as f32 * page)
+}
+
+/// A bar's place on the overview, the song's bars over its width.
+fn overview_x(rect: Rect, bar: f32) -> f32 {
+    rect.left() + rect.width() * bar / BARS as f32
+}
+
+/// One tick a group, a longer one every 5, the visible bars as a box and the play position,
+/// all on the overview's own scale.
+fn draw_overview(ui: &Ui, rect: Rect, first: f32, shown: f32, position: f32) {
+    let painter = ui.painter().with_clip_rect(rect);
+    let (visuals, palette) = (ui.visuals(), palette(ui));
+    painter.rect_filled(rect, 0.0, visuals.extreme_bg_color);
+    for group in 0..BARS / 4 {
+        let tick = if group % 5 == 0 {
+            rect.y_range()
+        } else {
+            (rect.center().y..=rect.bottom()).into()
+        };
+        let x = overview_x(rect, (group * 4) as f32);
+        painter.vline(x, tick, visuals.widgets.noninteractive.fg_stroke);
+    }
+    let box_x = overview_x(rect, first)..=overview_x(rect, first + shown);
+    painter.rect_stroke(
+        Rect::from_x_y_ranges(box_x, rect.y_range()),
+        0.0,
+        Stroke::new(1.0, palette.selection),
+        StrokeKind::Inside,
+    );
+    let at = overview_x(rect, position);
+    painter.vline(at, rect.y_range(), Stroke::new(1.0, palette.accent));
 }
 
 fn cell_width(state: &UiState) -> f32 {
@@ -1010,14 +1128,63 @@ fn channel(ui: &mut Ui, model: &mut Model, strings: &Strings, uid: NodeId, name:
     }
 }
 
-/// The groups' names, and each bar's once a cell is wide enough.
-fn ruler(ui: &Ui, full: Rect, lanes: Rect, offset: f32, width: f32) {
-    let rect = Rect::from_x_y_ranges(lanes.x_range(), full.top() + LOOP_BAR..=lanes.top());
+/// The groups' names, and each bar's once a cell is wide enough. A press or drag moves the
+/// cursor to the pointer, unsnapped; a right drag selects whole columns on the lanes' bars,
+/// true on its release.
+fn ruler(
+    ui: &Ui,
+    model: &mut Model,
+    rect: Rect,
+    view: &mut TrackView,
+    width: f32,
+    rows: &[Row],
+    selection: &mut Option<TrackSelection>,
+) -> bool {
+    let offset = view.offset.x;
+    let response = ui.interact(rect, Id::unique("track ruler"), Sense::click_and_drag());
+    let at = |pos: Pos2| ((pos.x - rect.left() + offset) / width).max(0.0);
+    let bar = |pos: Pos2| (at(pos) as usize).min(BARS - 1);
+    let (primary, secondary, right) = ui.input(|input| {
+        let pointer = &input.pointer;
+        (
+            pointer.primary_down(),
+            pointer.secondary_down(),
+            pointer.button_pressed(egui::PointerButton::Secondary),
+        )
+    });
+    let (held, pos) = (
+        response.is_pointer_button_down_on(),
+        response.interact_pointer_pos(),
+    );
+    if let (true, true, Some(pos)) = (held, primary, pos) {
+        let position = f64::from(at(pos)).min(LAST);
+        model.remote().send(Command::Locate(position));
+        view.follow = false;
+    }
+    if let (true, true, Some(pos)) = (held, right, pos) {
+        view.columns = true;
+        *selection = Some(TrackSelection {
+            anchor: (rows[0], bar(pos)),
+            head: (rows[rows.len() - 1], bar(pos)),
+        });
+    }
+    if let (true, Some(pos), Some(current)) = (view.columns, pos, selection.as_mut()) {
+        current.head.1 = bar(pos);
+    }
+    let released = view.columns && !secondary;
+    if released {
+        view.columns = false;
+    }
+    draw_ruler(ui, rect, offset, width);
+    released
+}
+
+fn draw_ruler(ui: &Ui, rect: Rect, offset: f32, width: f32) {
     let painter = ui.painter().with_clip_rect(rect);
     let visuals = ui.visuals();
     let font = FontId::proportional(11.0);
-    for bar in visible((offset..=offset + lanes.width()).into(), width, BARS) {
-        let x = lanes.left() + bar as f32 * width - offset;
+    for bar in visible((offset..=offset + rect.width()).into(), width, BARS) {
+        let x = rect.left() + bar as f32 * width - offset;
         let group = bar % 4 == 0;
         let tick = if group {
             rect.y_range()
@@ -1523,6 +1690,93 @@ mod tests {
         let uid = probe(&mut harness);
         let sequences = &harness.state_mut().model_mut().song().track(uid).sequences;
         assert_eq!(sequences.len(), 1, "on the probe");
+    }
+
+    /// The ruler's middle over a bar's centre, at the default zoom.
+    fn ruler_at(harness: &AppHarness, bar: usize) -> Pos2 {
+        cell_at(harness, 0, bar) - vec2(0.0, 7.5 + RULER / 2.0)
+    }
+
+    #[test]
+    fn ruler_column_selection_equals_the_lanes() {
+        let (_engine, mut harness) = lanes_harness();
+        let secondary = |pos, pressed| Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Secondary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        let (from, to) = (ruler_at(&harness, 3), ruler_at(&harness, 5));
+        harness.event(Event::PointerMoved(from));
+        harness.event(secondary(from, true));
+        harness.run();
+        harness.event(Event::PointerMoved(to));
+        harness.run();
+        harness.event(secondary(to, false));
+        harness.run();
+        let columns = selected(&mut harness);
+        assert_eq!(columns, Some((0..=2, 3..=5)));
+        assert_eq!(harness.state_mut().model_mut().owner(), Some(Owner::Bars));
+        drag(&mut harness, (0, 3), (2, 5), false);
+        assert_eq!(selected(&mut harness), columns, "the lanes' own bars");
+    }
+
+    #[test]
+    fn ruler_press_moves_the_cursor_unsnapped_and_ends_follow() {
+        let (mut engine, mut harness) = lanes_harness();
+        harness.state_mut().track_view.follow = true;
+        let at = ruler_at(&harness, 3) + vec2(5.0, 0.0);
+        click(&mut harness, at);
+        crate::app::tests::process(&mut engine);
+        let transport = harness.state_mut().model_mut().remote().transport();
+        assert!((transport.position() - 3.75).abs() < 1e-3);
+        assert!(!harness.state().track_view.follow);
+    }
+
+    #[test]
+    fn follow_pages_by_five_sixths() {
+        assert_eq!(followed(0.0, 499.0, 600.0), None);
+        assert_eq!(followed(0.0, 501.0, 600.0), Some(500.0));
+        assert_eq!(
+            followed(500.0, 2100.0, 600.0),
+            Some(2000.0),
+            "a jump pages on"
+        );
+        assert_eq!(
+            followed(2000.0, 100.0, 600.0),
+            Some(0.0),
+            "a loop pages back"
+        );
+    }
+
+    #[test]
+    fn overview_click_goes_to_the_bar_under_the_pointer() {
+        let (_engine, mut harness) = lanes_harness();
+        let overview = harness.get_by_label("Overview").rect();
+        let group = pos2(
+            overview.left() + overview.width() * 50.5 / 100.0,
+            overview.center().y,
+        );
+        click(&mut harness, group);
+        let grid = harness.get_by_role(Role::Grid).rect().min.x;
+        let right = harness.ctx.content_rect().right();
+        let shown = (grid + 202.0 * 20.0 - overview.left()) / (right - overview.left());
+        assert!((0.45..0.55).contains(&shown), "group 51 centred: {shown}");
+    }
+
+    #[test]
+    fn overview_draws_the_position_on_its_own_scale() {
+        let rect = Rect::from_min_size(pos2(100.0, 0.0), vec2(400.0, 15.0));
+        assert_eq!(
+            overview_x(rect, 200.0),
+            300.0,
+            "the middle bar in the middle"
+        );
+        assert_eq!(
+            overview_x(rect, BARS as f32),
+            500.0,
+            "the song's end at the right edge"
+        );
     }
 
     #[test]

@@ -17,7 +17,7 @@ use egui::{
 use std::time::Duration;
 
 /// The last sixteenth of the last bar: a typed position past the song's end goes here.
-const LAST: f64 = (BARS - 1) as f64 + 15.0 / 16.0;
+pub(crate) const LAST: f64 = (BARS - 1) as f64 + 15.0 / 16.0;
 /// A tool bar button's side.
 const SIZE: f32 = 24.0;
 /// How long Beatrice's key and the xrun counter stay lit after a change, in seconds.
