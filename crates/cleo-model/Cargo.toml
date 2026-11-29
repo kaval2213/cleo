@@ -8,6 +8,7 @@ description = "Cleo's song: its tracks, mixer and routing, and the rules that ed
 publish = false
 
 [dependencies]
+cleo-dsp = { path = "../cleo-dsp" }
 cleo-engine = { path = "../cleo-engine" }
 cleo-formats = { path = "../cleo-formats" }
 cleo-module = { path = "../cleo-module" }

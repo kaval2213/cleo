@@ -66,6 +66,15 @@ impl Notice {
         }
     }
 
+    pub fn format_failure(strings: &Strings, error: &cleo_formats::Error) -> Self {
+        let (text, reason) = format_failure(strings, error);
+        Self {
+            kind: Kind::Error,
+            text,
+            reason,
+        }
+    }
+
     /// `Some` once it is dismissed.
     pub fn show(&self, ctx: &Context, strings: &Strings) -> Option<()> {
         message(

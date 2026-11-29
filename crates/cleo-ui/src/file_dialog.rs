@@ -60,6 +60,8 @@ impl FileKind {
 pub enum Mode {
     Open,
     Save,
+    /// Picks a folder, the kind's start folder its first.
+    Folder,
 }
 
 /// The folder a dialog of `kind` starts in: its last, else the first time's, else home.
@@ -110,6 +112,7 @@ impl FileDialog {
         let chosen: Chosen = match mode {
             Mode::Open => Box::pin(async move { path(dialog.pick_file().await) }),
             Mode::Save => Box::pin(async move { path(dialog.save_file().await) }),
+            Mode::Folder => Box::pin(async move { path(dialog.pick_folder().await) }),
         };
         Self {
             kind,
@@ -122,8 +125,8 @@ impl FileDialog {
         (self.kind, self.mode)
     }
 
-    /// Ready once answered: the chosen file, or `None` when cancelled. A chosen file's folder
-    /// becomes the kind's last folder.
+    /// Ready once answered: the chosen file, or `None` when cancelled. A chosen file's folder,
+    /// or the chosen folder, becomes the kind's last folder.
     pub fn show(
         &mut self,
         ctx: &Context,
@@ -152,7 +155,10 @@ impl FileDialog {
             }
             Shown::Typed(text) => ready!(typed(ctx, strings, self.kind, self.mode, text)),
         };
-        let folder = chosen.as_deref().and_then(Path::parent);
+        let folder = match self.mode {
+            Mode::Folder => chosen.as_deref(),
+            Mode::Open | Mode::Save => chosen.as_deref().and_then(Path::parent),
+        };
         if let Some(folder) = folder.filter(|folder| !folder.as_os_str().is_empty()) {
             state.folders.insert(self.kind, folder.to_owned());
         }
@@ -173,7 +179,8 @@ impl Wake for Repaint {
     }
 }
 
-/// The path dialog, ready once answered; a folder is no answer.
+/// The path dialog, ready once answered; a folder is no answer but to a folder's dialog, and
+/// only a folder is one there.
 fn typed(
     ctx: &Context,
     strings: &Strings,
@@ -182,7 +189,7 @@ fn typed(
     text: &mut String,
 ) -> Poll<Option<PathBuf>> {
     let affirmative = match mode {
-        Mode::Open => keys::FILES_OPEN,
+        Mode::Open | Mode::Folder => keys::FILES_OPEN,
         Mode::Save => keys::FILES_SAVE,
     };
     let buttons = Buttons {
@@ -202,7 +209,9 @@ fn typed(
         if ui.memory(|memory| memory.focused().is_none()) {
             field.request_focus();
         }
-        ui.label(filter);
+        if mode != Mode::Folder {
+            ui.label(filter);
+        }
     });
     let Some(confirmed) = confirmed else {
         return Poll::Pending;
@@ -210,7 +219,7 @@ fn typed(
     let path = PathBuf::from(text.trim());
     if !confirmed {
         Poll::Ready(None)
-    } else if path.as_os_str().is_empty() || path.is_dir() {
+    } else if path.as_os_str().is_empty() || (path.is_dir() != (mode == Mode::Folder)) {
         Poll::Pending
     } else {
         Poll::Ready(Some(path))

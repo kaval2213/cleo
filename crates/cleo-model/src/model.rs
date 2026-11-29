@@ -6,10 +6,11 @@ use crate::{
     Colour, Error, Imported, Info, Job, LearnedControl, Loop, Preset, PresetId, SaveMode, Settings,
     Song, Step as BeatriceStep, Track, open_preset, save_preset,
 };
+use cleo_dsp::Interpolator;
 use cleo_engine::{
-    BARS, Band, Command, Control, Engine, EngineSetup, Lane, Learned, NodeId, PortId, Recorded,
-    Remote, RenderProgress, SendSettings, SeqEvent, SeqKind, Sequence, StripControl, StripId,
-    StripSettings, StripValues, Timeline,
+    BARS, Band, Command, Control, Engine, EngineSetup, Lane, Learned, NodeId, PortId, Preview,
+    Recorded, Remote, RenderProgress, SendSettings, SeqEvent, SeqKind, Sequence, StripControl,
+    StripId, StripSettings, StripValues, Timeline,
 };
 use cleo_module::{Midi, SampleData, Setup};
 use cleo_modules::{ModuleState, PATTERNS, Pattern};
@@ -37,6 +38,8 @@ pub struct Model {
     owner: Option<Owner>,
     /// The shell's open MIDI inputs, by name.
     inputs: Vec<(PortId, String)>,
+    /// Listen's kernel bank, built at the first listen and kept by New and Open.
+    interpolator: Option<Arc<Interpolator>>,
 }
 
 struct HeldNote {
@@ -77,6 +80,7 @@ impl Model {
                 clipboard: None,
                 owner: None,
                 inputs: Vec::new(),
+                interpolator: None,
             },
             engine,
         )
@@ -135,6 +139,7 @@ impl Model {
         let (mut model, engine) = Self::new(song, self.setup);
         model.file = file;
         model.clear_new_patterns = self.clear_new_patterns;
+        model.interpolator.clone_from(&self.interpolator);
         (model, engine)
     }
 
@@ -479,6 +484,23 @@ impl Model {
         }
         self.edits += 1;
         self.song.tempo_job(id)
+    }
+
+    /// Listen: plays the sample after the master at its own rate times the fine tune, times the
+    /// gain, stopping the one before; `None` stops.
+    pub fn listen(&mut self, sample: Option<(Arc<SampleData>, Settings)>) {
+        let preview = sample.map(|(sample, settings)| {
+            let cents = f64::from(settings.fine_tune_cents.unwrap_or(0.0));
+            let db = settings.gain_db.unwrap_or(0.0);
+            let bank = (self.interpolator).get_or_insert_with(|| Arc::new(Interpolator::new()));
+            Preview {
+                sample,
+                interpolator: Arc::clone(bank),
+                rate: 1.000577789_f64.powf(cents),
+                gain: 10.0_f32.powf(db / 20.0),
+            }
+        });
+        self.remote.send(Command::Preview(preview));
     }
 
     /// A tempo job's result, by [`Song::set_detected_tempo`]. Not a modification: a load
@@ -1672,6 +1694,34 @@ mod tests {
             [0.25, 2.0],
             "a value the preset lacks stays",
         );
+    }
+
+    #[test]
+    fn listen_plays_at_the_fine_tune_and_gain() {
+        let (mut model, mut engine) = Model::new(Song::new(120), setup());
+        let settings = Settings {
+            fine_tune_cents: Some(1200.0),
+            gain_db: Some(-6.0206),
+            ..Settings::default()
+        };
+        // A second at 44100 Hz an octave up: half a second, 4000 frames at 8000 Hz.
+        model.listen(Some((Arc::new(data(0.5, 44100)), settings)));
+        model.remote().flush();
+        let (mut left, mut right) = (vec![0.0; 6000], vec![0.0; 6000]);
+        engine.process(
+            &[],
+            &mut [&mut left, &mut right],
+            6000,
+            std::time::Instant::now(),
+        );
+        assert!(left[100..3900].iter().all(|&x| (x - 0.25).abs() < 2e-3));
+        assert!(left[4100..].iter().all(|&x| x == 0.0));
+        assert_eq!(left, right);
+
+        model.listen(None);
+        model.remote().flush();
+        run(&mut model, &mut engine, 64);
+        assert!(!model.remote().previewing());
     }
 
     #[test]

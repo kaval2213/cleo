@@ -1,4 +1,4 @@
-use crate::browser;
+use crate::browser::{self, Browser};
 use crate::dialogs::{self, Buttons, Kind, Notice};
 use crate::file_dialog::{FileDialog, FileKind, Mode};
 use crate::keys;
@@ -11,14 +11,19 @@ use crate::tool_bar::{self, ToolBar};
 use crate::widgets::{self, Scope, ScopeSettings};
 use cleo_engine::{BARS, Command, NodeId, StripId, TapPoint};
 use cleo_model::clipboard::Owner;
-use cleo_model::{Answer, Event, FilePreferences, Files, Loop, Model, Request, SampleWorker};
+use cleo_model::{
+    Answer, Done, Event, FilePreferences, Files, Job, JobId, Loop, Model, Request, SampleWorker,
+    Settings,
+};
 use cleo_module::ModuleType;
 use cleo_modules::ModuleState;
 use egui::{
     CentralPanel, Context, Id, Panel, Rect, Response, Role, Ui, ViewportCommand, WidgetInfo,
     Window, pos2, vec2,
 };
-use std::path::Path;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::task::Poll;
 use std::time::Duration;
 
@@ -54,8 +59,11 @@ pub struct App {
     pub(crate) selected: Option<NodeId>,
     /// The module the Remove module question is about.
     removing: Option<NodeId>,
-    /// The browser's name filter.
-    browser_filter: String,
+    browser: Browser,
+    /// The file Listen plays, with its decode until it is done.
+    listened: Option<(PathBuf, Option<JobId>)>,
+    /// The sample a decode or tempo job is for.
+    imports: BTreeMap<JobId, u32>,
 }
 
 /// A floating scope window.
@@ -91,7 +99,9 @@ impl App {
             rack: Rack::default(),
             selected: None,
             removing: None,
-            browser_filter: String::new(),
+            browser: Browser::default(),
+            listened: None,
+            imports: BTreeMap::new(),
         };
         for scope in saved {
             app.open_scope(scope.point, scope.settings, scope.rect);
@@ -199,6 +209,77 @@ impl App {
         self.model.move_track(uid, index);
         rack::select(&mut self.model, &mut self.selected, uid);
         self.rack.scroll_to = Some(uid);
+    }
+
+    /// Listen to a file, one at a time, or stop with `None`.
+    fn listen(&mut self, file: Option<PathBuf>) {
+        if let Some((_, Some(job))) = self.listened.take() {
+            self.samples.cancel(job);
+        }
+        self.model.listen(None);
+        self.listened = file.map(|file| {
+            let job = self.samples.submit(Job::Decode(file.clone()));
+            (file, Some(job))
+        });
+    }
+
+    /// Files dropped from the system: each a sample of the song, its job submitted.
+    fn import(&mut self, files: Vec<PathBuf>) {
+        for file in files {
+            match self.model.import_sample(&file) {
+                Ok((id, job)) => {
+                    if let Some(job) = job {
+                        self.imports.insert(self.samples.submit(job), id);
+                    }
+                }
+                Err(error) => (self.notices).push(Notice::format_failure(&self.strings, &error)),
+            }
+        }
+    }
+
+    /// The sample worker's results, for Listen and the song's samples.
+    fn drain_samples(&mut self) {
+        for (job, done) in self.samples.drain() {
+            if let Some((_, listening @ Some(_))) = &mut self.listened
+                && *listening == Some(job)
+            {
+                if let Done::Decoded(decoded) = done {
+                    *listening = None;
+                    match decoded {
+                        Ok(file) => {
+                            let sample = (Arc::new(file.data), Settings::default());
+                            self.model.listen(Some(sample));
+                        }
+                        Err(error) => {
+                            self.listened = None;
+                            (self.notices).push(Notice::format_failure(&self.strings, &error));
+                        }
+                    }
+                }
+                continue;
+            }
+            let Some(&id) = self.imports.get(&job) else {
+                continue;
+            };
+            match done {
+                Done::Decoded(decoded) => {
+                    self.imports.remove(&job);
+                    if let Err(error) = &decoded {
+                        (self.notices).push(Notice::format_failure(&self.strings, error));
+                    }
+                    self.model.set_sample_data(id, decoded);
+                }
+                Done::Tempo(bpm) => {
+                    self.imports.remove(&job);
+                    if let Some(bpm) = bpm {
+                        self.model.set_detected_tempo(id, bpm);
+                    }
+                }
+                // shortcut: a decoding sample's growing overview waits for the song's samples'
+                // group.
+                _ => {}
+            }
+        }
     }
 
     /// The arrows: the next or previous module, the first when none is selected.
@@ -333,9 +414,12 @@ impl App {
                 }
                 // shortcut: a new song's engine is dropped, so it plays nowhere, and the other
                 // results are ignored, until the shell takes the engine and their dialogs exist.
-                Event::Started { .. } => {
+                Event::Started { tempo_jobs, .. } => {
                     self.selected = None;
                     self.removing = None;
+                    // The worker's jobs were cancelled with the old song.
+                    self.listened = None;
+                    self.imports = tempo_jobs.into_iter().collect();
                     self.reopen_scopes();
                 }
                 Event::MidiImported { .. }
@@ -343,6 +427,32 @@ impl App {
                 | Event::Exported(_)
                 | Event::ExportCancelled => {}
             }
+        }
+    }
+
+    /// A file dialog's answer, by what the dialog was for.
+    fn file_chosen(&mut self, purpose: (FileKind, Mode), chosen: Option<PathBuf>) {
+        match (purpose, chosen) {
+            ((FileKind::Song, Mode::Save), chosen) => {
+                self.files.answer_save_file(&self.model, chosen);
+            }
+            ((FileKind::Song, Mode::Open), Some(path)) => self.files.open(&self.model, path),
+            ((FileKind::Sample, Mode::Folder), Some(path)) => {
+                if !self.state.favourites.contains(&path) {
+                    self.state.favourites.push(path);
+                }
+            }
+            ((FileKind::Preset, mode), Some(path)) => {
+                let uid = self.preset_track.expect("a preset dialog's track");
+                let done = match mode {
+                    Mode::Save => self.model.save_preset_file(uid, path),
+                    Mode::Open | Mode::Folder => self.model.load_preset_file(uid, &path),
+                };
+                if let Err(error) = done {
+                    self.notices.push(Notice::failure(&self.strings, &error));
+                }
+            }
+            (_, _) => {}
         }
     }
 
@@ -364,28 +474,11 @@ impl App {
             if let Poll::Ready(chosen) = dialog.show(ctx, strings, &mut self.state) {
                 let purpose = dialog.purpose();
                 self.file_dialog = None;
-                match (purpose, chosen) {
-                    ((FileKind::Song, Mode::Save), chosen) => {
-                        self.files.answer_save_file(&self.model, chosen);
-                    }
-                    ((FileKind::Song, Mode::Open), Some(path)) => {
-                        self.files.open(&self.model, path);
-                    }
-                    ((FileKind::Preset, mode), Some(path)) => {
-                        let uid = self.preset_track.expect("a preset dialog's track");
-                        let done = match mode {
-                            Mode::Save => self.model.save_preset_file(uid, path),
-                            Mode::Open => self.model.load_preset_file(uid, &path),
-                        };
-                        if let Err(error) = done {
-                            self.notices.push(Notice::failure(strings, &error));
-                        }
-                    }
-                    (_, _) => {}
-                }
+                self.file_chosen(purpose, chosen);
             }
             return true;
         }
+        let strings = &self.strings;
         if let Some(editor) = &mut self.key_map_editor {
             if editor.show(ctx, strings, &mut self.state.keys) {
                 self.key_map_editor = None;
@@ -529,6 +622,7 @@ impl eframe::App for App {
             self.close_requested(ctx);
         }
         self.poll_files(ctx);
+        self.drain_samples();
         let title = title(&self.model, &self.strings);
         if title != self.title {
             ctx.send_viewport_cmd(ViewportCommand::Title(title.clone()));
@@ -599,16 +693,21 @@ impl eframe::App for App {
                 });
             state.bottom.size = shown.response.rect.height();
         }
-        let browser = strings.get(keys::BROWSER);
-        let mut added = None;
+        let label = strings.get(keys::BROWSER);
+        let mut browsed = browser::Asked::default();
+        let previewing = model.remote().previewing();
+        let listening = (self.listened.as_ref())
+            .filter(|(_, decoding)| decoding.is_some() || previewing)
+            .map(|(file, _)| file.as_path());
         side(
             ui,
             Panel::left("browser"),
             &mut state.browser,
-            &browser,
+            &label,
             |ui| {
-                let (tab, filter) = (&mut state.browser_tab, &mut self.browser_filter);
-                added = browser::show(ui, strings, tab, filter);
+                let (tab, favourites) = (&mut state.browser_tab, &mut state.favourites);
+                let own = &mut self.browser;
+                browsed = browser::show(ui, strings, own, tab, favourites, listening);
             },
         );
         let mut asked = rack::Asked::default();
@@ -623,9 +722,21 @@ impl eframe::App for App {
         if let Some((module_type, index)) = asked.dropped {
             self.add_module(module_type, index);
         }
-        if let Some(module_type) = added {
+        if let Some(module_type) = browsed.added {
             self.add_module(module_type, self.model.song().tracks.len());
         }
+        if browsed.add_folder {
+            let (kind, mode) = (FileKind::Sample, Mode::Folder);
+            let dialog = FileDialog::new(&self.strings, &self.state, frame, kind, mode);
+            self.file_dialog = Some(dialog);
+        }
+        if browsed.stop {
+            self.listen(None);
+        }
+        if let Some(file) = browsed.listen {
+            self.listen(Some(file));
+        }
+        self.import(browsed.dropped);
         let strings = &self.strings;
         let tracks = CentralPanel::default().show(ui, |_| {});
         name(&tracks.response, &strings.get(keys::TRACKS));

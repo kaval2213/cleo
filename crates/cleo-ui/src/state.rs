@@ -29,6 +29,8 @@ pub struct UiState {
     pub scopes: Vec<ScopeState>,
     /// View > Equaliser rows: every mixer strip's equaliser.
     pub equaliser_rows: bool,
+    /// The browser's sample folders, in the order added.
+    pub favourites: Vec<PathBuf>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -76,6 +78,7 @@ impl Default for UiState {
             folders: BTreeMap::new(),
             scopes: Vec::new(),
             equaliser_rows: true,
+            favourites: Vec::new(),
         }
     }
 }

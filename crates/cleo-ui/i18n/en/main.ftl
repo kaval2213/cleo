@@ -15,6 +15,11 @@ browser-samples = Samples
 browser-filter = Filter
 browser-instruments = Instruments
 browser-effects = Effects
+browser-add-folder = Add folder…
+browser-refresh = Refresh
+browser-remove-folder = Remove
+browser-listen = Listen
+browser-stop = Stop
 
 ## Tool bar
 

@@ -49,6 +49,7 @@ use egui::{
     Context, Event, EventFilter, Id, Key, Modifiers, PointerButton, Popup, Rect, Response, Stroke,
     StrokeKind, TextEdit, Ui, Vec2, WidgetInfo, vec2,
 };
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 /// A drag along the control's axis covers the full range in this many points, the original's
@@ -578,6 +579,10 @@ pub fn rack_scrolled(ctx: &Context) {
 /// The `egui::DragAndDrop` payload of a module type dragged onto the rack.
 #[derive(Clone, Copy, Debug)]
 pub struct ModuleDrag(pub &'static ModuleType);
+
+/// The `egui::DragAndDrop` payload of a sample file dragged from the browser.
+#[derive(Clone, Debug)]
+pub struct SampleFileDrag(pub PathBuf);
 
 fn latched(ctx: &Context, now: f64) -> bool {
     let scrolled = ctx.data(|data| data.get_temp::<f64>(Id::unique(RACK_SCROLLED)));

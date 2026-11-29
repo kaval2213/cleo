@@ -802,6 +802,7 @@ dependencies = [
 name = "cleo-model"
 version = "0.1.0"
 dependencies = [
+ "cleo-dsp",
  "cleo-engine",
  "cleo-formats",
  "cleo-module",
