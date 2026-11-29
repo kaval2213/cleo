@@ -13,12 +13,12 @@ use cleo_engine::{
     StripSettings, TEMPO,
 };
 pub(crate) use cleo_model::clipboard::Row;
-use cleo_model::{Colour, Model, Song};
+use cleo_model::{Colour, Loop, Model, Song};
 use cleo_module::Kind;
 use egui::{
-    Align, Align2, Button, Color32, ComboBox, Context, FontId, Id, Label, Layout, Painter, Pos2,
-    Rect, Response, ScrollArea, Sense, Shape, Stroke, StrokeKind, Ui, UiBuilder, Vec2, WidgetInfo,
-    accesskit::Role, pos2, vec2,
+    Align, Align2, Button, Color32, ComboBox, Context, FontId, Id, Label, Layout, Painter,
+    PointerButton, Pos2, Rangef, Rect, Response, ScrollArea, Sense, Shape, Stroke, StrokeKind, Ui,
+    UiBuilder, Vec2, WidgetInfo, accesskit::Role, pos2, vec2,
 };
 use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -39,6 +39,10 @@ const CHANGED: f64 = 0.8;
 const SIXTEENTHS: usize = 16;
 /// A cell wide enough for each bar's name on the ruler.
 const BAR_NAMES: f32 = 40.0;
+/// The width of a loop end's triangle.
+const LOOP_END: f32 = 8.0;
+/// A drag past the lanes' edge scrolls this share of their width a second.
+const EDGE_SPEED: f32 = 0.4;
 
 /// The song's tracks in its order, then Beatrice, then the master.
 pub(crate) fn rows(song: &Song) -> Vec<Row> {
@@ -281,10 +285,9 @@ pub(crate) struct TrackView {
     wheel: ZoomWheel,
     /// Each drawn cell's signature and when it last changed.
     seen: HashMap<(Row, usize), (u64, f64)>,
-    /// A press in the lanes is extending the selection.
-    selecting: bool,
-    /// A right press on the ruler is extending the column selection.
-    columns: bool,
+    drag: Option<Drag>,
+    /// The frame time of the last edge scroll, while a drag is past the lanes' edge.
+    edge: Option<f64>,
     /// The view pages after the play position.
     pub(crate) follow: bool,
 }
@@ -307,6 +310,56 @@ impl TrackView {
         let left = CHANGED - (now - seen.1);
         (left > 0.0).then_some(left)
     }
+}
+
+/// The view's gesture under way, until its release.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Drag {
+    /// A press in the lanes extending the selection.
+    Select,
+    /// A press on the ruler moving the cursor.
+    Locate,
+    /// A right press on the ruler extending the column selection.
+    Columns,
+    /// The loop bar's, with the loop's ends as last dragged, in bars.
+    Loop(LoopDrag, (f32, f32)),
+}
+
+/// A loop being dragged, in bars from the song's start.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum LoopDrag {
+    /// Between a fixed end and the pointer: an end's drag, or a new loop from the press.
+    Ends { fixed: f32 },
+    /// The whole loop by the pointer's travel from `grab`.
+    Move { start: f32, length: f32, grab: f32 },
+}
+
+impl LoopDrag {
+    /// The loop's ends with the pointer at bar `at`, within the song.
+    fn ends(self, at: f32) -> (f32, f32) {
+        let song = BARS as f32;
+        match self {
+            Self::Ends { fixed } => {
+                let at = at.clamp(0.0, song);
+                (fixed.min(at), fixed.max(at))
+            }
+            Self::Move {
+                start,
+                length,
+                grab,
+            } => {
+                let start = (start + at - grab).clamp(0.0, song - length);
+                (start, start + length)
+            }
+        }
+    }
+}
+
+/// Each end at the nearest bar, the loop at least one bar and within the song.
+fn snapped((start, end): (f32, f32)) -> (u16, u16) {
+    let song = BARS as u16;
+    let start = (start.round() as u16).min(song - 1);
+    (start, (end.round() as u16).clamp(start + 1, song))
 }
 
 /// What the view's gestures ask of the app.
@@ -420,12 +473,11 @@ pub(crate) fn show(
     }
     let ruled = Rect::from_x_y_ranges(lanes.x_range(), full.top() + LOOP_BAR..=lanes.top());
     let columns = ruler(ui, model, ruled, view, size.x, &rows, selection);
+    let looped = Rect::from_x_y_ranges(lanes.x_range(), full.top()..=ruled.top());
+    loop_bar(ui, model, looped, view, size.x);
     let across = ruled.union(lanes);
     let at = across.left() + position * size.x - view.offset.x;
-    if across.x_range().contains(at) {
-        let stroke = Stroke::new(1.0, palette(ui).accent);
-        ui.painter().vline(at, across.y_range(), stroke);
-    }
+    draw_cursor(ui, across, at);
     draw_overview(
         ui,
         overview,
@@ -446,6 +498,14 @@ pub(crate) fn show(
             Row::Beatrice | Row::Master => None,
         }),
         asked,
+    }
+}
+
+/// The play position's line across the ruler and the lanes.
+fn draw_cursor(ui: &Ui, across: Rect, at: f32) {
+    if across.x_range().contains(at) {
+        let stroke = Stroke::new(1.0, palette(ui).accent);
+        ui.painter().vline(at, across.y_range(), stroke);
     }
 }
 
@@ -630,6 +690,17 @@ fn scroll(
         view.follow = false;
         scroll_to = Some(vec2(x, view.offset.y));
     }
+    let pointer = ui.input(|input| input.pointer.latest_pos());
+    let dragged = pointer.filter(|_| view.drag.is_some()).map(|pos| pos.x);
+    let now = ui.input(|input| input.time);
+    let by = edge_scroll(&mut view.edge, dragged, lanes.x_range(), now);
+    if view.edge.is_some() {
+        ui.ctx().request_repaint();
+    }
+    if (scroll_to.is_none()) && (by != 0.0) {
+        let end = (BARS as f32 * width - lanes.width()).max(0.0);
+        scroll_to = Some(vec2((view.offset.x + by).clamp(0.0, end), view.offset.y));
+    }
     let transport = model.remote().transport();
     let position = transport.position() as f32;
     if (scroll_to.is_none()) && (view.follow) && (transport.playing()) {
@@ -637,6 +708,21 @@ fn scroll(
         scroll_to = paged.map(|x| vec2(x, view.offset.y));
     }
     (scroll_to, overview, position)
+}
+
+/// A drag's pointer past the lanes' left or right edge scrolls them by `EDGE_SPEED` of their
+/// width a second: the points since the last frame past it, whose time `since` keeps.
+fn edge_scroll(since: &mut Option<f64>, pointer: Option<f32>, lanes: Rangef, now: f64) -> f32 {
+    let side = match pointer {
+        Some(x) if x < lanes.min => -1.0,
+        Some(x) if x > lanes.max => 1.0,
+        _ => {
+            *since = None;
+            return 0.0;
+        }
+    };
+    let elapsed = since.replace(now).map_or(0.0, |then| now - then);
+    side * EDGE_SPEED * lanes.span() * elapsed as f32
 }
 
 /// The wheel's and the buttons' zoom around its anchor; the scroll that keeps the anchor.
@@ -729,18 +815,19 @@ fn select(
                 head: cell,
             }),
         };
-        view.selecting = true;
+        view.drag = Some(Drag::Select);
     }
+    let selecting = view.drag == Some(Drag::Select);
     if let (true, Some(pos), Some(current)) = (
-        view.selecting,
+        selecting,
         response.interact_pointer_pos(),
         selection.as_mut(),
     ) {
         current.head = at(pos);
     }
-    let released = view.selecting && !ui.input(|input| input.pointer.primary_down());
+    let released = selecting && !ui.input(|input| input.pointer.primary_down());
     if released {
-        view.selecting = false;
+        view.drag = None;
     }
     // Before the context menu opens over it.
     let right = response
@@ -1149,7 +1236,7 @@ fn ruler(
         (
             pointer.primary_down(),
             pointer.secondary_down(),
-            pointer.button_pressed(egui::PointerButton::Secondary),
+            pointer.button_pressed(PointerButton::Secondary),
         )
     });
     let (held, pos) = (
@@ -1160,23 +1247,103 @@ fn ruler(
         let position = f64::from(at(pos)).min(LAST);
         model.remote().send(Command::Locate(position));
         view.follow = false;
+        view.drag = Some(Drag::Locate);
+    }
+    if (view.drag == Some(Drag::Locate)) && (!primary) {
+        view.drag = None;
     }
     if let (true, true, Some(pos)) = (held, right, pos) {
-        view.columns = true;
+        view.drag = Some(Drag::Columns);
         *selection = Some(TrackSelection {
             anchor: (rows[0], bar(pos)),
             head: (rows[rows.len() - 1], bar(pos)),
         });
     }
-    if let (true, Some(pos), Some(current)) = (view.columns, pos, selection.as_mut()) {
+    let columns = view.drag == Some(Drag::Columns);
+    if let (true, Some(pos), Some(current)) = (columns, pos, selection.as_mut()) {
         current.head.1 = bar(pos);
     }
-    let released = view.columns && !secondary;
+    let released = columns && !secondary;
     if released {
-        view.columns = false;
+        view.drag = None;
     }
     draw_ruler(ui, rect, offset, width);
     released
+}
+
+/// A drag on an end's triangle moves that end, on the middle the loop, elsewhere draws a new
+/// one; a click inside toggles the loop. The release snaps the ends and turns the loop on.
+fn loop_bar(ui: &Ui, model: &mut Model, rect: Rect, view: &mut TrackView, width: f32) {
+    let offset = view.offset.x;
+    let response = ui.interact(rect, Id::unique("track loop bar"), Sense::click_and_drag());
+    let at = |x: f32| (x - rect.left() + offset) / width;
+    let x = |bar: f32| rect.left() + bar * width - offset;
+    let looping = model.song().transport.looping;
+    let (start, end) = (f32::from(looping.start), f32::from(looping.end));
+    if let (true, Some(pos)) = (response.clicked(), response.interact_pointer_pos())
+        && ((start..end).contains(&at(pos.x)))
+    {
+        model.set_loop(Loop {
+            on: !looping.on,
+            ..looping
+        });
+    }
+    let origin = ui.input(|input| input.pointer.press_origin());
+    if let (true, Some(origin)) = (response.drag_started_by(PointerButton::Primary), origin) {
+        let kind = if (x(start)..=x(start) + LOOP_END).contains(&origin.x) {
+            LoopDrag::Ends { fixed: end }
+        } else if (x(end) - LOOP_END..=x(end)).contains(&origin.x) {
+            LoopDrag::Ends { fixed: start }
+        } else if (x(start)..=x(end)).contains(&origin.x) {
+            LoopDrag::Move {
+                start,
+                length: end - start,
+                grab: at(origin.x),
+            }
+        } else {
+            LoopDrag::Ends {
+                fixed: at(origin.x).clamp(0.0, BARS as f32),
+            }
+        };
+        view.drag = Some(Drag::Loop(kind, (start, end)));
+    }
+    let (pointer, down) =
+        ui.input(|input| (input.pointer.latest_pos(), input.pointer.primary_down()));
+    let (mut shown, mut on) = ((start, end), looping.on);
+    if let Some(Drag::Loop(kind, ends)) = &mut view.drag {
+        on = true;
+        if let Some(pos) = pointer {
+            *ends = kind.ends(at(pos.x));
+        }
+        shown = *ends;
+        if !down {
+            let (start, end) = snapped(*ends);
+            model.set_loop(Loop {
+                on: true,
+                start,
+                end,
+            });
+            view.drag = None;
+        }
+    }
+    draw_loop(ui, rect, (x(shown.0), x(shown.1)), on);
+}
+
+/// The loop between its ends' places, an end's triangle at each.
+fn draw_loop(ui: &Ui, rect: Rect, (start, end): (f32, f32), on: bool) {
+    let painter = ui.painter().with_clip_rect(rect);
+    let colour = if on {
+        palette(ui).accent
+    } else {
+        ui.visuals().widgets.inactive.fg_stroke.color
+    };
+    let span = Rect::from_x_y_ranges(start..=end, rect.y_range());
+    painter.rect_filled(span, 0.0, colour.gamma_multiply(0.4));
+    let (top, bottom) = (rect.top(), rect.bottom());
+    for (at, inward) in [(start, LOOP_END), (end, -LOOP_END)] {
+        let triangle = vec![pos2(at, top), pos2(at + inward, top), pos2(at, bottom)];
+        painter.add(Shape::convex_polygon(triangle, colour, Stroke::NONE));
+    }
 }
 
 fn draw_ruler(ui: &Ui, rect: Rect, offset: f32, width: f32) {
@@ -1777,6 +1944,121 @@ mod tests {
             500.0,
             "the song's end at the right edge"
         );
+    }
+
+    #[test]
+    fn loop_end_snaps_to_the_nearest_bar() {
+        // Released at 0.33 and 0.95 of the third group.
+        let group = 8.0;
+        assert_eq!(snapped((group + 0.33 * 4.0, group + 0.95 * 4.0)), (9, 12));
+    }
+
+    fn the_loop(harness: &mut AppHarness) -> Loop {
+        harness.state_mut().model_mut().song().transport.looping
+    }
+
+    /// The loop bar's middle at a place on the screen.
+    fn loop_bar_at(harness: &AppHarness, x: f32) -> Pos2 {
+        pos2(x, ruler_at(harness, 0).y - RULER / 2.0 - LOOP_BAR / 2.0)
+    }
+
+    /// The loop bar's screen place of a bar.
+    fn bar_x(harness: &AppHarness, bar: f32) -> f32 {
+        harness.get_by_role(Role::Grid).rect().min.x + bar * 20.0
+    }
+
+    /// Presses on the loop bar at `from`, drags to `to` and holds it there for `frames` of the
+    /// harness's clock (a quarter of a second each), then releases.
+    fn loop_drag(harness: &mut AppHarness, from: f32, to: f32, frames: usize) {
+        let (from, to) = (loop_bar_at(harness, from), loop_bar_at(harness, to));
+        harness.event(Event::PointerMoved(from));
+        harness.event(button(from, true));
+        harness.run();
+        harness.event(Event::PointerMoved(from + vec2(10.0, 0.0)));
+        harness.run();
+        harness.event(Event::PointerMoved(to));
+        harness.run_steps(frames);
+        harness.event(button(to, false));
+        harness.run();
+    }
+
+    fn offset(harness: &AppHarness) -> f32 {
+        harness.state().track_view.offset.x
+    }
+
+    #[test]
+    fn every_loop_drag_past_an_edge_scrolls() {
+        let (_engine, mut harness) = lanes_harness();
+        let content = harness.ctx.content_rect();
+        let (left, right) = (content.left() + HEADER, content.right());
+        let end = bar_x(&harness, 7.8);
+        loop_drag(&mut harness, end, right + 20.0, 4);
+        let scrolled = offset(&harness);
+        assert!(scrolled > 0.0, "the end's drag");
+        let moved = the_loop(&mut harness);
+        assert_eq!((moved.on, moved.start), (true, 4));
+        assert!(moved.end > 8);
+        loop_drag(&mut harness, right - 30.0, left - 20.0, 4);
+        assert!(offset(&harness) < scrolled, "the middle's drag");
+        let back = the_loop(&mut harness);
+        assert!(back.start < moved.start);
+        assert_eq!(
+            back.end - back.start,
+            moved.end - moved.start,
+            "the length kept"
+        );
+        harness.state_mut().model_mut().set_loop(Loop {
+            on: false,
+            start: 0,
+            end: 1,
+        });
+        let before = offset(&harness);
+        let pressed = ((100.0 + before) / 20.0).round() as u16;
+        loop_drag(&mut harness, left + 100.0, right + 20.0, 4);
+        assert!(offset(&harness) > before, "the new loop's drag");
+        let new = the_loop(&mut harness);
+        assert_eq!((new.on, new.start), (true, pressed));
+    }
+
+    #[test]
+    fn loop_never_passes_the_song() {
+        assert_eq!(snapped((399.6, 399.7)), (399, 400), "at least one bar");
+        assert_eq!(snapped((5.2, 5.3)), (5, 6));
+        let moved = LoopDrag::Move {
+            start: 396.0,
+            length: 4.0,
+            grab: 398.0,
+        };
+        assert_eq!(moved.ends(500.0), (396.0, 400.0));
+        assert_eq!(LoopDrag::Ends { fixed: 2.0 }.ends(-5.0), (0.0, 2.0));
+        let (_engine, mut harness) = lanes_harness();
+        let right = harness.ctx.content_rect().right();
+        let end = bar_x(&harness, 7.8);
+        loop_drag(&mut harness, end, right + 20.0, 200);
+        assert_eq!(the_loop(&mut harness).end, BARS as u16);
+        let at = offset(&harness);
+        // The central panel's margin on both sides.
+        let left = bar_x(&harness, 0.0) + at;
+        let margin = left - HEADER - harness.ctx.content_rect().left();
+        let lanes = right - margin - left;
+        assert!(
+            at <= BARS as f32 * 20.0 - lanes,
+            "the scroll stops at the song's end"
+        );
+    }
+
+    #[test]
+    fn a_click_inside_the_loop_toggles_it() {
+        let (_engine, mut harness) = lanes_harness();
+        let inside = loop_bar_at(&harness, bar_x(&harness, 6.0));
+        click(&mut harness, inside);
+        assert!(the_loop(&mut harness).on);
+        let outside = loop_bar_at(&harness, bar_x(&harness, 20.0));
+        click(&mut harness, outside);
+        assert!(the_loop(&mut harness).on, "a click outside");
+        click(&mut harness, inside);
+        let looping = the_loop(&mut harness);
+        assert_eq!((looping.on, looping.start, looping.end), (false, 4, 8));
     }
 
     #[test]
