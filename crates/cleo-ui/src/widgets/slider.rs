@@ -30,11 +30,11 @@ pub fn slider(
     };
     let (_, rect) = ui.allocate_space(size);
     let response = ui.interact(rect, rules.id, Sense::click_and_drag());
-    rules.operate(ui, &response, Some(axis));
+    rules.operate(ui, model, &response, Some(axis));
     if ui.is_rect_visible(rect) {
         draw(ui, &response, rules.desc, rules.value, axis);
     }
-    rules.finish(ui, response)
+    rules.finish(ui, model, response)
 }
 
 fn draw(ui: &Ui, response: &Response, desc: &ParamDesc, value: f32, axis: Axis) {

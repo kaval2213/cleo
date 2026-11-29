@@ -107,6 +107,7 @@ keys! {
     XRUNS_RESET = "tool-xruns-reset",
     CONTROL_DEFAULT = "control-default",
     CONTROL_ENTER_VALUE = "control-enter-value",
+    CONTROL_ENTER_NAMED = "control-enter-named",
     CONTROL_LEARN = "control-learn",
     CONTROL_FORGET = "control-forget",
     LEARNED_ANY_CHANNEL = "learned-any-channel",

@@ -54,19 +54,19 @@ pub fn stepper(ui: &mut Ui, model: &mut Model, strings: &Strings, param: Param<'
     let now = Instant::now();
     let (steps, next) = held(&mut press, sign, response.is_pointer_button_down_on(), now);
     if steps != 0.0 {
-        rules.step(steps);
+        rules.step(model, steps);
     }
     if let Some(next) = next {
         ui.ctx()
             .request_repaint_after(next.saturating_duration_since(now));
     }
     ui.data_mut(|data| data.insert_temp(press_id, press));
-    rules.operate(ui, &response, (!own).then_some(Axis::Vertical));
+    rules.operate(ui, model, &response, (!own).then_some(Axis::Vertical));
     if ui.is_rect_visible(rect) {
         let value_text = value_text(strings, desc, rules.value);
         draw(ui, &response, [minus, plus], &value_text, font);
     }
-    rules.finish(ui, response)
+    rules.finish(ui, model, response)
 }
 
 fn draw(ui: &Ui, response: &Response, [minus, plus]: [Rect; 2], text: &str, font: FontId) {

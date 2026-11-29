@@ -41,11 +41,11 @@ pub fn knob(
     let mut rules = Rules::new(ui, model, strings, param);
     let (_, rect) = ui.allocate_space(Vec2::splat(size.points()));
     let response = ui.interact(rect, rules.id, Sense::click_and_drag());
-    rules.operate(ui, &response, Some(Axis::Vertical));
+    rules.operate(ui, model, &response, Some(Axis::Vertical));
     if ui.is_rect_visible(rect) {
         draw(ui, &response, rules.desc, rules.value);
     }
-    rules.finish(ui, response)
+    rules.finish(ui, model, response)
 }
 
 fn draw(ui: &Ui, response: &Response, desc: &ParamDesc, value: f32) {

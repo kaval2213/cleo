@@ -72,6 +72,9 @@ impl eframe::App for Preview {
                 ui.push_id("selector", |ui| {
                     widgets::selector(ui, model, strings, param(1))
                 });
+                ui.push_id("pad", |ui| {
+                    widgets::xy_pad(ui, model, strings, [param(0), param(1)], 80.0, None)
+                });
                 widgets::led(ui, Lit::Blinking);
                 let peaks = (model.values(StripId::Master)).expect("the master").peaks();
                 widgets::meter(ui, &peaks, widgets::METER_RANGE, Axis::Horizontal, 120.0);

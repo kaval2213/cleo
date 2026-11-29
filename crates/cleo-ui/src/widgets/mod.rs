@@ -10,6 +10,7 @@ mod selector;
 mod slider;
 mod stepper;
 mod switch;
+mod xy_pad;
 
 pub use knob::{Size, knob};
 pub use learn::learnt;
@@ -19,6 +20,7 @@ pub use selector::selector;
 pub use slider::slider;
 pub use stepper::stepper;
 pub use switch::switch;
+pub use xy_pad::xy_pad;
 
 use crate::shortcuts::Repeat;
 use crate::strings::Strings;
@@ -83,6 +85,9 @@ struct Gesture {
     arrow: Option<(Key, Repeat)>,
     /// Enter value's text while its field is open.
     typed: Option<String>,
+    /// The context menu's Enter value, opened in the next frame: a field opened in the frame
+    /// of the menu's click takes that click as one elsewhere and gives up its focus.
+    enter: bool,
 }
 
 /// The primary button holds the control.
@@ -98,7 +103,6 @@ struct Held {
 /// One control's frame: `new` before the widget makes its response under `id`, the widget's
 /// own edits and `operate`'s rules over it, then `finish`.
 pub(crate) struct Rules<'m> {
-    model: &'m mut Model,
     strings: &'m Strings,
     param: Param<'m>,
     strip: StripId,
@@ -114,15 +118,12 @@ pub(crate) struct Rules<'m> {
     enter: bool,
     /// A press or a click opens the learn popup rather than acting.
     pub learning: bool,
+    /// The arrows along this axis only; all four when `None`.
+    pub arrows: Option<Axis>,
 }
 
 impl<'m> Rules<'m> {
-    pub(crate) fn new(
-        ui: &mut Ui,
-        model: &'m mut Model,
-        strings: &'m Strings,
-        param: Param<'m>,
-    ) -> Self {
+    pub(crate) fn new(ui: &mut Ui, model: &Model, strings: &'m Strings, param: Param<'m>) -> Self {
         let id = ui.make_persistent_id(salt(param));
         let track = model.song().track(param.uid);
         let desc = &track.module.module_type().params[param.index];
@@ -142,11 +143,11 @@ impl<'m> Rules<'m> {
             (None, Some((sent, _))) => sent,
             (None, None) => published,
         };
-        let enter = ui.memory(|memory| memory.has_focus(id))
-            && ui.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Enter));
+        let enter = (ui.memory(|memory| memory.has_focus(id))
+            && ui.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Enter)))
+            || std::mem::take(&mut gesture.enter);
         let learning = desc.automated && learn::takes_clicks(ui);
         Self {
-            model,
             strings,
             param,
             strip: StripId::Node(param.uid),
@@ -159,114 +160,62 @@ impl<'m> Rules<'m> {
             value,
             enter,
             learning,
+            arrows: None,
         }
     }
 
     /// The rules every control shares, over `response`, which senses clicks and drags; a
     /// drag moves the value only along `axis`.
-    pub(crate) fn operate(&mut self, ui: &mut Ui, response: &Response, axis: Option<Axis>) {
-        self.pointer(ui, response, axis);
-        self.wheel(ui, response);
-        self.keys(ui, response);
-        self.context_menu(response);
-        self.typed(ui, response);
+    pub(crate) fn operate(
+        &mut self,
+        ui: &mut Ui,
+        model: &mut Model,
+        response: &Response,
+        axis: Option<Axis>,
+    ) {
+        self.pointer(ui, model, response, axis);
+        self.wheel(ui, model, response);
+        self.keys(ui, model, response);
+        context_menu(model, &mut [self], response);
+        self.typed(ui, model, response);
     }
 
     /// Keeps the state, describes the control to AccessKit, shows its tooltip and the learn
     /// popup; after the widget's own drawing, which the learn marks go over.
-    pub(crate) fn finish(self, ui: &Ui, response: Response) -> Response {
-        let Self {
-            model,
-            strings,
-            strip,
-            control,
-            desc,
-            id,
-            label,
-            gesture,
-            value,
-            learning,
-            ..
-        } = self;
-        if gesture.sent.is_some() {
+    pub(crate) fn finish(self, ui: &Ui, model: &mut Model, response: Response) -> Response {
+        self.keep(ui, &response);
+        marks(ui, model, &[&self], response)
+    }
+
+    /// Keeps the state and describes the control to AccessKit on `node`, its widget.
+    pub(crate) fn keep(&self, ui: &Ui, node: &Response) {
+        if self.gesture.sent.is_some() {
             ui.ctx().request_repaint_after(FRAME);
         }
-        learn::popup(ui.ctx(), model, strings, &response, strip, control);
-        if learning && response.clicked() {
-            learn::open_on(ui.ctx(), model, id, strip, control);
-        }
-        let accent = theme::palette(ui).accent;
-        if learn::is_open_on(ui.ctx(), id) {
-            let outline = Stroke::new(2.0, accent);
-            (ui.painter()).rect_stroke(
-                response.rect.expand(2.0),
-                2.0,
-                outline,
-                StrokeKind::Outside,
-            );
-        }
-        let mut text = value_text(strings, desc, value);
-        let held = gesture.held.is_some();
-        ui.data_mut(|data| data.insert_temp(id, gesture));
-        response.widget_info(|| {
-            let mut info = WidgetInfo::slider(true, f64::from(value), &label);
+        ui.data_mut(|data| data.insert_temp(self.id, self.gesture.clone()));
+        let (desc, value) = (self.desc, self.value);
+        let text = value_text(self.strings, desc, value);
+        node.widget_info(|| {
+            let mut info = WidgetInfo::slider(true, f64::from(value), &self.label);
             info.current_text_value = Some(text.clone());
             info
         });
-        ui.ctx().accesskit_node_builder(id, |node| {
+        ui.ctx().accesskit_node_builder(node.id, |node| {
             node.set_min_numeric_value(f64::from(desc.min));
             node.set_max_numeric_value(f64::from(desc.max));
             node.add_action(Action::Increment);
             node.add_action(Action::Decrement);
         });
-        if held {
-            response.show_tooltip_text(&text);
-            return response;
-        }
-        if let Some(learned) = learn::learned(model, strip, control) {
-            let corner = response.rect.right_top() + vec2(-DOT, DOT);
-            ui.painter().circle_filled(corner, DOT, accent);
-            text = format!("{text}, {}", learned_text(strings, learned));
-        }
-        response.on_hover_text(format!("{label}\n{text}"))
-    }
-
-    /// Default, Enter value…, Learn MIDI…, and Forget MIDI when learned.
-    fn context_menu(&mut self, response: &Response) {
-        let learned = learn::learned(self.model, self.strip, self.control).is_some();
-        let mut chosen = None;
-        // Its own id: the default is a combo box's list's, which its click would close.
-        let menu = Popup::context_menu(response).id(response.id.with("context menu"));
-        menu.show(|ui| {
-            let mut item = |key, shown| {
-                if shown && ui.button(self.strings.get(key)).clicked() {
-                    chosen = Some(key);
-                }
-            };
-            item(keys::CONTROL_DEFAULT, true);
-            item(keys::CONTROL_ENTER_VALUE, true);
-            item(keys::CONTROL_LEARN, self.desc.automated);
-            item(keys::CONTROL_FORGET, learned);
-        });
-        match chosen {
-            Some(keys::CONTROL_DEFAULT) => self.edit(self.desc.default),
-            Some(keys::CONTROL_ENTER_VALUE) => self.enter = true,
-            Some(keys::CONTROL_LEARN) => {
-                learn::open_on(&response.ctx, self.model, self.id, self.strip, self.control);
-            }
-            Some(keys::CONTROL_FORGET) => self.model.set_learned(self.strip, self.control, None),
-            _ => {}
-        }
     }
 
     /// Sends `new` unless it is the shown value, and shows it until the engine publishes it.
-    pub(crate) fn edit(&mut self, new: f32) {
+    pub(crate) fn edit(&mut self, model: &mut Model, new: f32) {
         if new.total_cmp(&self.value).is_eq() {
             return;
         }
         let Param { uid, index, .. } = self.param;
-        self.model.set_param(uid, index, new);
-        self.value = self.model.song().track(uid).module.params()[index];
+        model.set_param(uid, index, new);
+        self.value = model.song().track(uid).module.params()[index];
         self.gesture.sent = Some((self.value, self.now));
         if let Some(held) = &mut self.gesture.held {
             held.value = self.value;
@@ -274,12 +223,18 @@ impl<'m> Rules<'m> {
     }
 
     /// `steps` of a stepped control's own steps, or of a continuous one's 1/128 of its range.
-    pub(crate) fn step(&mut self, steps: f32) {
-        self.edit(stepped(self.desc, self.value, steps));
+    pub(crate) fn step(&mut self, model: &mut Model, steps: f32) {
+        self.edit(model, stepped(self.desc, self.value, steps));
     }
 
     /// The press touches the control; the drag moves it from the pressed value.
-    fn pointer(&mut self, ui: &Ui, response: &Response, axis: Option<Axis>) {
+    pub(crate) fn pointer(
+        &mut self,
+        ui: &Ui,
+        model: &mut Model,
+        response: &Response,
+        axis: Option<Axis>,
+    ) {
         if self.learning && self.gesture.held.is_none() {
             return;
         }
@@ -288,7 +243,7 @@ impl<'m> Rules<'m> {
             && ui.input(|input| input.pointer.button_down(PointerButton::Primary));
         match (pressed, self.gesture.held) {
             (true, None) => {
-                self.model.touch(strip, control, true);
+                model.touch(strip, control, true);
                 self.gesture.held = Some(Held {
                     pressed: self.value,
                     moved: 0.0,
@@ -296,7 +251,7 @@ impl<'m> Rules<'m> {
                 });
             }
             (false, Some(_)) => {
-                self.model.touch(strip, control, false);
+                model.touch(strip, control, false);
                 self.gesture.held = None;
             }
             _ => {}
@@ -318,16 +273,16 @@ impl<'m> Rules<'m> {
                 let from = DRAG_RANGE * fraction(self.desc, held.pressed);
                 held.moved = (held.moved + along).clamp(-from, DRAG_RANGE - from);
                 self.gesture.held = Some(held);
-                self.edit(dragged(self.desc, held.pressed, held.moved));
+                self.edit(model, dragged(self.desc, held.pressed, held.moved));
             }
         }
         if response.double_clicked() {
-            self.edit(self.desc.default);
+            self.edit(model, self.desc.default);
         }
     }
 
     /// Takes the scroll delta from the rack, unless it just scrolled.
-    fn wheel(&mut self, ui: &mut Ui, response: &Response) {
+    fn wheel(&mut self, ui: &mut Ui, model: &mut Model, response: &Response) {
         if !response.hovered() || latched(ui.ctx(), self.now) {
             self.gesture.wheel = 0.0;
             return;
@@ -345,13 +300,21 @@ impl<'m> Rules<'m> {
         };
         *wheel -= steps * NOTCH;
         if steps != 0.0 {
-            self.step(steps);
+            self.step(model, steps);
         }
     }
 
     /// The arrows with their repeat, Home, End and a screen reader's steps.
-    fn keys(&mut self, ui: &mut Ui, response: &Response) {
+    pub(crate) fn keys(&mut self, ui: &mut Ui, model: &mut Model, response: &Response) {
         let id = response.id;
+        // On the control's own node, which a screen reader steps without focusing it.
+        let accesskit = ui.input(|input| {
+            input.num_accesskit_action_requests(self.id, Action::Increment) as f32
+                - input.num_accesskit_action_requests(self.id, Action::Decrement) as f32
+        });
+        if accesskit != 0.0 {
+            self.step(model, accesskit);
+        }
         if response.has_focus() {
             let arrows = EventFilter {
                 horizontal_arrows: true,
@@ -359,8 +322,8 @@ impl<'m> Rules<'m> {
                 ..EventFilter::default()
             };
             ui.memory_mut(|memory| memory.set_focus_lock_filter(id, arrows));
-            let (keys, accesskit) = ui.input(|input| {
-                let keys: Vec<_> = (input.events.iter())
+            let keys: Vec<_> = ui.input(|input| {
+                (input.events.iter())
                     .filter_map(|event| match event {
                         &Event::Key {
                             key,
@@ -371,25 +334,19 @@ impl<'m> Rules<'m> {
                         } => Some((key, modifiers.shift)),
                         _ => None,
                     })
-                    .collect();
-                let accesskit = input.num_accesskit_action_requests(id, Action::Increment) as f32
-                    - input.num_accesskit_action_requests(id, Action::Decrement) as f32;
-                (keys, accesskit)
+                    .collect()
             });
             for (key, fine) in keys {
                 match key {
-                    Key::Home => self.edit(self.desc.min),
-                    Key::End => self.edit(self.desc.max),
+                    Key::Home => self.edit(model, self.desc.min),
+                    Key::End => self.edit(model, self.desc.max),
                     _ => {
-                        if let Some(steps) = key_steps(self.desc, key, fine) {
-                            self.step(steps);
+                        if let Some(steps) = key_steps(self.desc, self.arrows, key, fine) {
+                            self.step(model, steps);
                             self.gesture.arrow = Some((key, Repeat::new(Instant::now())));
                         }
                     }
                 }
-            }
-            if accesskit != 0.0 {
-                self.step(accesskit);
             }
         }
         if let Some((key, mut repeat)) = self.gesture.arrow {
@@ -398,9 +355,9 @@ impl<'m> Rules<'m> {
             if response.has_focus() && down {
                 let clock = Instant::now();
                 let (due, next) = repeat.due(clock);
-                let steps = key_steps(self.desc, key, fine).expect("an arrow");
+                let steps = key_steps(self.desc, self.arrows, key, fine).expect("an arrow");
                 for _ in 0..due {
-                    self.step(steps);
+                    self.step(model, steps);
                 }
                 self.gesture.arrow = Some((key, repeat));
                 (ui.ctx()).request_repaint_after(next.saturating_duration_since(clock));
@@ -410,8 +367,8 @@ impl<'m> Rules<'m> {
 
     /// Enter value's field over the control: Enter or a click elsewhere confirms, Escape
     /// cancels, a non-number restores the value.
-    fn typed(&mut self, ui: &mut Ui, response: &Response) {
-        let typed_id = response.id.with("typed");
+    pub(crate) fn typed(&mut self, ui: &mut Ui, model: &mut Model, response: &Response) {
+        let typed_id = self.id.with("typed");
         if self.enter {
             self.gesture.typed = Some(value_text(self.strings, self.desc, self.value));
             ui.memory_mut(|memory| memory.request_focus(typed_id));
@@ -439,10 +396,130 @@ impl<'m> Rules<'m> {
         if !ui.input(|input| input.key_pressed(Key::Escape))
             && let Some(new) = parse_value(self.desc, self.strings, &typed)
         {
-            self.edit(new);
+            self.edit(model, new);
         }
         ui.memory_mut(|memory| memory.request_focus(response.id));
     }
+}
+
+/// Default, Enter value…, Learn MIDI…, and Forget MIDI when learned, over every control of
+/// one widget: a pad's Enter value is one item a parameter, named by it.
+fn context_menu(model: &mut Model, rules: &mut [&mut Rules<'_>], response: &Response) {
+    let strings = rules[0].strings;
+    let (strip, many) = (rules[0].strip, rules.len() > 1);
+    let learnable: Vec<Control> = (rules.iter())
+        .filter(|rules| rules.desc.automated)
+        .map(|rules| rules.control)
+        .collect();
+    let learned = (rules.iter()).any(|rules| learn::learned(model, strip, rules.control).is_some());
+    let mut chosen = None;
+    // Its own id: the default is a combo box's list's, which its click would close.
+    let menu = Popup::context_menu(response).id(response.id.with("context menu"));
+    menu.show(|ui| {
+        let mut item = |item: Item, text: String| {
+            if ui.button(text).clicked() {
+                chosen = Some(item);
+            }
+        };
+        item(Item::Default, strings.get(keys::CONTROL_DEFAULT));
+        for (index, rules) in rules.iter().enumerate() {
+            let text = if many {
+                let name = ("name", strings.get(rules.desc.name).into());
+                strings.format(keys::CONTROL_ENTER_NAMED, &[name])
+            } else {
+                strings.get(keys::CONTROL_ENTER_VALUE)
+            };
+            item(Item::Enter(index), text);
+        }
+        if !learnable.is_empty() {
+            item(Item::Learn, strings.get(keys::CONTROL_LEARN));
+        }
+        if learned {
+            item(Item::Forget, strings.get(keys::CONTROL_FORGET));
+        }
+    });
+    match chosen {
+        Some(Item::Default) => {
+            for rules in rules.iter_mut() {
+                rules.edit(model, rules.desc.default);
+            }
+        }
+        Some(Item::Enter(index)) => {
+            rules[index].gesture.enter = true;
+            response.ctx.request_repaint();
+        }
+        Some(Item::Learn) => {
+            learn::open_on(&response.ctx, model, response.id, strip, &learnable);
+        }
+        Some(Item::Forget) => {
+            for rules in rules.iter() {
+                model.set_learned(strip, rules.control, None);
+            }
+        }
+        None => {}
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Item {
+    Default,
+    /// Enter value of the widget's control at this index.
+    Enter(usize),
+    Learn,
+    Forget,
+}
+
+/// The learn popup, its outline and dot, and the tooltip, over `response`, which stands for
+/// every control in `rules`; after the widget's own drawing.
+fn marks(ui: &Ui, model: &mut Model, rules: &[&Rules<'_>], response: Response) -> Response {
+    let strings = rules[0].strings;
+    let strip = rules[0].strip;
+    let learnable: Vec<Control> = (rules.iter())
+        .filter(|rules| rules.desc.automated)
+        .map(|rules| rules.control)
+        .collect();
+    let names: Vec<String> = (rules.iter())
+        .filter(|rules| rules.desc.automated)
+        .map(|rules| strings.get(rules.desc.name))
+        .collect();
+    learn::popup(
+        ui.ctx(),
+        model,
+        strings,
+        &response,
+        strip,
+        &learnable,
+        &names,
+    );
+    if rules.iter().any(|rules| rules.learning) && response.clicked() {
+        learn::open_on(ui.ctx(), model, response.id, strip, &learnable);
+    }
+    let accent = theme::palette(ui).accent;
+    if learn::is_open_on(ui.ctx(), response.id) {
+        let outline = Stroke::new(2.0, accent);
+        (ui.painter()).rect_stroke(response.rect.expand(2.0), 2.0, outline, StrokeKind::Outside);
+    }
+    let texts: Vec<String> = (rules.iter())
+        .map(|rules| value_text(strings, rules.desc, rules.value))
+        .collect();
+    if rules.iter().any(|rules| rules.gesture.held.is_some()) {
+        response.show_tooltip_text(texts.join(", "));
+        return response;
+    }
+    let mut lines = Vec::new();
+    let mut dot = false;
+    for (rules, mut text) in rules.iter().zip(texts) {
+        if let Some(learned) = learn::learned(model, strip, rules.control) {
+            dot = true;
+            text = format!("{text}, {}", learned_text(strings, learned));
+        }
+        lines.push(format!("{}\n{text}", rules.label));
+    }
+    if dot {
+        let corner = response.rect.right_top() + vec2(-DOT, DOT);
+        ui.painter().circle_filled(corner, DOT, accent);
+    }
+    response.on_hover_text(lines.join("\n"))
 }
 
 /// "CC 74 on any channel", for a tooltip.
@@ -528,11 +605,14 @@ pub(crate) fn stepped(desc: &ParamDesc, value: f32, steps: f32) -> f32 {
     }
 }
 
-/// An arrow's steps; Shift's tenth only for a continuous control, whose step it can split.
-fn key_steps(desc: &ParamDesc, key: Key, fine: bool) -> Option<f32> {
-    let step = match key {
-        Key::ArrowUp | Key::ArrowRight => 1.0,
-        Key::ArrowDown | Key::ArrowLeft => -1.0,
+/// An arrow's steps, `None` for one off `arrows`; Shift's tenth only for a continuous control,
+/// whose step it can split.
+fn key_steps(desc: &ParamDesc, arrows: Option<Axis>, key: Key, fine: bool) -> Option<f32> {
+    let step = match (key, arrows) {
+        (Key::ArrowUp, None | Some(Axis::Vertical))
+        | (Key::ArrowRight, None | Some(Axis::Horizontal)) => 1.0,
+        (Key::ArrowDown, None | Some(Axis::Vertical))
+        | (Key::ArrowLeft, None | Some(Axis::Horizontal)) => -1.0,
         _ => return None,
     };
     let fine = fine && count(desc).is_none();
@@ -910,9 +990,15 @@ mod tests {
             "the arrows keep the focus"
         );
         let continuous = desc(0.0, 1.0, Steps::Continuous, None);
-        assert_eq!(key_steps(&continuous, Key::ArrowUp, true), Some(0.1));
+        assert_eq!(key_steps(&continuous, None, Key::ArrowUp, true), Some(0.1));
         let classic = desc(0.0, 127.0, Steps::Count(128), None);
-        assert_eq!(key_steps(&classic, Key::ArrowUp, true), Some(1.0));
+        assert_eq!(key_steps(&classic, None, Key::ArrowUp, true), Some(1.0));
+        let across = Some(Axis::Horizontal);
+        assert_eq!(key_steps(&classic, across, Key::ArrowUp, false), None);
+        assert_eq!(
+            key_steps(&classic, across, Key::ArrowLeft, false),
+            Some(-1.0)
+        );
     }
 
     fn enter_value(harness: &mut Harness<'_, Bench>, text: &str, confirm: Key) {
@@ -1290,5 +1376,189 @@ mod tests {
         harness.get_by_label("Saw").click();
         harness.run();
         assert_eq!(shape(&harness), 2.0);
+    }
+
+    const PAD: &str = "Probe · Pad · Level";
+
+    /// A 100-point pad: X the Level, 0–127, Y the Shape's three positions.
+    fn pad_harness() -> Harness<'static, Bench> {
+        harness_showing(|ui, bench| {
+            let (x, y) = (bench.param(0, "Pad"), bench.param(1, "Pad"));
+            xy_pad(ui, &mut bench.model, &bench.strings, [x, y], 100.0, None);
+        })
+    }
+
+    /// Level 0–127 and Shape's position.
+    fn pad(harness: &Harness<'_, Bench>) -> (u8, f32) {
+        let track = &harness.state().model.song().tracks[0];
+        let params = track.module.params();
+        let level = track.module.module_type().params[0].to_midi(params[0]);
+        (level, params[1])
+    }
+
+    fn press(harness: &mut Harness<'_, Bench>, pos: Pos2, button: PointerButton, mods: Modifiers) {
+        harness.event(Event::ModifiersChanged(mods));
+        harness.hover_at(pos);
+        harness.event(Event::PointerButton {
+            pos,
+            button,
+            pressed: true,
+            modifiers: mods,
+        });
+        harness.run();
+    }
+
+    fn release(harness: &mut Harness<'_, Bench>, pos: Pos2, button: PointerButton) {
+        harness.event(Event::PointerButton {
+            pos,
+            button,
+            pressed: false,
+            modifiers: Modifiers::NONE,
+        });
+        harness.event(Event::ModifiersChanged(Modifiers::NONE));
+        harness.run();
+    }
+
+    fn move_to(harness: &mut Harness<'_, Bench>, pos: Pos2) {
+        harness.event(Event::PointerMoved(pos));
+        harness.run();
+    }
+
+    #[test]
+    fn context_menus_enter_value_focuses_its_field() {
+        let mut harness = harness();
+        harness.run();
+        harness.get_by_label(KNOB).click_secondary();
+        harness.run();
+        harness.get_by_label("Enter value…").click();
+        harness.run();
+        let field = harness.get_by_role_and_label(Role::TextInput, KNOB);
+        assert!(field.is_focused());
+    }
+
+    #[test]
+    fn pad_cursor_follows_the_pointer_to_the_edges() {
+        let mut harness = pad_harness();
+        harness.run();
+        let rect = harness.get_by_label(PAD).rect();
+        let inside = rect.shrink(xy_pad::CURSOR);
+        press(
+            &mut harness,
+            inside.left_bottom(),
+            PointerButton::Primary,
+            Modifiers::NONE,
+        );
+        assert_eq!(pad(&harness), (0, 0.0), "the lower left, inside the pad");
+        move_to(&mut harness, inside.right_top());
+        assert_eq!(pad(&harness), (127, 2.0), "the upper right, inside the pad");
+        move_to(&mut harness, inside.center());
+        assert_eq!(pad(&harness), (64, 1.0), "under the pointer");
+        move_to(&mut harness, rect.left_top() - vec2(50.0, 50.0));
+        assert_eq!(pad(&harness), (0, 2.0), "outside: the edges");
+        move_to(&mut harness, rect.right_bottom() + vec2(50.0, 50.0));
+        assert_eq!(pad(&harness), (127, 0.0), "outside: the other edges");
+        release(&mut harness, rect.center(), PointerButton::Primary);
+        let descs = ModuleState::new("probe").unwrap().module_type().params;
+        for x in [inside.left(), inside.center().x, inside.right()] {
+            for y in [inside.top(), inside.center().y, inside.bottom()] {
+                let pointer = pos2(x, y);
+                let values = [
+                    xy_pad::under(&descs[0], inside, pointer, Axis::Horizontal),
+                    xy_pad::under(&descs[1], inside, pointer, Axis::Vertical),
+                ];
+                let cursor = xy_pad::position(inside, [&descs[0], &descs[1]], values);
+                assert!(
+                    (cursor - pointer).length() < 0.5,
+                    "the cursor at {pointer:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn only_a_plain_left_drag_moves_the_pad() {
+        let mut harness = pad_harness();
+        harness.run();
+        let rect = harness.get_by_label(PAD).rect();
+        let start = pad(&harness);
+        let corner = rect.left_top();
+        for (button, mods) in [
+            (PointerButton::Secondary, Modifiers::NONE),
+            (PointerButton::Primary, Modifiers::COMMAND),
+        ] {
+            press(&mut harness, rect.center(), button, mods);
+            move_to(&mut harness, corner);
+            release(&mut harness, corner, button);
+            assert_eq!(pad(&harness), start, "{button:?} with {mods:?}");
+            harness.key_press(Key::Escape);
+            harness.run();
+        }
+        harness
+            .get_by_label(PAD)
+            .click_modifiers(Modifiers::COMMAND);
+        harness.run();
+        assert!(harness.query_by_label("Learn").is_some(), "the popup open");
+        press(
+            &mut harness,
+            rect.center(),
+            PointerButton::Primary,
+            Modifiers::NONE,
+        );
+        move_to(&mut harness, corner);
+        release(&mut harness, corner, PointerButton::Primary);
+        assert_eq!(pad(&harness), start, "while the learn popup is open");
+        harness.key_press(Key::Escape);
+        harness.run();
+
+        press(
+            &mut harness,
+            rect.center(),
+            PointerButton::Primary,
+            Modifiers::NONE,
+        );
+        move_to(&mut harness, corner);
+        assert_eq!(pad(&harness), (0, 2.0), "a plain left drag");
+        let bench = harness.state_mut();
+        let uid = bench.uid();
+        bench.model.set_param(uid, 0, 1.0);
+        bench.process();
+        harness.run();
+        let shown = harness.get_by_label(PAD).value();
+        assert_eq!(shown.as_deref(), Some("0"), "held: the pointer's");
+        release(&mut harness, corner, PointerButton::Primary);
+    }
+
+    #[test]
+    fn pad_learns_its_learnable_value_and_types_each() {
+        let mut harness = pad_harness();
+        harness.run();
+        harness
+            .get_by_label(PAD)
+            .click_modifiers(Modifiers::COMMAND);
+        harness.run();
+        // Shape is not learnable: Level's row only, unnamed as a single row is.
+        assert_eq!(harness.query_all_by_label("Learn").count(), 1);
+        assert!(harness.query_by_label("Level").is_none());
+        harness.key_press(Key::Escape);
+        harness.run();
+        harness.get_by_label(PAD).click_secondary();
+        harness.run();
+        harness.get_by_label("Enter Shape…").click();
+        harness.run();
+        let field = harness.get_by_role_and_label(Role::TextInput, "Probe · Pad · Shape");
+        assert!(field.is_focused(), "the field takes the focus");
+        field.type_text("saw");
+        harness.run();
+        harness.key_press(Key::Enter);
+        harness.run();
+        assert_eq!(pad(&harness).1, 2.0, "Y's typed value");
+        assert_eq!(
+            harness
+                .get_by_label("Probe · Pad · Shape")
+                .value()
+                .as_deref(),
+            Some("Saw"),
+            "Y's own node"
+        );
     }
 }

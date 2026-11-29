@@ -23,8 +23,8 @@ pub fn selector(ui: &mut Ui, model: &mut Model, strings: &Strings, param: Param<
         // The learn popup opens instead of the list.
         Popup::close_all(ui.ctx());
     } else if let Some(Some(step)) = shown.inner {
-        rules.edit(at_step(desc, step as f32, positions));
+        rules.edit(model, at_step(desc, step as f32, positions));
     }
-    rules.operate(ui, &shown.response, None);
-    rules.finish(ui, shown.response)
+    rules.operate(ui, model, &shown.response, None);
+    rules.finish(ui, model, shown.response)
 }

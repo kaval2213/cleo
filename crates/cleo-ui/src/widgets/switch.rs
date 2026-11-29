@@ -49,14 +49,14 @@ pub fn switch(ui: &mut Ui, model: &mut Model, strings: &Strings, param: Param<'_
             // A key's click, or the on and off button: the next position.
             _ => (step_of(desc, rules.value, positions) + 1) % positions,
         };
-        rules.edit(at_step(desc, next as f32, positions));
+        rules.edit(model, at_step(desc, next as f32, positions));
     }
-    rules.operate(ui, &response, None);
+    rules.operate(ui, model, &response, None);
     if ui.is_rect_visible(rect) {
         let selected = step_of(desc, rules.value, positions);
         draw(ui, &response, galleys, selected, on_off, segment);
     }
-    rules.finish(ui, response)
+    rules.finish(ui, model, response)
 }
 
 fn draw(

@@ -18,9 +18,10 @@ struct Learn {
     target: Option<Id>,
     /// The pass it last showed in: a click closing it still opens it on the control clicked.
     shown: Option<u64>,
-    row: Row,
-    /// Learn waits for the engine's next CC.
-    waiting: bool,
+    /// One a learnable value of the control.
+    rows: Vec<Row>,
+    /// The row whose Learn waits for the engine's next CC.
+    waiting: Option<usize>,
     /// The controller the engine reported, for the popup's next pass.
     learnt: Option<(PortId, u8, u8)>,
 }
@@ -60,7 +61,7 @@ fn open(ctx: &Context, learn: &Learn) -> bool {
 /// The engine's learned controller, from `Model::drain_recorded`, for the waiting popup.
 pub fn learnt(ctx: &Context, controller: (PortId, u8, u8)) {
     let mut learn = state(ctx);
-    if learn.waiting {
+    if learn.waiting.is_some() {
         learn.learnt = Some(controller);
         store(ctx, learn);
     }
@@ -82,21 +83,29 @@ pub(super) fn is_open_on(ctx: &Context, control: Id) -> bool {
     (learn.target == Some(control)) && open(ctx, &learn)
 }
 
-/// Opens the popup on `control`, its row as the song holds it.
-pub(super) fn open_on(ctx: &Context, model: &mut Model, control: Id, strip: StripId, of: Control) {
-    if state(ctx).waiting {
+/// Opens the popup on the widget `widget`, a row for each of `controls` as the song holds it.
+pub(super) fn open_on(
+    ctx: &Context,
+    model: &mut Model,
+    widget: Id,
+    strip: StripId,
+    controls: &[Control],
+) {
+    if state(ctx).waiting.is_some() {
         model.remote().send(Command::LearnNext(false));
     }
-    let row = learned(model, strip, of).map_or_else(Row::default, |learned| Row {
-        on: true,
-        port: learned.port.clone(),
-        channel: learned.channel,
-        controller: learned.controller,
-    });
+    let row = |control| {
+        learned(model, strip, control).map_or_else(Row::default, |learned| Row {
+            on: true,
+            port: learned.port.clone(),
+            channel: learned.channel,
+            controller: learned.controller,
+        })
+    };
     let learn = Learn {
-        target: Some(control),
+        target: Some(widget),
         shown: Some(ctx.cumulative_pass_nr()),
-        row,
+        rows: controls.iter().copied().map(row).collect(),
         ..Learn::default()
     };
     store(ctx, learn);
@@ -111,101 +120,127 @@ pub(super) fn learned(model: &Model, strip: StripId, control: Control) -> Option
     all.iter().find(|learned| learned.control == control)
 }
 
-/// The popup under `response` while it is open on it; Escape or a click outside closes it,
-/// keeping what it set.
+/// The popup under `response` while it is open on it, a row for each of `controls`, named by
+/// `names` when there are several; Escape or a click outside closes it, keeping what it set.
 pub(super) fn popup(
     ctx: &Context,
     model: &mut Model,
     strings: &Strings,
     response: &Response,
     strip: StripId,
-    control: Control,
+    controls: &[Control],
+    names: &[String],
 ) {
     let mut learn = state(ctx);
     if learn.target != Some(response.id) {
         return;
     }
-    if let Some((port, channel, controller)) = learn.learnt.take() {
+    if let Some((port, channel, controller)) = learn.learnt.take()
+        && let Some(waiting) = learn.waiting
+    {
         if controller > CONTROLLERS {
             model.remote().send(Command::LearnNext(true));
         } else {
             let port = (model.inputs().iter())
                 .find(|(id, _)| *id == port)
                 .map(|(_, name)| name.clone());
-            learn.row = Row {
+            learn.rows[waiting] = Row {
                 on: true,
                 port,
                 channel: Some(channel),
                 controller,
             };
-            learn.waiting = false;
-            set(model, strip, control, &learn.row);
+            learn.waiting = None;
+            set(model, strip, controls[waiting], &learn.rows[waiting]);
         }
     }
-    let mut row = learn.row.clone();
-    let mut toggle = false;
+    let mut rows = learn.rows.clone();
+    let mut toggled = None;
     let shown = Popup::from_response(response)
         .id(response.id.with("learn"))
         .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
         .show(|ui| {
-            ui.horizontal(|ui| {
-                ui.checkbox(&mut row.on, strings.get(keys::LEARN_ON));
-                let any = strings.get(keys::LEARN_ANY);
-                let port = ui.label(strings.get(keys::LEARN_PORT));
-                ComboBox::from_id_salt("port")
-                    .selected_text(row.port.clone().unwrap_or_else(|| any.clone()))
-                    .show_ui(ui, |ui| {
-                        ui.selectable_value(&mut row.port, None, any.as_str());
-                        for (_, name) in model.inputs() {
-                            ui.selectable_value(&mut row.port, Some(name.clone()), name);
+            for (index, row) in rows.iter_mut().enumerate() {
+                let waiting = learn.waiting == Some(index);
+                ui.push_id(index, |ui| {
+                    ui.horizontal(|ui| {
+                        if controls.len() > 1 {
+                            ui.label(&names[index]);
                         }
-                    })
-                    .response
-                    .labelled_by(port.id);
-                let channel = |channel: Option<u8>| match channel {
-                    None => any.clone(),
-                    Some(channel) => (channel + 1).to_string(),
-                };
-                let label = ui.label(strings.get(keys::LEARN_CHANNEL));
-                ComboBox::from_id_salt("channel")
-                    .selected_text(channel(row.channel))
-                    .show_ui(ui, |ui| {
-                        for option in std::iter::once(None).chain((0..16).map(Some)) {
-                            ui.selectable_value(&mut row.channel, option, channel(option));
+                        if show_row(ui, model, strings, row, waiting) {
+                            toggled = Some(index);
                         }
-                    })
-                    .response
-                    .labelled_by(label.id);
-                let label = ui.label(strings.get(keys::LEARN_CONTROLLER));
-                // A saved controller above the range shows as it is.
-                let controller = DragValue::new(&mut row.controller)
-                    .range(0..=CONTROLLERS)
-                    .clamp_existing_to_range(false);
-                ui.add(controller).labelled_by(label.id);
-                toggle = (ui.selectable_label(learn.waiting, strings.get(keys::LEARN))).clicked();
-            });
+                    });
+                });
+            }
         });
-    if row != learn.row {
-        set(model, strip, control, &row);
-        learn.row = row;
+    for (index, row) in rows.into_iter().enumerate() {
+        if row != learn.rows[index] {
+            set(model, strip, controls[index], &row);
+            learn.rows[index] = row;
+        }
     }
-    if toggle {
-        learn.waiting = !learn.waiting;
-        model.remote().send(Command::LearnNext(learn.waiting));
+    if let Some(index) = toggled {
+        learn.waiting = if learn.waiting == Some(index) {
+            None
+        } else {
+            Some(index)
+        };
+        model
+            .remote()
+            .send(Command::LearnNext(learn.waiting.is_some()));
     }
     learn.shown = Some(ctx.cumulative_pass_nr());
     if shown.is_some_and(|shown| shown.response.should_close()) {
-        if learn.waiting {
+        if learn.waiting.is_some() {
             model.remote().send(Command::LearnNext(false));
         }
         learn.target = None;
-        learn.waiting = false;
+        learn.waiting = None;
     }
     // The app drains the engine's report in the next frame's logic.
-    if learn.waiting {
+    if learn.waiting.is_some() {
         ctx.request_repaint_after(super::FRAME);
     }
     store(ctx, learn);
+}
+
+/// On, the port, the channel, the controller and Learn; whether Learn was clicked.
+fn show_row(ui: &mut Ui, model: &Model, strings: &Strings, row: &mut Row, waiting: bool) -> bool {
+    ui.checkbox(&mut row.on, strings.get(keys::LEARN_ON));
+    let any = strings.get(keys::LEARN_ANY);
+    let port = ui.label(strings.get(keys::LEARN_PORT));
+    ComboBox::from_id_salt("port")
+        .selected_text(row.port.clone().unwrap_or_else(|| any.clone()))
+        .show_ui(ui, |ui| {
+            ui.selectable_value(&mut row.port, None, any.as_str());
+            for (_, name) in model.inputs() {
+                ui.selectable_value(&mut row.port, Some(name.clone()), name);
+            }
+        })
+        .response
+        .labelled_by(port.id);
+    let channel = |channel: Option<u8>| match channel {
+        None => any.clone(),
+        Some(channel) => (channel + 1).to_string(),
+    };
+    let label = ui.label(strings.get(keys::LEARN_CHANNEL));
+    ComboBox::from_id_salt("channel")
+        .selected_text(channel(row.channel))
+        .show_ui(ui, |ui| {
+            for option in std::iter::once(None).chain((0..16).map(Some)) {
+                ui.selectable_value(&mut row.channel, option, channel(option));
+            }
+        })
+        .response
+        .labelled_by(label.id);
+    let label = ui.label(strings.get(keys::LEARN_CONTROLLER));
+    // A saved controller above the range shows as it is.
+    let controller = DragValue::new(&mut row.controller)
+        .range(0..=CONTROLLERS)
+        .clamp_existing_to_range(false);
+    ui.add(controller).labelled_by(label.id);
+    (ui.selectable_label(waiting, strings.get(keys::LEARN))).clicked()
 }
 
 fn set(model: &mut Model, strip: StripId, control: Control, row: &Row) {
