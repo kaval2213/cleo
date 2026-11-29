@@ -4,13 +4,18 @@ use super::{MIN_WIDTH, Zoom, ZoomWheel, row_height, zoomed_offset};
 use crate::dialogs::bar_name;
 use crate::state::UiState;
 use crate::theme::palette;
-use crate::widgets::pattern_name;
-use crate::{Strings, keys};
-use cleo_engine::{BARS, Lane, NodeId, PatternScore, SeqKind, Sequence, StripId};
-use cleo_model::{Colour, Song};
+use crate::widgets::{self, Axis, METER_RANGE, Param, Size, pattern_name};
+use crate::{Strings, keys, mixer};
+use cleo_engine::{
+    BARS, Control, Lane, NodeId, PatternScore, SeqKind, Sequence, StripControl, StripId,
+    StripSettings,
+};
+use cleo_model::{Colour, Model, Song};
+use cleo_module::Kind;
 use egui::{
-    Align2, Color32, FontId, Layout, Painter, Pos2, Rect, Response, ScrollArea, Sense, Shape,
-    Stroke, StrokeKind, Ui, UiBuilder, Vec2, WidgetInfo, accesskit::Role, pos2, vec2,
+    Align, Align2, Color32, ComboBox, FontId, Label, Layout, Painter, Pos2, Rect, Response,
+    ScrollArea, Sense, Shape, Stroke, StrokeKind, Ui, UiBuilder, Vec2, WidgetInfo, accesskit::Role,
+    pos2, vec2,
 };
 use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -61,6 +66,14 @@ pub(crate) struct TrackSelection {
 }
 
 impl TrackSelection {
+    /// Every bar of the row.
+    pub(crate) fn row(row: Row) -> Self {
+        Self {
+            anchor: (row, 0),
+            head: (row, BARS - 1),
+        }
+    }
+
     /// Every bar of every row from the first.
     pub(crate) fn all(rows: &[Row]) -> Self {
         Self {
@@ -276,15 +289,25 @@ impl TrackView {
     }
 }
 
-/// True when a selection gesture ended, which focuses the view.
+/// What the view's gestures ask of the app.
+pub(crate) struct Shown {
+    /// A selection gesture ended, which focuses the view.
+    pub(crate) focused: bool,
+    /// The track a header selected, for the rack.
+    pub(crate) picked: Option<NodeId>,
+}
+
+/// `selected` is the rack's selection.
 pub(crate) fn show(
     ui: &mut Ui,
-    song: &Song,
+    model: &mut Model,
     strings: &Strings,
     view: &mut TrackView,
     state: &mut UiState,
     selection: &mut Option<TrackSelection>,
-) -> bool {
+    selected: Option<NodeId>,
+) -> Shown {
+    let song = model.song();
     let full = ui.available_rect_before_wrap();
     let bottom = ui.spacing().interact_size.y;
     let top = full.top() + LOOP_BAR + RULER;
@@ -365,9 +388,20 @@ pub(crate) fn show(
         })
     });
     view.offset = output.inner.state.clamped_offset();
-    headers(ui, song, strings, &rows, full, lanes, view.offset.y, size.y);
     ruler(ui, full, lanes, view.offset.x, size.x);
-    output.inner.inner
+    let column = Rect::from_x_y_ranges(full.left()..=lanes.left(), lanes.y_range());
+    let (y, height) = (view.offset.y, size.y);
+    let picked = headers(ui, model, strings, &rows, column, y, height, selected);
+    if let Some(row) = picked {
+        *selection = Some(TrackSelection::row(row));
+    }
+    Shown {
+        focused: output.inner.inner || picked.is_some(),
+        picked: picked.and_then(|row| match row {
+            Row::Track(uid) => Some(uid),
+            Row::Beatrice | Row::Master => None,
+        }),
+    }
 }
 
 /// The selection's outline over its cells, from the lanes' origin.
@@ -566,39 +600,192 @@ fn curve(painter: &Painter, rect: Rect, lane: &Lane, bar: usize, colour: Color32
     painter.add(Shape::line(points, Stroke::new(1.0, colour)));
 }
 
-/// Each row's name beside its lane, scrolled with the lanes.
+/// The headers beside their lanes, scrolled with them; the row whose free area was clicked
+/// or whose track was armed.
 #[expect(
     clippy::too_many_arguments,
     reason = "the view's layout, read once a frame"
 )]
 fn headers(
-    ui: &Ui,
-    song: &Song,
+    ui: &mut Ui,
+    model: &mut Model,
     strings: &Strings,
     rows: &[Row],
-    full: Rect,
-    lanes: Rect,
+    column: Rect,
     offset: f32,
     height: f32,
-) {
-    let column = Rect::from_x_y_ranges(full.left()..=lanes.left(), lanes.y_range());
-    let painter = ui.painter().with_clip_rect(column);
-    let font = FontId::proportional(12.0);
+    selected: Option<NodeId>,
+) -> Option<Row> {
+    let mut picked = None;
     for index in visible(
-        (offset..=offset + lanes.height()).into(),
+        (offset..=offset + column.height()).into(),
         height,
         rows.len(),
     ) {
-        let name = row_name(song, strings, rows[index]);
-        let top = lanes.top() + index as f32 * height - offset;
-        let at = pos2(column.left() + 4.0, top + height.min(18.0) / 2.0);
-        painter.text(
-            at,
-            Align2::LEFT_CENTER,
-            name,
-            font.clone(),
-            ui.visuals().text_color(),
-        );
+        let row = rows[index];
+        let top = column.top() + index as f32 * height - offset;
+        let rect = Rect::from_min_size(pos2(column.left(), top), vec2(HEADER, height));
+        let mut ui = ui.new_child(UiBuilder::new().max_rect(rect).id_salt(("header", row)));
+        ui.set_clip_rect(rect.intersect(column));
+        if header(&mut ui, model, strings, row, selected) {
+            picked = Some(row);
+        }
+    }
+    picked
+}
+
+/// The name, mute and solo on the first line.
+const LINE: f32 = ROWS.0;
+/// Below the line, from the header's top left: the arm switch over the channel, pan over
+/// volume, the meter.
+const ARM: Rect = Rect::from_min_max(pos2(2.0, 17.0), pos2(56.0, 35.0));
+const CHANNEL: Rect = Rect::from_min_max(pos2(2.0, 37.0), pos2(56.0, 55.0));
+const PAN: Rect = Rect::from_min_max(pos2(58.0, 17.0), pos2(82.0, 41.0));
+const VOLUME: Rect = Rect::from_min_max(pos2(58.0, 43.0), pos2(82.0, 67.0));
+const METER: Pos2 = pos2(84.0, 17.0);
+const METER_LENGTH: f32 = 50.0;
+
+/// One row's header, each control shown where it fits; true when its free area was clicked
+/// or its track armed.
+fn header(
+    ui: &mut Ui,
+    model: &mut Model,
+    strings: &Strings,
+    row: Row,
+    selected: Option<NodeId>,
+) -> bool {
+    let rect = ui.max_rect();
+    let free = ui.interact(rect, ui.make_persistent_id("free"), Sense::click());
+    let uid = match row {
+        Row::Track(uid) => Some(uid),
+        Row::Beatrice | Row::Master => None,
+    };
+    if (uid.is_some()) && (uid == selected) {
+        let fill = ui.visuals().selection.bg_fill.gamma_multiply(0.35);
+        ui.painter().rect_filled(rect, 0.0, fill);
+    }
+    let stroke = ui.visuals().widgets.noninteractive.bg_stroke;
+    ui.painter()
+        .hline(rect.x_range(), rect.bottom() - 0.5, stroke);
+    ui.spacing_mut().button_padding = vec2(2.0, 0.0);
+    let strip = match row {
+        Row::Track(uid) => Some(StripId::Node(uid)),
+        Row::Beatrice => None,
+        Row::Master => Some(StripId::Master),
+    };
+    let name = row_name(model.song(), strings, row);
+    let group = strings.get(keys::STRIP_GROUP);
+    let named = |key: &str| format!("{name} · {group} · {}", strings.get(key));
+    let line = Rect::from_min_size(Pos2::ZERO, vec2(HEADER, LINE));
+    place(ui, line, Layout::right_to_left(Align::Center), |ui| {
+        if let Some(strip) = strip {
+            if let Some(uid) = uid {
+                let solo = model.song().track(uid).solo;
+                let text = strings.get(keys::STRIP_SOLO_SHORT);
+                if mixer::toggle(ui, solo, &text, named(keys::STRIP_SOLO)) {
+                    model.set_solo(uid, !solo);
+                }
+            }
+            let muted = strip_settings(model, strip).muted;
+            let text = strings.get(keys::STRIP_MUTE_SHORT);
+            if mixer::toggle(ui, muted, &text, named(keys::STRIP_MUTE)) {
+                model.set_strip(strip, StripControl::Mute(!muted));
+            }
+        }
+        ui.with_layout(Layout::left_to_right(Align::Center), |ui| match uid {
+            Some(uid) => {
+                widgets::name_field(ui, model, strings, uid);
+            }
+            None => {
+                ui.add(Label::new(&name).truncate());
+            }
+        });
+    });
+    let mut picked = free.clicked();
+    let Some(strip) = strip else {
+        return picked;
+    };
+    let param = |control| Param {
+        strip,
+        control,
+        group: Some(&group),
+    };
+    let top_down = Layout::top_down(Align::Min);
+    for (at, control) in [(PAN, Control::Pan), (VOLUME, Control::Volume)] {
+        place(ui, at, top_down, |ui| {
+            widgets::knob(ui, model, strings, param(control), Size::Small);
+        });
+    }
+    let length = (rect.height() - METER.y - 2.0).min(METER_LENGTH);
+    let meter = Rect::from_min_size(METER, vec2(HEADER - METER.x, length));
+    place(ui, meter, top_down, |ui| {
+        let peaks = model.values(strip).expect("a live strip").peaks();
+        widgets::meter(ui, &peaks, METER_RANGE, Axis::Vertical, length);
+    });
+    let Some(uid) = uid else {
+        return picked;
+    };
+    if model.song().track(uid).module.module_type().kind != Kind::Instrument {
+        return picked;
+    }
+    let armed = model.armed(uid);
+    let label = format!("{name} · {}", strings.get(keys::TRACK_ARM_LABEL));
+    place(ui, ARM, top_down, |ui| {
+        ui.spacing_mut().button_padding = vec2(4.0, 1.0);
+        if mixer::toggle(ui, armed, &strings.get(keys::TRACK_ARM), label) {
+            model.arm(uid, !armed);
+            picked |= !armed;
+        }
+    });
+    if (armed) || (selected == Some(uid)) {
+        place(ui, CHANNEL, top_down, |ui| {
+            channel(ui, model, strings, uid, &name);
+        });
+    }
+    picked
+}
+
+/// Adds to a child over `at` (from the header's top left) when the header holds it whole.
+fn place(ui: &mut Ui, at: Rect, layout: Layout, add: impl FnOnce(&mut Ui)) {
+    let header = ui.max_rect();
+    let rect = at.translate(header.min.to_vec2());
+    if header.contains_rect(rect) {
+        add(&mut ui.new_child(UiBuilder::new().max_rect(rect).layout(layout)));
+    }
+}
+
+fn strip_settings(model: &Model, strip: StripId) -> StripSettings {
+    match strip {
+        StripId::Master => model.song().master.strip,
+        StripId::Node(uid) => model.song().track(uid).strip,
+    }
+}
+
+/// The instrument's MIDI channel, All or 1–16.
+fn channel(ui: &mut Ui, model: &mut Model, strings: &Strings, uid: NodeId, name: &str) {
+    let current = model.song().track(uid).channel;
+    let text = |channel: Option<u8>| {
+        channel.map_or_else(
+            || strings.get(keys::TRACK_CHANNEL_ALL),
+            |channel| (channel + 1).to_string(),
+        )
+    };
+    let shown = ComboBox::from_id_salt(("channel", uid))
+        .width(ui.available_width())
+        .selected_text(text(current))
+        .show_ui(ui, |ui| {
+            (std::iter::once(None).chain((0..16).map(Some)))
+                .filter(|&channel| {
+                    (ui.selectable_label(channel == current, text(channel))).clicked()
+                })
+                .last()
+        });
+    let label = format!("{name} · {}", strings.get(keys::TRACK_CHANNEL));
+    (ui.ctx()).accesskit_node_builder(shown.response.id, |node| node.set_label(label.as_str()));
+    if let Some(Some(channel)) = shown.inner
+        && (channel != current)
+    {
+        model.set_channel(uid, channel);
     }
 }
 
@@ -639,7 +826,7 @@ mod tests {
     use crate::app::tests::harness;
     use cleo_modules::ModuleState;
     use egui::{Event, Key, Modifiers, MouseWheelUnit, TouchPhase};
-    use egui_kittest::kittest::Queryable;
+    use egui_kittest::kittest::{NodeT, Queryable};
 
     fn song() -> Song {
         let mut song = Song::new(120);
@@ -884,5 +1071,79 @@ mod tests {
             Some((1..=2, 0..=1)),
             "the first bar"
         );
+    }
+
+    /// Rows tall enough for every header control, the side and bottom panels hidden.
+    fn headers_harness() -> (Option<cleo_engine::Engine>, AppHarness) {
+        let mut engine = None;
+        let mut state = UiState::default();
+        (state.browser.shown, state.rack.shown, state.bottom.shown) = (false, false, false);
+        state.row_height = 70.0;
+        let mut harness = harness(&mut engine, state);
+        harness.run();
+        (engine, harness)
+    }
+
+    fn click(harness: &mut AppHarness, pos: Pos2) {
+        harness.event(Event::PointerMoved(pos));
+        harness.event(button(pos, true));
+        harness.run();
+        harness.event(button(pos, false));
+        harness.run();
+    }
+
+    fn probe(harness: &mut AppHarness) -> NodeId {
+        harness.state_mut().model_mut().song().tracks[0].uid
+    }
+
+    #[test]
+    fn bar_click_keeps_an_armed_track_armed() {
+        let (_engine, mut harness) = headers_harness();
+        harness.get_by_label("Probe · Arm MIDI").click();
+        harness.run();
+        let uid = probe(&mut harness);
+        assert!(harness.state_mut().model_mut().armed(uid));
+        assert_eq!(harness.state().selected, Some(uid), "arming selects");
+        assert_eq!(selected(&mut harness), Some((0..=0, 0..=BARS - 1)));
+        assert!(
+            harness.query_by_label("Probe · MIDI channel").is_some(),
+            "the channel shows"
+        );
+        let grid = harness.get_by_role(Role::Grid).rect().min;
+        click(&mut harness, grid + vec2(5.5 * 20.0, 1.5 * 70.0));
+        assert_eq!(selected(&mut harness), Some((1..=1, 5..=5)));
+        assert!(harness.state_mut().model_mut().armed(uid), "still armed");
+    }
+
+    #[test]
+    fn header_click_selects_the_tracks_bars_and_its_module() {
+        let (_engine, mut harness) = headers_harness();
+        assert!(
+            harness.query_by_label("Probe · MIDI channel").is_none(),
+            "no channel while unselected"
+        );
+        let grid = harness.get_by_role(Role::Grid).rect().min;
+        click(&mut harness, grid + vec2(30.0 - HEADER, 62.0));
+        let uid = probe(&mut harness);
+        assert_eq!(harness.state().selected, Some(uid));
+        assert_eq!(selected(&mut harness), Some((0..=0, 0..=BARS - 1)));
+        assert_eq!(
+            harness.state_mut().model_mut().owner(),
+            None,
+            "the view owns the clipboard"
+        );
+        assert!(!harness.state_mut().model_mut().armed(uid));
+    }
+
+    #[test]
+    fn header_pan_tooltip_names_the_track() {
+        let (_engine, mut harness) = headers_harness();
+        let pan = harness.get_by_label("Probe · Strip · Pan").rect().center();
+        harness.hover_at(pan);
+        harness.run();
+        let tooltip = (harness.get_all_by_label_contains("Probe · Strip · Pan"))
+            .find(|node| node.accesskit_node().role() == Role::Label);
+        let text = tooltip.expect("the tooltip").value().unwrap();
+        assert_eq!(text.lines().next(), Some("Probe · Strip · Pan"));
     }
 }

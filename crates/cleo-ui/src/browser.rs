@@ -388,6 +388,7 @@ fn digits(chars: &mut std::iter::Peekable<std::str::Chars<'_>>) -> String {
 pub(crate) mod tests {
     use super::read_folder;
     use crate::App;
+    use crate::app::tests::in_pane;
     use crate::state::{BrowserTab, MIN_WINDOW, UiState};
     use cleo_engine::{Engine, EngineSetup};
     use cleo_model::{Broken, FilePreferences, Model, Song};
@@ -570,7 +571,7 @@ pub(crate) mod tests {
         let mut engine = None;
         let mut harness = harness(&mut engine);
         let entry = harness.get_by_label("Probe").rect().center();
-        let lead = harness.get_by_role_and_label(Role::Label, "Lead").rect();
+        let lead = in_pane(&harness, "Rack", Role::Label, "Lead").rect();
         // Stepped: the entry's tooltip keeps repainting.
         harness.hover_at(entry);
         button(&mut harness, entry, true);

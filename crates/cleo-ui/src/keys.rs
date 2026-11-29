@@ -106,6 +106,10 @@ keys! {
     ROWS_IN = "track-rows-in",
     ROWS_OUT = "track-rows-out",
     TRACK_SELECTION = "track-selection",
+    TRACK_ARM = "track-arm",
+    TRACK_ARM_LABEL = "track-arm-label",
+    TRACK_CHANNEL = "track-channel",
+    TRACK_CHANNEL_ALL = "track-channel-all",
     MIXER = "tab-mixer",
     PIANO_ROLL = "tab-piano-roll",
     CLOSE = "dialog-close",
@@ -270,6 +274,8 @@ keys! {
     STRIP_EQUALISER = "strip-equaliser",
     STRIP_MUTE = "strip-mute",
     STRIP_SOLO = "strip-solo",
+    STRIP_MUTE_SHORT = "strip-mute-short",
+    STRIP_SOLO_SHORT = "strip-solo-short",
 }
 
 /// The names of the model's undo steps.

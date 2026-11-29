@@ -15,6 +15,10 @@ track-selection = { $name }, { $bars ->
     [one] 1 track
    *[other] { $tracks } tracks
 }
+track-arm = MIDI
+track-arm-label = Arm MIDI
+track-channel = MIDI channel
+track-channel-all = All
 tab-mixer = Mixer
 tab-piano-roll = Piano roll
 window-title = { $song } — Cleo
@@ -208,6 +212,8 @@ strip-pre = Pre
 strip-equaliser = Equaliser
 strip-mute = Mute
 strip-solo = Solo
+strip-mute-short = M
+strip-solo-short = S
 
 ## Dialogs
 

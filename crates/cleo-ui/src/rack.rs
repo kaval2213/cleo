@@ -119,6 +119,7 @@ fn header(ui: &mut Ui, model: &mut Model, strings: &Strings, uid: NodeId) -> Opt
 #[cfg(test)]
 mod tests {
     use crate::App;
+    use crate::app::tests::in_pane;
     use crate::state::{MIN_WINDOW, UiState};
     use crate::widgets::ModuleDrag;
     use cleo_engine::{Engine, EngineSetup, NodeId};
@@ -181,7 +182,7 @@ mod tests {
 
     /// A press on the panel's frame left of its name, which leaves the focus where it was.
     fn press_frame(harness: &mut Harness<'_, App>, name: &str) {
-        let rect = harness.get_by_role_and_label(Role::Label, name).rect();
+        let rect = in_pane(harness, "Rack", Role::Label, name).rect();
         let pos = rect.left_center() - vec2(3.0, 0.0);
         harness.hover_at(pos);
         button(harness, pos, true);
@@ -199,7 +200,7 @@ mod tests {
         assert_eq!(app.selected, Some(echo));
         assert_eq!(app.model_mut().owner(), Some(Owner::Module(echo)));
 
-        harness.get_by_role_and_label(Role::Label, "Hall").click();
+        in_pane(&harness, "Rack", Role::Label, "Hall").click();
         harness.run();
         let hall = uid(&mut harness, "Hall");
         assert_eq!(harness.state().selected, Some(hall), "a press on a widget");
@@ -249,7 +250,7 @@ mod tests {
             button(harness, pos, false);
             harness.run();
         };
-        let echo = harness.get_by_role_and_label(Role::Label, "Echo").rect();
+        let echo = in_pane(&harness, "Rack", Role::Label, "Echo").rect();
         drop_at(&mut harness, echo.center());
         assert_eq!(
             names(&mut harness),

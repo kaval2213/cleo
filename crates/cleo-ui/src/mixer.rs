@@ -226,7 +226,7 @@ fn send<'g>(
 
 /// A toggle button showing `text`, named `label` for the tooltip and AccessKit; true when
 /// clicked.
-fn toggle(ui: &mut Ui, on: bool, text: &str, label: String) -> bool {
+pub(crate) fn toggle(ui: &mut Ui, on: bool, text: &str, label: String) -> bool {
     let response = ui.add(Button::new(text).selected(on));
     (ui.ctx()).accesskit_node_builder(response.id, |node| node.set_label(label.as_str()));
     response.on_hover_text(label).clicked()
@@ -235,6 +235,7 @@ fn toggle(ui: &mut Ui, on: bool, text: &str, label: String) -> bool {
 #[cfg(test)]
 mod tests {
     use crate::App;
+    use crate::app::tests::in_pane;
     use crate::state::{MIN_WINDOW, UiState};
     use cleo_engine::{Engine, EngineSetup, NodeId, SendSettings};
     use cleo_model::{FilePreferences, Model, Song};
@@ -349,7 +350,7 @@ mod tests {
     fn master_has_no_sends_and_no_solo() {
         let mut engine = None;
         let harness = harness(&mut engine);
-        assert!(harness.query_by_label("Master · Strip · Mute").is_some());
+        in_pane(&harness, "Mixer", Role::Button, "Master · Strip · Mute");
         assert!(harness.query_by_label("Master · Strip · Volume").is_some());
         assert!(harness.query_by_label("Master · Strip · Solo").is_none());
         assert!(
@@ -358,7 +359,7 @@ mod tests {
                 .is_none(),
             "no sends"
         );
-        assert!(harness.query_by_label("Probe · Strip · Solo").is_some());
+        in_pane(&harness, "Mixer", Role::Button, "Probe · Strip · Solo");
     }
 
     fn button(pos: Pos2, pressed: bool) -> Event {
@@ -375,7 +376,7 @@ mod tests {
         let mut names: Vec<(f32, String)> = ["Probe", "Echo", "Hall"]
             .into_iter()
             .map(|name| {
-                let node = harness.get_by_role_and_label(Role::Label, name);
+                let node = in_pane(harness, "Mixer", Role::Label, name);
                 (node.rect().left(), name.to_owned())
             })
             .collect();
@@ -387,11 +388,10 @@ mod tests {
     fn strip_drag_moves_the_track_in_both_views() {
         let mut engine = None;
         let mut harness = harness(&mut engine);
-        let probe = harness.get_by_role_and_label(Role::Label, "Probe").rect();
+        let probe = in_pane(&harness, "Mixer", Role::Label, "Probe").rect();
         // The name field's background, right of the name.
         let from = probe.right_center() + vec2(8.0, 0.0);
-        let to = harness
-            .get_by_role_and_label(Role::Label, "Hall")
+        let to = in_pane(&harness, "Mixer", Role::Label, "Hall")
             .rect()
             .center();
         harness.hover_at(from);
@@ -416,7 +416,7 @@ mod tests {
             "the mixer follows the song's one list"
         );
 
-        let name = harness.get_by_role_and_label(Role::Label, "Probe");
+        let name = in_pane(&harness, "Mixer", Role::Label, "Probe");
         name.click();
         name.click();
         harness.run();

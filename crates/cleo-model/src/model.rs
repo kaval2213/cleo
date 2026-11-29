@@ -40,6 +40,8 @@ pub struct Model {
     inputs: Vec<(PortId, String)>,
     /// Listen's kernel bank, built at the first listen and kept by New and Open.
     interpolator: Option<Arc<Interpolator>>,
+    /// The tracks taking MIDI input on channel All; not saved.
+    armed: Vec<NodeId>,
 }
 
 struct HeldNote {
@@ -81,6 +83,7 @@ impl Model {
                 owner: None,
                 inputs: Vec::new(),
                 interpolator: None,
+                armed: Vec::new(),
             },
             engine,
         )
@@ -571,6 +574,7 @@ impl Model {
         if self.owner == Some(Owner::Module(uid)) {
             self.owner = None;
         }
+        self.armed.retain(|&armed| armed != uid);
         self.song.remove(uid);
         self.remote.send(Command::Remove(uid));
         self.send_mutes();
@@ -836,6 +840,35 @@ impl Model {
         self.song.track_mut(uid).solo = solo;
         self.send_mutes();
         self.edits += 1;
+    }
+
+    /// Whether the instrument takes MIDI input on channel All.
+    pub fn armed(&self, uid: NodeId) -> bool {
+        self.armed.contains(&uid)
+    }
+
+    /// Arming is not saved, so it marks nothing modified.
+    pub fn arm(&mut self, uid: NodeId, on: bool) {
+        self.armed.retain(|&armed| armed != uid);
+        if on {
+            self.armed.push(uid);
+        }
+        self.send_midi(uid);
+    }
+
+    /// The instrument's channel 0–15, `None` for All; not an undo step.
+    pub fn set_channel(&mut self, uid: NodeId, channel: Option<u8>) {
+        self.song.track_mut(uid).channel = channel;
+        self.send_midi(uid);
+        self.edits += 1;
+    }
+
+    fn send_midi(&mut self, uid: NodeId) {
+        self.remote.send(Command::TrackMidi {
+            node: uid,
+            channel: self.song.track(uid).channel,
+            armed: self.armed(uid),
+        });
     }
 
     /// The driver's channel counts, which the routing's driver indexes are below.
@@ -1802,6 +1835,20 @@ mod tests {
         assert_eq!(model.song().track(uid).name, "Lead");
         assert!(model.modified());
         assert_eq!(model.undo_name(), None);
+    }
+
+    #[test]
+    fn arming_marks_nothing_modified_and_the_channel_does() {
+        let (mut model, uid) = probe_model();
+        model.arm(uid, true);
+        assert!(model.armed(uid));
+        assert!(!model.modified());
+        model.set_channel(uid, Some(3));
+        assert_eq!(model.song().track(uid).channel, Some(3));
+        assert!(model.armed(uid), "the channel keeps the arming");
+        assert!(model.modified());
+        model.arm(uid, false);
+        assert!(!model.armed(uid));
     }
 
     #[test]

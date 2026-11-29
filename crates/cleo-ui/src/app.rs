@@ -1147,34 +1147,7 @@ impl eframe::App for App {
         let state = &mut self.state;
         let (model, notices) = (&mut self.model, &mut self.notices);
         // First, so it spans the side panels too.
-        if state.bottom.shown {
-            let shown = Panel::bottom("bottom")
-                .resizable(true)
-                .default_size(state.bottom.size)
-                .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.selectable_value(&mut state.tab, Tab::Mixer, strings.get(keys::MIXER));
-                        ui.selectable_value(
-                            &mut state.tab,
-                            Tab::PianoRoll,
-                            strings.get(keys::PIANO_ROLL),
-                        );
-                    });
-                    match state.tab {
-                        Tab::Mixer => {
-                            let rows = state.equaliser_rows;
-                            if let Some(error) = mixer::show(ui, model, strings, rows) {
-                                notices.push(Notice::failure(strings, &error));
-                            }
-                        }
-                        // shortcut: the piano roll's tab is empty until its step.
-                        Tab::PianoRoll => {
-                            ui.take_available_space();
-                        }
-                    }
-                });
-            state.bottom.size = shown.response.rect.height();
-        }
+        bottom(ui, strings, state, model, notices);
         let label = strings.get(keys::BROWSER);
         let mut browsed = browser::Asked::default();
         let listening = listening(self.listened.as_ref(), model.remote().previewing());
@@ -1220,13 +1193,17 @@ impl eframe::App for App {
         }
         self.import(browsed.dropped);
         let strings = &self.strings;
-        let (song, view, state) = (self.model.song(), &mut self.track_view, &mut self.state);
-        let selection = &mut self.track_selection;
+        let (model, view, state) = (&mut self.model, &mut self.track_view, &mut self.state);
+        let (selection, selected) = (&mut self.track_selection, self.selected);
         let tracks = CentralPanel::default().show(ui, |ui| {
-            track_view::show(ui, song, strings, view, state, selection)
+            track_view::show(ui, model, strings, view, state, selection, selected)
         });
         name(&tracks.response, &strings.get(keys::TRACKS));
-        if tracks.inner {
+        if let Some(uid) = tracks.inner.picked {
+            rack::select(&mut self.model, &mut self.selected, uid);
+            self.rack.scroll_to = Some(uid);
+        }
+        if tracks.inner.focused {
             self.model.set_owner(None);
         }
         self.scope_windows(&ctx);
@@ -1237,6 +1214,50 @@ impl eframe::App for App {
             }
         }
     }
+}
+
+/// The bottom panel: the Mixer and Piano roll tabs, named by the shown tab.
+fn bottom(
+    ui: &mut Ui,
+    strings: &Strings,
+    state: &mut UiState,
+    model: &mut Model,
+    notices: &mut Vec<Notice>,
+) {
+    if !state.bottom.shown {
+        return;
+    }
+    let shown = Panel::bottom("bottom")
+        .resizable(true)
+        .default_size(state.bottom.size)
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.selectable_value(&mut state.tab, Tab::Mixer, strings.get(keys::MIXER));
+                ui.selectable_value(
+                    &mut state.tab,
+                    Tab::PianoRoll,
+                    strings.get(keys::PIANO_ROLL),
+                );
+            });
+            match state.tab {
+                Tab::Mixer => {
+                    let rows = state.equaliser_rows;
+                    if let Some(error) = mixer::show(ui, model, strings, rows) {
+                        notices.push(Notice::failure(strings, &error));
+                    }
+                }
+                // shortcut: the piano roll's tab is empty until its step.
+                Tab::PianoRoll => {
+                    ui.take_available_space();
+                }
+            }
+        });
+    state.bottom.size = shown.response.rect.height();
+    let tab = match state.tab {
+        Tab::Mixer => keys::MIXER,
+        Tab::PianoRoll => keys::PIANO_ROLL,
+    };
+    name(&shown.response, &strings.get(tab));
 }
 
 /// `content` fills the panel: a panel shrinks to its contents.
@@ -1281,6 +1302,20 @@ pub(crate) mod tests {
         save_mode: None,
     };
 
+    /// The node inside the panel labelled `pane`: a track's name and strip controls also show
+    /// in its track header.
+    pub(crate) fn in_pane<'t>(
+        harness: &'t Harness<'_, App>,
+        pane: &str,
+        role: Role,
+        label: &'t str,
+    ) -> egui_kittest::Node<'t> {
+        let area = harness.get_by_role_and_label(Role::Pane, pane).rect();
+        (harness.get_all_by_role_and_label(role, label))
+            .find(|node| area.contains_rect(node.rect()))
+            .unwrap_or_else(|| panic!("{label} in {pane}"))
+    }
+
     fn model() -> (Model, Engine) {
         let mut song = Song::new(120);
         song.add(ModuleState::new("probe").unwrap(), "Probe");
@@ -1317,18 +1352,18 @@ pub(crate) mod tests {
         let mut engine = None;
         let mut harness = harness(&mut engine, UiState::default());
         harness.run();
+        let pane = |harness: &Harness<'_, App>, label| {
+            (harness.query_by_role_and_label(Role::Pane, label)).is_some()
+        };
         for label in ["Browser", "Rack", "Mixer"] {
-            assert!(harness.query_by_label(label).is_some(), "{label} shown");
+            assert!(pane(&harness, label), "{label} shown");
             let size = layout(harness.state_mut().state_mut(), label).size;
             layout(harness.state_mut().state_mut(), label).shown = false;
             harness.run();
-            assert!(harness.query_by_label(label).is_none(), "{label} hidden");
+            assert!(!pane(&harness, label), "{label} hidden");
             layout(harness.state_mut().state_mut(), label).shown = true;
             harness.run();
-            assert!(
-                harness.query_by_label(label).is_some(),
-                "{label} shown again"
-            );
+            assert!(pane(&harness, label), "{label} shown again");
             assert_eq!(
                 layout(harness.state_mut().state_mut(), label).size,
                 size,
