@@ -15,13 +15,13 @@ use cleo_engine::{BARS, Command, NodeId, StripId, TapPoint};
 use cleo_model::clipboard::Owner;
 use cleo_model::{
     Answer, Done, Event, FilePreferences, Files, Job, JobId, Loop, Model, Request, SampleWorker,
-    Settings,
+    SaveMode, Settings,
 };
 use cleo_module::ModuleType;
 use cleo_modules::ModuleState;
 use egui::{
-    CentralPanel, Context, Id, Panel, Rect, Response, Role, Ui, ViewportCommand, WidgetInfo,
-    Window, pos2, vec2,
+    CentralPanel, Checkbox, Context, Id, Panel, Rect, Response, Role, Ui, ViewportCommand,
+    WidgetInfo, Window, pos2, vec2,
 };
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -73,6 +73,8 @@ pub struct App {
     /// The sample the Sample properties dialog is open for.
     properties: Option<u32>,
     song_info: Option<SongProperties>,
+    /// The Save mode dialog's choice while it shows.
+    save_mode: Option<SaveMode>,
 }
 
 /// A floating scope window.
@@ -115,6 +117,7 @@ impl App {
             deleting: None,
             properties: None,
             song_info: None,
+            save_mode: None,
         };
         for scope in saved {
             app.open_scope(scope.point, scope.settings, scope.rect);
@@ -632,12 +635,7 @@ impl App {
                 self.file_dialog = Some(dialog);
                 true
             }
-            // shortcut: a save mode cancels the save and what it guards until Save mode's
-            // dialog exists.
-            Some(Request::SaveMode) => {
-                self.files.answer_save_mode(&self.model, None);
-                false
-            }
+            Some(Request::SaveMode) => self.save_mode_dialog(ctx),
             None => false,
         }
     }
@@ -728,6 +726,37 @@ impl App {
 }
 
 impl App {
+    /// Save mode: include, compress, Save or Cancel; true while it shows.
+    fn save_mode_dialog(&mut self, ctx: &Context) -> bool {
+        let strings = &self.strings;
+        let initial = self.model.save_mode().unwrap_or(SaveMode::ByPath);
+        let mode = self.save_mode.get_or_insert(initial);
+        let mut include = *mode != SaveMode::ByPath;
+        let mut compress = *mode == SaveMode::Compress;
+        let buttons = Buttons {
+            affirmative: (strings.get(keys::SAVE), true),
+            others: vec![(strings.get(keys::CANCEL), false)],
+            cancel: false,
+        };
+        let id = Id::unique("save mode");
+        let confirmed = dialogs::modal(ctx, strings, id, false, &buttons, |ui| {
+            ui.heading(strings.get(keys::SAVE_MODE_TITLE));
+            ui.checkbox(&mut include, strings.get(keys::SAVE_MODE_INCLUDE));
+            let compress = Checkbox::new(&mut compress, strings.get(keys::SAVE_MODE_COMPRESS));
+            ui.add_enabled(include, compress);
+        });
+        *mode = match (include, compress) {
+            (false, _) => SaveMode::ByPath,
+            (true, false) => SaveMode::Include,
+            (true, true) => SaveMode::Compress,
+        };
+        if let Some(confirmed) = confirmed {
+            let mode = self.save_mode.take().filter(|_| confirmed);
+            self.files.answer_save_mode(&self.model, mode);
+        }
+        true
+    }
+
     /// Song properties, answering Save As's request or editing the song; true while it shows.
     fn song_properties_dialog(&mut self, ctx: &Context, frame: &eframe::Frame) -> bool {
         let Some(dialog) = &mut self.song_info else {
@@ -1501,6 +1530,54 @@ pub(crate) mod tests {
             app.file_dialog.is_none(),
             "no file dialog: the save cancelled"
         );
+    }
+
+    #[test]
+    fn closing_the_save_mode_dialog_cancels_the_save() {
+        let dir = crate::browser::tests::TempDir::new();
+        let wav = dir.0.join("Loop.wav");
+        crate::browser::tests::write_wav(&wav, 0.0, 0.1);
+        let song = dir.0.join("song.cleo");
+        let mut engine = None;
+        let mut harness = harness(&mut engine, UiState::default());
+        harness.state_mut().model.import_sample(&wav).unwrap();
+        let close = |harness: &mut Harness<App>| harness.get_by_label("Close").click();
+        let escape = |harness: &mut Harness<App>| harness.key_press(egui::Key::Escape);
+        let include = |harness: &mut Harness<App>| {
+            harness
+                .get_by_label("Include the samples in the song")
+                .click();
+            harness.run();
+            harness.get_by_role_and_label(Role::Button, "Save").click();
+        };
+        let answers = [
+            ("the close button", close as fn(&mut Harness<App>), false),
+            ("Escape", escape, false),
+            ("Save with Include", include, true),
+        ];
+        for (how, answer, saved) in answers {
+            let app = harness.state_mut();
+            app.files.save_as();
+            let info = app.model.song().info.clone();
+            app.files.answer_song_info(&mut app.model, Some(info));
+            app.file_chosen((FileKind::Song, Mode::Save), Some(song.clone()));
+            harness.run();
+            assert_eq!(harness.state().files.request(), Some(Request::SaveMode));
+            answer(&mut harness);
+            harness.run();
+            assert!(harness.query_by_label("Save mode").is_none(), "{how}");
+            assert!(harness.state().files.request().is_none(), "{how}: answered");
+            for _ in 0..200 {
+                if harness.state().model.save_mode().is_some() {
+                    break;
+                }
+                harness.run();
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert_eq!(song.exists(), saved, "{how}");
+        }
+        let mode = harness.state().model.save_mode();
+        assert_eq!(mode, Some(SaveMode::Include), "the mode chosen");
     }
 
     #[test]

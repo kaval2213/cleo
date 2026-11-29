@@ -65,6 +65,9 @@ song-picture = Picture
 song-picture-choose = Choose…
 song-picture-remove = Remove
 song-picture-refused = { $file } is not a PNG, JPEG or GIF picture; the song keeps its picture.
+save-mode-title = Save mode
+save-mode-include = Include the samples in the song
+save-mode-compress = Compress them
 
 ## Tool bar
 

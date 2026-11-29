@@ -424,7 +424,7 @@ pub(crate) mod tests {
     }
 
     /// Mono 16-bit at 8000 Hz: `seconds` of 5 ms clicks at `bpm`, or of silence for 0 BPM.
-    fn write_wav(path: &Path, bpm: f64, seconds: f64) {
+    pub(crate) fn write_wav(path: &Path, bpm: f64, seconds: f64) {
         let fs = 8000.0;
         let beat = if bpm > 0.0 {
             (fs * 60.0 / bpm) as usize
