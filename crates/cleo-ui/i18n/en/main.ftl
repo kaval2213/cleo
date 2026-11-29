@@ -8,6 +8,14 @@ tab-piano-roll = Piano roll
 window-title = { $song } — Cleo
 window-title-modified = • { $song } — Cleo
 
+## Browser
+
+browser-modules = Modules
+browser-samples = Samples
+browser-filter = Filter
+browser-instruments = Instruments
+browser-effects = Effects
+
 ## Tool bar
 
 edit-undo-step = Undo { $step }
@@ -203,6 +211,10 @@ undo-import-romantext = Import RomanText
 
 ## Modules for the tests
 
+module-probe = Probe
+module-probe-tooltip = A test instrument: a tone and a pattern of steps
+module-probe-effect = Probe effect
+module-probe-effect-tooltip = A test effect: its input at a level
 probe-level = Level
 probe-shape = Shape
 probe-shape-sine = Sine

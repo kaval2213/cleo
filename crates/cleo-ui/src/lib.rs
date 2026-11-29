@@ -2,6 +2,7 @@
 //! catalogues they read.
 
 mod app;
+mod browser;
 pub mod dialogs;
 pub mod file_dialog;
 pub mod keys;
@@ -16,5 +17,5 @@ pub mod tool_bar;
 pub mod widgets;
 
 pub use app::App;
-pub use state::{PanelLayout, Tab, UiState, WindowLayout, viewport};
+pub use state::{BrowserTab, PanelLayout, Tab, UiState, WindowLayout, viewport};
 pub use strings::Strings;

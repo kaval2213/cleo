@@ -253,17 +253,17 @@ mod tests {
         drop_at(&mut harness, echo.center());
         assert_eq!(
             names(&mut harness),
-            ["Probe", "probe-effect", "Echo", "Hall"]
+            ["Probe", "Probe effect", "Echo", "Hall"]
         );
-        let added = uid(&mut harness, "probe-effect");
+        let added = uid(&mut harness, "Probe effect");
         assert_eq!(harness.state().selected, Some(added));
 
         // Below every panel.
         let rack = harness.get_by_label("Rack").rect();
         drop_at(&mut harness, rack.center_bottom() - vec2(0.0, 20.0));
         let order = names(&mut harness);
-        assert_eq!(order.last().unwrap(), "probe-effect (2)", "last: {order:?}");
-        let added = uid(&mut harness, "probe-effect (2)");
+        assert_eq!(order.last().unwrap(), "Probe effect (2)", "last: {order:?}");
+        let added = uid(&mut harness, "Probe effect (2)");
         assert_eq!(harness.state().selected, Some(added));
     }
 

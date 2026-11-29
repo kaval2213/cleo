@@ -266,6 +266,7 @@ mod tests {
         };
         let mut state = UiState::default();
         state.rack.shown = false;
+        state.browser.shown = false;
         let mut harness = Harness::builder()
             .with_size(MIN_WINDOW)
             .with_step_dt(1.0 / 60.0)

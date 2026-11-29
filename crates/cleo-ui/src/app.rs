@@ -1,3 +1,4 @@
+use crate::browser;
 use crate::dialogs::{self, Buttons, Kind, Notice};
 use crate::file_dialog::{FileDialog, FileKind, Mode};
 use crate::keys;
@@ -53,6 +54,8 @@ pub struct App {
     pub(crate) selected: Option<NodeId>,
     /// The module the Remove module question is about.
     removing: Option<NodeId>,
+    /// The browser's name filter.
+    browser_filter: String,
 }
 
 /// A floating scope window.
@@ -88,6 +91,7 @@ impl App {
             rack: Rack::default(),
             selected: None,
             removing: None,
+            browser_filter: String::new(),
         };
         for scope in saved {
             app.open_scope(scope.point, scope.settings, scope.rect);
@@ -190,9 +194,8 @@ impl App {
     /// before the one at `index`, selected and scrolled into view.
     pub fn add_module(&mut self, module_type: &'static ModuleType, index: usize) {
         let module = ModuleState::new(module_type.id).expect("a type of the list");
-        // shortcut: the new track is named by its type's id until the module names are in the
-        // catalogue with the browser.
-        let uid = self.model.add(module, module_type.id);
+        let name = browser::module_name(&self.strings, module_type.id);
+        let uid = self.model.add(module, &name);
         self.model.move_track(uid, index);
         rack::select(&mut self.model, &mut self.selected, uid);
         self.rack.scroll_to = Some(uid);
@@ -597,13 +600,15 @@ impl eframe::App for App {
             state.bottom.size = shown.response.rect.height();
         }
         let browser = strings.get(keys::BROWSER);
+        let mut added = None;
         side(
             ui,
             Panel::left("browser"),
             &mut state.browser,
             &browser,
             |ui| {
-                ui.take_available_space();
+                let (tab, filter) = (&mut state.browser_tab, &mut self.browser_filter);
+                added = browser::show(ui, strings, tab, filter);
             },
         );
         let mut asked = rack::Asked::default();
@@ -617,6 +622,9 @@ impl eframe::App for App {
         }
         if let Some((module_type, index)) = asked.dropped {
             self.add_module(module_type, index);
+        }
+        if let Some(module_type) = added {
+            self.add_module(module_type, self.model.song().tracks.len());
         }
         let strings = &self.strings;
         let tracks = CentralPanel::default().show(ui, |_| {});

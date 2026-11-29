@@ -1,5 +1,6 @@
 //! Modal dialogs inside the main window: messages, value fields and progress.
 
+use crate::browser::module_name;
 use crate::keys;
 use crate::strings::Strings;
 use crate::theme;
@@ -290,8 +291,6 @@ fn failure(strings: &Strings, error: &Error) -> (String, Option<String>) {
         ),
         Error::NotASong { path: file } => (text(keys::ERROR_NOT_A_SONG, &[path(file)]), None),
         Error::NotAPreset { path: file } => (text(keys::ERROR_NOT_A_PRESET, &[path(file)]), None),
-        // shortcut: the modules show by their ids, until module types have names in the
-        // catalogue.
         Error::OtherModule {
             path: file,
             found,
@@ -301,8 +300,8 @@ fn failure(strings: &Strings, error: &Error) -> (String, Option<String>) {
                 keys::ERROR_OTHER_MODULE,
                 &[
                     path(file),
-                    ("found", found.as_str().into()),
-                    ("expected", expected.as_str().into()),
+                    ("found", module_name(strings, found).into()),
+                    ("expected", module_name(strings, expected).into()),
                 ],
             ),
             None,

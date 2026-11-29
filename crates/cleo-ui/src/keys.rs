@@ -13,6 +13,11 @@ macro_rules! keys {
 
 keys! {
     BROWSER = "panel-browser",
+    BROWSER_MODULES = "browser-modules",
+    BROWSER_SAMPLES = "browser-samples",
+    BROWSER_FILTER = "browser-filter",
+    BROWSER_INSTRUMENTS = "browser-instruments",
+    BROWSER_EFFECTS = "browser-effects",
     RACK = "panel-rack",
     TRACKS = "panel-tracks",
     MIXER = "tab-mixer",

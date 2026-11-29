@@ -15,6 +15,7 @@ pub struct UiState {
     pub window: WindowLayout,
     /// Sizes are widths.
     pub browser: PanelLayout,
+    pub browser_tab: BrowserTab,
     pub rack: PanelLayout,
     /// Its size is the height.
     pub bottom: PanelLayout,
@@ -53,11 +54,19 @@ pub enum Tab {
     PianoRoll,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BrowserTab {
+    #[default]
+    Modules,
+    Samples,
+}
+
 impl Default for UiState {
     fn default() -> Self {
         Self {
             window: WindowLayout::default(),
             browser: PanelLayout::sized(220.0),
+            browser_tab: BrowserTab::default(),
             rack: PanelLayout::sized(380.0),
             bottom: PanelLayout::sized(260.0),
             tab: Tab::default(),

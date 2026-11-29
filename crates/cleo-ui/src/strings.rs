@@ -65,7 +65,7 @@ mod tests {
     use fluent_syntax::ast::Entry;
     use std::collections::BTreeSet;
 
-    fn used_keys() -> BTreeSet<&'static str> {
+    fn used_keys() -> BTreeSet<String> {
         let descriptors = MODULE_TYPES.iter().flat_map(|module_type| {
             module_type.params.iter().flat_map(|desc| {
                 let labels = match desc.steps {
@@ -75,9 +75,15 @@ mod tests {
                 std::iter::once(desc.name).chain(labels.iter().copied())
             })
         });
+        let modules = MODULE_TYPES.iter().flat_map(|module_type| {
+            let name = format!("module-{}", module_type.id);
+            [format!("{name}-tooltip"), name]
+        });
         (keys::ALL.iter().chain(keys::UNDO))
             .copied()
             .chain(descriptors)
+            .map(str::to_owned)
+            .chain(modules)
             .collect()
     }
 
@@ -89,10 +95,10 @@ mod tests {
             }
         }
         let english = FluentResource::try_new(ENGLISH.to_owned()).unwrap();
-        let catalogue: BTreeSet<&str> = english
+        let catalogue: BTreeSet<String> = english
             .entries()
             .filter_map(|entry| match entry {
-                Entry::Message(message) => Some(message.id.name),
+                Entry::Message(message) => Some(message.id.name.to_owned()),
                 _ => None,
             })
             .collect();
