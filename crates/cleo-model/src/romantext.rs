@@ -141,19 +141,16 @@ pub(crate) fn export(song: &Song) -> String {
         composer: song.info.author.clone(),
         ..Analysis::default()
     };
-    let mut pattern = 0;
     let mut previous_length = 16;
     let mut previous: Option<Step> = None;
-    for bar in 0..bars {
+    for (bar, &length) in bar_lengths.iter().enumerate().take(bars) {
         let measure = bar as u32 + 1;
-        let length = bar_lengths[bar];
         if length != previous_length {
             analysis
                 .time_signatures
                 .push((measure, time_signature(length)));
             previous_length = length;
         }
-        pattern = beatrice.score[bar].unwrap_or(pattern);
         // A step past the bar's end does not sound.
         let halves = if u32::from(length) > STEP_SIXTEENTHS {
             2
@@ -161,9 +158,7 @@ pub(crate) fn export(song: &Song) -> String {
             1
         };
         for half in 0..halves {
-            // shortcut: a pattern's steps follow the bar's place in its group of 4, as every
-            // selection the imports make; check against Beatrice's engine part when it lands.
-            let step = beatrice.patterns[usize::from(pattern)][2 * (bar % GROUP_BARS) + half];
+            let step = beatrice.step_at(bar, half);
             // The last bar's step is always written, so an import reads every bar.
             let last = (bar == bars - 1) && (half == 0);
             if !last

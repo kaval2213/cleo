@@ -13,6 +13,7 @@ cleo-formats = { path = "../cleo-formats" }
 cleo-model = { path = "../cleo-model" }
 cleo-module = { path = "../cleo-module" }
 cleo-modules = { path = "../cleo-modules" }
+cleo-theory = { path = "../cleo-theory" }
 dirs.workspace = true
 eframe.workspace = true
 egui = { workspace = true, features = ["serde"] }

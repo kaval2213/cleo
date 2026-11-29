@@ -1,4 +1,5 @@
 use crate::lanes::{Control, Lane, Lanes, StripChange, StripLanes, sixteenths};
+use crate::load::{CpuLoad, LoadMeter};
 use crate::midi::{self, InputQueues, Learned, PortId};
 use crate::pool::{EMPTY, Groups, Pool};
 use crate::preview::{Player, Preview};
@@ -53,6 +54,7 @@ pub struct Engine {
     ready: Box<[AtomicU64]>,
     order_stale: bool,
     pool: Pool,
+    load: LoadMeter,
     master: Master,
     pub(crate) playhead: Playhead,
     cues: Cues,
@@ -390,6 +392,7 @@ impl Engine {
             ready: room.ready,
             order_stale: false,
             pool: Pool::new(setup.workers, setup.realtime, setup.fs, setup.max_block),
+            load: LoadMeter::new(1 + setup.workers, setup.fs),
             master: Master {
                 strip,
                 lanes: StripLanes::new(setup.fs, max_ticks(setup.fs, setup.max_block)),
@@ -430,6 +433,10 @@ impl Engine {
         &self.transport
     }
 
+    pub(crate) fn cpu_load(&self) -> &Arc<CpuLoad> {
+        self.load.published()
+    }
+
     /// The device's round trip from an input frame's capture to an output frame's playback,
     /// which the modules get in their transport; the audio callback sets it before `process`.
     pub fn set_input_latency(&mut self, frames: usize) {
@@ -449,7 +456,10 @@ impl Engine {
         while start < frames {
             let end = frames.min(start + self.max_block);
             let at = now + Duration::from_secs_f64(start as f64 / self.fs);
+            let begun = Instant::now();
             self.process_block(inputs, outputs, start..end, at);
+            let busy = std::iter::once(begun.elapsed()).chain(self.pool.take_busy());
+            self.load.record(end - start, busy);
             start = end;
         }
     }
@@ -2536,6 +2546,54 @@ pub(crate) mod tests {
             input.push(Instant::now(), &[0x90, (key % 128) as u8, 100]);
         }
         port
+    }
+
+    /// Sleeps in its first block.
+    struct Sleeper(Option<Duration>);
+
+    impl Module for Sleeper {
+        fn process(&mut self, _: &mut Block<'_>) {
+            if let Some(time) = self.0.take() {
+                std::thread::sleep(time);
+            }
+        }
+
+        fn edit(&mut self, _: Box<dyn Any + Send>) -> Option<Box<dyn Any + Send>> {
+            None
+        }
+
+        fn stop(&mut self) {}
+    }
+
+    #[test]
+    fn cpu_load_is_the_worst_block_of_the_last_second() {
+        let (mut engine, mut remote) = engine(0, 2);
+        let block = Duration::from_secs_f64(BLOCK as f64 / FS);
+        remote.add_node(NodeId(0), &INSTRUMENT, Box::new(Sleeper(Some(3 * block))));
+        let load = Arc::clone(remote.cpu_load());
+        let second = (FS as usize).div_ceil(BLOCK);
+        let now = Instant::now();
+        for _ in 1..second {
+            run_at(&mut engine, BLOCK, now);
+        }
+        assert_eq!(
+            load.threads().collect::<Vec<_>>(),
+            [0.0],
+            "the second not over"
+        );
+        run_at(&mut engine, BLOCK, now);
+        let worst = load.threads().next().unwrap();
+        assert!(worst >= 3.0, "the sleeping block: {worst}");
+        for _ in 0..second {
+            run_at(&mut engine, BLOCK, now);
+        }
+        let worst = load.threads().next().unwrap();
+        assert!(worst < 1.0, "the next second: {worst}");
+
+        let mut setup = setup(0, 2);
+        setup.workers = 2;
+        let (_, remote) = Engine::new(setup);
+        assert_eq!(remote.cpu_load().threads().count(), 3, "a slot a thread");
     }
 
     #[test]

@@ -1,5 +1,6 @@
 use crate::engine::{Engine, EngineSetup, Node, Room};
 use crate::lanes::{Control, Lane};
+use crate::load::CpuLoad;
 use crate::midi::{self, InputQueues, Learned, MidiInput, PortId};
 use crate::preview::Preview;
 use crate::record::{RECORDED, Recorded, Recorder};
@@ -193,6 +194,7 @@ pub struct Remote {
     setup: EngineSetup,
     master: Arc<StripValues>,
     transport: Arc<TransportValues>,
+    cpu_load: Arc<CpuLoad>,
     pub(crate) nodes: usize,
     capacity: usize,
     /// The nodes' jobs: each strip and voice group.
@@ -237,6 +239,7 @@ impl Engine {
         let master = Arc::clone(engine.master_values());
         let previewing = Arc::clone(&engine.previewing);
         let transport = Arc::clone(engine.transport_values());
+        let cpu_load = Arc::clone(engine.cpu_load());
         let remote = Remote {
             commands,
             pending: VecDeque::new(),
@@ -245,6 +248,7 @@ impl Engine {
             setup,
             master,
             transport,
+            cpu_load,
             nodes: 0,
             capacity: FIRST_NODES,
             jobs: 0,
@@ -269,6 +273,10 @@ impl Remote {
 
     pub fn transport(&self) -> &Arc<TransportValues> {
         &self.transport
+    }
+
+    pub fn cpu_load(&self) -> &Arc<CpuLoad> {
+        &self.cpu_load
     }
 
     /// What recording wrote and the learned controllers since the last call, in order; the

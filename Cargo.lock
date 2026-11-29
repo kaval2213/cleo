@@ -840,6 +840,7 @@ dependencies = [
  "cleo-model",
  "cleo-module",
  "cleo-modules",
+ "cleo-theory",
  "dirs",
  "eframe",
  "egui",

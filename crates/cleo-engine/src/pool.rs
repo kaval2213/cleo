@@ -38,13 +38,15 @@ pub(crate) struct Pool {
     workers: Vec<JoinHandle<()>>,
 }
 
-#[derive(Default)]
 struct Shared {
     /// The running block's `Work`, null between blocks.
     work: AtomicPtr<()>,
     /// Workers between loading `work` and done with it.
     active: AtomicUsize,
     quit: AtomicBool,
+    /// Each worker's time in the running block, in nanoseconds: from its wake or the block's
+    /// start, whichever is later, to the end of its last job.
+    busy: Box<[AtomicU64]>,
     #[cfg(test)]
     allocations: AtomicUsize,
 }
@@ -59,6 +61,7 @@ struct Work<'a> {
     taken: AtomicUsize,
     /// Strips not finished.
     left: AtomicUsize,
+    start: Instant,
     frames: usize,
     transport: Transport,
     ramp: f32,
@@ -72,13 +75,20 @@ unsafe impl Sync for Work<'_> {}
 impl Pool {
     /// Starts `workers` threads, realtime for blocks of `max_block` frames at `fs` if asked.
     pub(crate) fn new(workers: usize, realtime: bool, fs: f64, max_block: usize) -> Self {
-        let shared = Arc::new(Shared::default());
+        let shared = Arc::new(Shared {
+            work: AtomicPtr::default(),
+            active: AtomicUsize::default(),
+            quit: AtomicBool::default(),
+            busy: (0..workers).map(|_| AtomicU64::new(0)).collect(),
+            #[cfg(test)]
+            allocations: AtomicUsize::default(),
+        });
         let workers = (0..workers)
-            .map(|_| {
+            .map(|index| {
                 let shared = Arc::clone(&shared);
                 thread::Builder::new()
                     .name("cleo-worker".into())
-                    .spawn(move || worker(&shared, realtime.then_some((fs, max_block))))
+                    .spawn(move || worker(&shared, index, realtime.then_some((fs, max_block))))
                     .expect("the system starts a thread")
             })
             .collect();
@@ -113,6 +123,7 @@ impl Pool {
             pushed: AtomicUsize::new(pushed),
             taken: AtomicUsize::new(0),
             left: AtomicUsize::new(nodes.len()),
+            start: Instant::now(),
             frames,
             transport,
             ramp,
@@ -135,6 +146,11 @@ impl Pool {
         for slot in &ready[..work.pushed.into_inner()] {
             slot.store(EMPTY, Relaxed);
         }
+    }
+
+    /// Each worker's time in the last block, cleared for the next.
+    pub(crate) fn take_busy(&self) -> impl Iterator<Item = Duration> + '_ {
+        (self.shared.busy.iter()).map(|busy| Duration::from_nanos(busy.swap(0, Relaxed)))
     }
 
     /// What the workers allocated and freed since they started.
@@ -167,7 +183,7 @@ impl Drop for Scope<'_> {
 }
 
 /// `realtime`: the rate and block size the realtime priority is asked for.
-fn worker(shared: &Shared, realtime: Option<(f64, usize)>) {
+fn worker(shared: &Shared, index: usize, realtime: Option<(f64, usize)>) {
     // Miri runs no inline assembly.
     #[cfg(not(miri))]
     let _guard = cleo_dsp::DenormalGuard::new();
@@ -181,9 +197,10 @@ fn worker(shared: &Shared, realtime: Option<(f64, usize)>) {
     let work = || {
         while !shared.quit.load(SeqCst) {
             thread::park();
-            let mut last = Instant::now();
+            let wake = Instant::now();
+            let mut last = wake;
             while last.elapsed() < SPIN {
-                match help(shared) {
+                match help(shared, index, wake) {
                     Some(true) => last = Instant::now(),
                     Some(false) => spin_loop(),
                     None => break,
@@ -197,8 +214,9 @@ fn worker(shared: &Shared, realtime: Option<(f64, usize)>) {
     work();
 }
 
-/// Runs one ready job of the running block if there is one; `None` between blocks.
-fn help(shared: &Shared) -> Option<bool> {
+/// Runs one ready job of the running block if there is one, and counts the worker busy until
+/// its end; `None` between blocks.
+fn help(shared: &Shared, index: usize, wake: Instant) -> Option<bool> {
     // Counted before the load, so the block's thread, which nulls `work` before it waits for
     // `active` to be 0, cannot miss a worker that saw the block.
     shared.active.fetch_add(1, SeqCst);
@@ -207,7 +225,13 @@ fn help(shared: &Shared) -> Option<bool> {
         // SAFETY: the block's thread keeps its `Work` alive until it has nulled `work` and seen
         // `active` at 0 (`Scope`).
         let work = unsafe { &*work.cast::<Work<'_>>() };
-        work.take().map(|job| work.run(job)).is_some()
+        let job = work.take();
+        if let Some(job) = job {
+            work.run(job);
+            let busy = wake.max(work.start).elapsed();
+            shared.busy[index].store(busy.as_nanos() as u64, Relaxed);
+        }
+        job.is_some()
     });
     shared.active.fetch_sub(1, SeqCst);
     ran

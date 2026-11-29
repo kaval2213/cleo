@@ -21,6 +21,12 @@ colour-red = Red
 colour-green = Green
 colour-yellow = Yellow
 colour-purple = Purple
+tool-key = Beatrice's key: { $key }
+tool-cpu = CPU { $percent } %
+tool-cpu-callback = Audio thread: { $percent } %
+tool-cpu-worker = Worker { $worker }: { $percent } %
+tool-xruns = Dropouts: { $count }
+tool-xruns-reset = Click to count from zero
 
 ## Dialogs
 

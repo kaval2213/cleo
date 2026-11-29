@@ -99,6 +99,12 @@ keys! {
     COLOUR_GREEN = "colour-green",
     COLOUR_YELLOW = "colour-yellow",
     COLOUR_PURPLE = "colour-purple",
+    KEY = "tool-key",
+    CPU = "tool-cpu",
+    CPU_CALLBACK = "tool-cpu-callback",
+    CPU_WORKER = "tool-cpu-worker",
+    XRUNS = "tool-xruns",
+    XRUNS_RESET = "tool-xruns-reset",
 }
 
 /// The names of the model's undo steps.

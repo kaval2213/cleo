@@ -5,6 +5,7 @@
 mod counting_alloc;
 mod engine;
 mod lanes;
+mod load;
 mod midi;
 mod pool;
 mod preview;
@@ -20,6 +21,7 @@ mod transport;
 
 pub use engine::{Engine, EngineSetup};
 pub use lanes::{Control, Lane};
+pub use load::CpuLoad;
 pub use midi::{Learned, MidiInput, PortId};
 pub use preview::Preview;
 pub use record::Recorded;

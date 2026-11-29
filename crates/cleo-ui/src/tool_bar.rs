@@ -1,5 +1,5 @@
-//! The tool bar under the menu bar: undo and redo, the transport, the position, the tempo and
-//! the recording colour.
+//! The tool bar under the menu bar: undo and redo, the transport, the position, the tempo, the
+//! recording colour, Beatrice's key, the CPU load and the xruns.
 
 use crate::dialogs::{self, bar_name};
 use crate::keys;
@@ -7,16 +7,23 @@ use crate::shortcuts::Action;
 use crate::strings::Strings;
 use crate::theme;
 use cleo_engine::{BARS, Command, TEMPO, Timeline};
-use cleo_model::{Colour, Model};
+use cleo_model::{Colour, Model, Step};
+use cleo_theory::chordname;
 use egui::{
-    Button, Color32, Painter, Panel, Pos2, Rect, Response, Role, Shape, Stroke, Ui, Vec2,
-    WidgetInfo, vec2,
+    Button, Color32, Label, Painter, Panel, Pos2, Rect, Response, RichText, Role, Shape, Stroke,
+    Ui, Vec2, WidgetInfo, vec2,
 };
+use std::time::Duration;
 
 /// The last sixteenth of the last bar: a typed position past the song's end goes here.
 const LAST: f64 = (BARS - 1) as f64 + 15.0 / 16.0;
 /// A tool bar button's side.
 const SIZE: f32 = 24.0;
+/// How long Beatrice's key and the xrun counter stay lit after a change, in seconds.
+const LIT: f64 = 1.0;
+/// The CPU load's warning share (the budget) and error share.
+const WARNING: f32 = 0.7;
+const ERROR: f32 = 1.0;
 /// Each colour in the order the colour button steps through them.
 const COLOURS: [Option<Colour>; 6] = [
     None,
@@ -53,17 +60,34 @@ fn step_label(strings: &Strings, bare: &str, named: &str, step: Option<&str>) ->
     )
 }
 
-/// Draws the tool bar from the model's and the engine's state each frame, so no button holds
-/// a state of its own; returns the actions its buttons ask.
+/// What the tool bar keeps between frames.
+#[derive(Default)]
+pub(crate) struct ToolBar {
+    /// The colour bars take while recording; not saved.
+    pub(crate) colour: Option<Colour>,
+    /// The device's xruns since its streams opened, as the shell last set them.
+    pub(crate) xruns: u64,
+    /// `xruns` at the last frame, and when it last grew (egui's time).
+    xruns_seen: u64,
+    xruns_grew: Option<f64>,
+    /// The counter shows the xruns since this total.
+    xrun_baseline: u64,
+    /// Beatrice's key (pitch class, minor) at the last frame, and when it last changed.
+    key: Option<(u8, bool)>,
+    key_changed: Option<f64>,
+}
+
+/// Draws the tool bar from the model's and the engine's state each frame, so no transport
+/// button holds a state of its own; returns the actions its buttons ask.
 pub(crate) fn show(
     ui: &mut Ui,
     strings: &Strings,
     model: &mut Model,
-    colour: &mut Option<Colour>,
+    tool_bar: &mut ToolBar,
 ) -> Vec<Action> {
     Panel::top("tool bar")
         .show(ui, |ui| {
-            ui.horizontal(|ui| buttons(ui, strings, model, colour))
+            ui.horizontal(|ui| buttons(ui, strings, model, tool_bar))
                 .inner
         })
         .inner
@@ -73,7 +97,7 @@ fn buttons(
     ui: &mut Ui,
     strings: &Strings,
     model: &mut Model,
-    colour: &mut Option<Colour>,
+    tool_bar: &mut ToolBar,
 ) -> Vec<Action> {
     let mut actions = Vec::new();
     let mut add = |action, response: Response| {
@@ -157,8 +181,116 @@ fn buttons(
         model.set_timeline(timeline);
     }
     ui.separator();
-    colour_button(ui, strings, colour);
+    colour_button(ui, strings, &mut tool_bar.colour);
+    ui.separator();
+    let step = key_at(model, position);
+    // shortcut: the button opens nothing until Beatrice's window exists.
+    let _open = key_button(ui, strings, tool_bar, step);
+    ui.separator();
+    cpu_load(ui, strings, model);
+    xrun_counter(ui, strings, tool_bar);
     actions
+}
+
+/// Beatrice's step at the play position: a step is half a bar of sixteenths.
+fn key_at(model: &Model, position: f64) -> Step {
+    let position = position.clamp(0.0, LAST);
+    let bar = position.floor();
+    let half = usize::from((position - bar) >= 0.5);
+    model.song().beatrice.step_at(bar as usize, half)
+}
+
+/// A step's chord name, "C" or "Am", spelled as the key's signature.
+fn key_name(step: Step) -> String {
+    let (third, flats) = if step.minor {
+        (3, [3, 10].contains(&step.key))
+    } else {
+        (4, [1, 3, 8, 10].contains(&step.key))
+    };
+    let set = [0, third, 7].map(|interval| 1u16 << ((step.key + interval) % 12));
+    chordname::name(set.iter().sum(), None, flats).map_or_else(String::new, |name| name.to_string())
+}
+
+/// Beatrice's key, lit for a second after it changes.
+fn key_button(ui: &mut Ui, strings: &Strings, tool_bar: &mut ToolBar, step: Step) -> Response {
+    let now = ui.input(|input| input.time);
+    let key = Some((step.key, step.minor));
+    if tool_bar.key.is_some() && (tool_bar.key != key) {
+        tool_bar.key_changed = Some(now);
+    }
+    tool_bar.key = key;
+    let lit = lit(ui, tool_bar.key_changed, now);
+    let name = key_name(step);
+    let label = strings.format(keys::KEY, &[("key", name.as_str().into())]);
+    let response = ui
+        .add(Button::new(name).min_size(Vec2::splat(SIZE)).selected(lit))
+        .on_hover_text(&label);
+    response.widget_info(|| WidgetInfo::selected(Role::Button, true, lit, &label));
+    response
+}
+
+/// Whether a change at `since` is less than `LIT` ago; asks the repaint that turns it off.
+fn lit(ui: &Ui, since: Option<f64>, now: f64) -> bool {
+    let left = since.map_or(0.0, |since| since + LIT - now);
+    if left > 0.0 {
+        ui.request_repaint_after(Duration::from_secs_f64(left));
+    }
+    left > 0.0
+}
+
+/// The busiest audio thread's share of the block, every thread's in the tooltip.
+fn cpu_load(ui: &mut Ui, strings: &Strings, model: &mut Model) {
+    let percent = |share: f32| (100.0 * share).round() as u32;
+    let threads: Vec<f32> = model.remote().cpu_load().threads().collect();
+    let busiest = threads.iter().copied().fold(0.0, f32::max);
+    let palette = theme::palette(ui);
+    let colour = if busiest >= ERROR {
+        Some(palette.error)
+    } else if busiest >= WARNING {
+        Some(palette.warning)
+    } else {
+        None
+    };
+    let text = strings.format(keys::CPU, &[("percent", percent(busiest).into())]);
+    let mut rich = RichText::new(&text);
+    if let Some(colour) = colour {
+        rich = rich.color(colour);
+    }
+    let lines: Vec<String> = (threads.iter().enumerate())
+        .map(|(thread, &share)| match thread {
+            0 => strings.format(keys::CPU_CALLBACK, &[("percent", percent(share).into())]),
+            worker => strings.format(
+                keys::CPU_WORKER,
+                &[
+                    ("worker", worker.into()),
+                    ("percent", percent(share).into()),
+                ],
+            ),
+        })
+        .collect();
+    ui.add(Label::new(rich)).on_hover_text(lines.join("\n"));
+}
+
+/// The xruns since the last click, lit while they grew in the last second.
+fn xrun_counter(ui: &mut Ui, strings: &Strings, tool_bar: &mut ToolBar) {
+    let now = ui.input(|input| input.time);
+    if tool_bar.xruns > tool_bar.xruns_seen {
+        tool_bar.xruns_grew = Some(now);
+    } else if tool_bar.xruns < tool_bar.xruns_seen {
+        // New streams count from zero.
+        tool_bar.xrun_baseline = 0;
+    }
+    tool_bar.xruns_seen = tool_bar.xruns;
+    let lit = lit(ui, tool_bar.xruns_grew, now);
+    let count = tool_bar.xruns.saturating_sub(tool_bar.xrun_baseline);
+    let label = strings.format(keys::XRUNS, &[("count", count.into())]);
+    let response = ui
+        .add(Button::new(&label).selected(lit))
+        .on_hover_text(strings.get(keys::XRUNS_RESET));
+    response.widget_info(|| WidgetInfo::selected(Role::Button, true, lit, &label));
+    if response.clicked() {
+        tool_bar.xrun_baseline = tool_bar.xruns;
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -357,5 +489,20 @@ mod tests {
         assert_eq!(parse("abc"), None);
         assert_eq!(parse("1:x"), None);
         assert_eq!(position_name(6.25), "2:3.5");
+    }
+
+    #[test]
+    fn keys_are_spelled_as_their_signature() {
+        let name = |key, minor| {
+            key_name(Step {
+                key,
+                minor,
+                octave: false,
+            })
+        };
+        assert_eq!(name(10, false), "Bb");
+        assert_eq!(name(6, false), "F#");
+        assert_eq!(name(3, true), "Ebm");
+        assert_eq!(name(1, true), "C#m");
     }
 }

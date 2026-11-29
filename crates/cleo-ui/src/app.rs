@@ -4,12 +4,10 @@ use crate::keys;
 use crate::shortcuts::{Action, KeyMapEditor, Shortcuts};
 use crate::state::{PanelLayout, Tab, UiState};
 use crate::strings::Strings;
-use crate::tool_bar;
+use crate::tool_bar::{self, ToolBar};
 use cleo_engine::{BARS, Command};
 use cleo_model::clipboard::Owner;
-use cleo_model::{
-    Answer, Colour, Event, FilePreferences, Files, Loop, Model, Request, SampleWorker,
-};
+use cleo_model::{Answer, Event, FilePreferences, Files, Loop, Model, Request, SampleWorker};
 use egui::{CentralPanel, Context, Id, Panel, Response, Role, Ui, ViewportCommand, WidgetInfo};
 use std::path::Path;
 use std::task::Poll;
@@ -34,8 +32,7 @@ pub struct App {
     shortcuts: Shortcuts,
     /// The file actions let the window close.
     quitting: bool,
-    /// The colour bars take while recording; not saved.
-    colour: Option<Colour>,
+    tool_bar: ToolBar,
     /// The window's title as last sent.
     title: String,
 }
@@ -56,7 +53,7 @@ impl App {
             key_map_editor: None,
             shortcuts: Shortcuts::default(),
             quitting: false,
-            colour: None,
+            tool_bar: ToolBar::default(),
             title: String::new(),
         }
     }
@@ -80,6 +77,12 @@ impl App {
             Mode::Open,
         );
         self.file_dialog = Some(dialog);
+    }
+
+    /// The device's xruns since its streams opened, for the tool bar's counter; the shell sets
+    /// them each frame.
+    pub fn set_xruns(&mut self, total: u64) {
+        self.tool_bar.xruns = total;
     }
 
     /// The key map editor, for the shell's Settings.
@@ -354,7 +357,7 @@ impl eframe::App for App {
 
     fn ui(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
-        let asked = tool_bar::show(ui, &self.strings, &mut self.model, &mut self.colour);
+        let asked = tool_bar::show(ui, &self.strings, &mut self.model, &mut self.tool_bar);
         for action in asked {
             self.act(&ctx, frame, action);
         }
@@ -418,7 +421,7 @@ mod tests {
     use super::*;
     use crate::tool_bar::redo_label;
     use cleo_engine::{Engine, EngineSetup};
-    use cleo_model::Song;
+    use cleo_model::{Colour, Song};
     use cleo_modules::ModuleState;
     use egui::{ViewportEvent, ViewportId};
     use egui_kittest::Harness;
@@ -760,9 +763,69 @@ mod tests {
         for colour in [Some(Colour::Blue), Some(Colour::Red), Some(Colour::Green)] {
             harness.get_by_label_contains("Recording colour").click();
             harness.run();
-            assert_eq!(harness.state().colour, colour);
+            assert_eq!(harness.state().tool_bar.colour, colour);
         }
         assert!(harness.query_by_label("Recording colour: Green").is_some());
+    }
+
+    #[test]
+    fn key_button_shows_and_flashes_on_key_change() {
+        let mut engine = None;
+        let mut harness = harness(&mut engine, UiState::default());
+        harness.run();
+        assert!(!toggled(&harness, "Beatrice's key: C"), "unlit at first");
+        let step = |key, minor, octave| cleo_model::Step { key, minor, octave };
+        let set = |harness: &mut Harness<'_, App>, index, value| {
+            harness.state_mut().model.set_beatrice_step(0, index, value);
+            harness.run();
+        };
+        set(&mut harness, 5, step(7, false, false));
+        assert!(
+            !toggled(&harness, "Beatrice's key: C"),
+            "a step not playing"
+        );
+        set(&mut harness, 0, step(0, false, true));
+        assert!(!toggled(&harness, "Beatrice's key: C"), "an octave");
+        set(&mut harness, 0, step(9, true, false));
+        assert!(toggled(&harness, "Beatrice's key: Am"), "lit on a change");
+        for _ in 0..4 {
+            harness.step();
+        }
+        assert!(!toggled(&harness, "Beatrice's key: Am"), "a second later");
+
+        // Bar 3's second half plays step 5.
+        harness
+            .state_mut()
+            .model
+            .remote()
+            .send(Command::Locate(2.5));
+        process(&mut engine);
+        harness.run();
+        assert!(
+            toggled(&harness, "Beatrice's key: G"),
+            "the play position's"
+        );
+    }
+
+    #[test]
+    fn xrun_counter_resets_on_click_and_counts_from_there() {
+        let mut engine = None;
+        let mut harness = harness(&mut engine, UiState::default());
+        harness.run();
+        assert!(!toggled(&harness, "Dropouts: 0"));
+        harness.state_mut().set_xruns(3);
+        harness.run();
+        assert!(toggled(&harness, "Dropouts: 3"), "lit while it grows");
+        for _ in 0..4 {
+            harness.step();
+        }
+        assert!(!toggled(&harness, "Dropouts: 3"), "a second later");
+        harness.get_by_label("Dropouts: 3").click();
+        harness.run();
+        assert!(!toggled(&harness, "Dropouts: 0"), "reset");
+        harness.state_mut().set_xruns(5);
+        harness.run();
+        assert!(toggled(&harness, "Dropouts: 2"), "counted from the click");
     }
 
     #[test]
