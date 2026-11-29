@@ -1,4 +1,5 @@
 use cleo_dsp::{Response, Svf};
+use cleo_module::{Event, EventKind, ParamDesc};
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering::Relaxed};
 
 // The gains move 2 % of the way a frame at 44100 Hz: a time constant of 50 frames there, the same
@@ -189,7 +190,8 @@ impl Strip {
     }
 }
 
-/// A strip's meters and settings as the engine last published them, for the UI to read each frame.
+/// A strip's meters and settings, and its module's parameters, as the engine last published
+/// them, for the UI to read each frame.
 #[derive(Debug, Default)]
 pub struct StripValues {
     peaks: [AtomicU32; 2],
@@ -200,9 +202,35 @@ pub struct StripValues {
     bands: [AtomicU8; 3],
     medium_frequency: AtomicU8,
     send_levels: [AtomicU8; 3],
+    /// `f32` bits by index: the value the module last got from the UI, a lane or a learned CC.
+    params: Box<[AtomicU32]>,
 }
 
 impl StripValues {
+    /// The master's has no parameters.
+    pub(crate) fn new(params: &[ParamDesc]) -> Self {
+        Self {
+            params: (params.iter())
+                .map(|param| AtomicU32::new(param.default.to_bits()))
+                .collect(),
+            ..Self::default()
+        }
+    }
+
+    /// A parameter's value; before the engine's first block, its default.
+    pub fn param(&self, index: usize) -> f32 {
+        f32::from_bits(self.params[index].load(Relaxed))
+    }
+
+    /// The block's parameter events in frame order, so the last of each stays.
+    pub(crate) fn publish_params(&self, events: &[Event]) {
+        for event in events {
+            if let EventKind::Param { index, value } = event.kind {
+                self.params[usize::from(index)].store(value.to_bits(), Relaxed);
+            }
+        }
+    }
+
     pub fn peaks(&self) -> [f32; 2] {
         self.peaks
             .each_ref()

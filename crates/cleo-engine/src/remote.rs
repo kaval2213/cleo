@@ -193,6 +193,8 @@ pub struct Remote {
     recorded: Consumer<Recorded>,
     setup: EngineSetup,
     master: Arc<StripValues>,
+    /// Each node's, until the engine hands the node back.
+    values: Vec<(NodeId, Arc<StripValues>)>,
     transport: Arc<TransportValues>,
     cpu_load: Arc<CpuLoad>,
     pub(crate) nodes: usize,
@@ -247,6 +249,7 @@ impl Engine {
             recorded: entries,
             setup,
             master,
+            values: Vec::new(),
             transport,
             cpu_load,
             nodes: 0,
@@ -271,6 +274,16 @@ impl Remote {
         &self.master
     }
 
+    /// `None` for a node not added or already handed back.
+    pub fn values(&self, strip: StripId) -> Option<&Arc<StripValues>> {
+        match strip {
+            StripId::Master => Some(&self.master),
+            StripId::Node(id) => (self.values.iter())
+                .find(|(node, _)| *node == id)
+                .map(|(_, values)| values),
+        }
+    }
+
     pub fn transport(&self) -> &Arc<TransportValues> {
         &self.transport
     }
@@ -279,8 +292,8 @@ impl Remote {
         &self.cpu_load
     }
 
-    /// What recording wrote and the learned controllers since the last call, in order; the
-    /// model writes them into the song.
+    /// What recording wrote, the learned CCs' values and the learned controllers since the last
+    /// call, in order; the model writes them into the song.
     pub fn recorded(&mut self) -> impl Iterator<Item = Recorded> + '_ {
         std::iter::from_fn(|| self.recorded.pop().ok())
     }
@@ -353,6 +366,7 @@ impl Remote {
         self.nodes += 1;
         self.jobs += node.jobs();
         let values = Arc::clone(node.values());
+        self.values.push((id, Arc::clone(&values)));
         self.queue(Message::Add(vec![node]));
         values
     }
@@ -364,6 +378,7 @@ impl Remote {
                 Garbage::Node(node) => {
                     self.nodes -= 1;
                     self.jobs -= node[0].jobs();
+                    self.values.retain(|(id, _)| *id != node[0].id());
                     drop(node);
                 }
                 Garbage::Room(room) => drop(room),

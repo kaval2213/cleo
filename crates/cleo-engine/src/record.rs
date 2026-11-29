@@ -10,7 +10,7 @@ use std::sync::atomic::Ordering::Relaxed;
 pub(crate) const RECORDED: usize = 65536;
 
 /// What the engine tells the model: an entry recording writes into the song, which the model
-/// writes, or the controller learning waited for.
+/// writes, a learned CC's value, or the controller learning waited for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Recorded {
     /// A control lane's entry; a module parameter's lane is a node's.
@@ -30,6 +30,13 @@ pub enum Recorded {
         bar: u16,
         tick: u8,
         midi: Midi,
+    },
+    /// A learned CC's value, which the song keeps as the control's; a lane's entries move the
+    /// control but not the song.
+    Moved {
+        strip: StripId,
+        control: Control,
+        value: u8,
     },
     /// The CC that came while learning, not routed; the learn popup makes it a `Learned`.
     Controller {

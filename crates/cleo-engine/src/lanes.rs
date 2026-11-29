@@ -210,13 +210,13 @@ impl StripLanes {
     }
 
     /// A learned CC's value at `frame`, after the block's lane changes, replacing those of the
-    /// control after it; nothing while the mouse holds the control.
-    pub(crate) fn move_by_midi(&mut self, frame: usize, control: Control, value: u8) {
+    /// control after it; nothing while the mouse holds the control. Whether it moved it.
+    pub(crate) fn move_by_midi(&mut self, frame: usize, control: Control, value: u8) -> bool {
         let Some(index) = Self::index(control) else {
-            return;
+            return false;
         };
         if !self.lanes.touch_by_midi(index) {
-            return;
+            return false;
         }
         self.changes
             .retain(|change| (change.control != control) || (change.frame <= frame));
@@ -233,5 +233,6 @@ impl StripLanes {
                 value,
             },
         );
+        true
     }
 }

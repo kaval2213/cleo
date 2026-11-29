@@ -199,14 +199,14 @@ impl Track {
     }
 
     /// A learned CC's value for a parameter at `frame`, replacing its lane's later entries in
-    /// the block; nothing while the mouse holds it.
-    pub(crate) fn move_param_by_midi(&mut self, frame: usize, index: u16, value: u8) {
+    /// the block; nothing while the mouse holds it. Whether it moved the parameter.
+    pub(crate) fn move_param_by_midi(&mut self, frame: usize, index: u16, value: u8) -> bool {
         let i = usize::from(index);
         let Some(param) = self.params.get(i) else {
-            return;
+            return false;
         };
         if !self.param_lanes.touch_by_midi(i) {
-            return;
+            return false;
         }
         self.values[i] = value;
         self.events.retain(|event| {
@@ -214,6 +214,7 @@ impl Track {
         });
         let value = param.from_midi(value);
         push(&mut self.events, frame, EventKind::Param { index, value });
+        true
     }
 
     fn bar_start(&mut self, frame: usize, bar: u16, recording: bool) {

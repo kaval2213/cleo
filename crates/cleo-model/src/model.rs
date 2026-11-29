@@ -8,7 +8,7 @@ use crate::{
 use cleo_engine::{
     BARS, Band, Command, Control, Engine, EngineSetup, Lane, Learned, NodeId, PortId, Recorded,
     Remote, RenderProgress, SendSettings, SeqEvent, SeqKind, Sequence, StripControl, StripId,
-    StripSettings, Timeline,
+    StripSettings, StripValues, Timeline,
 };
 use cleo_module::{Midi, SampleData, Setup};
 use cleo_modules::{ModuleState, PATTERNS, Pattern};
@@ -245,6 +245,7 @@ impl Model {
     /// port, channel and controller, for the learn popup.
     pub fn drain_recorded(&mut self) -> Option<(PortId, u8, u8)> {
         let mut learnt = None;
+        let mut moved = false;
         let mut lanes = Vec::new();
         let mut scores = Vec::new();
         let mut sequences = Vec::new();
@@ -287,6 +288,11 @@ impl Model {
                         sequences.push(node);
                     }
                 }
+                Recorded::Moved {
+                    strip,
+                    control,
+                    value,
+                } => moved |= move_control(&mut self.song, strip, control, value),
                 Recorded::Controller {
                     port,
                     channel,
@@ -294,7 +300,7 @@ impl Model {
                 } => learnt = Some((port, channel, controller)),
             }
         }
-        if !(lanes.is_empty() && scores.is_empty() && sequences.is_empty()) {
+        if moved || !(lanes.is_empty() && scores.is_empty() && sequences.is_empty()) {
             self.edits += 1;
         }
         for (strip, control) in lanes {
@@ -693,6 +699,32 @@ impl Model {
         Ok(())
     }
 
+    /// A module parameter's value, clamped to its range; not an undo step.
+    pub fn set_param(&mut self, uid: NodeId, index: usize, value: f32) {
+        let module = &mut self.song.track_mut(uid).module;
+        module.set_param(index, value);
+        self.remote.send(Command::Param {
+            node: uid,
+            index: index as u16,
+            value: module.params()[index],
+        });
+        self.edits += 1;
+    }
+
+    /// The mouse pressed or released a control: a held one skips its lane and learned CCs.
+    pub fn touch(&mut self, strip: StripId, control: Control, held: bool) {
+        self.remote.send(Command::Touch {
+            strip,
+            control,
+            held,
+        });
+    }
+
+    /// What the engine last published of a strip and its module; `None` for a removed track.
+    pub fn values(&self, strip: StripId) -> Option<&StripValues> {
+        self.remote.values(strip).map(Arc::as_ref)
+    }
+
     /// A track's mute is the user's; the engine gets the effective one.
     pub fn set_strip(&mut self, strip: StripId, control: StripControl) {
         let settings = match strip {
@@ -794,6 +826,49 @@ impl Model {
 
 fn track_mut(song: &mut Song, uid: NodeId) -> Option<&mut Track> {
     song.tracks.iter_mut().find(|track| track.uid == uid)
+}
+
+/// A learned CC's value into the song as the engine took it; whether the song changed.
+fn move_control(song: &mut Song, strip: StripId, control: Control, value: u8) -> bool {
+    let track = |song| match strip {
+        StripId::Master => None,
+        StripId::Node(uid) => track_mut(song, uid),
+    };
+    match control {
+        Control::Param(index) => {
+            let Some(track) = track(song) else {
+                return false;
+            };
+            let index = usize::from(index);
+            let value = track.module.module_type().params[index].from_midi(value);
+            track.module.set_param(index, value);
+        }
+        Control::Send(slot) => {
+            let Some(send) = track(song).and_then(|track| track.sends[slot].as_mut()) else {
+                return false;
+            };
+            send.level = value;
+        }
+        _ => {
+            let settings = match strip {
+                StripId::Master => &mut song.master.strip,
+                StripId::Node(uid) => match track_mut(song, uid) {
+                    Some(track) => &mut track.strip,
+                    None => return false,
+                },
+            };
+            match control {
+                Control::Volume => settings.volume = value,
+                Control::Pan => settings.pan = value,
+                Control::Band(band) if settings.equaliser => settings.bands[band as usize] = value,
+                Control::MediumFrequency if settings.equaliser => {
+                    settings.medium_frequency = value;
+                }
+                _ => return false,
+            }
+        }
+    }
+    true
 }
 
 fn lanes_mut(song: &mut Song, strip: StripId) -> Option<&mut Vec<(Control, Box<Lane>)>> {
@@ -1210,6 +1285,55 @@ mod tests {
     }
 
     #[test]
+    fn learned_cc_sets_the_song_and_marks_modified() {
+        let (mut song, uid) = song(100);
+        let learned = |controller, control| crate::LearnedControl {
+            port: None,
+            channel: None,
+            controller,
+            control,
+        };
+        song.track_mut(uid).learned = vec![
+            learned(7, Control::Volume),
+            learned(8, Control::Param(0)),
+            learned(9, Control::Band(Band::Bass)),
+        ];
+        let (mut model, mut engine) = Model::new(song, setup());
+        let (port, mut input) = model.remote().add_midi_input().unwrap();
+        model.send_learned(&[(port, "A".to_owned())]);
+        for (controller, value) in [(7, 30), (8, 127), (9, 5)] {
+            input.push(std::time::Instant::now(), &[0xb0, controller, value]);
+        }
+        for _ in 0..2 {
+            run(&mut model, &mut engine, RENDER_BLOCK);
+        }
+        model.drain_recorded();
+        let track = model.song().track(uid);
+        assert_eq!(track.strip.volume, 30);
+        assert_eq!(track.module.params()[0], 1.0);
+        assert_eq!(track.strip.bands[0], 64, "the equaliser is off");
+        assert!(model.modified());
+        let values = model.values(StripId::Node(uid)).unwrap();
+        assert_eq!((values.settings().volume, values.param(0)), (30, 1.0));
+    }
+
+    #[test]
+    fn lane_entry_leaves_the_song_value() {
+        let (mut song, uid) = song(100);
+        let mut lane = Box::new([None; BARS * 16]);
+        lane[0] = Some(127);
+        song.track_mut(uid).lanes = vec![(Control::Param(0), lane)];
+        let (mut model, mut engine) = Model::new(song, setup());
+        model.remote().send(Command::Play);
+        run(&mut model, &mut engine, RENDER_BLOCK);
+        model.drain_recorded();
+        let values = model.values(StripId::Node(uid)).unwrap();
+        assert_eq!(values.param(0), 1.0, "the lane plays");
+        assert_eq!(model.song().track(uid).module.params()[0], 0.5);
+        assert!(!model.modified());
+    }
+
+    #[test]
     fn recorded_lane_entries_land_in_the_song_and_play_next_time() {
         let (mut song, uid) = song(100);
         song.track_mut(uid).module.set_param(0, 0.2);
@@ -1506,7 +1630,7 @@ mod tests {
 
     #[test]
     fn every_edit_marks_modified() {
-        let edits: [NamedEdit; 18] = [
+        let edits: [NamedEdit; 19] = [
             ("bar pattern", |model, uid| {
                 model.set_bar_pattern(uid, 2, Some(3));
             }),
@@ -1547,6 +1671,7 @@ mod tests {
                 model.set_strip(StripId::Node(uid), StripControl::Mute(true));
             }),
             ("solo", |model, uid| model.set_solo(uid, true)),
+            ("parameter", |model, uid| model.set_param(uid, 0, 0.25)),
             ("info", |model, _| {
                 let mut info = model.song().info.clone();
                 info.author = "A".to_owned();

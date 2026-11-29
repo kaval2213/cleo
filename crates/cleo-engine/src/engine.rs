@@ -211,7 +211,7 @@ impl Node {
     ) -> Self {
         let jobs = 1 + module.groups().len();
         let strip = Strip::new(setup.fs);
-        let values = Arc::new(StripValues::default());
+        let values = Arc::new(StripValues::new(module_type.params));
         values.publish(&strip, [0; 3]);
         Self {
             id,
@@ -243,6 +243,10 @@ impl Node {
             waiting: 0,
             position: 0,
         }
+    }
+
+    pub(crate) fn id(&self) -> NodeId {
+        self.id
     }
 
     pub(crate) fn values(&self) -> &Arc<StripValues> {
@@ -567,6 +571,7 @@ impl Engine {
         }
         for node in &self.nodes {
             node.values.publish(&node.strip, node.send_levels());
+            node.values.publish_params(&node.track.events);
         }
         self.master.values.publish(&self.master.strip, [0; 3]);
         self.transport.publish(&self.playhead.transport());
@@ -824,11 +829,19 @@ impl Engine {
                 None => return,
             },
         };
-        match (control, track) {
+        let moved = match (control, track) {
             (Control::Param(index), Some(track)) => track.move_param_by_midi(frame, index, value),
-            (Control::Param(_), None) => {}
+            (Control::Param(_), None) => false,
             (control, Some(track)) => track.strip_lanes.move_by_midi(frame, control, value),
             (control, None) => self.master.lanes.move_by_midi(frame, control, value),
+        };
+        if moved {
+            let moved = Recorded::Moved {
+                strip,
+                control,
+                value,
+            };
+            self.recorder.push(moved, &self.transport);
         }
     }
 
@@ -3170,6 +3183,56 @@ pub(crate) mod tests {
             ],
             "only the unmatched CCs reach the track",
         );
+    }
+
+    #[test]
+    fn published_param_follows_ui_lane_and_cc() {
+        let (mut engine, mut remote) = engine(0, 2);
+        let node = NodeId(0);
+        let strip = StripId::Node(node);
+        let values = remote.add_node(node, &AUTOMATED, Box::new(Dc(0.0)));
+        assert_eq!(values.param(0), 64.0, "the default before the first block");
+        remote.send(Command::Param {
+            node,
+            index: 0,
+            value: 10.0,
+        });
+        run(&mut engine, 0.0, BLOCK);
+        assert_eq!(values.param(0), 10.0, "the UI's");
+        set_lane(&mut remote, strip, Control::Param(0), lane(|_| Some(100)));
+        remote.send(Command::Play);
+        run(&mut engine, 0.0, BLOCK);
+        assert_eq!(values.param(0), 100.0, "the lane's");
+        let (_, mut input) = remote.add_midi_input().expect("a port is free");
+        remote.send(Command::Learned(Box::new([learned(
+            None,
+            None,
+            7,
+            strip,
+            Control::Param(0),
+        )])));
+        input.push(Instant::now(), &control_change(0, 7, 20));
+        run(&mut engine, 0.0, BLOCK);
+        assert_eq!(values.param(0), 20.0, "the learned CC's");
+        assert_eq!(
+            remote.recorded().collect::<Vec<_>>(),
+            [Recorded::Moved {
+                strip,
+                control: Control::Param(0),
+                value: 20,
+            }],
+            "only the CC's value is the song's",
+        );
+        assert!(
+            Arc::ptr_eq(remote.values(strip).expect("added"), &values),
+            "the remote keeps the node's values",
+        );
+        remote.send(Command::Remove(node));
+        for _ in 0..100 {
+            run(&mut engine, 0.0, BLOCK);
+            remote.flush();
+        }
+        assert!(remote.values(strip).is_none(), "handed back");
     }
 
     #[test]
