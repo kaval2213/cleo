@@ -1,0 +1,92 @@
+use egui::{Pos2, ThemePreference, Vec2, ViewportBuilder, vec2};
+use serde::{Deserialize, Serialize};
+
+pub const MIN_WINDOW: Vec2 = vec2(960.0, 600.0);
+
+/// What the window keeps between runs; the shell loads and saves it.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UiState {
+    pub window: WindowLayout,
+    /// Sizes are widths.
+    pub browser: PanelLayout,
+    pub rack: PanelLayout,
+    /// Its size is the height.
+    pub bottom: PanelLayout,
+    pub tab: Tab,
+    /// The user's, over the system's scale.
+    pub zoom: f32,
+    pub theme: ThemePreference,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WindowLayout {
+    pub inner_size: Vec2,
+    /// `None` where the system places the window (Wayland, the first run).
+    pub position: Option<Pos2>,
+    pub maximised: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PanelLayout {
+    pub shown: bool,
+    pub size: f32,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Tab {
+    #[default]
+    Mixer,
+    PianoRoll,
+}
+
+impl Default for UiState {
+    fn default() -> Self {
+        Self {
+            window: WindowLayout::default(),
+            browser: PanelLayout::sized(220.0),
+            rack: PanelLayout::sized(380.0),
+            bottom: PanelLayout::sized(260.0),
+            tab: Tab::default(),
+            zoom: 1.0,
+            theme: ThemePreference::System,
+        }
+    }
+}
+
+impl Default for WindowLayout {
+    fn default() -> Self {
+        Self {
+            inner_size: vec2(1280.0, 800.0),
+            position: None,
+            maximised: false,
+        }
+    }
+}
+
+impl Default for PanelLayout {
+    fn default() -> Self {
+        Self::sized(200.0)
+    }
+}
+
+impl PanelLayout {
+    fn sized(size: f32) -> Self {
+        Self { shown: true, size }
+    }
+}
+
+/// The main window as the state left it, for eframe's options.
+pub fn viewport(state: &UiState) -> ViewportBuilder {
+    let window = &state.window;
+    let builder = ViewportBuilder::default()
+        .with_inner_size(window.inner_size.max(MIN_WINDOW))
+        .with_min_inner_size(MIN_WINDOW)
+        .with_maximized(window.maximised);
+    match window.position {
+        Some(position) => builder.with_position(position),
+        None => builder,
+    }
+}

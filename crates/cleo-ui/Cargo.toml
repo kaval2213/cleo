@@ -1,0 +1,26 @@
+[package]
+name = "cleo-ui"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+description = "Cleo's window: its panels, widgets, dialogs and editors"
+publish = false
+
+[dependencies]
+cleo-engine = { path = "../cleo-engine" }
+cleo-model = { path = "../cleo-model" }
+cleo-module = { path = "../cleo-module" }
+cleo-modules = { path = "../cleo-modules" }
+eframe.workspace = true
+egui = { workspace = true, features = ["serde"] }
+fluent-bundle.workspace = true
+serde.workspace = true
+
+[dev-dependencies]
+cleo-modules = { path = "../cleo-modules", features = ["test-module"] }
+egui_kittest = { workspace = true, features = ["eframe"] }
+fluent-syntax.workspace = true
+
+[lints]
+workspace = true

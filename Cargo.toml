@@ -10,7 +10,12 @@ license = "MIT OR Apache-2.0"
 [workspace.dependencies]
 audio_thread_priority = "=0.35.1"
 cpal = { version = "=0.18.2", features = ["realtime", "realtime-dbus"] }
+eframe = "=0.37.0"
+egui = "=0.37.0"
+egui_kittest = "=0.37.0"
 flacenc = { version = "=0.5.1", default-features = false }
+fluent-bundle = "=0.16.0"
+fluent-syntax = "=0.12.0"
 hound = "=3.5.1"
 libc = "=0.2.191"
 midir = "=0.11.1"
