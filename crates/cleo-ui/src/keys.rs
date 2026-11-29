@@ -296,6 +296,7 @@ pub const UNDO: &[&str] = &[
     undo::CLEAR_ALL_PATTERNS,
     undo::CUT,
     undo::PASTE,
+    undo::DELETE_BARS,
     undo::IMPORT_KEY,
     undo::IMPORT_ROMANTEXT,
 ];

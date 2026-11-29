@@ -1,4 +1,4 @@
-use crate::clipboard::{Item, Owner};
+use crate::clipboard::{self, Bars, Item, Owner, Row, RowBars};
 use crate::export::{Export, ExportJob};
 use crate::song_worker::{SaveJob, SavePoint, Saved, SongJob};
 use crate::undo::{self, Edit, History, Step, StepName};
@@ -652,6 +652,7 @@ impl Model {
                 std::mem::swap(&mut self.song.beatrice, &mut beatrice);
                 Edit::Beatrice(beatrice)
             }
+            Edit::Bars(bars) => Edit::Bars(Box::new(self.write_bars(*bars))),
             Edit::Harmony {
                 mut beatrice,
                 mut bar_lengths,
@@ -755,21 +756,186 @@ impl Model {
             (Some(Item::Pattern(pasted)), Some(Owner::Module(uid))) => {
                 self.song.track(uid).module.accepts(pasted)
             }
+            (Some(Item::Bars(_) | Item::Sequence(_)), Some(Owner::Bars)) => true,
             _ => false,
         }
     }
 
     /// Writes the item into the owner's current pattern as one step that stores the index.
     pub fn paste(&mut self, pattern: u8) {
-        if let (true, Some(Owner::Module(uid))) = (self.can_paste(), self.owner) {
-            let patterns = self
-                .clipboard
-                .clone()
-                .into_iter()
-                .map(|Item::Pattern(pasted)| (pattern, pasted))
-                .collect();
+        if let (true, Some(Owner::Module(uid))) = (self.can_paste(), self.owner)
+            && let Some(Item::Pattern(pasted)) = self.clipboard.clone()
+        {
+            let patterns = vec![(pattern, pasted)];
             self.step(undo::PASTE, Edit::Patterns { uid, patterns });
         }
+    }
+
+    /// Copies the rows' bars; one track's bars inside one MIDI sequence copy as that sequence.
+    pub fn copy_bars(&mut self, rows: &[Row], bars: RangeInclusive<usize>) {
+        let range = *bars.start()..bars.end() + 1;
+        let sequence = match rows {
+            [Row::Track(uid)] => one_sequence(self.song.track(*uid), range.clone()),
+            _ => None,
+        };
+        let item = sequence.map_or_else(|| Item::Bars(self.take_bars(rows, range)), Item::Sequence);
+        self.clipboard = Some(item);
+    }
+
+    /// Copies the bars and clears all but their mutes and lengths, as one step.
+    pub fn cut_bars(&mut self, rows: &[Row], bars: RangeInclusive<usize>) {
+        self.copy_bars(rows, bars.clone());
+        self.clear_bars(undo::CUT, rows, bars);
+    }
+
+    /// Clears as cut does, leaving the clipboard.
+    pub fn delete_bars(&mut self, rows: &[Row], bars: RangeInclusive<usize>) {
+        self.clear_bars(undo::DELETE_BARS, rows, bars);
+    }
+
+    fn clear_bars(&mut self, name: &'static str, rows: &[Row], bars: RangeInclusive<usize>) {
+        let taken = self.take_bars(rows, *bars.start()..bars.end() + 1);
+        self.step(name, Edit::Bars(Box::new(taken.cleared())));
+    }
+
+    /// Pastes copied bars at bar `at` onto the rows they came from, or a copied sequence onto
+    /// `track`, as one step; bars pasted without a colour get `colour`. The copied length in
+    /// bars, `None` when nothing was pasted.
+    pub fn paste_bars(
+        &mut self,
+        at: usize,
+        track: Option<NodeId>,
+        colour: Option<Colour>,
+    ) -> Option<usize> {
+        let (mut pasted, copied) = match self.clipboard.as_ref()? {
+            Item::Bars(bars) => (bars.moved(at), bars.len()),
+            Item::Sequence(sequence) => {
+                let uid = track?;
+                let copied = usize::from(sequence.bars());
+                let end = (at + copied).min(BARS);
+                let mut bars = self.take_bars(&[Row::Track(uid)], at..end);
+                let moved = clipboard::placed(sequence, at as u16);
+                bars.rows[0].1.sequences = (clipboard::cut(&moved, at as u16..end as u16))
+                    .into_iter()
+                    .collect();
+                (bars, copied)
+            }
+            Item::Pattern(_) => return None,
+        };
+        let colours = pasted.rows.iter_mut().flat_map(|(_, row)| &mut row.colours);
+        for bar in colours.filter(|bar| bar.is_none()) {
+            *bar = colour;
+        }
+        self.step(undo::PASTE, Edit::Bars(Box::new(pasted)));
+        Some(copied)
+    }
+
+    /// The rows' bars over `bars` as they are; a track removed since is skipped.
+    fn take_bars(&self, rows: &[Row], bars: Range<usize>) -> Bars {
+        let lanes = |lanes: &[(Control, Box<Lane>)]| {
+            (lanes.iter())
+                .map(|(control, lane)| (*control, lane[16 * bars.start..16 * bars.end].to_vec()))
+                .collect()
+        };
+        let sequence_bars = bars.start as u16..bars.end as u16;
+        let rows = (rows.iter())
+            .filter_map(|&row| {
+                let taken = match row {
+                    Row::Track(uid) => {
+                        let track = self.song.tracks.iter().find(|track| track.uid == uid)?;
+                        RowBars {
+                            lanes: lanes(&track.lanes),
+                            patterns: track.pattern_score[bars.clone()].to_vec(),
+                            sequences: (track.sequences.iter())
+                                .filter_map(|sequence| {
+                                    clipboard::cut(sequence, sequence_bars.clone())
+                                })
+                                .collect(),
+                            colours: track.colours[bars.clone()].to_vec(),
+                            mutes: track.mute_score[bars.clone()].to_vec(),
+                        }
+                    }
+                    Row::Beatrice => RowBars {
+                        patterns: self.song.beatrice.score[bars.clone()].to_vec(),
+                        ..RowBars::default()
+                    },
+                    Row::Master => RowBars {
+                        lanes: lanes(&self.song.master.lanes),
+                        ..RowBars::default()
+                    },
+                };
+                Some((row, taken))
+            })
+            .collect();
+        let timeline = &self.song.transport.timeline;
+        Bars {
+            start: bars.start,
+            rows,
+            tempos: timeline.bar_tempos[bars.clone()].to_vec(),
+            lengths: timeline.bar_lengths[bars].to_vec(),
+        }
+    }
+
+    /// Writes the bars where they were taken, a removed track's skipped; returns what was there.
+    fn write_bars(&mut self, mut bars: Bars) -> Bars {
+        let range = bars.range();
+        bars.rows.retain(|(row, _)| match row {
+            Row::Track(uid) => self.song.tracks.iter().any(|track| track.uid == *uid),
+            Row::Beatrice | Row::Master => true,
+        });
+        let rows: Vec<Row> = bars.rows.iter().map(|(row, _)| *row).collect();
+        let mut previous = self.take_bars(&rows, range.clone());
+        for ((_, before), (row, written)) in previous.rows.iter_mut().zip(bars.rows) {
+            // A lane the write makes holds no entries before it.
+            for (control, entries) in &written.lanes {
+                if !before.lanes.iter().any(|(held, _)| held == control) {
+                    before.lanes.push((*control, vec![None; entries.len()]));
+                }
+            }
+            match row {
+                Row::Track(uid) => {
+                    let track = self.song.track_mut(uid);
+                    let strip = StripId::Node(uid);
+                    write_lanes(
+                        &mut self.remote,
+                        strip,
+                        &mut track.lanes,
+                        &range,
+                        &written.lanes,
+                    );
+                    track.pattern_score[range.clone()].copy_from_slice(&written.patterns);
+                    track.colours[range.clone()].copy_from_slice(&written.colours);
+                    track.mute_score[range.clone()].copy_from_slice(&written.mutes);
+                    let sequence_bars = range.start as u16..range.end as u16;
+                    let mut sequences = clipboard::without(&track.sequences, sequence_bars);
+                    sequences.extend(written.sequences);
+                    sequences.sort_by_key(Sequence::first_bar);
+                    track.sequences = sequences;
+                    send_track_bars(&mut self.remote, track);
+                }
+                // shortcut: the song's alone until Beatrice's engine part (her module's step)
+                // sends it.
+                Row::Beatrice => {
+                    self.song.beatrice.score[range.clone()].copy_from_slice(&written.patterns);
+                }
+                Row::Master => {
+                    let lanes = &mut self.song.master.lanes;
+                    write_lanes(
+                        &mut self.remote,
+                        StripId::Master,
+                        lanes,
+                        &range,
+                        &written.lanes,
+                    );
+                }
+            }
+        }
+        let timeline = &mut self.song.transport.timeline;
+        timeline.bar_tempos[range.clone()].copy_from_slice(&bars.tempos);
+        timeline.bar_lengths[range].copy_from_slice(&bars.lengths);
+        self.remote
+            .send(Command::Timeline(Box::new(timeline.clone())));
+        previous
     }
 
     pub fn set_send(
@@ -1123,6 +1289,54 @@ fn move_control(song: &mut Song, strip: StripId, control: Control, value: u8) ->
         }
     }
     true
+}
+
+/// One track's bars inside one MIDI sequence: the sequence over them.
+fn one_sequence(track: &Track, bars: Range<usize>) -> Option<Sequence> {
+    let bars = bars.start as u16..bars.end as u16;
+    let sequence = track.sequences.iter().find(|sequence| {
+        (sequence.first_bar() <= bars.start) && (bars.end <= sequence.first_bar() + sequence.bars())
+    })?;
+    clipboard::cut(sequence, bars)
+}
+
+/// Writes each lane's entries over the bars, a lane left without entries removed.
+fn write_lanes(
+    remote: &mut Remote,
+    strip: StripId,
+    lanes: &mut Vec<(Control, Box<Lane>)>,
+    bars: &Range<usize>,
+    written: &[(Control, Vec<Option<u8>>)],
+) {
+    for (control, entries) in written {
+        lane_mut(lanes, *control)[16 * bars.start..16 * bars.end].copy_from_slice(entries);
+    }
+    lanes.retain(|(_, lane)| lane.iter().any(Option::is_some));
+    for (control, _) in written {
+        let lane = lanes.iter().find(|(held, _)| held == control);
+        remote.send(Command::Lane {
+            strip,
+            control: *control,
+            lane: lane.map(|(_, lane)| lane.clone()),
+        });
+    }
+}
+
+/// What the track view's bars hold, but the lanes.
+fn send_track_bars(remote: &mut Remote, track: &Track) {
+    let node = track.uid;
+    remote.send(Command::PatternScore {
+        node,
+        score: track.pattern_score.clone(),
+    });
+    remote.send(Command::MuteScore {
+        node,
+        score: track.mute_score.clone(),
+    });
+    remote.send(Command::Sequences {
+        node,
+        sequences: track.sequences.clone().into_boxed_slice(),
+    });
 }
 
 fn lanes_mut(song: &mut Song, strip: StripId) -> Option<&mut Vec<(Control, Box<Lane>)>> {
@@ -2055,6 +2269,153 @@ mod tests {
         model.undo();
         assert_eq!(pattern(&model, uid, 1), factory(&model, uid, 1));
         assert_eq!(pattern(&model, uid, 4), cleared(&model, uid));
+    }
+
+    /// A probe track and a second one, each bar of bars 0–9 filled: a lane entry every
+    /// sixteenth, a pattern, a colour, every other bar muted; bar tempos; on the first track a
+    /// sequence over bars 2–3 and one over bars 5–9.
+    fn bars_model() -> (Model, NodeId, NodeId) {
+        let (mut song, first) = song(100);
+        let second = song.add(ModuleState::new("probe").unwrap(), "Second");
+        for uid in [first, second] {
+            let track = song.track_mut(uid);
+            let mut lane = Box::new([None; BARS * 16]);
+            lane[..160]
+                .iter_mut()
+                .enumerate()
+                .for_each(|(i, entry)| *entry = Some(i as u8));
+            track.lanes = vec![(Control::Volume, lane)];
+            for bar in 0..10 {
+                track.pattern_score[bar] = Some(bar as u8);
+                track.colours[bar] = Some(Colour::Red);
+                track.mute_score[bar] = bar % 2 == 1;
+            }
+        }
+        let note = |tick| SeqEvent {
+            tick,
+            kind: SeqKind::Note {
+                channel: 0,
+                key: 60,
+                velocity: 100,
+                length: 4,
+            },
+        };
+        song.track_mut(first).sequences = vec![
+            Sequence::new(2, 2, 4, vec![note(0), note(16)]),
+            Sequence::new(5, 5, 4, vec![note(0), note(32)]),
+        ];
+        let timeline = &mut song.transport.timeline;
+        timeline.bar_tempos[..10].copy_from_slice(&[Some(90); 10]);
+        timeline.bar_lengths[3] = 12;
+        let (model, _engine) = Model::new(song, setup());
+        (model, first, second)
+    }
+
+    #[test]
+    fn cut_then_undo_restores_the_bars() {
+        let (mut model, first, second) = bars_model();
+        let before = model.song().clone();
+        model.cut_bars(&[Row::Track(first), Row::Track(second)], 1..=4);
+        assert_eq!(model.undo_name().map(|name| name.key), Some(undo::CUT));
+        let track = model.song().track(first);
+        assert_eq!(track.lanes[0].1[15..17], [Some(15), None]);
+        assert_eq!(track.lanes[0].1[79..81], [None, Some(80)]);
+        assert_eq!(
+            track.pattern_score[..6],
+            [Some(0), None, None, None, None, Some(5)]
+        );
+        assert_eq!(track.colours[4..6], [None, Some(Colour::Red)]);
+        assert_eq!(
+            track.mute_score,
+            before.track(first).mute_score,
+            "mutes stay"
+        );
+        let kept: Vec<u16> = track.sequences.iter().map(Sequence::first_bar).collect();
+        assert_eq!(kept, [5]);
+        let timeline = &model.song().transport.timeline;
+        assert_eq!(
+            timeline.bar_tempos[..6],
+            [Some(90), None, None, None, None, Some(90)]
+        );
+        assert_eq!(timeline.bar_lengths[3], 12, "lengths stay");
+        let cut = model.song().clone();
+        model.undo();
+        assert_eq!(*model.song(), before);
+        model.redo();
+        assert_eq!(*model.song(), cut);
+        model.delete_bars(&[Row::Track(second)], 0..=9);
+        assert_eq!(
+            model.undo_name().map(|name| name.key),
+            Some(undo::DELETE_BARS)
+        );
+        assert!(
+            model.song().track(second).lanes.is_empty(),
+            "a lane without entries goes"
+        );
+        model.set_owner(Some(Owner::Bars));
+        model.paste_bars(20, None, None);
+        assert_eq!(
+            model.song().track(second).pattern_score[20],
+            Some(1),
+            "delete kept the cut"
+        );
+    }
+
+    #[test]
+    fn paste_lands_on_the_tracks_copied_from() {
+        let (mut model, first, second) = bars_model();
+        model.copy_bars(&[Row::Track(first)], 6..=7);
+        model.set_owner(Some(Owner::Bars));
+        assert!(model.can_paste());
+        model.set_colour(first, 6, None);
+        model.copy_bars(&[Row::Track(first), Row::Beatrice], 6..=7);
+        let before = model.song().clone();
+        assert_eq!(
+            model.paste_bars(20, Some(second), Some(Colour::Blue)),
+            Some(2)
+        );
+        let track = model.song().track(first);
+        assert_eq!(track.pattern_score[20..22], [Some(6), Some(7)]);
+        assert_eq!(
+            track.colours[20..22],
+            [Some(Colour::Blue), Some(Colour::Red)]
+        );
+        assert_eq!(track.mute_score[20..22], [false, true]);
+        assert_eq!(track.lanes[0].1[16 * 20], Some(96));
+        let pasted = track.sequences.last().unwrap();
+        assert_eq!((pasted.first_bar(), pasted.bars()), (20, 2));
+        assert_eq!(
+            pasted.events().len(),
+            1,
+            "the note of bar 7, cut to the range"
+        );
+        assert_eq!(model.song().track(second), before.track(second));
+        assert_eq!(model.song().transport.timeline.bar_tempos[20], Some(90));
+        model.undo();
+        assert_eq!(*model.song(), before);
+        model.remove(first);
+        assert_eq!(
+            model.paste_bars(398, None, None),
+            Some(2),
+            "a removed track is skipped"
+        );
+    }
+
+    #[test]
+    fn one_sequence_pastes_onto_the_selected_track() {
+        let (mut model, first, second) = bars_model();
+        model.copy_bars(&[Row::Track(first)], 6..=8);
+        model.set_owner(Some(Owner::Bars));
+        assert_eq!(model.paste_bars(30, Some(second), None), Some(3));
+        let track = model.song().track(second);
+        let pasted: Vec<(u16, u16)> = (track.sequences.iter())
+            .map(|sequence| (sequence.first_bar(), sequence.bars()))
+            .collect();
+        assert_eq!(pasted, [(30, 3)]);
+        assert_eq!(track.sequences[0].events()[0].tick, 16);
+        assert_eq!(track.pattern_score[30], None, "only the sequence");
+        let copied = &model.song().track(first).sequences[1];
+        assert_eq!(copied.bars(), 5, "the copy is untouched");
     }
 
     #[test]

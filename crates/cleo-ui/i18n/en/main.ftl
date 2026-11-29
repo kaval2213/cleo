@@ -319,6 +319,7 @@ undo-reset-pattern = Restore pattern { $pattern }
 undo-clear-all-patterns = Clear all patterns
 undo-cut = Cut
 undo-paste = Paste
+undo-delete-bars = Delete bars
 undo-import-key = Set the imported key
 undo-import-romantext = Import RomanText
 

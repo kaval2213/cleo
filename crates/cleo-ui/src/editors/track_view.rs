@@ -2,6 +2,7 @@
 
 use super::{MIN_WIDTH, Zoom, ZoomWheel, row_height, zoomed_offset};
 use crate::dialogs::{self, Buttons, bar_name};
+use crate::shortcuts::Action;
 use crate::state::UiState;
 use crate::theme::palette;
 use crate::tool_bar::{COLOURS, colour_key};
@@ -11,6 +12,7 @@ use cleo_engine::{
     BARS, Control, Lane, NodeId, PatternScore, SeqKind, Sequence, StripControl, StripId,
     StripSettings, TEMPO,
 };
+pub(crate) use cleo_model::clipboard::Row;
 use cleo_model::{Colour, Model, Song};
 use cleo_module::Kind;
 use egui::{
@@ -36,13 +38,6 @@ const CHANGED: f64 = 0.8;
 const SIXTEENTHS: usize = 16;
 /// A cell wide enough for each bar's name on the ruler.
 const BAR_NAMES: f32 = 40.0;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(crate) enum Row {
-    Track(NodeId),
-    Beatrice,
-    Master,
-}
 
 /// The song's tracks in its order, then Beatrice, then the master.
 pub(crate) fn rows(song: &Song) -> Vec<Row> {
@@ -322,6 +317,8 @@ pub(crate) struct Shown {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Asked {
     Set(BarValue),
+    /// Copy, Cut or Paste.
+    Clipboard(Action),
     ExportRange,
 }
 
@@ -453,6 +450,16 @@ fn menu(
     ui.add_enabled(false, Button::new(strings.get(keys::BARS_EDIT)));
     ui.separator();
     let mut asked = None;
+    for action in [Action::Copy, Action::Cut, Action::Paste] {
+        let enabled = (action != Action::Paste) || model.can_paste();
+        if ui
+            .add_enabled(enabled, Button::new(strings.get(action.name())))
+            .clicked()
+        {
+            asked = Some(Asked::Clipboard(action));
+        }
+    }
+    ui.separator();
     if ui.button(strings.get(keys::BARS_SET_TEMPO)).clicked() {
         asked = Some(Asked::Set(BarValue::Tempo));
     }
@@ -1021,6 +1028,7 @@ fn ruler(ui: &Ui, full: Rect, lanes: Rect, offset: f32, width: f32) {
 mod tests {
     use super::*;
     use crate::app::tests::harness;
+    use cleo_model::clipboard::Owner;
     use cleo_modules::ModuleState;
     use egui::{Event, Key, Modifiers, MouseWheelUnit, TouchPhase};
     use egui_kittest::kittest::{NodeT, Queryable};
@@ -1217,7 +1225,7 @@ mod tests {
         assert_eq!(selected(&mut harness), Some((0..=2, 1..=3)));
         assert_eq!(
             harness.state_mut().model_mut().owner(),
-            None,
+            Some(Owner::Bars),
             "the view owns the clipboard"
         );
     }
@@ -1326,7 +1334,7 @@ mod tests {
         assert_eq!(selected(&mut harness), Some((0..=0, 0..=BARS - 1)));
         assert_eq!(
             harness.state_mut().model_mut().owner(),
-            None,
+            Some(Owner::Bars),
             "the view owns the clipboard"
         );
         assert!(!harness.state_mut().model_mut().armed(uid));
@@ -1445,6 +1453,36 @@ mod tests {
         harness.key_press(Key::M);
         harness.run();
         assert_eq!(mutes(&mut harness), [false; 5], "the first is muted now");
+    }
+
+    #[test]
+    fn menu_cut_and_paste_move_the_selection_and_delete_is_a_step() {
+        let (_engine, mut harness) = lanes_harness();
+        let uid = probe(&mut harness);
+        let model = harness.state_mut().model_mut();
+        model.set_colour(uid, 1, Some(Colour::Green));
+        drag(&mut harness, (0, 1), (0, 2), false);
+        menu_item(&mut harness, (0, 1), "Cut");
+        let colour = |harness: &mut AppHarness, bar| {
+            harness.state_mut().model_mut().song().track(uid).colours[bar]
+        };
+        assert_eq!(colour(&mut harness, 1), None);
+        menu_item(&mut harness, (0, 1), "Paste");
+        assert_eq!(colour(&mut harness, 1), Some(Colour::Green));
+        assert_eq!(selected(&mut harness), Some((0..=0, 3..=4)));
+        harness
+            .state_mut()
+            .model_mut()
+            .set_colour(uid, 3, Some(Colour::Red));
+        harness.key_press(Key::Delete);
+        harness.run();
+        assert_eq!(colour(&mut harness, 3), None);
+        let undo = harness
+            .state_mut()
+            .model_mut()
+            .undo_name()
+            .map(|name| name.key);
+        assert_eq!(undo, Some(cleo_model::undo::DELETE_BARS));
     }
 
     #[test]

@@ -1,10 +1,16 @@
-use cleo_engine::NodeId;
+use crate::Colour;
+use cleo_engine::{BARS, Control, NodeId, Sequence};
 use cleo_modules::Pattern;
+use std::ops::Range;
 
 /// What the clipboard holds: one item, inside the application only.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Item {
     Pattern(Pattern),
+    Bars(Bars),
+    /// One track's bars inside one MIDI sequence: the sequence over them, pasted onto the
+    /// selected track.
+    Sequence(Sequence),
 }
 
 /// The focused editor, which copy and cut take from and paste writes into.
@@ -12,4 +18,187 @@ pub enum Item {
 pub enum Owner {
     /// A rack module; its current pattern is passed to each call.
     Module(NodeId),
+    /// The track view; its selection is passed to each call.
+    Bars,
+}
+
+/// A row of the track view.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Row {
+    Track(NodeId),
+    Beatrice,
+    Master,
+}
+
+/// The bars of some rows from `start`, as they were there: what copy takes and what an undo
+/// step writes back.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Bars {
+    pub(crate) start: usize,
+    pub(crate) rows: Vec<(Row, RowBars)>,
+    pub(crate) tempos: Vec<Option<u16>>,
+    pub(crate) lengths: Vec<u8>,
+}
+
+/// A row's part of `Bars`; each field empty where the row has none of it (Beatrice has only
+/// patterns, the master only lanes).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(crate) struct RowBars {
+    /// The entries of every sixteenth.
+    pub(crate) lanes: Vec<(Control, Vec<Option<u8>>)>,
+    pub(crate) patterns: Vec<Option<u8>>,
+    /// Cut to the bars, at their song positions.
+    pub(crate) sequences: Vec<Sequence>,
+    pub(crate) colours: Vec<Option<Colour>>,
+    pub(crate) mutes: Vec<bool>,
+}
+
+impl Bars {
+    pub(crate) fn len(&self) -> usize {
+        self.lengths.len()
+    }
+
+    pub(crate) fn range(&self) -> Range<usize> {
+        self.start..self.start + self.len()
+    }
+
+    /// What cut and delete leave: every entry, sequence, colour and bar tempo gone, the mutes
+    /// and the lengths kept.
+    pub(crate) fn cleared(&self) -> Self {
+        let rows = (self.rows.iter())
+            .map(|(row, bars)| {
+                let lanes = (bars.lanes.iter())
+                    .map(|(control, entries)| (*control, vec![None; entries.len()]))
+                    .collect();
+                let cleared = RowBars {
+                    lanes,
+                    patterns: vec![None; bars.patterns.len()],
+                    sequences: Vec::new(),
+                    colours: vec![None; bars.colours.len()],
+                    mutes: bars.mutes.clone(),
+                };
+                (*row, cleared)
+            })
+            .collect();
+        Self {
+            start: self.start,
+            rows,
+            tempos: vec![None; self.tempos.len()],
+            lengths: self.lengths.clone(),
+        }
+    }
+
+    /// Moved to `start`, cut where it would pass the last bar.
+    pub(crate) fn moved(&self, start: usize) -> Self {
+        let len = self.len().min(BARS - start);
+        let shift = |sequence: &Sequence| {
+            let first = usize::from(sequence.first_bar()) - self.start + start;
+            let end = (start + len) as u16;
+            cut(&placed(sequence, first as u16), first as u16..end)
+        };
+        let rows = (self.rows.iter())
+            .map(|(row, bars)| {
+                let lanes = (bars.lanes.iter())
+                    .map(|(control, entries)| (*control, entries[..16 * len].to_vec()))
+                    .collect();
+                let moved = RowBars {
+                    lanes,
+                    patterns: bars.patterns[..len.min(bars.patterns.len())].to_vec(),
+                    sequences: bars.sequences.iter().filter_map(shift).collect(),
+                    colours: bars.colours[..len.min(bars.colours.len())].to_vec(),
+                    mutes: bars.mutes[..len.min(bars.mutes.len())].to_vec(),
+                };
+                (*row, moved)
+            })
+            .collect();
+        Self {
+            start,
+            rows,
+            tempos: self.tempos[..len].to_vec(),
+            lengths: self.lengths[..len].to_vec(),
+        }
+    }
+}
+
+/// The sequence moved to start at `first_bar`.
+pub(crate) fn placed(sequence: &Sequence, first_bar: u16) -> Sequence {
+    let events = sequence.events().to_vec();
+    Sequence::new(first_bar, sequence.bars(), sequence.resolution(), events)
+}
+
+/// The part of the sequence over `bars`, `None` where it has none: its events there, notes
+/// ending at the part's end.
+pub(crate) fn cut(sequence: &Sequence, bars: Range<u16>) -> Option<Sequence> {
+    let first = sequence.first_bar().max(bars.start);
+    let end = (sequence.first_bar() + sequence.bars()).min(bars.end);
+    if first >= end {
+        return None;
+    }
+    let bar_ticks = 4 * u32::from(sequence.resolution());
+    let from = u32::from(first - sequence.first_bar()) * bar_ticks;
+    let to = u32::from(end - sequence.first_bar()) * bar_ticks;
+    let events = (sequence.events().iter())
+        .filter(|event| (from..to).contains(&event.tick))
+        .map(|&event| {
+            let mut kept = event;
+            kept.tick -= from;
+            if let cleo_engine::SeqKind::Note { length, .. } = &mut kept.kind {
+                *length = (*length).min(to - event.tick);
+            }
+            kept
+        })
+        .collect();
+    Some(Sequence::new(
+        first,
+        end - first,
+        sequence.resolution(),
+        events,
+    ))
+}
+
+/// The sequences with nothing over `bars`: those inside go, those across an end keep their
+/// part outside.
+pub(crate) fn without(sequences: &[Sequence], bars: Range<u16>) -> Vec<Sequence> {
+    (sequences.iter())
+        .flat_map(|sequence| {
+            [
+                cut(sequence, 0..bars.start),
+                cut(sequence, bars.end..BARS as u16),
+            ]
+        })
+        .flatten()
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cleo_engine::{SeqEvent, SeqKind};
+
+    fn note(tick: u32, length: u32) -> SeqEvent {
+        SeqEvent {
+            tick,
+            kind: SeqKind::Note {
+                channel: 0,
+                key: 60,
+                velocity: 100,
+                length,
+            },
+        }
+    }
+
+    #[test]
+    fn a_sequence_across_the_range_keeps_both_ends_and_notes_stop_at_the_cut() {
+        // Bars 2–9, one tick a quarter: a note a bar, the one of bar 3 four bars long.
+        let events = (0..8)
+            .map(|bar| note(4 * bar, if bar == 1 { 16 } else { 1 }))
+            .collect();
+        let sequence = Sequence::new(2, 8, 1, events);
+        let kept = without(&[sequence], 4..6);
+        let spans: Vec<(u16, u16)> = kept.iter().map(|s| (s.first_bar(), s.bars())).collect();
+        assert_eq!(spans, [(2, 2), (6, 4)]);
+        assert_eq!(kept[0].events(), [note(0, 1), note(4, 4)]);
+        assert_eq!(kept[1].events()[0], note(0, 1));
+        assert_eq!(without(&kept, 0..20), []);
+    }
 }

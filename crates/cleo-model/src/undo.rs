@@ -1,4 +1,5 @@
 use crate::Beatrice;
+use crate::clipboard::Bars;
 use cleo_engine::{BARS, NodeId};
 use cleo_modules::Pattern;
 
@@ -8,6 +9,7 @@ pub const RESET_PATTERN: &str = "undo-reset-pattern";
 pub const CLEAR_ALL_PATTERNS: &str = "undo-clear-all-patterns";
 pub const CUT: &str = "undo-cut";
 pub const PASTE: &str = "undo-paste";
+pub const DELETE_BARS: &str = "undo-delete-bars";
 pub const IMPORT_KEY: &str = "undo-import-key";
 pub const IMPORT_ROMANTEXT: &str = "undo-import-romantext";
 
@@ -33,6 +35,8 @@ pub enum Edit {
         beatrice: Box<Beatrice>,
         bar_lengths: Box<[u8; BARS]>,
     },
+    /// Bars of the track view's rows, written where they were taken.
+    Bars(Box<Bars>),
 }
 
 /// One finished gesture: its catalogue key and the edit that takes it back or forth.

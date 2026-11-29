@@ -1,7 +1,7 @@
 use crate::browser::{self, Browser, Listened, SampleAsked};
 use crate::connections;
 use crate::dialogs::{self, Buttons, Kind, Notice};
-use crate::editors::track_view::{self, Asked, BarDialog, TrackSelection, TrackView};
+use crate::editors::track_view::{self, Asked, BarDialog, Row, TrackSelection, TrackView};
 use crate::export::ExportDialog;
 use crate::file_dialog::{FileDialog, FileKind, Mode};
 use crate::keys;
@@ -484,7 +484,7 @@ impl App {
 
     /// The track view was the last editor clicked: it has a selection and owns the clipboard.
     fn track_view_focused(&self) -> bool {
-        (self.model.owner().is_none()) && (self.track_selection.is_some())
+        (self.model.owner() == Some(Owner::Bars)) && (self.track_selection.is_some())
     }
 
     /// The arrows on the track view: a cell, Shift+Left and Right a group.
@@ -551,8 +551,7 @@ impl App {
             Action::Undo => self.model.undo(),
             Action::Redo => self.model.redo(),
             Action::Cut | Action::Copy | Action::Paste => self.clipboard(ctx, action),
-            // shortcut: Delete does nothing on the track view until its bars' cut.
-            Action::Delete if self.track_view_focused() => {}
+            Action::Delete if self.track_view_focused() => self.clipboard(ctx, action),
             Action::Delete => self.removing = self.selected,
             Action::Up | Action::Down | Action::Left | Action::Right
                 if self.track_view_focused() =>
@@ -570,7 +569,7 @@ impl App {
             Action::SelectAll => {
                 let rows = track_view::rows(self.model.song());
                 self.track_selection = Some(TrackSelection::all(&rows));
-                self.model.set_owner(None);
+                self.model.set_owner(Some(Owner::Bars));
             }
             Action::SongProperties => self.song_properties(),
             Action::MuteBars => {
@@ -584,10 +583,13 @@ impl App {
         }
     }
 
-    /// Cut, copy and paste on the internal clipboard, with the focused editor.
+    /// Cut, copy and paste on the internal clipboard, with the focused editor; Delete on the
+    /// track view.
     fn clipboard(&mut self, ctx: &Context, action: Action) {
-        let Some(Owner::Module(uid)) = self.model.owner() else {
-            return;
+        let uid = match self.model.owner() {
+            Some(Owner::Module(uid)) => uid,
+            Some(Owner::Bars) => return self.bars_clipboard(ctx, action),
+            None => return,
         };
         let pattern = (self.model.values(StripId::Node(uid)))
             .expect("the owner's strip")
@@ -608,6 +610,38 @@ impl App {
             let module = self.model.song().track(uid).name.clone();
             let name = (self.strings).format(keys::CLIPBOARD_PATTERN, &[("module", module.into())]);
             ctx.copy_text(name);
+        }
+    }
+
+    /// The track view's selection: the system clipboard gets its text, as a pattern's name.
+    fn bars_clipboard(&mut self, ctx: &Context, action: Action) {
+        let rows = track_view::rows(self.model.song());
+        let Some(selection) = self.track_selection else {
+            return;
+        };
+        let Some((tracks, bars)) = selection.ranges(&rows) else {
+            return;
+        };
+        let selected = &rows[tracks];
+        match action {
+            Action::Copy => self.model.copy_bars(selected, bars),
+            Action::Cut => self.model.cut_bars(selected, bars),
+            Action::Delete => return self.model.delete_bars(selected, bars),
+            _ => {
+                let track = selected.iter().find_map(|&row| match row {
+                    Row::Track(uid) => Some(uid),
+                    Row::Beatrice | Row::Master => None,
+                });
+                let colour = self.tool_bar.colour;
+                if let Some(copied) = self.model.paste_bars(*bars.start(), track, colour) {
+                    let moved = selection.moved(&rows, 0, copied.cast_signed());
+                    self.track_selection = moved;
+                }
+                return;
+            }
+        }
+        if let Some(text) = selection.text(self.model.song(), &self.strings, &rows) {
+            ctx.copy_text(text);
         }
     }
 
@@ -1235,9 +1269,10 @@ impl eframe::App for App {
             self.rack.scroll_to = Some(uid);
         }
         if tracks.inner.focused {
-            self.model.set_owner(None);
+            self.model.set_owner(Some(Owner::Bars));
         }
         match (tracks.inner.asked, self.track_selection) {
+            (Some(Asked::Clipboard(action)), _) => self.clipboard(&ctx, action),
             (Some(Asked::Set(value)), Some(selection)) => {
                 self.bar_dialog = BarDialog::new(self.model.song(), value, selection);
             }
