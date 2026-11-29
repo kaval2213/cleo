@@ -159,6 +159,16 @@ keys! {
     SCOPE_SIDE = "scope-side",
     SCOPE_GAIN = "scope-gain",
     SCOPE_FREEZE = "scope-freeze",
+    MASTER = "strip-master",
+    STRIP_VOLUME = "strip-volume",
+    STRIP_PAN = "strip-pan",
+    STRIP_SEND_1 = "strip-send-1",
+    STRIP_SEND_2 = "strip-send-2",
+    STRIP_SEND_3 = "strip-send-3",
+    STRIP_BASS = "strip-bass",
+    STRIP_MEDIUM = "strip-medium",
+    STRIP_TREBLE = "strip-treble",
+    STRIP_FREQUENCY = "strip-frequency",
 }
 
 /// The names of the model's undo steps.

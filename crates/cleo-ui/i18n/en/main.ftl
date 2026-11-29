@@ -87,6 +87,19 @@ scope-side = S
 scope-gain = Gain
 scope-freeze = Freeze
 
+## Mixer
+
+strip-master = Master
+strip-volume = Volume
+strip-pan = Pan
+strip-send-1 = Send 1
+strip-send-2 = Send 2
+strip-send-3 = Send 3
+strip-bass = Bass
+strip-medium = Medium
+strip-treble = Treble
+strip-frequency = Frequency
+
 ## Dialogs
 
 dialog-close = Close

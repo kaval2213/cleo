@@ -51,11 +51,7 @@ impl eframe::App for Preview {
                     .collect();
                 for &(uid, params) in &tracks {
                     for index in 0..params {
-                        let param = Param {
-                            uid,
-                            index,
-                            group: None,
-                        };
+                        let param = Param::module(uid, index, None);
                         widgets::knob(ui, model, &self.strings, param, Size::Medium);
                     }
                 }
@@ -65,11 +61,7 @@ impl eframe::App for Preview {
                 let model = self.app.model_mut();
                 let strings = &self.strings;
                 let uid = model.song().tracks[0].uid;
-                let param = |index| Param {
-                    uid,
-                    index,
-                    group: None,
-                };
+                let param = |index| Param::module(uid, index, None);
                 ui.push_id("slider", |ui| {
                     widgets::slider(ui, model, strings, param(0), Axis::Horizontal, 120.0)
                 });

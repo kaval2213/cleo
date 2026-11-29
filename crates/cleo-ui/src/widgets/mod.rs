@@ -16,6 +16,7 @@ mod scope;
 mod selector;
 mod slider;
 mod stepper;
+mod strip;
 mod switch;
 mod xy_pad;
 
@@ -72,13 +73,25 @@ const RACK_SCROLLED: &str = "rack scrolled";
 /// A learned control's corner dot.
 const DOT: f32 = 2.5;
 
-/// The module parameter a control edits, and the panel's group it stands in.
+/// What a control edits, a module parameter or a strip's control, and the group it stands in.
 #[derive(Clone, Copy, Debug)]
 pub struct Param<'a> {
-    pub uid: NodeId,
-    pub index: usize,
+    pub strip: StripId,
+    /// Any but a strip's mute, solo and equaliser switch, which are not values.
+    pub control: Control,
     /// The panel's line or section ("Snare"), the tooltip's middle part.
     pub group: Option<&'a str>,
+}
+
+impl<'a> Param<'a> {
+    /// The module parameter at `index`.
+    pub fn module(uid: NodeId, index: usize, group: Option<&'a str>) -> Self {
+        Self {
+            strip: StripId::Node(uid),
+            control: Control::Param(index as u16),
+            group,
+        }
+    }
 }
 
 /// The way a drag moves a value, up or right raising it; a slider's and a meter's direction.
@@ -118,7 +131,6 @@ struct Held {
 /// own edits and `operate`'s rules over it, then `finish`.
 pub(crate) struct Rules<'m> {
     strings: &'m Strings,
-    param: Param<'m>,
     strip: StripId,
     control: Control,
     pub desc: &'static ParamDesc,
@@ -138,15 +150,21 @@ pub(crate) struct Rules<'m> {
 
 impl<'m> Rules<'m> {
     pub(crate) fn new(ui: &mut Ui, model: &Model, strings: &'m Strings, param: Param<'m>) -> Self {
+        let Param {
+            strip,
+            control,
+            group,
+        } = param;
         let id = ui.make_persistent_id(salt(param));
-        let track = model.song().track(param.uid);
-        let desc = &track.module.module_type().params[param.index];
-        let label = label(strings, &track.name, param.group, desc);
+        let desc = strip::desc_of(model, strip, control);
+        let track = match strip {
+            StripId::Master => strings.get(keys::MASTER),
+            StripId::Node(uid) => model.song().track(uid).name.clone(),
+        };
+        let label = label(strings, &track, group, desc);
         let now = ui.input(|input| input.time);
         let mut gesture: Gesture = ui.data(|data| data.get_temp(id)).unwrap_or_default();
-        let published = (model.values(StripId::Node(param.uid)))
-            .expect("a track's strip")
-            .param(param.index);
+        let published = strip::published(model, strip, control);
         if let Some((sent, at)) = gesture.sent
             && ((sent.total_cmp(&published).is_eq()) || (now - at > ECHO))
         {
@@ -163,9 +181,8 @@ impl<'m> Rules<'m> {
         let learning = desc.automated && learn::takes_clicks(ui);
         Self {
             strings,
-            param,
-            strip: StripId::Node(param.uid),
-            control: Control::Param(param.index as u16),
+            strip,
+            control,
             desc,
             id,
             label,
@@ -227,9 +244,8 @@ impl<'m> Rules<'m> {
         if new.total_cmp(&self.value).is_eq() {
             return;
         }
-        let Param { uid, index, .. } = self.param;
-        model.set_param(uid, index, new);
-        self.value = model.song().track(uid).module.params()[index];
+        strip::edit(model, self.strip, self.control, new);
+        self.value = strip::song_value(model, self.strip, self.control);
         self.gesture.sent = Some((self.value, self.now));
         if let Some(held) = &mut self.gesture.held {
             held.value = self.value;
@@ -548,9 +564,9 @@ fn learned_text(strings: &Strings, learned: &cleo_model::LearnedControl) -> Stri
     }
 }
 
-/// A control's id: by its parameter, so it holds while the panel's layout changes.
-pub(crate) fn salt(param: Param<'_>) -> (&'static str, NodeId, usize) {
-    ("control", param.uid, param.index)
+/// A control's id: by what it edits, so it holds while the panel's layout changes.
+pub(crate) fn salt(param: Param<'_>) -> (&'static str, StripId, Control) {
+    ("control", param.strip, param.control)
 }
 
 /// The rack scrolled: for `SCROLL_LATCH` the wheel steps no control under the pointer.
@@ -783,11 +799,7 @@ mod tests {
 
     impl Bench {
         fn param(&self, index: usize, group: &'static str) -> Param<'static> {
-            Param {
-                uid: self.uid(),
-                index,
-                group: Some(group),
-            }
+            Param::module(self.uid(), index, Some(group))
         }
 
         fn uid(&self) -> NodeId {
@@ -1184,11 +1196,7 @@ mod tests {
     fn every_widget(ui: &mut Ui, bench: &mut Bench) {
         let Bench { model, strings, .. } = bench;
         let uid = model.song().tracks[0].uid;
-        let param = |index, group| Param {
-            uid,
-            index,
-            group: Some(group),
-        };
+        let param = |index, group| Param::module(uid, index, Some(group));
         ui.push_id("knob", |ui| {
             knob(ui, model, strings, param(0, "Knob"), Size::Medium)
         });
@@ -1306,6 +1314,54 @@ mod tests {
         harness.run();
         let learned = &harness.state().model.song().tracks[0].learned;
         assert_eq!(learned[0].channel, Some(4), "a pick in the popup's list");
+    }
+
+    #[test]
+    fn strip_volume_drags_and_learns_as_a_parameter() {
+        const VOLUME: &str = "Probe · Strip · Volume";
+        let mut harness = harness_showing(|ui, bench| {
+            let param = Param {
+                strip: StripId::Node(bench.uid()),
+                control: Control::Volume,
+                group: Some("Strip"),
+            };
+            knob(ui, &mut bench.model, &bench.strings, param, Size::Large);
+        });
+        harness.run();
+        let centre = centre_of(&harness, VOLUME);
+        drag_from(&mut harness, centre, vec2(0.0, -10.0), Modifiers::NONE);
+        assert_eq!(harness.state().model.song().tracks[0].strip.volume, 110);
+        assert!(harness.state().model.modified());
+        harness
+            .get_by_label(VOLUME)
+            .click_modifiers(Modifiers::COMMAND);
+        harness.run();
+        harness.get_by_label("On").click();
+        harness.run();
+        let learned = &harness.state().model.song().tracks[0].learned;
+        assert_eq!(learned[0].control, Control::Volume);
+    }
+
+    #[test]
+    fn master_volume_defaults_to_112() {
+        const VOLUME: &str = "Master · Volume";
+        let mut harness = harness_showing(|ui, bench| {
+            let param = Param {
+                strip: StripId::Master,
+                control: Control::Volume,
+                group: None,
+            };
+            knob(ui, &mut bench.model, &bench.strings, param, Size::Large);
+        });
+        harness.run();
+        let centre = centre_of(&harness, VOLUME);
+        drag_from(&mut harness, centre, vec2(0.0, 10.0), Modifiers::NONE);
+        assert_eq!(harness.state().model.song().master.strip.volume, 102);
+        let node = harness.get_by_label(VOLUME);
+        node.click();
+        node.click();
+        harness.run();
+        assert_eq!(harness.state().model.song().master.strip.volume, 112);
     }
 
     #[test]

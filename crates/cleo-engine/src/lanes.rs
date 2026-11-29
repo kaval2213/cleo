@@ -13,7 +13,7 @@ pub(crate) const PARAM_TOUCH_S: f64 = 0.25;
 pub type Lane = [Option<u8>; BARS * SIXTEENTHS];
 
 /// What a lane or a touch acts on.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Control {
     Volume,
     Pan,
