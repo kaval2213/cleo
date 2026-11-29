@@ -6,6 +6,43 @@ panel-tracks = Tracks
 tab-mixer = Mixer
 tab-piano-roll = Piano roll
 
+## Dialogs
+
+dialog-close = Close
+dialog-ok = OK
+dialog-cancel = Cancel
+kind-information = Information
+kind-question = Question
+kind-warning = Warning
+kind-error = Error
+song-untitled = Untitled
+save-first = Save the changes to { $song } first?
+save-first-save = Save
+save-first-dont-save = Don't save
+unknown-modules = The song holds modules this version of Cleo does not know: { $modules }. Open it without them?
+unknown-modules-open = Open without them
+
+## Failures
+
+error-send-loop = The effect would feed its own send.
+error-write = Could not write { $path }.
+error-read = Could not read { $path }.
+error-not-a-song = { $path } is not a Cleo song.
+error-not-a-preset = { $path } is not a Cleo preset.
+error-other-module = { $path } is a preset of { $found }, not of { $expected }.
+error-newer-version = { $path } was written by a newer Cleo (version { $found }; this one reads up to { $supported }).
+error-damaged-song = { $path } is damaged.
+error-no-notes = The song has no notes to export.
+error-fifth-voice = A note { $note } in { $track } at bar { $bar } would need a fifth voice.
+error-below-c0 = A note { $note } in { $track } at bar { $bar } is below C0, which MusicXML cannot write.
+error-no-free-pattern = No free Beatrice pattern for the 4 bars from bar { $bar }.
+error-file = Could not use { $path }.
+error-unknown-format = { $path } is not a file Cleo reads.
+error-damaged-file = { $path } is a damaged { $format } file.
+error-unsupported = { $path } is a { $format } file in { $coding }, which Cleo does not decode.
+error-no-mp3-encoder = No MP3 encoder found: install lame or ffmpeg, or set the path to one in the settings.
+error-mp3-encoder = The MP3 encoder { $program } failed.
+
 ## Undo steps
 
 undo-clear-pattern = Clear pattern

@@ -82,7 +82,8 @@ pub struct SongWorker {
 }
 
 impl SongWorker {
-    pub fn new() -> Self {
+    /// `wake` runs on the worker's thread after each result, so the UI polls again.
+    pub fn new(wake: impl Fn() + Send + 'static) -> Self {
         let (jobs, queue) = mpsc::channel::<Vec<SongJob>>();
         let (send, results) = mpsc::channel();
         let thread = thread::Builder::new()
@@ -96,6 +97,7 @@ impl SongWorker {
                         if send.send(done).is_err() {
                             return;
                         }
+                        wake();
                         if failed {
                             break;
                         }
@@ -120,12 +122,6 @@ impl SongWorker {
     /// The results arrived since the last call.
     pub fn drain(&mut self) -> Vec<SongDone> {
         self.results.try_iter().collect()
-    }
-}
-
-impl Default for SongWorker {
-    fn default() -> Self {
-        Self::new()
     }
 }
 
@@ -190,6 +186,8 @@ mod tests {
     use crate::samples::tests::{data, write_sample};
     use crate::writing::tests::TempDir;
     use cleo_engine::EngineSetup;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     fn setup() -> EngineSetup {
         EngineSetup {
@@ -229,7 +227,11 @@ mod tests {
     fn a_failed_save_drops_the_rest_of_its_sequence() {
         let dir = TempDir::new();
         let model = model();
-        let mut worker = SongWorker::new();
+        let wakes = Arc::new(AtomicUsize::new(0));
+        let woken = Arc::clone(&wakes);
+        let mut worker = SongWorker::new(move || {
+            woken.fetch_add(1, Ordering::Relaxed);
+        });
         worker.submit(vec![
             model.save_job(dir.0.join("missing/song.cleo"), SaveMode::Include),
             SongJob::New,
@@ -247,13 +249,14 @@ mod tests {
             matches!(&done[..], [SongDone::Saved(saved), SongDone::New] if saved.result.is_ok()),
             "a save that works lets the rest run: {done:?}",
         );
+        assert_eq!(wakes.load(Ordering::Relaxed), 5, "a wake after each result");
     }
 
     #[test]
     fn an_edit_during_a_save_keeps_the_song_modified() {
         let dir = TempDir::new();
         let path = dir.0.join("song.cleo");
-        let mut worker = SongWorker::new();
+        let mut worker = SongWorker::new(|| {});
         for edit_meanwhile in [false, true] {
             let mut model = model();
             model.create_sample("Take", data(0.5, 10));
@@ -311,7 +314,7 @@ mod tests {
     }
 
     fn worker_save(model: &mut Model, job: SongJob) {
-        let mut worker = SongWorker::new();
+        let mut worker = SongWorker::new(|| {});
         worker.submit(vec![job]);
         model.apply_saved(the_saved(finish(&mut worker))).unwrap();
     }
@@ -324,7 +327,7 @@ mod tests {
         let mut model = model();
         model.create_sample("Take", data(0.5, 10));
         let song = model.song().clone();
-        let mut worker = SongWorker::new();
+        let mut worker = SongWorker::new(|| {});
         worker.submit(vec![SongJob::Open(bad)]);
         let done = finish(&mut worker);
         assert!(

@@ -114,10 +114,11 @@ pub struct Files {
 }
 
 impl Files {
-    pub fn new(preferences: FilePreferences) -> Self {
+    /// `wake` runs on the song worker's thread after each result, so the UI polls again.
+    pub fn new(preferences: FilePreferences, wake: impl Fn() + Send + 'static) -> Self {
         Self {
             preferences,
-            worker: SongWorker::new(),
+            worker: SongWorker::new(wake),
             waiting: None,
             events: Vec::new(),
         }
@@ -461,7 +462,7 @@ mod tests {
         fn new() -> Self {
             let (model, engine) = Model::new(Song::new(120), setup());
             Self {
-                files: Files::new(PREFERENCES),
+                files: Files::new(PREFERENCES, || {}),
                 model,
                 engine,
                 samples: SampleWorker::new(),

@@ -1,4 +1,4 @@
-use fluent_bundle::{FluentBundle, FluentResource};
+use fluent_bundle::{FluentArgs, FluentBundle, FluentResource, FluentValue};
 
 /// Every shipped catalogue by its language.
 const CATALOGUES: &[(&str, &str)] = &[("en", include_str!("../i18n/en/main.ftl"))];
@@ -26,11 +26,17 @@ impl Strings {
 
     /// The key itself when no catalogue has it.
     pub fn get(&self, key: &str) -> String {
+        self.format(key, &[])
+    }
+
+    /// With the message's placeables by name.
+    pub fn format(&self, key: &str, args: &[(&str, FluentValue<'_>)]) -> String {
+        let args: FluentArgs = args.iter().cloned().collect();
         for bundle in &self.bundles {
             if let Some(pattern) = bundle.get_message(key).and_then(|message| message.value()) {
                 let mut errors = Vec::new();
                 return bundle
-                    .format_pattern(pattern, None, &mut errors)
+                    .format_pattern(pattern, Some(&args), &mut errors)
                     .into_owned();
             }
         }

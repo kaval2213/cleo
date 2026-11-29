@@ -2,6 +2,7 @@
 //! catalogues they read.
 
 mod app;
+pub mod dialogs;
 pub mod keys;
 mod state;
 mod strings;

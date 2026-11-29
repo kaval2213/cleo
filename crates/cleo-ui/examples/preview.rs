@@ -1,7 +1,8 @@
-//! The main window over a new song of Probe tracks, its engine built but not driven.
+//! The main window over a new song of Probe tracks, its engine built but not driven. The song
+//! starts modified, so closing the window asks "save first".
 
 use cleo_engine::EngineSetup;
-use cleo_model::{Model, Song};
+use cleo_model::{FilePreferences, Info, Model, Song};
 use cleo_modules::ModuleState;
 use cleo_ui::{App, UiState};
 
@@ -18,7 +19,16 @@ fn main() -> eframe::Result {
         workers: 0,
         realtime: false,
     };
-    let (model, _engine) = Model::new(song, setup);
+    let (mut model, _engine) = Model::new(song, setup);
+    model.set_info(Info {
+        name: "Preview".to_owned(),
+        ..Info::default()
+    });
+    let preferences = FilePreferences {
+        tempo: 120,
+        autoplay: false,
+        save_mode: None,
+    };
     let state = UiState::default();
     let options = eframe::NativeOptions {
         viewport: cleo_ui::viewport(&state).with_title("Cleo preview"),
@@ -27,6 +37,6 @@ fn main() -> eframe::Result {
     eframe::run_native(
         "Cleo preview",
         options,
-        Box::new(|cc| Ok(Box::new(App::new(&cc.egui_ctx, model, state)))),
+        Box::new(|cc| Ok(Box::new(App::new(&cc.egui_ctx, model, preferences, state)))),
     )
 }

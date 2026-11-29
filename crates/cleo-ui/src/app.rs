@@ -1,8 +1,10 @@
+use crate::dialogs::{self, Buttons, Kind, Notice};
 use crate::keys;
 use crate::state::{PanelLayout, Tab, UiState};
 use crate::strings::Strings;
-use cleo_model::Model;
-use egui::{CentralPanel, Context, Panel, Response, Role, Ui, WidgetInfo};
+use cleo_model::{Answer, Event, FilePreferences, Files, Model, Request, SampleWorker};
+use egui::{CentralPanel, Context, Id, Panel, Response, Role, Ui, ViewportCommand, WidgetInfo};
+use std::path::Path;
 use std::time::Duration;
 
 /// Meters move and the transport runs at this frame time.
@@ -13,18 +15,29 @@ const SILENT: f32 = 3.1622776e-5;
 /// The window over the model: the song is the truth, the window draws it.
 pub struct App {
     model: Model,
+    files: Files,
+    samples: SampleWorker,
     state: UiState,
     strings: Strings,
+    /// Shown one at a time, the oldest first.
+    notices: Vec<Notice>,
+    /// The file actions let the window close.
+    quitting: bool,
 }
 
 impl App {
-    pub fn new(ctx: &Context, model: Model, state: UiState) -> Self {
+    pub fn new(ctx: &Context, model: Model, preferences: FilePreferences, state: UiState) -> Self {
         ctx.set_theme(state.theme);
         ctx.set_zoom_factor(state.zoom);
+        let wake = ctx.clone();
         Self {
             model,
+            files: Files::new(preferences, move || wake.request_repaint()),
+            samples: SampleWorker::new(),
             state,
             strings: Strings::english(),
+            notices: Vec::new(),
+            quitting: false,
         }
     }
 
@@ -36,6 +49,99 @@ impl App {
     pub fn state_mut(&mut self) -> &mut UiState {
         &mut self.state
     }
+
+    /// Closing the window is Quit: "save first" when the song is modified.
+    fn close_requested(&mut self, ctx: &Context) {
+        ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+        // An action already waits for its answer.
+        if self.files.request().is_none() {
+            self.files.quit(&self.model);
+        }
+    }
+
+    fn poll_files(&mut self, ctx: &Context) {
+        for event in self.files.poll(&mut self.model, &mut self.samples) {
+            match event {
+                Event::Failed(error) => self.notices.push(Notice::failure(&self.strings, &error)),
+                Event::Quit => {
+                    self.quitting = true;
+                    ctx.send_viewport_cmd(ViewportCommand::Close);
+                }
+                // shortcut: a new song's engine is dropped, so it plays nowhere, and the other
+                // results are ignored, until the shell takes the engine and their dialogs exist.
+                Event::Started { .. }
+                | Event::MidiImported { .. }
+                | Event::RomanTextImported { .. }
+                | Event::Exported(_)
+                | Event::ExportCancelled => {}
+            }
+        }
+    }
+
+    /// A notice first, then the question a file action waits for.
+    fn dialogs(&mut self, ctx: &Context) {
+        let strings = &self.strings;
+        if let Some(notice) = self.notices.first() {
+            if notice.show(ctx, strings).is_some() {
+                self.notices.remove(0);
+            }
+            return;
+        }
+        match self.files.request() {
+            Some(Request::SaveFirst) => {
+                let text = strings.format(
+                    keys::SAVE_FIRST,
+                    &[("song", song_name(&self.model, strings).into())],
+                );
+                let buttons = Buttons {
+                    affirmative: (strings.get(keys::SAVE), Answer::Yes),
+                    others: vec![
+                        (strings.get(keys::DONT_SAVE), Answer::No),
+                        (strings.get(keys::CANCEL), Answer::Cancel),
+                    ],
+                    cancel: Answer::Cancel,
+                };
+                let id = Id::unique("save first");
+                if let Some(answer) =
+                    dialogs::message(ctx, strings, id, Kind::Question, &text, None, &buttons)
+                {
+                    self.files.answer_save_first(&self.model, answer);
+                }
+            }
+            Some(Request::UnknownModules(skipped)) => {
+                let text = strings.format(
+                    keys::UNKNOWN_MODULES,
+                    &[("modules", skipped.join(", ").into())],
+                );
+                let buttons = Buttons {
+                    affirmative: (strings.get(keys::OPEN_WITHOUT), true),
+                    others: vec![(strings.get(keys::CANCEL), false)],
+                    cancel: false,
+                };
+                let id = Id::unique("unknown modules");
+                if let Some(keep) =
+                    dialogs::message(ctx, strings, id, Kind::Warning, &text, None, &buttons)
+                {
+                    let (model, samples) = (&mut self.model, &mut self.samples);
+                    self.files.answer_unknown_modules(model, samples, keep);
+                }
+            }
+            // shortcut: Save As's song info is cancelled, so the save and what it guards are,
+            // until Song properties' dialog exists (its file and mode come only after it).
+            Some(Request::SongInfo) => self.files.answer_song_info(&mut self.model, None),
+            Some(Request::SaveFile) => self.files.answer_save_file(&self.model, None),
+            Some(Request::SaveMode) => self.files.answer_save_mode(&self.model, None),
+            None => {}
+        }
+    }
+}
+
+/// The song's file name, or Untitled.
+fn song_name(model: &Model, strings: &Strings) -> String {
+    (model.file().and_then(Path::file_stem)).map_or_else(
+        || strings.get(keys::UNTITLED),
+        |name| name.to_string_lossy().into_owned(),
+    )
 }
 
 impl eframe::App for App {
@@ -43,6 +149,10 @@ impl eframe::App for App {
     fn logic(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
         // shortcut: the learned controller it returns is dropped until the learn popup takes it.
         self.model.drain_recorded();
+        if ctx.input(|input| input.viewport().close_requested()) && !self.quitting {
+            self.close_requested(ctx);
+        }
+        self.poll_files(ctx);
         let remote = self.model.remote();
         remote.flush();
         let transport = remote.transport();
@@ -96,6 +206,7 @@ impl eframe::App for App {
         });
         let tracks = CentralPanel::default().show(ui, |_| {});
         name(&tracks.response, &strings.get(keys::TRACKS));
+        self.dialogs(&ui.ctx().clone());
     }
 }
 
@@ -123,9 +234,16 @@ mod tests {
     use cleo_engine::{Engine, EngineSetup};
     use cleo_model::Song;
     use cleo_modules::ModuleState;
-    use egui::ViewportId;
+    use egui::{ViewportEvent, ViewportId};
     use egui_kittest::Harness;
     use egui_kittest::kittest::Queryable;
+    use std::path::PathBuf;
+
+    const PREFERENCES: FilePreferences = FilePreferences {
+        tempo: 120,
+        autoplay: false,
+        save_mode: None,
+    };
 
     fn model() -> (Model, Engine) {
         let mut song = Song::new(120);
@@ -147,7 +265,7 @@ mod tests {
         *engine = Some(built);
         Harness::builder()
             .with_size(crate::state::MIN_WINDOW)
-            .build_eframe(|cc| App::new(&cc.egui_ctx, model, state))
+            .build_eframe(|cc| App::new(&cc.egui_ctx, model, PREFERENCES, state))
     }
 
     fn layout<'s>(state: &'s mut UiState, label: &str) -> &'s mut PanelLayout {
@@ -200,5 +318,107 @@ mod tests {
         harness.run();
         let output = &harness.output().viewport_output[&ViewportId::ROOT];
         assert_eq!(output.repaint_delay, Duration::MAX);
+    }
+
+    type Action = fn(&mut Harness<'_, App>);
+
+    fn modify(app: &mut App) {
+        let mut info = app.model.song().info.clone();
+        info.author = "A".to_owned();
+        app.model.set_info(info);
+    }
+
+    fn request_close(harness: &mut Harness<'_, App>) {
+        let viewport = harness.input_mut().viewports.entry(ViewportId::ROOT);
+        viewport.or_default().events.push(ViewportEvent::Close);
+    }
+
+    /// Steps while the song worker may still answer.
+    fn settle(harness: &mut Harness<'_, App>) {
+        for _ in 0..20 {
+            std::thread::sleep(Duration::from_millis(5));
+            harness.step();
+        }
+    }
+
+    fn closes(harness: &Harness<'_, App>) -> bool {
+        let commands = &harness.output().viewport_output[&ViewportId::ROOT].commands;
+        commands.contains(&ViewportCommand::Close)
+    }
+
+    #[test]
+    fn save_first_closed_by_its_close_button_does_not_quit() {
+        let actions: [(&str, Action); 3] = [
+            ("quit", request_close),
+            ("new", |harness| {
+                let app = harness.state_mut();
+                app.files.new_song(&app.model);
+            }),
+            ("open", |harness| {
+                let app = harness.state_mut();
+                app.files.open(&app.model, PathBuf::from("other.cleo"));
+            }),
+        ];
+        for (action, start) in actions {
+            let mut engine = None;
+            let mut harness = harness(&mut engine, UiState::default());
+            modify(harness.state_mut());
+            harness.run();
+            start(&mut harness);
+            harness.run();
+            assert!(
+                harness.query_by_label("Question").is_some(),
+                "{action} asks"
+            );
+            harness.get_by_label("Close").click();
+            settle(&mut harness);
+            let app = harness.state();
+            assert!(app.files.request().is_none(), "{action}: answered");
+            assert!(!app.quitting && !closes(&harness), "{action}: no quit");
+            assert_eq!(app.model.song().info.author, "A", "{action}: the song kept");
+            assert!(app.model.modified(), "{action}: still modified");
+        }
+    }
+
+    #[test]
+    fn dont_save_quits() {
+        let mut engine = None;
+        let mut harness = harness(&mut engine, UiState::default());
+        modify(harness.state_mut());
+        harness.run();
+        request_close(&mut harness);
+        harness.run();
+        harness.get_by_label("Don't save").click();
+        let mut closed = false;
+        for _ in 0..200 {
+            std::thread::sleep(Duration::from_millis(5));
+            harness.step();
+            closed |= closes(&harness);
+        }
+        assert!(harness.state().quitting && closed);
+    }
+
+    #[test]
+    fn failed_save_is_an_error_naming_the_file_and_the_reason() {
+        let mut engine = None;
+        let mut harness = harness(&mut engine, UiState::default());
+        let error = cleo_model::Error::Write {
+            path: PathBuf::from("song.cleo"),
+            source: std::io::Error::other("disk full"),
+        };
+        let app = harness.state_mut();
+        let notice = Notice::failure(&app.strings, &error);
+        app.notices.push(notice);
+        harness.run();
+        assert!(harness.query_by_label("Error").is_some(), "the error icon");
+        assert!(
+            harness
+                .query_by_label("Could not write song.cleo.")
+                .is_some()
+        );
+        assert!(harness.query_by_label("disk full").is_some());
+        harness.key_press(egui::Key::Enter);
+        harness.run();
+        assert!(harness.state().notices.is_empty(), "OK dismisses it");
     }
 }

@@ -836,6 +836,7 @@ name = "cleo-ui"
 version = "0.1.0"
 dependencies = [
  "cleo-engine",
+ "cleo-formats",
  "cleo-model",
  "cleo-module",
  "cleo-modules",
