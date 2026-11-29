@@ -1,7 +1,7 @@
 //! Audio export and stems: the song rendered offline on the song worker, its own engine built
 //! from a snapshot, so the live engine and the song are left alone until the render ends.
 
-use crate::writing::{create_temporary, resolve};
+use crate::writing::{create_temporary, resolve, with_extension};
 use crate::{Error, Model, Settings, Song, write_file};
 use cleo_engine::{BARS, Engine, EngineSetup, RENDER_BLOCK, Remote, RenderProgress, StripId};
 use cleo_formats::{AudioWriter, Container, encode_mp3};
@@ -101,10 +101,8 @@ pub(crate) fn render(job: ExportJob) -> Result<Option<Rendered>, Error> {
         fs,
     };
     match export {
-        Export::File { mut path, format } => {
-            if path.extension().is_none() {
-                path.set_extension(format.extension());
-            }
+        Export::File { path, format } => {
+            let path = with_extension(path, format.extension());
             let written = match format {
                 AudioFormat::Wav(bits) => render.replace(&path, Container::Wav, bits)?,
                 AudioFormat::Aiff(bits) => render.replace(&path, Container::Aiff, bits)?,

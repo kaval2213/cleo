@@ -13,10 +13,12 @@ cleo-formats = { path = "../cleo-formats" }
 cleo-model = { path = "../cleo-model" }
 cleo-module = { path = "../cleo-module" }
 cleo-modules = { path = "../cleo-modules" }
+dirs.workspace = true
 eframe.workspace = true
 egui = { workspace = true, features = ["serde"] }
 fluent-bundle.workspace = true
 serde.workspace = true
+rfd.workspace = true
 
 [dev-dependencies]
 cleo-modules = { path = "../cleo-modules", features = ["test-module"] }

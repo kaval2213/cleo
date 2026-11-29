@@ -1,10 +1,12 @@
 use crate::dialogs::{self, Buttons, Kind, Notice};
+use crate::file_dialog::{FileDialog, FileKind, Mode};
 use crate::keys;
 use crate::state::{PanelLayout, Tab, UiState};
 use crate::strings::Strings;
 use cleo_model::{Answer, Event, FilePreferences, Files, Model, Request, SampleWorker};
 use egui::{CentralPanel, Context, Id, Panel, Response, Role, Ui, ViewportCommand, WidgetInfo};
 use std::path::Path;
+use std::task::Poll;
 use std::time::Duration;
 
 /// Meters move and the transport runs at this frame time.
@@ -21,6 +23,7 @@ pub struct App {
     strings: Strings,
     /// Shown one at a time, the oldest first.
     notices: Vec<Notice>,
+    file_dialog: Option<FileDialog>,
     /// The file actions let the window close.
     quitting: bool,
 }
@@ -37,6 +40,7 @@ impl App {
             state,
             strings: Strings::english(),
             notices: Vec::new(),
+            file_dialog: None,
             quitting: false,
         }
     }
@@ -48,6 +52,18 @@ impl App {
     /// The View menu's items show and hide the panels here.
     pub fn state_mut(&mut self) -> &mut UiState {
         &mut self.state
+    }
+
+    /// Open's file dialog, then "save first" if the song is modified.
+    pub fn open_song(&mut self, frame: &eframe::Frame) {
+        let dialog = FileDialog::new(
+            &self.strings,
+            &self.state,
+            frame,
+            FileKind::Song,
+            Mode::Open,
+        );
+        self.file_dialog = Some(dialog);
     }
 
     /// Closing the window is Quit: "save first" when the song is modified.
@@ -78,12 +94,28 @@ impl App {
         }
     }
 
-    /// A notice first, then the question a file action waits for.
-    fn dialogs(&mut self, ctx: &Context) {
+    /// A notice first, then an open file dialog, then the question a file action waits for.
+    fn dialogs(&mut self, ctx: &Context, frame: &eframe::Frame) {
         let strings = &self.strings;
         if let Some(notice) = self.notices.first() {
             if notice.show(ctx, strings).is_some() {
                 self.notices.remove(0);
+            }
+            return;
+        }
+        if let Some(dialog) = &mut self.file_dialog {
+            if let Poll::Ready(chosen) = dialog.show(ctx, strings, &mut self.state) {
+                let purpose = dialog.purpose();
+                self.file_dialog = None;
+                match (purpose, chosen) {
+                    ((FileKind::Song, Mode::Save), chosen) => {
+                        self.files.answer_save_file(&self.model, chosen);
+                    }
+                    ((FileKind::Song, Mode::Open), Some(path)) => {
+                        self.files.open(&self.model, path);
+                    }
+                    (_, _) => {}
+                }
             }
             return;
         }
@@ -126,10 +158,17 @@ impl App {
                     self.files.answer_unknown_modules(model, samples, keep);
                 }
             }
-            // shortcut: Save As's song info is cancelled, so the save and what it guards are,
-            // until Song properties' dialog exists (its file and mode come only after it).
-            Some(Request::SongInfo) => self.files.answer_song_info(&mut self.model, None),
-            Some(Request::SaveFile) => self.files.answer_save_file(&self.model, None),
+            // shortcut: Save As keeps the song's info and a save mode cancels the save and what
+            // it guards, until Song properties' and Save mode's dialogs exist.
+            Some(Request::SongInfo) => {
+                let info = self.model.song().info.clone();
+                self.files.answer_song_info(&mut self.model, Some(info));
+            }
+            Some(Request::SaveFile) => {
+                let dialog =
+                    FileDialog::new(strings, &self.state, frame, FileKind::Song, Mode::Save);
+                self.file_dialog = Some(dialog);
+            }
             Some(Request::SaveMode) => self.files.answer_save_mode(&self.model, None),
             None => {}
         }
@@ -177,7 +216,7 @@ impl eframe::App for App {
         self.state.theme = ctx.options(|options| options.theme_preference);
     }
 
-    fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) {
         let strings = &self.strings;
         let state = &mut self.state;
         // First, so it spans the side panels too.
@@ -206,7 +245,7 @@ impl eframe::App for App {
         });
         let tracks = CentralPanel::default().show(ui, |_| {});
         name(&tracks.response, &strings.get(keys::TRACKS));
-        self.dialogs(&ui.ctx().clone());
+        self.dialogs(&ui.ctx().clone(), frame);
     }
 }
 

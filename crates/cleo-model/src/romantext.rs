@@ -2,6 +2,7 @@
 
 use crate::midi_import::with_patterns;
 use crate::undo::{self, Edit};
+use crate::writing::with_extension;
 use crate::{Error, Model, Rendered, Song, Step, write_file};
 use cleo_engine::BARS;
 use cleo_theory::romantext::{self, Analysis, Event, Skipped, TimeSignature};
@@ -195,10 +196,8 @@ fn time_signature(sixteenths: u8) -> TimeSignature {
 }
 
 /// A name without an extension gets `.rntxt`.
-pub(crate) fn write(mut path: PathBuf, text: &str) -> Result<Option<Rendered>, Error> {
-    if path.extension().is_none() {
-        path.set_extension("rntxt");
-    }
+pub(crate) fn write(path: PathBuf, text: &str) -> Result<Option<Rendered>, Error> {
+    let path = with_extension(path, "rntxt");
     write_file(&path, |file| file.write_all(text.as_bytes()))?;
     Ok(Some(Rendered::File(path)))
 }

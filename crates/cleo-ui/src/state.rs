@@ -1,5 +1,8 @@
+use crate::file_dialog::FileKind;
 use egui::{Pos2, ThemePreference, Vec2, ViewportBuilder, vec2};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::path::PathBuf;
 
 pub const MIN_WINDOW: Vec2 = vec2(960.0, 600.0);
 
@@ -17,6 +20,8 @@ pub struct UiState {
     /// The user's, over the system's scale.
     pub zoom: f32,
     pub theme: ThemePreference,
+    /// Each file dialog's last folder.
+    pub folders: BTreeMap<FileKind, PathBuf>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -52,6 +57,7 @@ impl Default for UiState {
             tab: Tab::default(),
             zoom: 1.0,
             theme: ThemePreference::System,
+            folders: BTreeMap::new(),
         }
     }
 }

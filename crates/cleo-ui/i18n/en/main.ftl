@@ -22,6 +22,15 @@ save-first-dont-save = Don't save
 unknown-modules = The song holds modules this version of Cleo does not know: { $modules }. Open it without them?
 unknown-modules-open = Open without them
 
+## File dialogs
+
+files-song = Cleo song
+files-audio = Audio file
+files-all = All files
+files-path = Path
+files-open = Open
+files-save = Save
+
 ## Failures
 
 error-send-loop = The effect would feed its own send.

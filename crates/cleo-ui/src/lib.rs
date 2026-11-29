@@ -3,6 +3,7 @@
 
 mod app;
 pub mod dialogs;
+pub mod file_dialog;
 pub mod keys;
 mod state;
 mod strings;

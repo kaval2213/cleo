@@ -5,6 +5,14 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+/// `path` with `extension` added when its name has none (`mix`, `mix.`), any other kept in its case.
+pub(crate) fn with_extension(mut path: PathBuf, extension: &str) -> PathBuf {
+    if path.extension().is_none_or(OsStr::is_empty) {
+        path.set_extension(extension);
+    }
+    path
+}
+
 /// Writes a new file beside the target and renames it over the target, so a failure leaves the
 /// old file as it was and no temporary file behind.
 pub fn write_file(
@@ -124,6 +132,23 @@ pub(crate) mod tests {
             error.to_string().starts_with(&path.display().to_string()),
             "{error}",
         );
+    }
+
+    #[test]
+    fn typed_name_gets_its_extension() {
+        for (typed, extension, named) in [
+            ("mix", "wav", "mix.wav"),
+            ("mix", "aif", "mix.aif"),
+            ("mix", "mp3", "mix.mp3"),
+            ("song", "cleo", "song.cleo"),
+            ("mix.", "wav", "mix.wav"),
+            ("mix.WAV", "wav", "mix.WAV"),
+            ("mix.v2", "wav", "mix.v2"),
+            ("dir.d/mix", "wav", "dir.d/mix.wav"),
+        ] {
+            let path = with_extension(PathBuf::from(typed), extension);
+            assert_eq!(path, Path::new(named), "{typed} as {extension}");
+        }
     }
 
     #[test]

@@ -1,5 +1,6 @@
 //! `MusicXML` export of the song's MIDI sequences, on the song worker.
 
+use crate::writing::with_extension;
 use crate::{Error, Rendered, Song, write_file};
 use cleo_engine::{BARS, SeqKind};
 use cleo_theory::musicxml::{MusicXmlError, Part, Score};
@@ -116,11 +117,7 @@ pub(crate) fn job(song: &Song, path: PathBuf) -> MusicXmlJob {
 
 /// A name without an extension gets `.musicxml`; nothing is written when the score fails.
 pub(crate) fn write(job: MusicXmlJob) -> Result<Option<Rendered>, Error> {
-    let MusicXmlJob {
-        mut path,
-        score,
-        moved,
-    } = job;
+    let MusicXmlJob { path, score, moved } = job;
     let text = cleo_theory::musicxml::write(&score).map_err(|error| {
         let lines = bar_lines(&score.bar_sixteenths);
         let at = |part: usize, note: Note| {
@@ -148,9 +145,7 @@ pub(crate) fn write(job: MusicXmlJob) -> Result<Option<Rendered>, Error> {
             }
         }
     })?;
-    if path.extension().is_none() {
-        path.set_extension("musicxml");
-    }
+    let path = with_extension(path, "musicxml");
     write_file(&path, |file| file.write_all(text.as_bytes()))?;
     Ok(Some(Rendered::MusicXml { path, moved }))
 }

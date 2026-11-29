@@ -4,6 +4,7 @@
 use crate::export::Rendered;
 use crate::midi_import::{set_tempos, with_patterns};
 use crate::undo::{self, Edit};
+use crate::writing::with_extension;
 use crate::{
     Error, Export, Exported, ImportedKey, ImportedTrack, Info, JobId, Model, SampleWorker,
     SaveMode, Song, SongDone, SongJob, SongWorker,
@@ -266,11 +267,8 @@ impl Files {
         let Some(Waiting::SaveFile(then)) = self.waiting.take() else {
             panic!("no file asked");
         };
-        if let Some(mut path) = path {
-            if path.extension().is_none() {
-                path.set_extension("cleo");
-            }
-            self.ask_mode(model, path, None, then);
+        if let Some(path) = path {
+            self.ask_mode(model, with_extension(path, "cleo"), None, then);
         }
     }
 
