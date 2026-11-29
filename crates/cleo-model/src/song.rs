@@ -3,8 +3,9 @@ use cleo_engine::{
     BARS, Control, Lane, MuteScore, NodeId, PatternScore, SendSettings, Sequence, StripId,
     StripSettings, Timeline,
 };
-use cleo_modules::ModuleState;
+use cleo_modules::{ModuleState, PatternNote};
 use std::collections::BTreeMap;
+use std::ops::RangeInclusive;
 
 /// The song: what the sequencer, the mixer and the rack show, and what the engine is built from.
 #[derive(Clone, Debug, PartialEq)]
@@ -80,6 +81,26 @@ pub struct Track {
 }
 
 impl Track {
+    /// The pattern playing the bar (the score's last entry at or before it, held and looped) as
+    /// its key range and the notes starting in the bar, steps from the bar's start.
+    pub fn pattern_notes(&self, bar: usize) -> Option<(RangeInclusive<u8>, Vec<PatternNote>)> {
+        let (entry, index) = (self.pattern_score[..=bar].iter().enumerate().rev())
+            .find_map(|(entry, index)| index.map(|index| (entry, index)))?;
+        let pattern = self.module.pattern(index)?;
+        let notes = pattern.notes();
+        let bars = usize::from(notes.steps().div_ceil(16).max(1));
+        let first = ((bar - entry) % bars * 16) as u16;
+        let steps = first..first + 16;
+        let in_bar = (notes.notes().into_iter())
+            .filter(|note| steps.contains(&note.step))
+            .map(|note| PatternNote {
+                step: note.step - first,
+                ..note
+            })
+            .collect();
+        Some((notes.keys(), in_bar))
+    }
+
     /// A factory preset as a user preset holds it.
     pub fn preset_of(&self, id: PresetId) -> Preset {
         match id {

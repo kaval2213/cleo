@@ -17,6 +17,7 @@ use cleo_engine::{
 pub(crate) use cleo_model::clipboard::Row;
 use cleo_model::{Colour, Loop, Model, Song};
 use cleo_module::Kind;
+use cleo_modules::PatternNote;
 use egui::{
     Align, Align2, Button, Color32, ComboBox, Context, FontId, Id, Label, Layout, Painter,
     PointerButton, Pos2, Rect, Response, ScrollArea, Sense, Shape, Stroke, StrokeKind, Ui,
@@ -189,11 +190,13 @@ pub(crate) struct Cell<'s> {
 pub(crate) enum Content<'s> {
     Empty,
     Sequence(&'s Sequence),
+    /// The playing pattern's key range and its notes starting in the bar.
+    Pattern(RangeInclusive<u8>, Vec<PatternNote>),
     /// The track's first lane with entries.
     Lane(&'s Lane),
 }
 
-/// The bar's cell by the precedence of a sequence, the pattern, the first lane.
+/// The bar's cell by the precedence of a sequence, the pattern's notes, the first lane.
 pub(crate) fn cell(song: &Song, row: Row, bar: usize) -> Cell<'_> {
     let length = song.transport.timeline.bar_lengths[bar];
     match row {
@@ -210,10 +213,12 @@ pub(crate) fn cell(song: &Song, row: Row, bar: usize) -> Cell<'_> {
                 (false, _) => None,
             };
             let muted = track.mute_score[bar];
-            let content = match (muted, sequence, first_lane(&track.lanes)) {
-                (true, _, _) | (false, None, None) => Content::Empty,
-                (false, Some(sequence), _) => Content::Sequence(sequence),
-                (false, None, Some(lane)) => Content::Lane(lane),
+            let pattern = (track.pattern_notes(bar)).filter(|(_, notes)| !notes.is_empty());
+            let content = match (muted, sequence, pattern, first_lane(&track.lanes)) {
+                (true, ..) | (false, None, None, None) => Content::Empty,
+                (false, Some(sequence), ..) => Content::Sequence(sequence),
+                (false, None, Some((keys, notes)), _) => Content::Pattern(keys, notes),
+                (false, None, None, Some(lane)) => Content::Lane(lane),
             };
             Cell {
                 colour: track.colours[bar],
@@ -278,6 +283,7 @@ fn signature(cell: &Cell, bar: usize) -> u64 {
             )
                 .hash(&mut hasher);
         }
+        Content::Pattern(ref keys, ref notes) => (keys, notes).hash(&mut hasher),
         Content::Lane(lane) => lane[bar * SIXTEENTHS..][..SIXTEENTHS].hash(&mut hasher),
     }
     hasher.finish()
@@ -935,10 +941,11 @@ fn draw_cell(ui: &Ui, painter: &Painter, rect: Rect, cell: &Cell, bar: usize, ch
     }
     let ink = visuals.text_color();
     if (rect.width() >= PREVIEW.x) && (rect.height() >= PREVIEW.y) {
-        match cell.content {
+        match &cell.content {
             Content::Empty => {}
-            Content::Sequence(sequence) => notes(painter, inner, sequence, bar, ink),
-            Content::Lane(lane) => curve(painter, inner, lane, bar, ink),
+            &Content::Sequence(sequence) => notes(painter, inner, sequence, bar, ink),
+            Content::Pattern(keys, notes) => pattern_notes(painter, inner, keys, notes, ink),
+            &Content::Lane(lane) => curve(painter, inner, lane, bar, ink),
         }
     }
     if cell.muted {
@@ -983,6 +990,29 @@ fn notes(painter: &Painter, rect: Rect, sequence: &Sequence, bar: usize, colour:
         }
         let (left, right) = (x(tick), x(tick + u64::from(length)));
         let y = rect.bottom() - rect.height() * f32::from(key + 1) / 128.0;
+        let note = Rect::from_min_size(
+            pos2(left, y),
+            vec2((right - left).max(MIN_WIDTH), key_height),
+        );
+        painter.rect_filled(note, 0.0, colour);
+    }
+}
+
+/// A pattern's notes in a bar of 16 steps, its keys bottom to top.
+fn pattern_notes(
+    painter: &Painter,
+    rect: Rect,
+    keys: &RangeInclusive<u8>,
+    notes: &[PatternNote],
+    colour: Color32,
+) {
+    let rows = f32::from(keys.end().saturating_sub(*keys.start())) + 1.0;
+    let key_height = (rect.height() / rows).max(1.0);
+    let x = |step: u16| rect.left() + rect.width() * f32::from(step.min(16)) / 16.0;
+    for note in notes {
+        let (left, right) = (x(note.step), x(note.step.saturating_add(note.length)));
+        let row = f32::from(note.key.saturating_sub(*keys.start())) + 1.0;
+        let y = rect.bottom() - rect.height() * row / rows;
         let note = Rect::from_min_size(
             pos2(left, y),
             vec2((right - left).max(MIN_WIDTH), key_height),
@@ -1401,6 +1431,31 @@ mod tests {
         let mut expected = vec![None; 10];
         (expected[0], expected[8]) = (Some(pattern_name(3)), Some(pattern_name(4)));
         assert_eq!(labels, expected);
+    }
+
+    #[test]
+    fn a_pattern_cell_draws_its_notes() {
+        let mut song = song();
+        let track = &mut song.tracks[0];
+        let mut steps = [None; 16];
+        steps[5] = Some(40);
+        track
+            .module
+            .set_pattern(7, cleo_modules::Pattern::Probe(steps));
+        track.pattern_score[2] = Some(7);
+        let uid = track.uid;
+        let note = PatternNote {
+            step: 5,
+            key: 40,
+            length: 1,
+            velocity: 100,
+            flags: 0,
+        };
+        for bar in [2, 3] {
+            let content = cell(&song, Row::Track(uid), bar).content;
+            assert_eq!(content, Content::Pattern(0..=127, vec![note]), "bar {bar}");
+        }
+        assert_eq!(cell(&song, Row::Track(uid), 1).content, Content::Empty);
     }
 
     #[test]

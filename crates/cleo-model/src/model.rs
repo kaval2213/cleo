@@ -1316,7 +1316,9 @@ impl Model {
         let range = *bars.start() as u16..*bars.end() as u16 + 1;
         let track = self.song.track_mut(uid);
         let events = if convert {
-            clipboard::joined(&track.sequences, range.clone(), 4)
+            let mut events = clipboard::joined(&track.sequences, range.clone(), 4);
+            events.extend(pattern_events(track, range.clone()));
+            events
         } else {
             Vec::new()
         };
@@ -1353,6 +1355,36 @@ impl Model {
             });
         }
     }
+}
+
+/// The pattern notes of the bars no sequence plays, a step a tick at 4 ticks a quarter, cut at
+/// the bars' end.
+fn pattern_events(track: &Track, bars: Range<u16>) -> Vec<SeqEvent> {
+    let end = u32::from(bars.end - bars.start) * 16;
+    let channel = track.channel.unwrap_or(0);
+    let unsequenced = |bar: &u16| {
+        !(track.sequences.iter()).any(|sequence| {
+            (sequence.first_bar()..sequence.first_bar() + sequence.bars()).contains(bar)
+        })
+    };
+    (bars.clone().filter(unsequenced))
+        .filter_map(|bar| Some((bar, track.pattern_notes(usize::from(bar))?.1)))
+        .flat_map(|(bar, notes)| {
+            let start = u32::from(bar - bars.start) * 16;
+            notes.into_iter().map(move |note| {
+                let tick = start + u32::from(note.step);
+                SeqEvent {
+                    tick,
+                    kind: SeqKind::Note {
+                        channel,
+                        key: note.key,
+                        velocity: note.velocity,
+                        length: u32::from(note.length).min(end - tick),
+                    },
+                }
+            })
+        })
+        .collect()
 }
 
 fn track_mut(song: &mut Song, uid: NodeId) -> Option<&mut Track> {
@@ -2580,6 +2612,42 @@ mod tests {
             "bar 3's, two from bar 5, bar 12's"
         );
         assert_eq!(events[3], note(9 * 16 + 4, 2));
+    }
+
+    #[test]
+    fn convert_over_a_pattern_bar_holds_its_notes() {
+        let (mut model, uid) = probe_model();
+        let note = |tick, channel, key, velocity, length| SeqEvent {
+            tick,
+            kind: SeqKind::Note {
+                channel,
+                key,
+                velocity,
+                length,
+            },
+        };
+        let mut steps = [None; 16];
+        steps[3] = Some(64);
+        let track = model.song.track_mut(uid);
+        track.module.set_pattern(2, Pattern::Probe(steps));
+        track.pattern_score[4] = Some(2);
+        track.channel = Some(2);
+        let played = vec![note(0, 0, 60, 90, 2)];
+        track.sequences.push(Sequence::new(6, 1, 4, played));
+        model.new_sequence(uid, 5..=7, true, None);
+        let sequences = &model.song().track(uid).sequences;
+        let converted = sequences.iter().find(|sequence| sequence.first_bar() == 5);
+        let events = converted.unwrap().events();
+        let pattern_note = |tick| note(tick, 2, 64, 100, 1);
+        assert_eq!(
+            events,
+            [
+                pattern_note(3),
+                note(16, 0, 60, 90, 2),
+                pattern_note(32 + 3)
+            ],
+            "bar 5 and 7 from the pattern held since bar 4, bar 6 from its sequence",
+        );
     }
 
     #[test]

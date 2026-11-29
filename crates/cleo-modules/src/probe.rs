@@ -1,7 +1,7 @@
 //! Two small modules whose output shows what reached them: an instrument sounding a constant
 //! level while a note is held, and an effect passing its input through.
 
-use crate::{PATTERNS, Pattern, State};
+use crate::{PATTERNS, Pattern, PatternNote, PatternNotes, State};
 use cleo_module::{
     Block, EventKind, FactoryPreset, Kind, Midi, Module, ModuleType, ParamDesc, SampleData,
     Samples, Setup, Steps,
@@ -9,6 +9,7 @@ use cleo_module::{
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::any::Any;
 use std::collections::BTreeMap;
+use std::ops::RangeInclusive;
 use std::sync::Arc;
 
 const LEVEL: ParamDesc = ParamDesc {
@@ -70,6 +71,8 @@ pub(crate) static PROBE_EFFECT: ModuleType = ModuleType {
 };
 
 pub const STEPS: usize = 16;
+/// A step's note velocity, which the pattern does not store.
+const VELOCITY: u8 = 100;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -89,6 +92,31 @@ impl Default for ProbeState {
             patterns: vec![[None; STEPS]; usize::from(PATTERNS)],
             sample: None,
         }
+    }
+}
+
+/// A step's value is a note's key, one step long.
+impl PatternNotes for [Option<u8>; STEPS] {
+    fn notes(&self) -> Vec<PatternNote> {
+        (self.iter().enumerate())
+            .filter_map(|(step, key)| {
+                key.map(|key| PatternNote {
+                    step: step as u16,
+                    key,
+                    length: 1,
+                    velocity: VELOCITY,
+                    flags: 0,
+                })
+            })
+            .collect()
+    }
+
+    fn steps(&self) -> u16 {
+        STEPS as u16
+    }
+
+    fn keys(&self) -> RangeInclusive<u8> {
+        0..=127
     }
 }
 

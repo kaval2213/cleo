@@ -9,6 +9,7 @@ pub use probe::{ProbeEffectState, ProbeState};
 use cleo_module::{Module, ModuleType, SampleData, Setup};
 use serde::{Deserialize, Deserializer, Serialize};
 use std::any::Any;
+use std::ops::RangeInclusive;
 use std::sync::Arc;
 
 /// A pattern module's pattern count.
@@ -38,6 +39,34 @@ pub enum ModuleState {
 pub enum Pattern {
     #[cfg(any(test, feature = "test-module"))]
     Probe([Option<u8>; probe::STEPS]),
+}
+
+impl Pattern {
+    pub fn notes(&self) -> &dyn PatternNotes {
+        match *self {
+            #[cfg(any(test, feature = "test-module"))]
+            Self::Probe(ref steps) => steps,
+        }
+    }
+}
+
+/// A pattern's note as the editors read it; a step is a sixteenth from the pattern's start.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct PatternNote {
+    pub step: u16,
+    pub key: u8,
+    pub length: u16,
+    pub velocity: u8,
+    /// The module's own, such as a slide or an accent.
+    pub flags: u8,
+}
+
+/// What a pattern holds as notes: each module's pattern says what it stores.
+pub trait PatternNotes {
+    /// By step.
+    fn notes(&self) -> Vec<PatternNote>;
+    fn steps(&self) -> u16;
+    fn keys(&self) -> RangeInclusive<u8>;
 }
 
 /// What every module's state type does; the pattern methods are a pattern module's.
