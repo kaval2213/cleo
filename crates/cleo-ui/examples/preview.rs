@@ -1,11 +1,11 @@
 //! The main window over a new song of Probe tracks, its engine run a block a frame with no
 //! audio device. The song starts modified, so closing the window asks "save first". Open… and
-//! Keys… stand for the menu bar; the first track is the focused editor, so a copy names its
-//! pattern on the system clipboard. A knob a parameter and a row of the other controls over
+//! Keys… stand for the menu bar, New scope for View's item over the master; the first track is
+//! the focused editor, so a copy names its pattern on the system clipboard. A knob a parameter and a row of the other controls over
 //! the first track, with a latch keyboard, the two layouts of the pattern chooser and the preset
 //! chooser, stand for the rack's panels.
 
-use cleo_engine::{Engine, EngineSetup, StripId};
+use cleo_engine::{Engine, EngineSetup, StripId, TapPoint};
 use cleo_model::clipboard::Owner;
 use cleo_model::{FilePreferences, Info, Model, Song};
 use cleo_modules::ModuleState;
@@ -41,6 +41,9 @@ impl eframe::App for Preview {
                 }
                 if ui.button("Keys…").clicked() {
                     self.app.edit_keys();
+                }
+                if ui.button("New scope").clicked() {
+                    self.app.new_scope(TapPoint::Post(StripId::Master));
                 }
                 let model = self.app.model_mut();
                 let tracks: Vec<_> = (model.song().tracks.iter())

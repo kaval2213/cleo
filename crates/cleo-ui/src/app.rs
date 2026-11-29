@@ -5,11 +5,14 @@ use crate::shortcuts::{Action, KeyMapEditor, Shortcuts};
 use crate::state::{PanelLayout, Tab, UiState};
 use crate::strings::Strings;
 use crate::tool_bar::{self, ToolBar};
-use crate::widgets;
-use cleo_engine::{BARS, Command, NodeId, StripId};
+use crate::widgets::{self, Scope, ScopeSettings};
+use cleo_engine::{BARS, Command, NodeId, StripId, TapPoint};
 use cleo_model::clipboard::Owner;
 use cleo_model::{Answer, Event, FilePreferences, Files, Loop, Model, Request, SampleWorker};
-use egui::{CentralPanel, Context, Id, Panel, Response, Role, Ui, ViewportCommand, WidgetInfo};
+use egui::{
+    CentralPanel, Context, Id, Panel, Rect, Response, Role, Ui, ViewportCommand, WidgetInfo,
+    Window, pos2, vec2,
+};
 use std::path::Path;
 use std::task::Poll;
 use std::time::Duration;
@@ -38,6 +41,17 @@ pub struct App {
     tool_bar: ToolBar,
     /// The window's title as last sent.
     title: String,
+    scopes: Vec<ScopeWindow>,
+    /// Numbers the scopes' windows.
+    next_scope: u64,
+}
+
+/// A floating scope window.
+struct ScopeWindow {
+    scope: Scope,
+    id: Id,
+    /// Its outer rectangle, as last drawn.
+    rect: Rect,
 }
 
 impl App {
@@ -45,7 +59,8 @@ impl App {
         ctx.set_theme(state.theme);
         ctx.set_zoom_factor(state.zoom);
         let wake = ctx.clone();
-        Self {
+        let saved = state.scopes.clone();
+        let mut app = Self {
             model,
             files: Files::new(preferences, move || wake.request_repaint()),
             samples: SampleWorker::new(),
@@ -59,7 +74,65 @@ impl App {
             quitting: false,
             tool_bar: ToolBar::default(),
             title: String::new(),
+            scopes: Vec::new(),
+            next_scope: 0,
+        };
+        for scope in saved {
+            app.open_scope(scope.point, scope.settings, scope.rect);
         }
+        app
+    }
+
+    /// View > New scope: a floating scope window over `point`; none once the engine has every
+    /// tap it can open.
+    pub fn new_scope(&mut self, point: TapPoint) {
+        let offset = 24.0 * (self.scopes.len() % 10) as f32;
+        let rect = Rect::from_min_size(pos2(160.0 + offset, 120.0 + offset), vec2(520.0, 320.0));
+        self.open_scope(point, ScopeSettings::default(), rect);
+    }
+
+    fn open_scope(&mut self, point: TapPoint, settings: ScopeSettings, rect: Rect) {
+        if let Some(scope) = Scope::open(self.model.remote(), point, settings) {
+            let id = Id::unique(("scope", self.next_scope));
+            self.next_scope += 1;
+            self.scopes.push(ScopeWindow { scope, id, rect });
+        }
+    }
+
+    /// The scopes' taps on a new song's engine; the old engine's went with it.
+    fn reopen_scopes(&mut self) {
+        for window in std::mem::take(&mut self.scopes) {
+            let ScopeWindow { scope, id, rect } = window;
+            let point = scope.point();
+            if let Some(scope) = Scope::open(self.model.remote(), point, scope.settings) {
+                self.scopes.push(ScopeWindow { scope, id, rect });
+            }
+        }
+    }
+
+    /// A closed one closes its tap.
+    fn scope_windows(&mut self, ctx: &Context) {
+        let (model, strings) = (&mut self.model, &self.strings);
+        self.scopes.retain_mut(|window| {
+            let point = point_name(model, strings, window.scope.point());
+            let title = strings.format(keys::SCOPE_TITLE, &[("point", point.into())]);
+            let mut open = true;
+            let shown = Window::new(title)
+                .id(window.id)
+                .open(&mut open)
+                .default_rect(window.rect)
+                .show(ctx, |ui| window.scope.show(ui, strings, true));
+            if let Some(shown) = shown {
+                window.rect = shown.response.rect;
+            }
+            if !open {
+                model.remote().send(Command::CloseTap(window.scope.tap()));
+            }
+            open
+        });
+        self.state.scopes = (self.scopes.iter())
+            .map(|window| window.scope.state(window.rect))
+            .collect();
     }
 
     pub fn state(&self) -> &UiState {
@@ -211,8 +284,8 @@ impl App {
                 }
                 // shortcut: a new song's engine is dropped, so it plays nowhere, and the other
                 // results are ignored, until the shell takes the engine and their dialogs exist.
-                Event::Started { .. }
-                | Event::MidiImported { .. }
+                Event::Started { .. } => self.reopen_scopes(),
+                Event::MidiImported { .. }
                 | Event::RomanTextImported { .. }
                 | Event::Exported(_)
                 | Event::ExportCancelled => {}
@@ -336,6 +409,22 @@ fn title(model: &Model, strings: &Strings) -> String {
 }
 
 /// The song's file name, or Untitled.
+/// A scope's tap point by its track's name.
+fn point_name(model: &Model, strings: &Strings, point: TapPoint) -> String {
+    let (key, strip) = match point {
+        TapPoint::Pre(strip) => (keys::SCOPE_PRE, strip),
+        TapPoint::Post(strip) => (keys::SCOPE_POST, strip),
+        TapPoint::Input(uid) => (keys::SCOPE_INPUT, StripId::Node(uid)),
+    };
+    let StripId::Node(uid) = strip else {
+        return strings.get(keys::SCOPE_MASTER);
+    };
+    match model.song().tracks.iter().find(|track| track.uid == uid) {
+        Some(track) => strings.format(key, &[("track", track.name.clone().into())]),
+        None => strings.get(keys::SCOPE_REMOVED),
+    }
+}
+
 fn song_name(model: &Model, strings: &Strings) -> String {
     (model.file().and_then(Path::file_stem)).map_or_else(
         || strings.get(keys::UNTITLED),
@@ -416,6 +505,7 @@ impl eframe::App for App {
         });
         let tracks = CentralPanel::default().show(ui, |_| {});
         name(&tracks.response, &strings.get(keys::TRACKS));
+        self.scope_windows(&ctx);
         // After every widget, so a focused one takes its keys first.
         if !self.dialogs(&ctx, frame) {
             for action in self.shortcuts.take(&ctx, &self.state.keys) {
@@ -831,6 +921,62 @@ mod tests {
         assert!(
             toggled(&harness, "Beatrice's key: G"),
             "the play position's"
+        );
+    }
+
+    #[test]
+    fn saved_scopes_reopen_and_a_closed_one_is_forgotten() {
+        let mut engine = None;
+        let rect = Rect::from_min_size(pos2(540.0, 250.0), vec2(400.0, 300.0));
+        let saved = widgets::ScopeState {
+            point: TapPoint::Post(StripId::Master),
+            settings: ScopeSettings::default(),
+            rect,
+        };
+        let state = UiState {
+            scopes: vec![saved.clone()],
+            ..UiState::default()
+        };
+        let mut harness = harness(&mut engine, state);
+        let uid = harness.state().model.song().tracks[0].uid;
+        harness
+            .state_mut()
+            .new_scope(TapPoint::Pre(StripId::Node(uid)));
+        // A scope repaints while open, so the harness steps rather than runs to idle.
+        harness.run_steps(3);
+        harness.get_by_label("Scope · Master");
+        harness.get_by_label("Scope · Probe · Before the strip");
+        let scopes = &harness.state().state().scopes;
+        assert_eq!(scopes.len(), 2);
+        assert_eq!(scopes[0].point, saved.point);
+        assert!(
+            (scopes[0].rect.min - rect.min).length() < 1.0
+                && (scopes[0].rect.size() - rect.size()).length() < 1.0,
+            "where and as large as it was: {:?}",
+            scopes[0].rect
+        );
+
+        let master = harness.get_by_label("Scope · Master");
+        master.get_by_label("Close window").click();
+        harness.run_steps(3);
+        assert_eq!(harness.state().state().scopes.len(), 1);
+        assert!(harness.query_by_label("Scope · Master").is_none());
+
+        // The first tap a new engine opens is numbered as the closed one was.
+        let app = harness.state_mut();
+        app.files.new_song(&app.model);
+        let before = app.scopes[0].scope.tap();
+        for _ in 0..200 {
+            harness.run_steps(1);
+            if harness.state().scopes[0].scope.tap() != before {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_ne!(
+            harness.state().scopes[0].scope.tap(),
+            before,
+            "on the new engine"
         );
     }
 

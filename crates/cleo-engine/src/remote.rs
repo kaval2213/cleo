@@ -341,6 +341,11 @@ impl Remote {
         Some((id, rings))
     }
 
+    /// The engine's rate.
+    pub fn fs(&self) -> f64 {
+        self.setup.fs
+    }
+
     /// Whether a preview plays, till its end or `Command::Preview(None)`.
     pub fn previewing(&self) -> bool {
         self.previewing.load(Relaxed)

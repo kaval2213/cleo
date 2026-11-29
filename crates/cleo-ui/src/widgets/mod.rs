@@ -2,28 +2,34 @@
 //! the engine publishes, edits it through the model, and reads the pointer, the wheel and the
 //! keys by the same rules, whatever it draws.
 
+mod curve;
 mod keyboard;
 mod knob;
 mod learn;
 mod led;
 mod meter;
 mod name_field;
+mod overview;
 mod pattern_chooser;
 mod preset_chooser;
+mod scope;
 mod selector;
 mod slider;
 mod stepper;
 mod switch;
 mod xy_pad;
 
+pub use curve::curve;
 pub use keyboard::{Keys, LATCH_MAX, Played, keyboard};
 pub use knob::{Size, knob};
 pub use learn::learnt;
 pub use led::{Lit, led};
 pub use meter::{METER_RANGE, meter};
 pub use name_field::name_field;
+pub use overview::overview;
 pub use pattern_chooser::{Layout, pattern_chooser, pattern_name};
 pub use preset_chooser::preset_chooser;
+pub use scope::{Channels, Scope, ScopeSettings, ScopeState, Trigger, View};
 pub use selector::selector;
 pub use slider::slider;
 pub use stepper::stepper;

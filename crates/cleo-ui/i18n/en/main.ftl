@@ -59,6 +59,34 @@ preset-load-file = Load preset file…
 preset-name = Preset name
 name-field = Module name
 
+## Scope
+
+scope-title = Scope · { $point }
+scope-master = Master
+scope-pre = { $track } · Before the strip
+scope-post = { $track } · After the strip
+scope-input = { $track } · Input
+scope-removed = Removed track
+scope-view = View
+scope-waveform = Waveform
+scope-xy = Goniometer
+scope-spectrum = Spectrum
+scope-division = Time per division
+scope-trigger = Trigger
+scope-free = Free
+scope-edge = Rising edge
+scope-bar = Bar
+scope-beat = Beat
+scope-level = Level
+scope-channels = Channels
+scope-left = L
+scope-right = R
+scope-both = L and R
+scope-mid = M
+scope-side = S
+scope-gain = Gain
+scope-freeze = Freeze
+
 ## Dialogs
 
 dialog-close = Close
