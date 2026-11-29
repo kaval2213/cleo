@@ -9,6 +9,7 @@ pub mod keys;
 mod mixer;
 mod panels;
 mod rack;
+mod sample_properties;
 pub mod shortcuts;
 mod state;
 mod strings;

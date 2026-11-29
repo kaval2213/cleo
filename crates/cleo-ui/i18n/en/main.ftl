@@ -29,6 +29,26 @@ sample-properties = Properties…
 sample-export = Export…
 sample-locate = Locate…
 sample-delete = Delete
+sample-properties-title = Sample properties
+sample-name = Name
+sample-tempo = Tempo (BPM)
+sample-steps = Length (sixteenths)
+sample-fine-tune = Fine tune (cents)
+sample-gain = Gain (dB)
+sample-stretch = Time stretching
+sample-pitch-shift = Pitch shifting
+sample-key = Key
+sample-key-none = None
+sample-reset = Reset
+sample-reset-tooltip = Back to the file's value
+sample-rate = Rate
+sample-hz = { $hz } Hz
+sample-depth = Depth
+sample-bits = { $bits }-bit
+sample-float = 32-bit float
+sample-channels = Channels
+sample-duration = Duration
+sample-seconds = { $seconds } s
 
 ## Tool bar
 

@@ -61,6 +61,7 @@ pub(crate) enum Listened {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SampleAsked {
     Listen,
+    Properties,
     Export,
     Locate,
     Delete,
@@ -314,11 +315,7 @@ fn song_samples(
             } else {
                 item(ui, keys::BROWSER_LISTEN, SampleAsked::Listen);
             }
-            // shortcut: disabled until the Sample properties dialog exists.
-            ui.add_enabled(
-                false,
-                egui::Button::new(strings.get(keys::SAMPLE_PROPERTIES)),
-            );
+            item(ui, keys::SAMPLE_PROPERTIES, SampleAsked::Properties);
             if sample.location == Location::Embedded {
                 item(ui, keys::SAMPLE_EXPORT, SampleAsked::Export);
             }
@@ -398,7 +395,7 @@ mod tests {
     use cleo_modules::ModuleState;
     use egui::{DroppedFile, Event, Modifiers, PointerButton, Pos2, Role};
     use egui_kittest::Harness;
-    use egui_kittest::kittest::Queryable;
+    use egui_kittest::kittest::{NodeT, Queryable};
     use std::fs::{self, File};
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
@@ -835,5 +832,62 @@ mod tests {
         assert!(process(&mut harness));
         choose_on(&mut harness, "Take", "Stop");
         assert!(!process(&mut harness));
+    }
+
+    #[test]
+    fn unset_value_shows_the_files_and_reset_returns_to_it() {
+        let mut engine = None;
+        let (mut song, _) = lead_song();
+        let data = SampleData::new(8000.0, Depth::Float, Samples::F32([[0.5; 8].into()].into()));
+        let take = song.create_sample("Take", data);
+        song.samples.get_mut(&take).unwrap().file_settings.tempo_bpm = Some(120.0);
+        let state = UiState {
+            browser_tab: BrowserTab::Samples,
+            ..UiState::default()
+        };
+        let mut harness = song_harness(&mut engine, song, state);
+        choose_on(&mut harness, "Take (unused)", "Properties…");
+        let tempo = |harness: &Harness<'_, App>| {
+            let field = harness.get_by_role_and_label(Role::TextInput, "Tempo (BPM)");
+            field.value().unwrap_or_default()
+        };
+        let reset = |harness: &Harness<'_, App>| {
+            let mut buttons = harness.get_all_by_role_and_label(Role::Button, "Reset");
+            let button = buttons.next().expect("the tempo's reset");
+            button.accesskit_node().is_disabled()
+        };
+        let own = |harness: &mut Harness<'_, App>| {
+            let samples = &harness.state_mut().model_mut().song().samples;
+            samples[&take].settings.tempo_bpm
+        };
+        assert_eq!(tempo(&harness), "120", "the file's");
+        assert!(reset(&harness), "nothing to reset");
+
+        harness
+            .get_by_role_and_label(Role::TextInput, "Tempo (BPM)")
+            .focus();
+        harness.run();
+        harness.key_press_modifiers(Modifiers::COMMAND, egui::Key::A);
+        let field = harness.get_by_role_and_label(Role::TextInput, "Tempo (BPM)");
+        field.type_text("90");
+        harness.run();
+        harness.key_press(egui::Key::Enter);
+        harness.run();
+        assert_eq!(
+            own(&mut harness),
+            Some(90.0),
+            "Enter took it and pressed OK"
+        );
+        choose_on(&mut harness, "Take (unused)", "Properties…");
+        assert_eq!(tempo(&harness), "90");
+        assert!(!reset(&harness));
+
+        (harness.get_all_by_role_and_label(Role::Button, "Reset"))
+            .next()
+            .unwrap()
+            .click();
+        harness.run();
+        assert_eq!(own(&mut harness), None);
+        assert_eq!(tempo(&harness), "120", "the file's again");
     }
 }

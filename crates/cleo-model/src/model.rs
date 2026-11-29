@@ -550,6 +550,16 @@ impl Model {
         self.edits += 1;
     }
 
+    /// The sample's name and its own settings, each `None` the file's, within the settings'
+    /// ranges (a tempo 1–999 BPM, a length of at least a sixteenth); not an undo step.
+    // shortcut: the users get nothing, until the first module that reads the settings.
+    pub fn set_sample(&mut self, id: u32, name: &str, settings: Settings) {
+        let sample = (self.song.samples.get_mut(&id)).expect("the UI names samples of the song");
+        name.clone_into(&mut sample.name);
+        sample.settings = settings.limited();
+        self.edits += 1;
+    }
+
     /// The setting `song.clearpatterns`, which the shell reads.
     pub fn set_clear_new_patterns(&mut self, on: bool) {
         self.clear_new_patterns = on;
@@ -1722,6 +1732,33 @@ mod tests {
         model.remote().flush();
         run(&mut model, &mut engine, 64);
         assert!(!model.remote().previewing());
+    }
+
+    #[test]
+    fn sample_tempo_and_length_are_clamped() {
+        let mut song = Song::new(120);
+        let id = song.create_sample("Take", data(0.5, 8000));
+        let (mut model, _engine) = Model::new(song, setup());
+        let mut set = |tempo_bpm, steps| {
+            let settings = Settings {
+                tempo_bpm: Some(tempo_bpm),
+                steps: Some(steps),
+                ..Settings::default()
+            };
+            model.set_sample(id, "Loop", settings);
+            model.song().samples[&id].clone()
+        };
+        let low = set(0.0, 0.0);
+        assert_eq!(low.name, "Loop");
+        assert_eq!(low.settings.tempo_bpm, Some(1.0));
+        assert_eq!(low.settings.steps, Some(1.0), "one sixteenth");
+        assert_eq!(
+            low.settings.stretch_off, None,
+            "stretching only by its switch"
+        );
+        assert_eq!(set(1200.0, -4.0).settings.tempo_bpm, Some(999.0));
+        assert!(model.modified());
+        assert_eq!(model.undo_name(), None);
     }
 
     #[test]

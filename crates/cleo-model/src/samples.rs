@@ -365,6 +365,17 @@ impl Settings {
         }
     }
 
+    /// The edge rule on values the user sets: as [`clamped`](Self::clamped), a tempo 1–999 BPM
+    /// and a length of at least one sixteenth.
+    pub(crate) fn limited(self) -> Self {
+        Self {
+            tempo_bpm: self.tempo_bpm.map(|bpm| bpm.clamp(1.0, 999.0)),
+            steps: self.steps.map(|steps| steps.max(1.0)),
+            ..self
+        }
+        .clamped()
+    }
+
     /// The edge rule on values read from a file: clamped to their ranges, a NaN or a tempo or
     /// length of 0 and below none.
     pub(crate) fn clamped(self) -> Self {

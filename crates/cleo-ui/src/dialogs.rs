@@ -424,14 +424,15 @@ pub(crate) fn bar_name(bar: u16) -> String {
 
 /// A MIDI key's name, key 60 `C4`.
 fn note_name(key: u8) -> String {
+    format!("{}{}", pitch_name(key), i32::from(key / 12) - 1)
+}
+
+/// A key's pitch class, key 0 and 60 `C`.
+pub(crate) fn pitch_name(key: u8) -> &'static str {
     const NAMES: [&str; 12] = [
         "C", "C♯", "D", "D♯", "E", "F", "F♯", "G", "G♯", "A", "A♯", "B",
     ];
-    format!(
-        "{}{}",
-        NAMES[usize::from(key % 12)],
-        i32::from(key / 12) - 1
-    )
+    NAMES[usize::from(key % 12)]
 }
 
 #[cfg(test)]

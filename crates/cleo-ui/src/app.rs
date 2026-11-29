@@ -4,6 +4,7 @@ use crate::file_dialog::{FileDialog, FileKind, Mode};
 use crate::keys;
 use crate::mixer;
 use crate::rack::{self, Rack};
+use crate::sample_properties;
 use crate::shortcuts::{Action, KeyMapEditor, Shortcuts};
 use crate::state::{PanelLayout, Tab, UiState};
 use crate::strings::Strings;
@@ -68,6 +69,8 @@ pub struct App {
     sample_dialog: Option<u32>,
     /// The used sample the delete question is about.
     deleting: Option<u32>,
+    /// The sample the Sample properties dialog is open for.
+    properties: Option<u32>,
 }
 
 /// A floating scope window.
@@ -108,6 +111,7 @@ impl App {
             imports: BTreeMap::new(),
             sample_dialog: None,
             deleting: None,
+            properties: None,
         };
         for scope in saved {
             app.open_scope(scope.point, scope.settings, scope.rect);
@@ -243,6 +247,7 @@ impl App {
         let dialog = |kind, mode| FileDialog::new(&self.strings, &self.state, frame, kind, mode);
         match asked {
             SampleAsked::Listen => self.listen(Some(Listened::Sample(id))),
+            SampleAsked::Properties => self.properties = Some(id),
             SampleAsked::Export => {
                 self.file_dialog = Some(dialog(FileKind::SampleExport, Mode::Save));
                 self.sample_dialog = Some(id);
@@ -466,6 +471,7 @@ impl App {
                     self.selected = None;
                     self.removing = None;
                     self.deleting = None;
+                    self.properties = None;
                     // The worker's jobs were cancelled with the old song.
                     self.listened = None;
                     self.imports = tempo_jobs.into_iter().collect();
@@ -546,6 +552,9 @@ impl App {
                 self.file_dialog = None;
                 self.file_chosen(purpose, chosen);
             }
+            return true;
+        }
+        if self.sample_properties(ctx) {
             return true;
         }
         let strings = &self.strings;
@@ -683,6 +692,32 @@ impl App {
     }
 }
 
+impl App {
+    /// Sample properties, its changes applied as they are made; true while it shows.
+    fn sample_properties(&mut self, ctx: &Context) -> bool {
+        let Some(id) = self.properties else {
+            return false;
+        };
+        let listening = listening(self.listened.as_ref(), self.model.remote().previewing())
+            == Some(&Listened::Sample(id));
+        let model = &mut self.model;
+        match sample_properties::show(ctx, &self.strings, model, id, listening) {
+            Some(sample_properties::Asked::Listen) => self.listen(Some(Listened::Sample(id))),
+            Some(sample_properties::Asked::Stop) => self.listen(None),
+            Some(sample_properties::Asked::Close) => self.properties = None,
+            None => {}
+        }
+        true
+    }
+}
+
+/// What Listen plays while it plays, a file's decode included.
+fn listening(listened: Option<&(Listened, Option<JobId>)>, previewing: bool) -> Option<&Listened> {
+    listened
+        .filter(|(_, decoding)| decoding.is_some() || previewing)
+        .map(|(listened, _)| listened)
+}
+
 /// "• name — Cleo", the bullet while the song is modified.
 fn title(model: &Model, strings: &Strings) -> String {
     let key = if model.modified() {
@@ -800,10 +835,7 @@ impl eframe::App for App {
         }
         let label = strings.get(keys::BROWSER);
         let mut browsed = browser::Asked::default();
-        let previewing = model.remote().previewing();
-        let listening = (self.listened.as_ref())
-            .filter(|(_, decoding)| decoding.is_some() || previewing)
-            .map(|(listened, _)| listened);
+        let listening = listening(self.listened.as_ref(), model.remote().previewing());
         side(
             ui,
             Panel::left("browser"),
