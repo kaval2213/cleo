@@ -80,7 +80,7 @@ impl Strip {
         let ramp = ramp_factor(fs);
         let mut strip = Self {
             ramp: ramp as f32,
-            meter_fall: 10.0_f64.powf(-METER_FALL_DB_PER_S / 20.0 / fs) as f32,
+            meter_fall: meter_fall(fs),
             settings: StripSettings::default(),
             gains: [0.0; 2],
             gain_targets: [0.0; 2],
@@ -189,6 +189,11 @@ impl Strip {
         let [left, right] = pan_gains(self.settings.pan);
         self.gain_targets = [gain * left, gain * right];
     }
+}
+
+/// A meter's factor a frame.
+pub(crate) fn meter_fall(fs: f64) -> f32 {
+    10.0_f64.powf(-METER_FALL_DB_PER_S / 20.0 / fs) as f32
 }
 
 /// A strip's meters and settings, and its module's parameters, as the engine last published

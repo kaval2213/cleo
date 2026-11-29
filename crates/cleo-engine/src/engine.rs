@@ -6,7 +6,7 @@ use crate::preview::{Player, Preview};
 use crate::record::{Recorded, Recorder};
 use crate::remote::{Command, Garbage, Message, NodeId, SendSettings, StripId};
 use crate::strip::{
-    Strip, StripControl, StripSettings, StripValues, approach, ramp_factor, volume_gain,
+    Strip, StripControl, StripSettings, StripValues, approach, meter_fall, ramp_factor, volume_gain,
 };
 use crate::sync::{self, SyncMessage, SyncMode, Synchroniser};
 use crate::tap::{self, Beat, Tap, TapId, TapPoint};
@@ -19,7 +19,7 @@ use std::any::Any;
 use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::Ordering::Relaxed;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize};
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, Debug)]
@@ -60,6 +60,9 @@ pub struct Engine {
     cues: Cues,
     transport: Arc<TransportValues>,
     driver_inputs: Vec<DriverInput>,
+    /// `f32` bits a driver input: its peak after its gain, falling as a strip's meter.
+    input_peaks: Arc<[AtomicU32]>,
+    meter_fall: f32,
     /// One source a driver output.
     driver_outputs: Vec<Option<(StripId, usize)>>,
     midi_inputs: Vec<(PortId, InputQueues)>,
@@ -155,6 +158,7 @@ struct Master {
 struct DriverInput {
     gain: f32,
     target: f32,
+    peak: f32,
     buffer: Vec<f32>,
 }
 
@@ -420,9 +424,14 @@ impl Engine {
                 .map(|_| DriverInput {
                     gain: 1.0,
                     target: 1.0,
+                    peak: 0.0,
                     buffer: written_buffer(setup.max_block),
                 })
                 .collect(),
+            input_peaks: (0..setup.driver_inputs)
+                .map(|_| AtomicU32::default())
+                .collect(),
+            meter_fall: meter_fall(setup.fs),
             driver_outputs,
             midi_inputs: Vec::with_capacity(midi::PORTS),
             clocks: Vec::with_capacity(sync::ROOM),
@@ -443,6 +452,10 @@ impl Engine {
 
     pub(crate) fn transport_values(&self) -> &Arc<TransportValues> {
         &self.transport
+    }
+
+    pub(crate) fn input_peaks(&self) -> &Arc<[AtomicU32]> {
+        &self.input_peaks
     }
 
     pub(crate) fn cpu_load(&self) -> &Arc<CpuLoad> {
@@ -473,6 +486,20 @@ impl Engine {
             let busy = std::iter::once(begun.elapsed()).chain(self.pool.take_busy());
             self.load.record(end - start, busy);
             start = end;
+        }
+    }
+
+    /// The block's driver inputs through their gains, metered.
+    fn read_inputs(&mut self, inputs: &[&[f32]], range: Range<usize>) {
+        let published = self.input_peaks.iter();
+        for ((channel, input), peak) in self.driver_inputs.iter_mut().enumerate().zip(published) {
+            let source = inputs.get(channel).map(|source| &source[range.clone()]);
+            for (i, y) in input.buffer[..range.len()].iter_mut().enumerate() {
+                input.gain = approach(input.gain, input.target, self.ramp);
+                *y = source.map_or(0.0, |source| source[i]) * input.gain;
+                input.peak = y.abs().max(input.peak * self.meter_fall);
+            }
+            peak.store(input.peak.to_bits(), Relaxed);
         }
     }
 
@@ -519,13 +546,7 @@ impl Engine {
             start: self.cues.start && !transport.playing,
             ..Cues::default()
         };
-        for (channel, input) in self.driver_inputs.iter_mut().enumerate() {
-            let source = inputs.get(channel).map(|source| &source[range.clone()]);
-            for (i, y) in input.buffer[..frames].iter_mut().enumerate() {
-                input.gain = approach(input.gain, input.target, self.ramp);
-                *y = source.map_or(0.0, |source| source[i]) * input.gain;
-            }
-        }
+        self.read_inputs(inputs, range.clone());
         for node in &mut self.nodes {
             for (input, plugs) in node.input.iter_mut().zip(&node.plugs) {
                 input[..frames].fill(0.0);
@@ -1762,6 +1783,8 @@ pub(crate) mod tests {
             assert_eq!(last(left), 0.0, "nothing plugged");
             assert!(close(last(right), 0.25 * 1.5), "{}", last(right));
         }
+        assert!(close(remote.input_peak(0), 0.25), "metered after the gain");
+        assert!(close(remote.input_peak(1), 0.125), "metered after the gain");
     }
 
     #[test]

@@ -16,7 +16,7 @@ use std::any::Any;
 use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::Ordering::Relaxed;
-use std::sync::atomic::{AtomicBool, AtomicU64};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64};
 
 pub(crate) const QUEUE: usize = 4096;
 const FIRST_NODES: usize = 64;
@@ -197,6 +197,7 @@ pub struct Remote {
     values: Vec<(NodeId, Arc<StripValues>)>,
     transport: Arc<TransportValues>,
     cpu_load: Arc<CpuLoad>,
+    input_peaks: Arc<[AtomicU32]>,
     pub(crate) nodes: usize,
     capacity: usize,
     /// The nodes' jobs: each strip and voice group.
@@ -242,6 +243,7 @@ impl Engine {
         let previewing = Arc::clone(&engine.previewing);
         let transport = Arc::clone(engine.transport_values());
         let cpu_load = Arc::clone(engine.cpu_load());
+        let input_peaks = Arc::clone(engine.input_peaks());
         let remote = Remote {
             commands,
             pending: VecDeque::new(),
@@ -252,6 +254,7 @@ impl Engine {
             values: Vec::new(),
             transport,
             cpu_load,
+            input_peaks,
             nodes: 0,
             capacity: FIRST_NODES,
             jobs: 0,
@@ -290,6 +293,11 @@ impl Remote {
 
     pub fn cpu_load(&self) -> &Arc<CpuLoad> {
         &self.cpu_load
+    }
+
+    /// A driver input's peak after its gain, linear, as the engine last published it.
+    pub fn input_peak(&self, driver: usize) -> f32 {
+        f32::from_bits(self.input_peaks[driver].load(Relaxed))
     }
 
     /// What recording wrote, the learned CCs' values and the learned controllers since the last

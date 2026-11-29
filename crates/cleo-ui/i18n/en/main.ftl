@@ -76,6 +76,14 @@ missing-samples-use = Use
 missing-samples-search = Search a folder…
 missing-samples-searching = Searching { $folder }
 missing-samples-ignore = Ignore
+connections-title = Connections
+connections-output-left = Output left
+connections-output-right = Output right
+connections-input-left = Input left
+connections-input-right = Input right
+connections-none = None
+connections-gain = Input gains
+connections-input = Input { $channel }
 
 ## Tool bar
 

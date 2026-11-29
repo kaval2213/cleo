@@ -1,4 +1,5 @@
 use crate::browser::{self, Browser, Listened, SampleAsked};
+use crate::connections;
 use crate::dialogs::{self, Buttons, Kind, Notice};
 use crate::file_dialog::{FileDialog, FileKind, Mode};
 use crate::keys;
@@ -79,6 +80,7 @@ pub struct App {
     /// The Save mode dialog's choice while it shows.
     save_mode: Option<SaveMode>,
     missing: Option<MissingSamples>,
+    connections: bool,
 }
 
 /// A floating scope window.
@@ -123,6 +125,7 @@ impl App {
             song_info: None,
             save_mode: None,
             missing: None,
+            connections: false,
         };
         for scope in saved {
             app.open_scope(scope.point, scope.settings, scope.rect);
@@ -423,6 +426,11 @@ impl App {
         self.missing.get_or_insert_default();
     }
 
+    /// The Connections dialog, for the shell's Settings.
+    pub fn connections(&mut self) {
+        self.connections = true;
+    }
+
     pub fn edit_keys(&mut self) {
         self.key_map_editor = Some(KeyMapEditor::default());
     }
@@ -638,6 +646,7 @@ impl App {
         if self.sample_properties(ctx)
             || self.song_properties_dialog(ctx, frame)
             || self.missing_samples_dialog(ctx, frame)
+            || self.connections_dialog(ctx)
         {
             return true;
         }
@@ -821,6 +830,22 @@ impl App {
         true
     }
 
+    /// Connections, while it is open; true while it shows.
+    fn connections_dialog(&mut self, ctx: &Context) -> bool {
+        if !self.connections {
+            return false;
+        }
+        let (strings, model) = (&self.strings, &mut self.model);
+        let id = Id::unique("connections");
+        let buttons = Buttons::ok(strings);
+        let closed = dialogs::modal(ctx, strings, id, false, &buttons, |ui| {
+            ui.heading(strings.get(keys::CONNECTIONS_TITLE));
+            connections::show(ui, strings, model);
+        });
+        self.connections = closed.is_none();
+        true
+    }
+
     /// Missing samples, while it is open; true while it shows.
     fn missing_samples_dialog(&mut self, ctx: &Context, frame: &eframe::Frame) -> bool {
         let Some(missing) = &mut self.missing else {
@@ -957,8 +982,12 @@ impl eframe::App for App {
         let sounding = (strips.chain([StripId::Master]))
             .filter_map(|strip| self.model.values(strip))
             .any(|values| values.peaks().iter().any(|&peak| peak > SILENT));
+        let inputs = self.model.setup().driver_inputs;
+        let remote = self.model.remote();
+        let metering =
+            self.connections && (0..inputs).any(|driver| remote.input_peak(driver) > SILENT);
         let transport = self.model.remote().transport();
-        if transport.playing() || transport.recording() || sounding {
+        if transport.playing() || transport.recording() || sounding || metering {
             ctx.request_repaint_after(FRAME);
         }
         ctx.input(|input| {
@@ -1121,7 +1150,7 @@ pub(crate) mod tests {
         let setup = EngineSetup {
             fs: 48000.0,
             max_block: 256,
-            driver_inputs: 0,
+            driver_inputs: 2,
             driver_outputs: 2,
             workers: 0,
             realtime: false,
@@ -1720,6 +1749,53 @@ pub(crate) mod tests {
                 .query_by_label("Every sample of the song is found.")
                 .is_some()
         );
+    }
+
+    #[test]
+    fn input_gain_shows_the_current_gain_in_db() {
+        let mut engine = None;
+        let mut harness = harness(&mut engine, UiState::default());
+        harness.state_mut().model.set_input_gain(1, 0.5);
+        for _ in 0..2 {
+            harness.state_mut().connections();
+            harness.run();
+            let shown = |input| {
+                (harness.get_by_role_and_label(egui::accesskit::Role::SpinButton, input))
+                    .value()
+                    .unwrap_or_default()
+            };
+            assert_eq!(shown("Input 2"), "−6.0 dB");
+            assert_eq!(shown("Input 1"), "0.0 dB", "no gain is 0 dB");
+            harness.key_press(egui::Key::Escape);
+            harness.run();
+            assert!(!harness.state().connections, "Escape closes it");
+        }
+        let gains = &harness.state().model.song().routing.input_gains;
+        assert_eq!(
+            gains,
+            &BTreeMap::from([(1, 0.5)]),
+            "showing changed no gain"
+        );
+    }
+
+    #[test]
+    fn plugging_an_output_unplugs_what_played_there() {
+        let mut engine = None;
+        let mut harness = harness(&mut engine, UiState::default());
+        let probe = StripId::Node(harness.state().model.song().tracks[0].uid);
+        harness.state_mut().connections();
+        harness.run();
+        harness.get_by_label("Probe · Output left").click();
+        harness.run();
+        harness.get_by_label("2").click();
+        harness.run();
+        let outputs = |harness: &Harness<App>| harness.state().model.song().routing.outputs.clone();
+        let both = BTreeMap::from([(0, (StripId::Master, 0)), (1, (probe, 0))]);
+        assert_eq!(outputs(&harness), both, "the master's right unplugged");
+        harness.get_by_label("2").click();
+        harness.run();
+        let left = BTreeMap::from([(0, (StripId::Master, 0))]);
+        assert_eq!(outputs(&harness), left, "a second click unplugs it");
     }
 
     #[test]

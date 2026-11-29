@@ -838,6 +838,40 @@ impl Model {
         self.edits += 1;
     }
 
+    /// The driver's channel counts, which the routing's driver indexes are below.
+    pub fn setup(&self) -> EngineSetup {
+        self.setup
+    }
+
+    /// What a driver output plays, unplugging what played there; not an undo step.
+    pub fn set_output(&mut self, driver: usize, source: Option<(StripId, usize)>) {
+        let outputs = &mut self.song.routing.outputs;
+        match source {
+            Some(source) => outputs.insert(driver, source),
+            None => outputs.remove(&driver),
+        };
+        self.remote.send(Command::PlugOutput { driver, source });
+        self.edits += 1;
+    }
+
+    /// The driver inputs mixed into one of the module's two inputs; not an undo step.
+    pub fn set_inputs(&mut self, uid: NodeId, channel: usize, drivers: Vec<usize>) {
+        self.remote.send(Command::PlugInputs {
+            node: uid,
+            channel,
+            driver: drivers.clone().into_boxed_slice(),
+        });
+        self.song.track_mut(uid).inputs[channel] = drivers;
+        self.edits += 1;
+    }
+
+    /// A driver input's linear gain, shared by every module plugged there; not an undo step.
+    pub fn set_input_gain(&mut self, driver: usize, gain: f32) {
+        self.song.routing.input_gains.insert(driver, gain);
+        self.remote.send(Command::InputGain { driver, gain });
+        self.edits += 1;
+    }
+
     /// Not an undo step; every view reads the track's name from the song.
     pub fn rename(&mut self, uid: NodeId, name: &str) {
         name.clone_into(&mut self.song.track_mut(uid).name);

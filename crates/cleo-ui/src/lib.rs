@@ -3,6 +3,7 @@
 
 mod app;
 mod browser;
+mod connections;
 pub mod dialogs;
 pub mod file_dialog;
 pub mod keys;
