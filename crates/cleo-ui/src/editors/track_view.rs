@@ -1,21 +1,22 @@
 //! The central panel: the song's tracks against its bars.
 
 use super::{MIN_WIDTH, Zoom, ZoomWheel, row_height, zoomed_offset};
-use crate::dialogs::bar_name;
+use crate::dialogs::{self, Buttons, bar_name};
 use crate::state::UiState;
 use crate::theme::palette;
+use crate::tool_bar::{COLOURS, colour_key};
 use crate::widgets::{self, Axis, METER_RANGE, Param, Size, pattern_name};
 use crate::{Strings, keys, mixer};
 use cleo_engine::{
     BARS, Control, Lane, NodeId, PatternScore, SeqKind, Sequence, StripControl, StripId,
-    StripSettings,
+    StripSettings, TEMPO,
 };
 use cleo_model::{Colour, Model, Song};
 use cleo_module::Kind;
 use egui::{
-    Align, Align2, Color32, ComboBox, FontId, Label, Layout, Painter, Pos2, Rect, Response,
-    ScrollArea, Sense, Shape, Stroke, StrokeKind, Ui, UiBuilder, Vec2, WidgetInfo, accesskit::Role,
-    pos2, vec2,
+    Align, Align2, Button, Color32, ComboBox, Context, FontId, Id, Label, Layout, Painter, Pos2,
+    Rect, Response, ScrollArea, Sense, Shape, Stroke, StrokeKind, Ui, UiBuilder, Vec2, WidgetInfo,
+    accesskit::Role, pos2, vec2,
 };
 use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -136,6 +137,25 @@ impl TrackSelection {
                 ("tracks", tracks.count().into()),
             ],
         ))
+    }
+
+    /// The selected tracks (not Beatrice or the master) and bars.
+    pub(crate) fn tracks(&self, rows: &[Row]) -> Option<(Vec<NodeId>, RangeInclusive<usize>)> {
+        let (tracks, bars) = self.ranges(rows)?;
+        let uids = (rows[tracks].iter())
+            .filter_map(|&row| match row {
+                Row::Track(uid) => Some(uid),
+                Row::Beatrice | Row::Master => None,
+            })
+            .collect();
+        Some((uids, bars))
+    }
+
+    fn contains(&self, rows: &[Row], (row, bar): (Row, usize)) -> bool {
+        let index = rows.iter().position(|&at| at == row);
+        self.ranges(rows).is_some_and(|(tracks, bars)| {
+            (index.is_some_and(|index| tracks.contains(&index))) && (bars.contains(&bar))
+        })
     }
 
     /// The selected rows' strips (Beatrice has none) and bars, the end not included.
@@ -295,6 +315,20 @@ pub(crate) struct Shown {
     pub(crate) focused: bool,
     /// The track a header selected, for the rack.
     pub(crate) picked: Option<NodeId>,
+    /// A context menu item the app carries out.
+    pub(crate) asked: Option<Asked>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Asked {
+    Set(BarValue),
+    ExportRange,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BarValue {
+    Tempo,
+    Length,
 }
 
 /// `selected` is the rack's selection.
@@ -315,30 +349,7 @@ pub(crate) fn show(
         pos2(full.left() + HEADER, top),
         pos2(full.right(), full.bottom() - bottom),
     );
-    let mut zoom = view.wheel.take(ui, lanes).map(|zoom| {
-        let pointer = ui.ctx().pointer_hover_pos().unwrap_or(lanes.center());
-        (zoom, pointer - lanes.min)
-    });
-    let buttons = Rect::from_min_max(pos2(lanes.left(), lanes.bottom()), full.max);
-    if let Some(asked) = zoom_buttons(ui, strings, buttons) {
-        zoom = Some((asked, lanes.size() / 2.0));
-    }
-    let old = vec2(cell_width(state), state.row_height);
-    let mut scroll_to = None;
-    match zoom {
-        Some((Zoom::Time(steps), anchor)) => {
-            let zoomed = i32::from(state.track_zoom) + steps;
-            state.track_zoom = zoomed.clamp(ZOOM.0.into(), ZOOM.1.into()) as u8;
-            let x = zoomed_offset(view.offset.x, anchor.x, old.x, cell_width(state));
-            scroll_to = Some(vec2(x, view.offset.y));
-        }
-        Some((Zoom::Rows(steps), anchor)) => {
-            state.row_height = row_height(state.row_height, steps, ROWS);
-            let y = zoomed_offset(view.offset.y, anchor.y, old.y, state.row_height);
-            scroll_to = Some(vec2(view.offset.x, y));
-        }
-        None => {}
-    }
+    let scroll_to = zoom(ui, strings, view, state, lanes, full);
     let rows = rows(song);
     let size = vec2(cell_width(state), state.row_height);
     let now = ui.input(|input| input.time);
@@ -358,6 +369,7 @@ pub(crate) fn show(
                 current_text_value: text.clone(),
                 ..WidgetInfo::labeled(Role::Grid, true, strings.get(keys::TRACKS))
             });
+            let response = response.clone();
             let painter = ui.painter();
             painter.rect_filled(painter.clip_rect(), 0.0, ui.visuals().extreme_bg_color);
             let bars = visible(viewport.x_range(), size.x, BARS);
@@ -384,10 +396,18 @@ pub(crate) fn show(
             if let Some(ranges) = selection.and_then(|selection| selection.ranges(&rows)) {
                 outline(ui, painter, rect.min, size, ranges);
             }
-            released
+            (released, response)
         })
     });
     view.offset = output.inner.state.clamped_offset();
+    let (released, response) = output.inner.inner;
+    let fit = (lanes.height() / rows.len() as f32).floor();
+    let mut asked = None;
+    if let Some(current) = *selection {
+        response.context_menu(|ui| {
+            asked = menu(ui, model, strings, state, &rows, current, fit);
+        });
+    }
     ruler(ui, full, lanes, view.offset.x, size.x);
     let column = Rect::from_x_y_ranges(full.left()..=lanes.left(), lanes.y_range());
     let (y, height) = (view.offset.y, size.y);
@@ -396,11 +416,174 @@ pub(crate) fn show(
         *selection = Some(TrackSelection::row(row));
     }
     Shown {
-        focused: output.inner.inner || picked.is_some(),
+        focused: released || picked.is_some(),
         picked: picked.and_then(|row| match row {
             Row::Track(uid) => Some(uid),
             Row::Beatrice | Row::Master => None,
         }),
+        asked,
+    }
+}
+
+/// The lanes' context menu over the selection; the item the app carries out.
+fn menu(
+    ui: &mut Ui,
+    model: &mut Model,
+    strings: &Strings,
+    state: &mut UiState,
+    rows: &[Row],
+    selection: TrackSelection,
+    fit: f32,
+) -> Option<Asked> {
+    let (tracks, bars) = selection.tracks(rows)?;
+    let first_muted =
+        (tracks.first()).map(|&uid| model.song().track(uid).mute_score[*bars.start()]);
+    let mute = match first_muted {
+        Some(true) => keys::BARS_UNMUTE,
+        Some(false) | None => keys::BARS_MUTE,
+    };
+    if ui
+        .add_enabled(first_muted.is_some(), Button::new(strings.get(mute)))
+        .clicked()
+    {
+        toggle_mute(model, selection);
+    }
+    // shortcut: shown disabled until static mode and the piano roll exist.
+    ui.add_enabled(false, Button::new(strings.get(keys::BARS_STATIC)));
+    ui.add_enabled(false, Button::new(strings.get(keys::BARS_EDIT)));
+    ui.separator();
+    let mut asked = None;
+    if ui.button(strings.get(keys::BARS_SET_TEMPO)).clicked() {
+        asked = Some(Asked::Set(BarValue::Tempo));
+    }
+    if ui.button(strings.get(keys::BARS_SET_LENGTH)).clicked() {
+        asked = Some(Asked::Set(BarValue::Length));
+    }
+    ui.add_enabled_ui(!tracks.is_empty(), |ui| {
+        ui.menu_button(strings.get(keys::BARS_COLOUR), |ui| {
+            for colour in COLOURS {
+                if ui.button(strings.get(colour_key(colour))).clicked() {
+                    for &uid in &tracks {
+                        for bar in bars.clone() {
+                            model.set_colour(uid, bar, colour);
+                        }
+                    }
+                }
+            }
+        });
+    });
+    ui.separator();
+    if ui.button(strings.get(keys::BARS_EXPORT_RANGE)).clicked() {
+        asked = Some(Asked::ExportRange);
+    }
+    if ui.button(strings.get(keys::BARS_FIT)).clicked() {
+        state.row_height = fit.clamp(ROWS.0, ROWS.1);
+    }
+    asked
+}
+
+/// Every selected track's bars to the opposite of the first track's first selected bar.
+pub(crate) fn toggle_mute(model: &mut Model, selection: TrackSelection) {
+    let Some((tracks, bars)) = selection.tracks(&rows(model.song())) else {
+        return;
+    };
+    let Some(&first) = tracks.first() else {
+        return;
+    };
+    let muted = !model.song().track(first).mute_score[*bars.start()];
+    for uid in tracks {
+        model.set_bar_mute(uid, bars.clone(), muted);
+    }
+}
+
+/// Set tempo… or Set length… over the bars selected when it opened.
+pub(crate) struct BarDialog {
+    value: BarValue,
+    bars: RangeInclusive<usize>,
+    shown: f64,
+}
+
+impl BarDialog {
+    /// At the first selected bar's tempo or length.
+    pub(crate) fn new(song: &Song, value: BarValue, selection: TrackSelection) -> Option<Self> {
+        let (_, bars) = selection.ranges(&rows(song))?;
+        let timeline = &song.transport.timeline;
+        let shown = match value {
+            BarValue::Tempo => timeline.tempo_at(*bars.start()),
+            BarValue::Length => timeline.bar_length(*bars.start()).into(),
+        };
+        Some(Self {
+            value,
+            bars,
+            shown: shown.into(),
+        })
+    }
+
+    /// True once answered; only OK (or Enter) sets the bars, closing keeps them.
+    pub(crate) fn show(&mut self, ctx: &Context, strings: &Strings, model: &mut Model) -> bool {
+        let buttons = Buttons {
+            affirmative: (strings.get(keys::OK), true),
+            others: vec![(strings.get(keys::CANCEL), false)],
+            cancel: false,
+        };
+        let (key, range) = match self.value {
+            BarValue::Tempo => (
+                keys::BARS_TEMPO,
+                f64::from(*TEMPO.start())..=f64::from(*TEMPO.end()),
+            ),
+            BarValue::Length => (keys::BARS_LENGTH, 1.0..=16.0),
+        };
+        let id = Id::unique("bar dialog");
+        let Some(confirmed) = dialogs::modal(ctx, strings, id, false, &buttons, |ui| {
+            dialogs::value_field(ui, &strings.get(key), &mut self.shown, range);
+        }) else {
+            return false;
+        };
+        if confirmed {
+            let mut timeline = model.song().transport.timeline.clone();
+            for bar in self.bars.clone() {
+                match self.value {
+                    BarValue::Tempo => timeline.bar_tempos[bar] = Some(self.shown.round() as u16),
+                    BarValue::Length => timeline.bar_lengths[bar] = self.shown.round() as u8,
+                }
+            }
+            model.set_timeline(timeline);
+        }
+        true
+    }
+}
+
+/// The wheel's and the buttons' zoom around its anchor; the scroll that keeps the anchor.
+fn zoom(
+    ui: &mut Ui,
+    strings: &Strings,
+    view: &mut TrackView,
+    state: &mut UiState,
+    lanes: Rect,
+    full: Rect,
+) -> Option<Vec2> {
+    let mut zoom = view.wheel.take(ui, lanes).map(|zoom| {
+        let pointer = ui.ctx().pointer_hover_pos().unwrap_or(lanes.center());
+        (zoom, pointer - lanes.min)
+    });
+    let buttons = Rect::from_min_max(pos2(lanes.left(), lanes.bottom()), full.max);
+    if let Some(asked) = zoom_buttons(ui, strings, buttons) {
+        zoom = Some((asked, lanes.size() / 2.0));
+    }
+    let old = vec2(cell_width(state), state.row_height);
+    match zoom {
+        Some((Zoom::Time(steps), anchor)) => {
+            let zoomed = i32::from(state.track_zoom) + steps;
+            state.track_zoom = zoomed.clamp(ZOOM.0.into(), ZOOM.1.into()) as u8;
+            let x = zoomed_offset(view.offset.x, anchor.x, old.x, cell_width(state));
+            Some(vec2(x, view.offset.y))
+        }
+        Some((Zoom::Rows(steps), anchor)) => {
+            state.row_height = row_height(state.row_height, steps, ROWS);
+            let y = zoomed_offset(view.offset.y, anchor.y, old.y, state.row_height);
+            Some(vec2(view.offset.x, y))
+        }
+        None => None,
     }
 }
 
@@ -424,7 +607,8 @@ fn outline(
 }
 
 /// A press clears the selection and starts a rectangle there (Shift+press extends the current
-/// one), the drag extends it, the release ends it; true on the release.
+/// one), the drag extends it, the release ends it; a right click outside it selects its cell;
+/// true on the release and the right click.
 fn select(
     ui: &Ui,
     response: &Response,
@@ -470,7 +654,20 @@ fn select(
     if released {
         view.selecting = false;
     }
-    released
+    // Before the context menu opens over it.
+    let right = response
+        .secondary_clicked()
+        .then(|| response.interact_pointer_pos());
+    if let Some(Some(pos)) = right {
+        let cell = at(pos);
+        if !selection.is_some_and(|current| current.contains(rows, cell)) {
+            *selection = Some(TrackSelection {
+                anchor: cell,
+                head: cell,
+            });
+        }
+    }
+    released || right.is_some()
 }
 
 /// The zoom buttons right to left: the rows' out and in, the time's out and in.
@@ -1133,6 +1330,121 @@ mod tests {
             "the view owns the clipboard"
         );
         assert!(!harness.state_mut().model_mut().armed(uid));
+    }
+
+    fn right_click(harness: &mut AppHarness, pos: Pos2) {
+        let secondary = |pressed| Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Secondary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        harness.event(Event::PointerMoved(pos));
+        harness.event(secondary(true));
+        harness.run();
+        harness.event(secondary(false));
+        harness.run();
+    }
+
+    /// The context menu's item, opened over the cell at a row and bar.
+    fn menu_item(harness: &mut AppHarness, (row, bar): (usize, usize), item: &str) {
+        let pos = cell_at(harness, row, bar);
+        right_click(harness, pos);
+        harness.get_by_label(item).click();
+        harness.run();
+    }
+
+    fn timeline(harness: &mut AppHarness) -> cleo_engine::Timeline {
+        let song = harness.state_mut().model_mut().song();
+        song.transport.timeline.clone()
+    }
+
+    const TEMPO_FIELD: &str = "Tempo of the bars (BPM)";
+    const LENGTH_FIELD: &str = "Length of the bars (sixteenths)";
+
+    fn type_into(harness: &mut AppHarness, field: &str, typed: &str) {
+        harness.get_by_label(field).focus();
+        harness.run();
+        harness.key_press_modifiers(Modifiers::COMMAND, Key::A);
+        harness.get_by_label(field).type_text(typed);
+        harness.run();
+    }
+
+    #[test]
+    fn bar_length_dialog_opens_at_the_first_selected_bars_length() {
+        let (_engine, mut harness) = lanes_harness();
+        let mut timeline = timeline(&mut harness);
+        (timeline.bar_lengths[3], timeline.bar_lengths[4]) = (12, 8);
+        harness.state_mut().model_mut().set_timeline(timeline);
+        drag(&mut harness, (0, 3), (0, 4), false);
+        menu_item(&mut harness, (0, 4), "Set length…");
+        assert_eq!(
+            selected(&mut harness),
+            Some((0..=0, 3..=4)),
+            "kept by the right click"
+        );
+        let shown = harness.get_by_label(LENGTH_FIELD).value();
+        assert_eq!(shown.as_deref(), Some("12"));
+    }
+
+    #[test]
+    fn closed_tempo_dialog_keeps_the_bars_tempo() {
+        let (_engine, mut harness) = lanes_harness();
+        drag(&mut harness, (0, 2), (0, 3), false);
+        menu_item(&mut harness, (0, 2), "Set tempo…");
+        type_into(&mut harness, TEMPO_FIELD, "90");
+        harness.key_press(Key::Escape);
+        harness.run();
+        assert!(harness.query_by_label(TEMPO_FIELD).is_none(), "closed");
+        assert_eq!(timeline(&mut harness).bar_tempos[2], None);
+        menu_item(&mut harness, (0, 2), "Set tempo…");
+        type_into(&mut harness, TEMPO_FIELD, "90");
+        harness.key_press(Key::Enter);
+        harness.run();
+        let tempos = timeline(&mut harness).bar_tempos;
+        assert_eq!(
+            tempos[1..5],
+            [None, Some(90), Some(90), None],
+            "Enter sets the bars"
+        );
+    }
+
+    #[test]
+    fn closed_length_dialog_keeps_the_bars_length() {
+        let (_engine, mut harness) = lanes_harness();
+        drag(&mut harness, (0, 2), (0, 3), false);
+        menu_item(&mut harness, (0, 2), "Set length…");
+        type_into(&mut harness, LENGTH_FIELD, "8");
+        harness.get_by_label("Close").click();
+        harness.run();
+        assert!(harness.query_by_label(LENGTH_FIELD).is_none(), "closed");
+        assert_eq!(timeline(&mut harness).bar_lengths[2], 16);
+        menu_item(&mut harness, (0, 2), "Set length…");
+        type_into(&mut harness, LENGTH_FIELD, "8");
+        harness.get_by_label("OK").click();
+        harness.run();
+        let lengths = timeline(&mut harness).bar_lengths;
+        assert_eq!(lengths[1..5], [16, 8, 8, 16], "OK sets the bars");
+    }
+
+    #[test]
+    fn m_mutes_every_selected_bar_when_the_first_is_unmuted() {
+        let (_engine, mut harness) = lanes_harness();
+        let uid = probe(&mut harness);
+        harness
+            .state_mut()
+            .model_mut()
+            .set_bar_mute(uid, 2..=2, true);
+        drag(&mut harness, (0, 1), (2, 3), false);
+        let mutes = |harness: &mut AppHarness| {
+            harness.state_mut().model_mut().song().track(uid).mute_score[..5].to_vec()
+        };
+        harness.key_press(Key::M);
+        harness.run();
+        assert_eq!(mutes(&mut harness), [false, true, true, true, false]);
+        harness.key_press(Key::M);
+        harness.run();
+        assert_eq!(mutes(&mut harness), [false; 5], "the first is muted now");
     }
 
     #[test]

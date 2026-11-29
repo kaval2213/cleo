@@ -14,7 +14,7 @@ use cleo_engine::{
 };
 use cleo_module::{Midi, SampleData, Setup};
 use cleo_modules::{ModuleState, PATTERNS, Pattern};
-use std::ops::Range;
+use std::ops::{Range, RangeInclusive};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -1017,9 +1017,9 @@ impl Model {
         self.edits += 1;
     }
 
-    pub fn set_bar_mute(&mut self, uid: NodeId, bar: usize, muted: bool) {
+    pub fn set_bar_mute(&mut self, uid: NodeId, bars: RangeInclusive<usize>, muted: bool) {
         let track = self.song.track_mut(uid);
-        track.mute_score[bar] = muted;
+        track.mute_score[bars].fill(muted);
         self.remote.send(Command::MuteScore {
             node: uid,
             score: track.mute_score.clone(),
@@ -1387,7 +1387,9 @@ mod tests {
             ("no sequence", |model, uid| {
                 model.set_sequences(uid, Vec::new());
             }),
-            ("bar 1 muted", |model, uid| model.set_bar_mute(uid, 1, true)),
+            ("bar 1 muted", |model, uid| {
+                model.set_bar_mute(uid, 1..=1, true);
+            }),
         ];
         for (name, edit) in edits {
             let (song, uid) = song(100);
@@ -2116,7 +2118,9 @@ mod tests {
             ("colour", |model, uid| {
                 model.set_colour(uid, 4, Some(crate::Colour::Red));
             }),
-            ("bar mute", |model, uid| model.set_bar_mute(uid, 4, true)),
+            ("bar mute", |model, uid| {
+                model.set_bar_mute(uid, 4..=4, true);
+            }),
             ("loop", |model, _| {
                 let looping = model.song().transport.looping;
                 model.set_loop(Loop {

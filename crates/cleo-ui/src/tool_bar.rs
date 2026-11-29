@@ -26,7 +26,7 @@ const LIT: f64 = 1.0;
 const WARNING: f32 = 0.7;
 const ERROR: f32 = 1.0;
 /// Each colour in the order the colour button steps through them.
-const COLOURS: [Option<Colour>; 6] = [
+pub(crate) const COLOURS: [Option<Colour>; 6] = [
     None,
     Some(Colour::Blue),
     Some(Colour::Red),
@@ -413,15 +413,8 @@ fn turn_arrow(at: &impl Fn(f32, f32) -> Pos2, side: f32, stroke: Stroke) -> Vec<
 
 /// The colour bars take while recording, one step a click.
 fn colour_button(ui: &mut Ui, strings: &Strings, colour: &mut Option<Colour>) {
-    let key = match colour {
-        None => keys::COLOUR_NONE,
-        Some(Colour::Blue) => keys::COLOUR_BLUE,
-        Some(Colour::Red) => keys::COLOUR_RED,
-        Some(Colour::Green) => keys::COLOUR_GREEN,
-        Some(Colour::Yellow) => keys::COLOUR_YELLOW,
-        Some(Colour::Purple) => keys::COLOUR_PURPLE,
-    };
-    let label = strings.format(keys::COLOUR, &[("colour", strings.get(key).into())]);
+    let name = strings.get(colour_key(*colour));
+    let label = strings.format(keys::COLOUR, &[("colour", name.into())]);
     let response = (ui.add(Button::new("").min_size(Vec2::splat(SIZE)))).on_hover_text(&label);
     response.widget_info(|| WidgetInfo::labeled(Role::Button, true, &label));
     let swatch = Rect::from_center_size(response.rect.center(), Vec2::splat(0.6 * SIZE));
@@ -438,6 +431,17 @@ fn colour_button(ui: &mut Ui, strings: &Strings, colour: &mut Option<Colour>) {
     if response.clicked() {
         let at = COLOURS.iter().position(|c| c == colour).unwrap_or(0);
         *colour = COLOURS[(at + 1) % COLOURS.len()];
+    }
+}
+
+pub(crate) fn colour_key(colour: Option<Colour>) -> &'static str {
+    match colour {
+        None => keys::COLOUR_NONE,
+        Some(Colour::Blue) => keys::COLOUR_BLUE,
+        Some(Colour::Red) => keys::COLOUR_RED,
+        Some(Colour::Green) => keys::COLOUR_GREEN,
+        Some(Colour::Yellow) => keys::COLOUR_YELLOW,
+        Some(Colour::Purple) => keys::COLOUR_PURPLE,
     }
 }
 

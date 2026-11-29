@@ -1,7 +1,7 @@
 use crate::browser::{self, Browser, Listened, SampleAsked};
 use crate::connections;
 use crate::dialogs::{self, Buttons, Kind, Notice};
-use crate::editors::track_view::{self, TrackSelection, TrackView};
+use crate::editors::track_view::{self, Asked, BarDialog, TrackSelection, TrackView};
 use crate::export::ExportDialog;
 use crate::file_dialog::{FileDialog, FileKind, Mode};
 use crate::keys;
@@ -66,6 +66,7 @@ pub struct App {
     rack: Rack,
     pub(crate) track_view: TrackView,
     pub(crate) track_selection: Option<TrackSelection>,
+    bar_dialog: Option<BarDialog>,
     /// The rack's selection; the track headers show and set it too.
     pub(crate) selected: Option<NodeId>,
     /// The module the Remove module question is about.
@@ -124,6 +125,7 @@ impl App {
             rack: Rack::default(),
             track_view: TrackView::default(),
             track_selection: None,
+            bar_dialog: None,
             selected: None,
             removing: None,
             browser: Browser::default(),
@@ -464,6 +466,22 @@ impl App {
         self.export = Some(export);
     }
 
+    /// Export audio over the track view's selected bars.
+    fn export_range(&mut self) {
+        let rows = track_view::rows(self.model.song());
+        let Some((_, start, end)) =
+            (self.track_selection).and_then(|selection| selection.stems(&rows))
+        else {
+            return;
+        };
+        // shortcut: only an encoder on the system's path, not the preferences' one, until the
+        // shell hands the window its preferences.
+        let mp3 = cleo_formats::find_mp3_encoder(None).ok();
+        let mut export = ExportDialog::new(&self.model, None, mp3);
+        (export.start, export.end) = (start, end);
+        self.export = Some(export);
+    }
+
     /// The track view was the last editor clicked: it has a selection and owns the clipboard.
     fn track_view_focused(&self) -> bool {
         (self.model.owner().is_none()) && (self.track_selection.is_some())
@@ -555,15 +573,14 @@ impl App {
                 self.model.set_owner(None);
             }
             Action::SongProperties => self.song_properties(),
+            Action::MuteBars => {
+                if let Some(selection) = self.track_selection {
+                    track_view::toggle_mute(&mut self.model, selection);
+                }
+            }
             // shortcut: these keys do nothing until the steps that draw what they act on: the
-            // track view's bar actions, static mode, the editors, and the shell's Settings and
-            // help.
-            Action::MuteBars
-            | Action::Static
-            | Action::Left
-            | Action::Right
-            | Action::Settings
-            | Action::Help => {}
+            // static mode, the editors, and the shell's Settings and help.
+            Action::Static | Action::Left | Action::Right | Action::Settings | Action::Help => {}
         }
     }
 
@@ -732,6 +749,7 @@ impl App {
             || self.missing_samples_dialog(ctx, frame)
             || self.connections_dialog(ctx)
             || self.export_dialog(ctx, frame)
+            || self.bar_dialog(ctx)
         {
             return true;
         }
@@ -878,6 +896,19 @@ impl App {
             Some(sample_properties::Asked::Stop) => self.listen(None),
             Some(sample_properties::Asked::Close) => self.properties = None,
             None => {}
+        }
+        true
+    }
+}
+
+impl App {
+    /// Set tempo… or Set length…; true while it shows.
+    fn bar_dialog(&mut self, ctx: &Context) -> bool {
+        let Some(dialog) = &mut self.bar_dialog else {
+            return false;
+        };
+        if dialog.show(ctx, &self.strings, &mut self.model) {
+            self.bar_dialog = None;
         }
         true
     }
@@ -1205,6 +1236,13 @@ impl eframe::App for App {
         }
         if tracks.inner.focused {
             self.model.set_owner(None);
+        }
+        match (tracks.inner.asked, self.track_selection) {
+            (Some(Asked::Set(value)), Some(selection)) => {
+                self.bar_dialog = BarDialog::new(self.model.song(), value, selection);
+            }
+            (Some(Asked::ExportRange), _) => self.export_range(),
+            (_, _) => {}
         }
         self.scope_windows(&ctx);
         // After every widget, so a focused one takes its keys first.
