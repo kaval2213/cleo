@@ -41,7 +41,7 @@ pub struct ParamDesc {
     pub max: f32,
     pub default: f32,
     pub steps: Steps,
-    pub unit: Option<&'static str>,
+    pub unit: Option<Unit>,
     pub smoothing_ms: Option<f32>,
     /// Whether it has a control lane and can be learned.
     pub automated: bool,
@@ -69,6 +69,18 @@ impl ParamDesc {
 fn on_steps(t: f32, steps: usize) -> f32 {
     let last = steps.saturating_sub(1).max(1) as f32;
     (t * last).round() / last
+}
+
+/// What a value is in; the widgets' value text and typed value read it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Unit {
+    Hz,
+    Ms,
+    Db,
+    Semitones,
+    Cents,
+    /// The value itself, 0–100 for a full share.
+    Percent,
 }
 
 #[derive(Debug)]

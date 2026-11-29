@@ -85,6 +85,11 @@ impl App {
         self.tool_bar.xruns = total;
     }
 
+    /// For the shell's menus and the widgets the panels place.
+    pub fn model_mut(&mut self) -> &mut Model {
+        &mut self.model
+    }
+
     /// The key map editor, for the shell's Settings.
     pub fn edit_keys(&mut self) {
         self.key_map_editor = Some(KeyMapEditor::default());

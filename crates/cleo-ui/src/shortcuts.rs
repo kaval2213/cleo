@@ -232,6 +232,7 @@ impl KeyMap {
 
 /// A held key's steps: one on the press, then after `DELAY` one every `INTERVAL`, by the clock
 /// and not by frames.
+#[derive(Clone, Copy)]
 pub struct Repeat {
     pressed: Instant,
     /// Since the press's.

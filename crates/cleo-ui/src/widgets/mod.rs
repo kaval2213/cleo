@@ -1,0 +1,961 @@
+//! The controls of the module panels, the mixer and the track headers. Each shows the value
+//! the engine publishes, edits it through the model, and reads the pointer, the wheel and the
+//! keys by the same rules, whatever it draws.
+
+mod knob;
+
+pub use knob::{Size, knob};
+
+use crate::shortcuts::Repeat;
+use crate::strings::Strings;
+use cleo_engine::{Control, NodeId, StripId};
+use cleo_model::Model;
+use cleo_module::{ParamDesc, Steps, Unit};
+use egui::accesskit::Action;
+use egui::text::CCursorRange;
+use egui::{
+    Context, Event, EventFilter, Id, Key, Modifiers, PointerButton, Rect, Response, TextEdit, Ui,
+    Vec2, WidgetInfo, vec2,
+};
+use std::time::{Duration, Instant};
+
+/// A drag along the control's axis covers the full range in this many points, the original's
+/// value a pixel.
+const DRAG_RANGE: f32 = 128.0;
+/// The wheel's points a step: egui's line on native.
+const NOTCH: f32 = 40.0;
+/// Shift's share of a drag, a notch and a continuous control's key step.
+const FINE: f32 = 0.1;
+/// Seconds after a rack scroll in which the wheel steps no control.
+const SCROLL_LATCH: f64 = 0.5;
+/// Seconds a sent value shows at most before the engine publishes it: more than a block and
+/// a frame at any buffer size, so a lane that takes the value over shows soon after.
+const ECHO: f64 = 0.2;
+/// The repaint while a sent value waits for the engine.
+const FRAME: Duration = Duration::from_millis(33);
+/// A dB value at or below it reads as silence: the meters' repaint threshold.
+const SILENT_DB: f32 = -90.0;
+/// Enter value's field is at least this wide, over a narrower control.
+const TYPED_WIDTH: f32 = 72.0;
+const RACK_SCROLLED: &str = "rack scrolled";
+
+/// The module parameter a control edits, and the panel's group it stands in.
+#[derive(Clone, Copy, Debug)]
+pub struct Param<'a> {
+    pub uid: NodeId,
+    pub index: usize,
+    /// The panel's line or section ("Snare"), the tooltip's middle part.
+    pub group: Option<&'a str>,
+}
+
+/// The way a drag moves a value: up or right raises it.
+#[derive(Clone, Copy)]
+pub(crate) enum Axis {
+    Vertical,
+    #[expect(dead_code, reason = "the horizontal slider's, step 6c")]
+    Horizontal,
+}
+
+/// A control after its rules ran, for it to draw.
+pub(crate) struct Operated {
+    pub response: Response,
+    pub desc: &'static ParamDesc,
+    /// The held, the sent or the published value.
+    pub value: f32,
+}
+
+/// A control's state between frames, by its id.
+#[derive(Clone, Default)]
+struct Gesture {
+    held: Option<Held>,
+    /// The value sent and when, shown until the engine publishes it.
+    sent: Option<(f32, f64)>,
+    /// The wheel's points short of a step.
+    wheel: f32,
+    arrow: Option<(Key, Repeat)>,
+    /// Enter value's text while its field is open.
+    typed: Option<String>,
+}
+
+/// The primary button holds the control.
+#[derive(Clone, Copy)]
+struct Held {
+    pressed: f32,
+    /// Points along the axis since the press, held within the range.
+    moved: f32,
+    /// Shown while held, whatever the engine publishes.
+    value: f32,
+}
+
+/// The rules every control shares, over `response`, which senses clicks and drags.
+pub(crate) fn operate(
+    ui: &mut Ui,
+    response: Response,
+    model: &mut Model,
+    strings: &Strings,
+    param: Param<'_>,
+    axis: Axis,
+) -> Operated {
+    let track = model.song().track(param.uid);
+    let desc = &track.module.module_type().params[param.index];
+    let label = label(strings, &track.name, param.group, desc);
+    let id = response.id;
+    let now = ui.input(|input| input.time);
+    let mut gesture: Gesture = ui.data(|data| data.get_temp(id)).unwrap_or_default();
+    let published = (model.values(StripId::Node(param.uid)))
+        .expect("a track's strip")
+        .param(param.index);
+    if let Some((sent, at)) = gesture.sent
+        && ((sent.total_cmp(&published).is_eq()) || (now - at > ECHO))
+    {
+        gesture.sent = None;
+    }
+    let value = match (gesture.held, gesture.sent) {
+        (Some(held), _) => held.value,
+        (None, Some((sent, _))) => sent,
+        (None, None) => published,
+    };
+    let mut rules = Rules {
+        model,
+        param,
+        desc,
+        now,
+        gesture,
+        value,
+    };
+    rules.pointer(ui, &response, axis);
+    rules.wheel(ui, &response);
+    let open = rules.keys(ui, &response);
+    rules.typed(ui, &response, strings, &label, open);
+
+    let Rules { gesture, value, .. } = rules;
+    if gesture.sent.is_some() {
+        ui.ctx().request_repaint_after(FRAME);
+    }
+    let text = value_text(strings, desc, value);
+    let held = gesture.held.is_some();
+    ui.data_mut(|data| data.insert_temp(id, gesture));
+    response.widget_info(|| {
+        let mut info = WidgetInfo::slider(true, f64::from(value), &label);
+        info.current_text_value = Some(text.clone());
+        info
+    });
+    ui.ctx().accesskit_node_builder(id, |node| {
+        node.set_min_numeric_value(f64::from(desc.min));
+        node.set_max_numeric_value(f64::from(desc.max));
+        node.add_action(Action::Increment);
+        node.add_action(Action::Decrement);
+    });
+    let response = if held {
+        response.show_tooltip_text(&text);
+        response
+    } else {
+        response.on_hover_text(format!("{label}\n{text}"))
+    };
+    Operated {
+        response,
+        desc,
+        value,
+    }
+}
+
+/// One control's frame: its parameter, its state and the value it shows.
+struct Rules<'m> {
+    model: &'m mut Model,
+    param: Param<'m>,
+    desc: &'static ParamDesc,
+    now: f64,
+    gesture: Gesture,
+    value: f32,
+}
+
+impl Rules<'_> {
+    /// Sends `new` unless it is the shown value, and shows it until the engine publishes it.
+    fn edit(&mut self, new: f32) {
+        if new.total_cmp(&self.value).is_eq() {
+            return;
+        }
+        let Param { uid, index, .. } = self.param;
+        self.model.set_param(uid, index, new);
+        self.value = self.model.song().track(uid).module.params()[index];
+        self.gesture.sent = Some((self.value, self.now));
+        if let Some(held) = &mut self.gesture.held {
+            held.value = self.value;
+        }
+    }
+
+    fn step(&mut self, steps: f32) {
+        self.edit(stepped(self.desc, self.value, steps));
+    }
+
+    /// The press touches the control; the drag moves it from the pressed value.
+    fn pointer(&mut self, ui: &Ui, response: &Response, axis: Axis) {
+        let strip = StripId::Node(self.param.uid);
+        let control = Control::Param(self.param.index as u16);
+        let pressed = response.is_pointer_button_down_on()
+            && ui.input(|input| input.pointer.button_down(PointerButton::Primary));
+        match (pressed, self.gesture.held) {
+            (true, None) => {
+                self.model.touch(strip, control, true);
+                self.gesture.held = Some(Held {
+                    pressed: self.value,
+                    moved: 0.0,
+                    value: self.value,
+                });
+            }
+            (false, Some(_)) => {
+                self.model.touch(strip, control, false);
+                self.gesture.held = None;
+            }
+            _ => {}
+        }
+        if let Some(mut held) = self.gesture.held {
+            let along = ui.input(|input| {
+                let delta = input.pointer.delta();
+                let along = match axis {
+                    Axis::Vertical => -delta.y,
+                    Axis::Horizontal => delta.x,
+                };
+                if input.modifiers.shift {
+                    along * FINE
+                } else {
+                    along
+                }
+            });
+            if along != 0.0 {
+                let from = DRAG_RANGE * fraction(self.desc, held.pressed);
+                held.moved = (held.moved + along).clamp(-from, DRAG_RANGE - from);
+                self.gesture.held = Some(held);
+                self.edit(dragged(self.desc, held.pressed, held.moved));
+            }
+        }
+        if response.double_clicked() {
+            self.edit(self.desc.default);
+        }
+    }
+
+    /// Takes the scroll delta from the rack, unless it just scrolled.
+    fn wheel(&mut self, ui: &mut Ui, response: &Response) {
+        if !response.hovered() || latched(ui.ctx(), self.now) {
+            self.gesture.wheel = 0.0;
+            return;
+        }
+        let (delta, fine) = ui.input_mut(|input| {
+            let delta = input.smooth_scroll_delta;
+            input.smooth_scroll_delta = Vec2::ZERO;
+            (delta.x + delta.y, input.modifiers.shift)
+        });
+        let wheel = &mut self.gesture.wheel;
+        *wheel += if fine { delta * FINE } else { delta };
+        let steps = match count(self.desc) {
+            None => *wheel / NOTCH,
+            Some(_) => (*wheel / NOTCH).trunc(),
+        };
+        *wheel -= steps * NOTCH;
+        if steps != 0.0 {
+            self.step(steps);
+        }
+    }
+
+    /// The arrows with their repeat, Home, End and a screen reader's steps; true when Enter
+    /// opens Enter value.
+    fn keys(&mut self, ui: &mut Ui, response: &Response) -> bool {
+        let id = response.id;
+        let mut open = false;
+        if response.has_focus() {
+            let arrows = EventFilter {
+                horizontal_arrows: true,
+                vertical_arrows: true,
+                ..EventFilter::default()
+            };
+            ui.memory_mut(|memory| memory.set_focus_lock_filter(id, arrows));
+            open = ui.input_mut(|input| input.consume_key(Modifiers::NONE, Key::Enter));
+            let (keys, accesskit) = ui.input(|input| {
+                let keys: Vec<_> = (input.events.iter())
+                    .filter_map(|event| match event {
+                        &Event::Key {
+                            key,
+                            pressed: true,
+                            repeat: false,
+                            modifiers,
+                            ..
+                        } => Some((key, modifiers.shift)),
+                        _ => None,
+                    })
+                    .collect();
+                let accesskit = input.num_accesskit_action_requests(id, Action::Increment) as f32
+                    - input.num_accesskit_action_requests(id, Action::Decrement) as f32;
+                (keys, accesskit)
+            });
+            for (key, fine) in keys {
+                match key {
+                    Key::Home => self.edit(self.desc.min),
+                    Key::End => self.edit(self.desc.max),
+                    _ => {
+                        if let Some(steps) = key_steps(self.desc, key, fine) {
+                            self.step(steps);
+                            self.gesture.arrow = Some((key, Repeat::new(Instant::now())));
+                        }
+                    }
+                }
+            }
+            if accesskit != 0.0 {
+                self.step(accesskit);
+            }
+        }
+        if let Some((key, mut repeat)) = self.gesture.arrow {
+            let (down, fine) = ui.input(|input| (input.key_down(key), input.modifiers.shift));
+            self.gesture.arrow = None;
+            if response.has_focus() && down {
+                let clock = Instant::now();
+                let (due, next) = repeat.due(clock);
+                let steps = key_steps(self.desc, key, fine).expect("an arrow");
+                for _ in 0..due {
+                    self.step(steps);
+                }
+                self.gesture.arrow = Some((key, repeat));
+                (ui.ctx()).request_repaint_after(next.saturating_duration_since(clock));
+            }
+        }
+        open
+    }
+
+    /// Enter value's field over the control: Enter or a click elsewhere confirms, Escape
+    /// cancels, a non-number restores the value.
+    fn typed(
+        &mut self,
+        ui: &mut Ui,
+        response: &Response,
+        strings: &Strings,
+        label: &str,
+        open: bool,
+    ) {
+        let typed_id = response.id.with("typed");
+        if open {
+            self.gesture.typed = Some(value_text(strings, self.desc, self.value));
+            ui.memory_mut(|memory| memory.request_focus(typed_id));
+        }
+        let Some(mut typed) = self.gesture.typed.take() else {
+            return;
+        };
+        let size = vec2(
+            response.rect.width().max(TYPED_WIDTH),
+            ui.spacing().interact_size.y,
+        );
+        let rect = Rect::from_center_size(response.rect.center(), size);
+        let field = ui.put(rect, TextEdit::singleline(&mut typed).id(typed_id));
+        (ui.ctx()).accesskit_node_builder(field.id, |node| node.set_label(label));
+        if field.gained_focus() {
+            let mut state = TextEdit::load_state(ui.ctx(), typed_id).unwrap_or_default();
+            (state.cursor).set_char_range(Some(CCursorRange::select_all_str(&typed)));
+            state.store(ui.ctx(), typed_id);
+        }
+        if !field.lost_focus() {
+            self.gesture.typed = Some(typed);
+            return;
+        }
+        if !ui.input(|input| input.key_pressed(Key::Escape))
+            && let Some(new) = parse_value(self.desc, strings, &typed)
+        {
+            self.edit(new);
+        }
+        ui.memory_mut(|memory| memory.request_focus(response.id));
+    }
+}
+
+/// The rack scrolled: for `SCROLL_LATCH` the wheel steps no control under the pointer.
+pub fn rack_scrolled(ctx: &Context) {
+    let now = ctx.input(|input| input.time);
+    ctx.data_mut(|data| data.insert_temp(Id::unique(RACK_SCROLLED), now));
+}
+
+fn latched(ctx: &Context, now: f64) -> bool {
+    let scrolled = ctx.data(|data| data.get_temp::<f64>(Id::unique(RACK_SCROLLED)));
+    scrolled.is_some_and(|at| now - at < SCROLL_LATCH)
+}
+
+/// `<module> · <group> · <control>`: the tooltip's first line and the screen reader's name.
+fn label(strings: &Strings, track: &str, group: Option<&str>, desc: &ParamDesc) -> String {
+    let control = strings.get(desc.name);
+    match group {
+        Some(group) => format!("{track} · {group} · {control}"),
+        None => format!("{track} · {control}"),
+    }
+}
+
+/// The values a stepped parameter takes; `None` for a continuous one.
+fn count(desc: &ParamDesc) -> Option<usize> {
+    match desc.steps {
+        Steps::Continuous => None,
+        Steps::Count(count) => Some(usize::from(count)),
+        Steps::Labels(labels) => Some(labels.len()),
+    }
+}
+
+/// From the minimum, 0 to 1.
+pub(crate) fn fraction(desc: &ParamDesc, value: f32) -> f32 {
+    ((value - desc.min) / (desc.max - desc.min)).clamp(0.0, 1.0)
+}
+
+/// A range symmetric about 0: its arc or fill starts at the centre.
+pub(crate) fn bipolar(desc: &ParamDesc) -> bool {
+    desc.min.total_cmp(&-desc.max).is_eq()
+}
+
+fn step_of(desc: &ParamDesc, value: f32, count: usize) -> usize {
+    let last = count.saturating_sub(1).max(1);
+    (fraction(desc, value) * last as f32).round() as usize
+}
+
+fn at_step(desc: &ParamDesc, step: f32, count: usize) -> f32 {
+    let last = count.saturating_sub(1).max(1) as f32;
+    desc.min + (desc.max - desc.min) * step.clamp(0.0, last) / last
+}
+
+/// A drag `moved` points along the axis from a press at `pressed`: a continuous control
+/// `DRAG_RANGE` points its range, a stepped one a step every `DRAG_RANGE / n` points.
+fn dragged(desc: &ParamDesc, pressed: f32, moved: f32) -> f32 {
+    match count(desc) {
+        None => stepped(desc, pressed, moved),
+        Some(count) => stepped(desc, pressed, (moved * count as f32 / DRAG_RANGE).trunc()),
+    }
+}
+
+/// `steps` of a stepped control's own steps, or of a continuous one's 1/128 of its range.
+fn stepped(desc: &ParamDesc, value: f32, steps: f32) -> f32 {
+    match count(desc) {
+        None => (value + steps * (desc.max - desc.min) / DRAG_RANGE).clamp(desc.min, desc.max),
+        Some(count) => at_step(desc, step_of(desc, value, count) as f32 + steps, count),
+    }
+}
+
+/// An arrow's steps; Shift's tenth only for a continuous control, whose step it can split.
+fn key_steps(desc: &ParamDesc, key: Key, fine: bool) -> Option<f32> {
+    let step = match key {
+        Key::ArrowUp | Key::ArrowRight => 1.0,
+        Key::ArrowDown | Key::ArrowLeft => -1.0,
+        _ => return None,
+    };
+    let fine = fine && count(desc).is_none();
+    Some(if fine { step * FINE } else { step })
+}
+
+/// The value as tooltips, Enter value and screen readers show it.
+pub(crate) fn value_text(strings: &Strings, desc: &ParamDesc, value: f32) -> String {
+    if let Steps::Labels(labels) = desc.steps {
+        return strings.get(labels[step_of(desc, value, labels.len())]);
+    }
+    match desc.unit {
+        Some(Unit::Hz) => scaled(value, "Hz", "kHz"),
+        Some(Unit::Ms) => scaled(value, "ms", "s"),
+        Some(Unit::Db) if value <= SILENT_DB => "−∞ dB".to_owned(),
+        Some(Unit::Db) => format!("{} dB", signed(value, 1)),
+        Some(Unit::Semitones) => format!("{} st", signed(value, decimals(desc, 1))),
+        Some(Unit::Cents) => format!("{} ct", signed(value, decimals(desc, 1))),
+        Some(Unit::Percent) => format!("{value:.0}%"),
+        None if matches!(desc.steps, Steps::Count(128)) => desc.to_midi(value).to_string(),
+        None => format!("{value:.*}", decimals(desc, 2)),
+    }
+}
+
+/// None for a stepped control whose steps are whole numbers, else `continuous`.
+fn decimals(desc: &ParamDesc, continuous: usize) -> usize {
+    let whole = count(desc).is_some_and(|count| {
+        let step = (desc.max - desc.min) / count.saturating_sub(1).max(1) as f32;
+        step.fract() == 0.0
+    });
+    if whole { 0 } else { continuous }
+}
+
+/// Three significant digits, in `thousand` from 1000 `unit` on.
+fn scaled(value: f32, unit: &str, thousand: &str) -> String {
+    let digits = |value: f64| {
+        if value == 0.0 {
+            1
+        } else {
+            value.abs().log10().floor() as i32 + 1
+        }
+    };
+    let three = |value: f32| {
+        let value = f64::from(value);
+        // Rounded first, so 0.9996 counts as 1.00.
+        let scale = 10f64.powi(3 - digits(value));
+        let value = (value * scale).round() / scale;
+        format!("{value:.*}", (3 - digits(value)).max(0) as usize)
+    };
+    if value.abs() >= 999.5 {
+        format!("{} {thousand}", three(value / 1000.0))
+    } else {
+        format!("{} {unit}", three(value))
+    }
+}
+
+/// With its sign, the minus sign a typographic one; zero without.
+fn signed(value: f32, decimals: usize) -> String {
+    let text = format!("{:.*}", decimals, value.abs());
+    if text.chars().all(|c| matches!(c, '0' | '.')) {
+        text
+    } else if value < 0.0 {
+        format!("−{text}")
+    } else {
+        format!("+{text}")
+    }
+}
+
+/// A typed number: a comma or a point as the decimal sign, `k` for thousands, the unit's
+/// symbol or none, any case; `None` for anything else.
+pub(crate) fn parse_number(text: &str, unit: Option<Unit>) -> Option<f64> {
+    let text = text
+        .trim()
+        .to_lowercase()
+        .replace(',', ".")
+        .replace('−', "-");
+    let symbols: &[(&str, f64)] = match unit {
+        None => &[],
+        Some(Unit::Hz) => &[("hz", 1.0)],
+        Some(Unit::Ms) => &[("ms", 1.0), ("s", 1000.0)],
+        Some(Unit::Db) => &[("db", 1.0)],
+        Some(Unit::Semitones) => &[("st", 1.0)],
+        Some(Unit::Cents) => &[("ct", 1.0)],
+        Some(Unit::Percent) => &[("%", 1.0)],
+    };
+    let (number, scale) = (symbols.iter())
+        .find_map(|&(symbol, scale)| Some((text.strip_suffix(symbol)?.trim_end(), scale)))
+        .unwrap_or((&text, 1.0));
+    let (number, scale) = match number.strip_suffix('k') {
+        Some(number) => (number.trim_end(), scale * 1000.0),
+        None => (number, scale),
+    };
+    let number = number
+        .parse::<f64>()
+        .ok()
+        .filter(|number| number.is_finite())?;
+    Some(number * scale)
+}
+
+/// Enter value's text: a value label by its name, or a number as `value_text` shows it,
+/// clamped and on the control's steps.
+fn parse_value(desc: &ParamDesc, strings: &Strings, text: &str) -> Option<f32> {
+    if let Steps::Labels(labels) = desc.steps {
+        let typed = text.trim().to_lowercase();
+        if let Some(step) =
+            (labels.iter()).position(|&key| strings.get(key).to_lowercase() == typed)
+        {
+            return Some(at_step(desc, step as f32, labels.len()));
+        }
+    }
+    let number = parse_number(text, desc.unit)? as f32;
+    Some(match (desc.unit, count(desc)) {
+        (None, Some(128)) => desc.from_midi(number.round().clamp(0.0, 127.0) as u8),
+        (_, Some(count)) => at_step(desc, step_of(desc, number, count) as f32, count),
+        (_, None) => number.clamp(desc.min, desc.max),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::keys;
+    use cleo_engine::{Engine, EngineSetup};
+    use cleo_model::Song;
+    use cleo_modules::ModuleState;
+    use egui::{MouseWheelUnit, Pos2, Role, ScrollArea};
+    use egui_kittest::Harness;
+    use egui_kittest::kittest::{NodeT, Queryable};
+
+    const KNOB: &str = "Probe · Body · Level";
+
+    fn desc(min: f32, max: f32, steps: Steps, unit: Option<Unit>) -> ParamDesc {
+        ParamDesc {
+            id: "p",
+            name: "p",
+            min,
+            max,
+            default: min,
+            steps,
+            unit,
+            smoothing_ms: None,
+            automated: true,
+        }
+    }
+
+    struct Bench {
+        model: Model,
+        engine: Engine,
+        strings: Strings,
+        /// The scroll area's offset around the knob.
+        scrolled: f32,
+    }
+
+    impl Bench {
+        fn uid(&self) -> NodeId {
+            self.model.song().tracks[0].uid
+        }
+
+        /// The song's value, 0–127.
+        fn value(&self) -> u8 {
+            let desc = &self.model.song().tracks[0].module.module_type().params[0];
+            desc.to_midi(self.model.song().tracks[0].module.params()[0])
+        }
+
+        /// Sends what the knob queued and runs a block, so the engine publishes it.
+        fn process(&mut self) {
+            self.model.remote().flush();
+            let mut outputs = [[0.0; 256]; 2];
+            let mut outputs: Vec<&mut [f32]> = outputs.iter_mut().map(|o| &mut o[..]).collect();
+            (self.engine).process(&[], &mut outputs, 256, Instant::now());
+        }
+    }
+
+    /// A Probe track's Level knob at the default, 64 of 0–127, in a tall scroll area.
+    fn harness() -> Harness<'static, Bench> {
+        let mut song = Song::new(120);
+        song.add(ModuleState::new("probe").unwrap(), "Probe");
+        let setup = EngineSetup {
+            fs: 48000.0,
+            max_block: 256,
+            driver_inputs: 0,
+            driver_outputs: 2,
+            workers: 0,
+            realtime: false,
+        };
+        let (model, engine) = Model::new(song, setup);
+        let mut bench = Bench {
+            model,
+            engine,
+            strings: Strings::english(),
+            scrolled: 0.0,
+        };
+        bench.process();
+        Harness::builder()
+            .with_step_dt(1.0 / 60.0)
+            .with_max_steps(120)
+            .build_ui_state(
+                |ui, bench: &mut Bench| {
+                    let shown = ScrollArea::vertical().max_height(300.0).show(ui, |ui| {
+                        let param = Param {
+                            uid: bench.uid(),
+                            index: 0,
+                            group: Some("Body"),
+                        };
+                        knob(ui, &mut bench.model, &bench.strings, param, Size::Large);
+                        ui.add_space(2000.0);
+                    });
+                    bench.scrolled = shown.state.clamped_offset().y;
+                },
+                bench,
+            )
+    }
+
+    fn centre(harness: &Harness<'_, Bench>) -> Pos2 {
+        harness.get_by_label(KNOB).rect().center()
+    }
+
+    fn button(pos: Pos2, pressed: bool) -> Event {
+        Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        }
+    }
+
+    fn drag(harness: &mut Harness<'_, Bench>, up: f32, modifiers: Modifiers) {
+        let centre = centre(harness);
+        harness.hover_at(centre);
+        harness.event(button(centre, true));
+        harness.event(Event::ModifiersChanged(modifiers));
+        harness.event(Event::PointerMoved(centre - vec2(0.0, up)));
+        harness.event(button(centre - vec2(0.0, up), false));
+        harness.event(Event::ModifiersChanged(Modifiers::NONE));
+        harness.run();
+    }
+
+    fn shown(harness: &Harness<'_, Bench>) -> (Option<f64>, Option<String>) {
+        let node = harness.get_by_label(KNOB);
+        (node.accesskit_node().numeric_value(), node.value())
+    }
+
+    #[test]
+    fn drag_scale_is_the_range_over_128_points() {
+        let classic = desc(0.0, 127.0, Steps::Count(128), None);
+        assert_eq!(dragged(&classic, 64.0, 10.0), 74.0, "a step a point");
+        assert_eq!(dragged(&classic, 64.0, 1.0), 65.0);
+        let four = desc(0.0, 3.0, Steps::Count(4), None);
+        assert_eq!(dragged(&four, 1.0, 31.9), 1.0, "under 32 points");
+        assert_eq!(dragged(&four, 1.0, 32.0), 2.0, "a step every 32 points");
+        assert_eq!(dragged(&four, 1.0, -200.0), 0.0, "clamped");
+        let continuous = desc(0.0, 1.0, Steps::Continuous, None);
+        assert!((dragged(&continuous, 0.5, 12.8) - 0.6).abs() < 1e-6);
+    }
+
+    #[test]
+    fn drag_moves_from_the_press_and_shift_a_tenth() {
+        let mut harness = harness();
+        harness.run();
+        let centre = centre(&harness);
+        harness.get_by_label(KNOB).click();
+        harness.run();
+        assert_eq!(harness.state().value(), 64, "a click alone");
+        drag(&mut harness, 10.0, Modifiers::NONE);
+        assert_eq!(harness.state().value(), 74, "a step a point");
+        drag(&mut harness, -10.0, Modifiers::SHIFT);
+        assert_eq!(harness.state().value(), 73, "Shift's tenth");
+        // The press was below the knob's centre: the value moves relative to it.
+        harness.hover_at(centre + vec2(0.0, 20.0));
+        harness.run();
+        assert_eq!(harness.state().value(), 73, "no jump to the pointer");
+    }
+
+    #[test]
+    fn held_control_ignores_the_engines_value() {
+        let mut harness = harness();
+        harness.run();
+        let centre = centre(&harness);
+        harness.hover_at(centre);
+        harness.event(button(centre, true));
+        harness.run();
+        let bench = harness.state_mut();
+        let uid = bench.uid();
+        bench.model.set_param(uid, 0, 1.0);
+        bench.process();
+        harness.run();
+        assert_eq!(
+            shown(&harness).1.as_deref(),
+            Some("64"),
+            "held: the pointer's"
+        );
+        harness.event(button(centre, false));
+        harness.run();
+        assert_eq!(
+            shown(&harness).1.as_deref(),
+            Some("127"),
+            "released: the engine's"
+        );
+    }
+
+    #[test]
+    fn double_click_sets_the_default() {
+        let mut harness = harness();
+        harness.run();
+        drag(&mut harness, 30.0, Modifiers::NONE);
+        assert_eq!(harness.state().value(), 94);
+        let node = harness.get_by_label(KNOB);
+        node.click();
+        node.click();
+        harness.run();
+        assert_eq!(harness.state().value(), 64);
+    }
+
+    #[test]
+    fn wheel_notch_steps_once_unless_the_rack_just_scrolled() {
+        let mut harness = harness();
+        harness.run();
+        harness.hover_at(centre(&harness));
+        let notch = Event::MouseWheel {
+            unit: MouseWheelUnit::Line,
+            delta: vec2(0.0, -1.0),
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Wheel,
+            modifiers: Modifiers::NONE,
+        };
+        harness.event(notch.clone());
+        harness.run();
+        assert_eq!(harness.state().value(), 63, "one step down");
+        assert_eq!(harness.state().scrolled, 0.0, "the scroll area keeps still");
+
+        rack_scrolled(&harness.ctx);
+        harness.event(notch.clone());
+        harness.run();
+        assert_eq!(harness.state().value(), 63, "within 0.5 s of a rack scroll");
+        assert!(harness.state().scrolled > 0.0, "the rack scrolls on");
+    }
+
+    #[test]
+    fn keys_step_and_reach_the_ends() {
+        let mut harness = harness();
+        harness.run();
+        harness.get_by_label(KNOB).focus();
+        harness.run();
+        for (key, value) in [
+            (Key::ArrowUp, 65),
+            (Key::ArrowRight, 66),
+            (Key::ArrowDown, 65),
+            (Key::ArrowLeft, 64),
+            (Key::End, 127),
+            (Key::Home, 0),
+        ] {
+            harness.key_press(key);
+            harness.run();
+            assert_eq!(harness.state().value(), value, "{key:?}");
+        }
+        assert!(
+            harness.get_by_label(KNOB).is_focused(),
+            "the arrows keep the focus"
+        );
+        let continuous = desc(0.0, 1.0, Steps::Continuous, None);
+        assert_eq!(key_steps(&continuous, Key::ArrowUp, true), Some(0.1));
+        let classic = desc(0.0, 127.0, Steps::Count(128), None);
+        assert_eq!(key_steps(&classic, Key::ArrowUp, true), Some(1.0));
+    }
+
+    fn enter_value(harness: &mut Harness<'_, Bench>, text: &str, confirm: Key) {
+        harness.get_by_label(KNOB).focus();
+        harness.run();
+        harness.key_press(Key::Enter);
+        harness.run();
+        let field = harness.get_by_role_and_label(Role::TextInput, KNOB);
+        assert!(field.is_focused(), "the field takes the focus");
+        field.type_text(text);
+        harness.run();
+        harness.key_press(confirm);
+        harness.run();
+    }
+
+    #[test]
+    fn enter_value_restores_a_non_number_and_clamps() {
+        let mut harness = harness();
+        harness.run();
+        for (typed, confirm, value) in [
+            ("100", Key::Enter, 100),
+            ("abc", Key::Enter, 100),
+            ("500", Key::Enter, 127),
+            ("3", Key::Escape, 127),
+        ] {
+            enter_value(&mut harness, typed, confirm);
+            assert_eq!(harness.state().value(), value, "{typed:?} and {confirm:?}");
+            assert!(harness.get_by_label(KNOB).is_focused(), "back on the knob");
+        }
+    }
+
+    #[test]
+    fn typed_values_are_read_leniently() {
+        let strings = Strings::english();
+        let hz = desc(20.0, 20000.0, Steps::Continuous, Some(Unit::Hz));
+        for typed in ["1.2k", "1200 Hz", "1,2 kHz", "1.2KHZ", " 1200 "] {
+            assert_eq!(parse_value(&hz, &strings, typed), Some(1200.0), "{typed:?}");
+        }
+        assert_eq!(parse_value(&hz, &strings, "5"), Some(20.0), "clamped");
+        assert_eq!(parse_value(&hz, &strings, "abc"), None);
+        assert_eq!(parse_value(&hz, &strings, "inf"), None);
+        let ms = desc(0.0, 5000.0, Steps::Continuous, Some(Unit::Ms));
+        assert_eq!(parse_value(&ms, &strings, "1.5 s"), Some(1500.0));
+        assert_eq!(parse_value(&ms, &strings, "120ms"), Some(120.0));
+        let db = desc(-60.0, 12.0, Steps::Continuous, Some(Unit::Db));
+        assert_eq!(parse_value(&db, &strings, "−6,4 dB"), Some(-6.4));
+        let labels = desc(
+            0.0,
+            1.0,
+            Steps::Labels(&[keys::MIXER, keys::PIANO_ROLL]),
+            None,
+        );
+        assert_eq!(parse_value(&labels, &strings, "piano ROLL"), Some(1.0));
+        assert_eq!(parse_value(&labels, &strings, "0"), Some(0.0));
+        let classic = desc(0.0, 1.0, Steps::Count(128), None);
+        assert_eq!(
+            parse_value(&classic, &strings, "127"),
+            Some(1.0),
+            "as shown, 0–127"
+        );
+    }
+
+    #[test]
+    fn value_text_follows_the_unit() {
+        let strings = Strings::english();
+        let text = |unit, steps, min, max, value| {
+            value_text(&strings, &desc(min, max, steps, Some(unit)), value)
+        };
+        let cases = [
+            (
+                text(Unit::Hz, Steps::Continuous, 20.0, 20000.0, 440.0),
+                "440 Hz",
+            ),
+            (
+                text(Unit::Hz, Steps::Continuous, 20.0, 20000.0, 12.5),
+                "12.5 Hz",
+            ),
+            (
+                text(Unit::Hz, Steps::Continuous, 20.0, 20000.0, 999.6),
+                "1.00 kHz",
+            ),
+            (
+                text(Unit::Hz, Steps::Continuous, 20.0, 20000.0, 1200.0),
+                "1.20 kHz",
+            ),
+            (
+                text(Unit::Hz, Steps::Continuous, 20.0, 20000.0, 12000.0),
+                "12.0 kHz",
+            ),
+            (
+                text(Unit::Ms, Steps::Continuous, 0.0, 5000.0, 120.0),
+                "120 ms",
+            ),
+            (
+                text(Unit::Ms, Steps::Continuous, 0.0, 5000.0, 1500.0),
+                "1.50 s",
+            ),
+            (
+                text(Unit::Db, Steps::Continuous, -60.0, 12.0, -6.4),
+                "−6.4 dB",
+            ),
+            (
+                text(Unit::Db, Steps::Continuous, -60.0, 12.0, 3.0),
+                "+3.0 dB",
+            ),
+            (
+                text(Unit::Db, Steps::Continuous, -60.0, 12.0, 0.0),
+                "0.0 dB",
+            ),
+            (
+                text(Unit::Db, Steps::Continuous, -120.0, 12.0, -120.0),
+                "−∞ dB",
+            ),
+            (
+                text(Unit::Semitones, Steps::Count(49), -24.0, 24.0, -12.0),
+                "−12 st",
+            ),
+            (
+                text(Unit::Semitones, Steps::Continuous, -2.0, 2.0, 0.5),
+                "+0.5 st",
+            ),
+            (
+                text(Unit::Cents, Steps::Count(201), -100.0, 100.0, 5.0),
+                "+5 ct",
+            ),
+            (
+                text(Unit::Percent, Steps::Continuous, 0.0, 100.0, 50.0),
+                "50%",
+            ),
+        ];
+        for (shown, expected) in cases {
+            assert_eq!(shown, expected);
+        }
+        let classic = desc(0.0, 1.0, Steps::Count(128), None);
+        assert_eq!(value_text(&strings, &classic, 0.5), "64");
+        let labels = desc(
+            0.0,
+            1.0,
+            Steps::Labels(&[keys::MIXER, keys::PIANO_ROLL]),
+            None,
+        );
+        assert_eq!(value_text(&strings, &labels, 1.0), "Piano roll");
+        let plain = desc(0.0, 1.0, Steps::Continuous, None);
+        assert_eq!(value_text(&strings, &plain, 0.25), "0.25");
+    }
+
+    #[test]
+    fn knob_reads_as_a_slider_with_its_value_text() {
+        let mut harness = harness();
+        harness.run();
+        let node = harness.get_by_label(KNOB);
+        assert_eq!(node.accesskit_node().role(), Role::Slider);
+        assert_eq!(shown(&harness), (Some(0.5), Some("64".to_owned())));
+        // The minus and infinity signs are in egui's fonts.
+        let font = egui::FontId::default();
+        assert!(
+            harness
+                .ctx
+                .fonts_mut(|fonts| fonts.has_glyphs(&font, "−∞·"))
+        );
+    }
+}

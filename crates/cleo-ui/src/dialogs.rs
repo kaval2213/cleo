@@ -3,6 +3,7 @@
 use crate::keys;
 use crate::strings::Strings;
 use crate::theme;
+use crate::widgets;
 use cleo_model::Error;
 use egui::os::OperatingSystem;
 use egui::{
@@ -181,10 +182,10 @@ pub fn progress(
     shown.inner || (can_stop && shown.is_top_modal && escape())
 }
 
-/// `label` and a number field that takes a typed value on Enter or when it loses focus: a
-/// non-number restores `value`, a number out of `range` is clamped. True when `value` changed.
+/// `label` and a number field that takes a typed value on Enter or when it loses focus (read
+/// as Enter value reads it): a non-number restores `value`, a number out of `range` is clamped. True when `value` changed.
 pub fn value_field(ui: &mut Ui, label: &str, value: &mut f64, range: RangeInclusive<f64>) -> bool {
-    let parse = |text: &str| text.trim().replace(',', ".").parse::<f64>().ok();
+    let parse = |text: &str| widgets::parse_number(text, None);
     let Some(typed) = typed_field(ui, label, value.to_string(), 80.0, parse) else {
         return false;
     };

@@ -1,31 +1,59 @@
-//! The main window over a new song of Probe tracks, its engine built but not driven. The song
-//! starts modified, so closing the window asks "save first". Open… and Keys… stand for the menu
-//! bar; the first track is the focused editor, so a copy names its pattern on the system
-//! clipboard.
+//! The main window over a new song of Probe tracks, its engine run a block a frame with no
+//! audio device. The song starts modified, so closing the window asks "save first". Open… and
+//! Keys… stand for the menu bar; the first track is the focused editor, so a copy names its
+//! pattern on the system clipboard. A knob a track stands for the rack's panels.
 
-use cleo_engine::EngineSetup;
+use cleo_engine::{Engine, EngineSetup};
 use cleo_model::clipboard::Owner;
 use cleo_model::{FilePreferences, Info, Model, Song};
 use cleo_modules::ModuleState;
-use cleo_ui::{App, UiState};
+use cleo_ui::widgets::{self, Param, Size};
+use cleo_ui::{App, Strings, UiState};
+use std::time::Instant;
 
-struct Preview(App);
+const BLOCK: usize = 256;
+
+struct Preview {
+    app: App,
+    engine: Engine,
+    strings: Strings,
+}
 
 impl eframe::App for Preview {
     fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
-        self.0.logic(ctx, frame);
+        self.app.logic(ctx, frame);
+        let mut outputs = [[0.0; BLOCK]; 2];
+        let mut outputs: Vec<&mut [f32]> = outputs.iter_mut().map(|o| &mut o[..]).collect();
+        self.engine
+            .process(&[], &mut outputs, BLOCK, Instant::now());
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         egui::Panel::top("preview").show(ui, |ui| {
-            if ui.button("Open…").clicked() {
-                self.0.open_song(frame);
-            }
-            if ui.button("Keys…").clicked() {
-                self.0.edit_keys();
-            }
+            ui.horizontal(|ui| {
+                if ui.button("Open…").clicked() {
+                    self.app.open_song(frame);
+                }
+                if ui.button("Keys…").clicked() {
+                    self.app.edit_keys();
+                }
+                let model = self.app.model_mut();
+                let tracks: Vec<_> = (model.song().tracks.iter())
+                    .map(|track| (track.uid, track.module.module_type().params.len()))
+                    .collect();
+                for (uid, params) in tracks {
+                    for index in 0..params {
+                        let param = Param {
+                            uid,
+                            index,
+                            group: None,
+                        };
+                        widgets::knob(ui, model, &self.strings, param, Size::Medium);
+                    }
+                }
+            });
         });
-        self.0.ui(ui, frame);
+        self.app.ui(ui, frame);
     }
 }
 
@@ -36,14 +64,14 @@ fn main() -> eframe::Result {
     }
     let setup = EngineSetup {
         fs: 48000.0,
-        max_block: 256,
+        max_block: BLOCK,
         driver_inputs: 2,
         driver_outputs: 2,
         workers: 0,
         realtime: false,
     };
     let first = song.tracks[0].uid;
-    let (mut model, _engine) = Model::new(song, setup);
+    let (mut model, engine) = Model::new(song, setup);
     model.set_owner(Some(Owner::Module(first)));
     model.set_info(Info {
         name: "Preview".to_owned(),
@@ -64,7 +92,11 @@ fn main() -> eframe::Result {
         options,
         Box::new(|cc| {
             let app = App::new(&cc.egui_ctx, model, preferences, state);
-            Ok(Box::new(Preview(app)))
+            Ok(Box::new(Preview {
+                app,
+                engine,
+                strings: Strings::english(),
+            }))
         }),
     )
 }
