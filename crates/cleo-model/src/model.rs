@@ -770,7 +770,8 @@ impl Model {
             (Some(Item::Pattern(pasted)), Some(Owner::Module(uid))) => {
                 self.song.track(uid).module.accepts(pasted)
             }
-            (Some(Item::Bars(_) | Item::Sequence(_)), Some(Owner::Bars)) => true,
+            (Some(Item::Bars(_) | Item::Sequence(_)), Some(Owner::Bars))
+            | (Some(Item::Notes(_)), Some(Owner::Notes)) => true,
             _ => false,
         }
     }
@@ -834,7 +835,7 @@ impl Model {
                     .collect();
                 (bars, copied)
             }
-            Item::Pattern(_) => return None,
+            Item::Pattern(_) | Item::Notes(_) => return None,
         };
         let colours = pasted.rows.iter_mut().flat_map(|(_, row)| &mut row.colours);
         for bar in colours.filter(|bar| bar.is_none()) {
@@ -1226,6 +1227,44 @@ impl Model {
     pub fn set_colour(&mut self, uid: NodeId, bar: usize, colour: Option<Colour>) {
         self.song.track_mut(uid).colours[bar] = colour;
         self.edits += 1;
+    }
+
+    /// Copies notes of the track's sequence at `first_bar`, from the first one's tick.
+    pub fn copy_notes(&mut self, uid: NodeId, first_bar: u16, notes: &[SeqEvent]) {
+        let sequences = &self.song.track(uid).sequences;
+        let sequence = (sequences.iter()).find(|sequence| sequence.first_bar() == first_bar);
+        let (Some(sequence), Some(start)) = (sequence, notes.iter().map(|note| note.tick).min())
+        else {
+            return;
+        };
+        let events = (notes.iter())
+            .map(|&note| SeqEvent {
+                tick: note.tick - start,
+                ..note
+            })
+            .collect();
+        self.clipboard = Some(Item::Notes(clipboard::Notes {
+            resolution: sequence.resolution(),
+            events,
+        }));
+    }
+
+    /// Pastes copied notes into the track's sequence at `first_bar` from tick `at`, keys kept,
+    /// as one step; the notes pasted, at the sequence's resolution.
+    pub fn paste_notes(&mut self, uid: NodeId, first_bar: u16, at: u32) -> Vec<SeqEvent> {
+        let mut sequences = self.song.track(uid).sequences.clone();
+        let held = (sequences.iter_mut()).find(|sequence| sequence.first_bar() == first_bar);
+        let (Some(Item::Notes(notes)), Some(sequence)) = (&self.clipboard, held) else {
+            return Vec::new();
+        };
+        let pasted = notes.placed(sequence, at);
+        if pasted.is_empty() {
+            return pasted;
+        }
+        let events = sequence.events().iter().chain(&pasted).copied().collect();
+        *sequence = Sequence::new(first_bar, sequence.bars(), sequence.resolution(), events);
+        self.step(undo::PASTE, Edit::Sequences { uid, sequences });
+        pasted
     }
 
     /// The track's sequences replaced as one step, the piano roll's gesture.

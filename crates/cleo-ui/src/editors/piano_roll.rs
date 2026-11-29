@@ -6,11 +6,12 @@ use crate::state::{PianoZoom, UiState};
 use crate::theme::palette;
 use crate::{Strings, keys};
 use cleo_engine::{NodeId, SeqEvent, SeqKind, Sequence};
+use cleo_model::clipboard::Owner;
 use cleo_model::undo::{self, StepName};
 use cleo_model::{Model, Song};
 use egui::{
-    Align2, ComboBox, FontId, Pos2, Rect, Response, ScrollArea, Sense, Stroke, Ui, UiBuilder, Vec2,
-    WidgetInfo, accesskit::Role, pos2, vec2,
+    Align2, ComboBox, FontId, Key, Pos2, Rect, Response, ScrollArea, Sense, Stroke, Ui, UiBuilder,
+    Vec2, WidgetInfo, accesskit::Role, pos2, vec2,
 };
 use std::collections::HashSet;
 use std::ops::Range;
@@ -479,8 +480,17 @@ impl Commit {
     }
 }
 
+/// A sequence's ticks.
+fn ticks(sequence: &Sequence) -> u32 {
+    u32::from(sequence.bars()) * 4 * u32::from(sequence.resolution())
+}
+
 /// Delete: the shown sequence's selected notes, as one step.
 pub(crate) fn delete(model: &mut Model, view: &mut PianoRoll) {
+    remove_selected(model, view, undo::DELETE_NOTES);
+}
+
+fn remove_selected(model: &mut Model, view: &mut PianoRoll, key: &'static str) {
     let Some(target) = view.shown else {
         return;
     };
@@ -494,7 +504,7 @@ pub(crate) fn delete(model: &mut Model, view: &mut PianoRoll) {
     view.selection.clear();
     let count = before.len() - notes.len();
     if count > 0 {
-        let name = step_name(undo::DELETE_NOTES, count);
+        let name = step_name(key, count);
         Commit {
             target,
             name,
@@ -503,6 +513,85 @@ pub(crate) fn delete(model: &mut Model, view: &mut PianoRoll) {
         }
         .apply(model);
     }
+}
+
+/// Copy: the shown sequence's selected notes; whether there were any.
+pub(crate) fn copy(model: &mut Model, view: &PianoRoll) -> bool {
+    let Some(target) = view.shown else {
+        return false;
+    };
+    let Some(sequence) = target.sequence(model.song()) else {
+        return false;
+    };
+    let notes: Vec<SeqEvent> = view.selected(sequence).map(Note::event).collect();
+    let Target::Sequence { uid, first_bar } = target;
+    model.copy_notes(uid, first_bar, &notes);
+    !notes.is_empty()
+}
+
+/// Cut: copies the selected notes and deletes them as one step.
+pub(crate) fn cut(model: &mut Model, view: &mut PianoRoll) -> bool {
+    let copied = copy(model, view);
+    remove_selected(model, view, undo::CUT);
+    copied
+}
+
+/// Paste: the copied notes at the selection's start, else at the first cell the view shows,
+/// selected.
+pub(crate) fn paste(model: &mut Model, view: &mut PianoRoll, zoom: PianoZoom) {
+    let Some(target) = view.shown else {
+        return;
+    };
+    let Some(sequence) = target.sequence(model.song()) else {
+        return;
+    };
+    let start = view.selected(sequence).map(|note| note.tick).min();
+    let cells = Cells::new(view.grid, Scale::new(zoom, sequence.resolution()));
+    let at = start.unwrap_or_else(|| cells.tick(cells.at(view.offset.x)) as u32);
+    let Target::Sequence { uid, first_bar } = target;
+    let pasted = model.paste_notes(uid, first_bar, at);
+    view.selection = pasted.iter().filter_map(Note::of).collect();
+}
+
+/// The arrows: the selection `right` cells and `up` rows further, bars and octaves when
+/// `shifted`, clamped with its intervals kept, as one step.
+pub(crate) fn nudge(
+    model: &mut Model,
+    view: &mut PianoRoll,
+    zoom: PianoZoom,
+    (right, up): (i64, i64),
+    shifted: bool,
+) {
+    let Some(target) = view.shown else {
+        return;
+    };
+    let Some(sequence) = target.sequence(model.song()) else {
+        return;
+    };
+    let scale = Scale::new(zoom, sequence.resolution());
+    let (cell, row) = if shifted {
+        (scale.per_bar as i64, 12)
+    } else {
+        (Cells::new(view.grid, scale).tick(1), 1)
+    };
+    let (before, others) = split(sequence);
+    let by = (right * cell, up * row);
+    let (notes, selection) = moved(&before, &view.selection, by, ticks(sequence));
+    let count = (before.iter().zip(&notes))
+        .filter(|(before, after)| before != after)
+        .count();
+    if count == 0 {
+        return;
+    }
+    view.selection = selection;
+    let name = step_name(undo::MOVE_NOTES, count);
+    Commit {
+        target,
+        name,
+        notes,
+        others,
+    }
+    .apply(model);
 }
 
 /// The view's own state: what it shows, the history, the tool, the grid, the selection, the
@@ -576,6 +665,37 @@ impl PianoRoll {
         }
     }
 
+    /// The sequence's notes that are selected.
+    fn selected<'a>(&'a self, sequence: &'a Sequence) -> impl Iterator<Item = Note> + 'a {
+        (sequence.events().iter())
+            .filter_map(Note::of)
+            .filter(|note| self.selection.contains(note))
+    }
+
+    /// "3 notes, C3 to G3, bar 2": the selection's lowest and highest key and its first note's
+    /// bar, counted from 1.
+    fn selection_text(&self, sequence: &Sequence, strings: &Strings) -> Option<String> {
+        let first = self.selected(sequence).map(|note| note.tick).min()?;
+        let low = self.selected(sequence).map(|note| note.key).min()?;
+        let high = self.selected(sequence).map(|note| note.key).max()?;
+        let bar = u32::from(sequence.first_bar()) + first / (4 * u32::from(sequence.resolution()));
+        Some(strings.format(
+            keys::PIANO_SELECTION,
+            &[
+                ("count", self.selected(sequence).count().into()),
+                ("low", note_name(low).into()),
+                ("high", note_name(high).into()),
+                ("bar", (bar + 1).into()),
+            ],
+        ))
+    }
+
+    /// The shown sequence's selection as text, for the system clipboard.
+    pub(crate) fn text(&self, song: &Song, strings: &Strings) -> Option<String> {
+        let sequence = self.shown?.sequence(song)?;
+        self.selection_text(sequence, strings)
+    }
+
     /// Mod+A: every note of the shown sequence.
     pub(crate) fn select_all(&mut self, song: &Song) {
         let sequence = self.shown.and_then(|target| target.sequence(song));
@@ -630,6 +750,10 @@ pub(crate) fn show(
         pos2(full.right(), full.bottom() - bottom),
     );
     let sequence = target.and_then(|target| target.sequence(song));
+    let text = sequence.and_then(|sequence| view.selection_text(sequence, strings));
+    let enter = (model.owner() == Some(Owner::Notes))
+        && (ui.memory(|memory| memory.focused().is_none()))
+        && (ui.input(|input| input.key_pressed(Key::Enter)));
     let scroll_to = scroll(ui, strings, view, zoom, notes, full, sequence);
     let zoom = *zoom;
     let mut area = ScrollArea::both()
@@ -643,7 +767,7 @@ pub(crate) fn show(
         area.show_viewport(ui, |ui, viewport| {
             let content = vec2(f32::from(bars) * zoom.bar, f32::from(ROWS) * zoom.row);
             let (rect, response) = ui.allocate_exact_size(content, Sense::click_and_drag());
-            describe(&response, strings);
+            describe(&response, strings, text.as_deref());
             let painter = ui.painter();
             painter.rect_filled(painter.clip_rect(), 0.0, ui.visuals().extreme_bg_color);
             let (Some(target), Some(sequence)) = (target, sequence) else {
@@ -651,15 +775,23 @@ pub(crate) fn show(
             };
             let scale = Scale::new(zoom, sequence.resolution());
             let cells = Cells::new(view.grid, scale);
-            let edited = edit(
-                ui,
-                &response,
-                rect,
-                view,
-                (target, sequence),
-                (scale, cells),
-                drawn_channel,
-            );
+            let hovered = response.hover_pos().filter(|_| view.editing.is_none());
+            let edited = if let (true, Some(pos)) = (enter, hovered) {
+                let at = (pos - rect.min).to_pos2();
+                let measures = (scale, cells);
+                let entered = entered(view, (target, sequence), measures, at, drawn_channel);
+                (false, entered)
+            } else {
+                edit(
+                    ui,
+                    &response,
+                    rect,
+                    view,
+                    (target, sequence),
+                    (scale, cells),
+                    drawn_channel,
+                )
+            };
             draw_rows(ui, rect, viewport, zoom.row);
             draw_grid(ui, rect, viewport, zoom.bar, view.grid);
             draw_notes(ui, rect, viewport, scale, sequence, view);
@@ -789,10 +921,9 @@ fn press(
             },
         },
     };
-    let total = u32::from(sequence.bars()) * 4 * u32::from(sequence.resolution());
     Editing {
         target,
-        total,
+        total: ticks(sequence),
         before,
         others,
         notes,
@@ -801,9 +932,39 @@ fn press(
     }
 }
 
-/// The view as one AccessKit grid node.
-fn describe(response: &Response, strings: &Strings) {
-    response.widget_info(|| WidgetInfo::labeled(Role::Grid, true, strings.get(keys::PIANO_ROLL)));
+/// Enter: a note a grid step long on the empty cell at `at`, selected.
+fn entered(
+    view: &mut PianoRoll,
+    (target, sequence): (Target, &Sequence),
+    (scale, cells): (Scale, Cells),
+    at: Pos2,
+    channel: u8,
+) -> Option<Commit> {
+    let (mut notes, others) = split(sequence);
+    if in_rectangle(&notes, (scale, cells), at, at)
+        .next()
+        .is_some()
+    {
+        return None;
+    }
+    let cell = cells.at(at.x);
+    let note = drawn(cells, (cell, cell), scale.key(at.y), channel);
+    notes.push(note);
+    view.selection = HashSet::from([note]);
+    Some(Commit {
+        target,
+        name: step_name(undo::DRAW_NOTES, 1),
+        notes,
+        others,
+    })
+}
+
+/// The view as one AccessKit grid node, its value the selection's text.
+fn describe(response: &Response, strings: &Strings, text: Option<&str>) {
+    response.widget_info(|| WidgetInfo {
+        current_text_value: text.map(str::to_owned),
+        ..WidgetInfo::labeled(Role::Grid, true, strings.get(keys::PIANO_ROLL))
+    });
 }
 
 /// The tools, the grid, Previous, the history, Next, the track chooser.
@@ -1593,6 +1754,120 @@ mod tests {
             harness.state().piano_roll.selection.is_empty(),
             "not restored"
         );
+    }
+
+    fn notes_of(harness: &mut AppHarness, track: usize) -> Vec<Note> {
+        let song = harness.state_mut().model_mut().song();
+        split(&song.tracks[track].sequences[0]).0
+    }
+
+    #[test]
+    fn paste_undo_acts_on_the_sequence_pasted_into() {
+        let (_engine, mut harness, uid) = editing_harness();
+        let held = point(8.25, 60);
+        gesture(&mut harness, Tool::Select, held, held);
+        harness.event(Event::Copy);
+        harness.run();
+        let other = harness.state_mut().model_mut().song().tracks[1].uid;
+        harness
+            .state_mut()
+            .piano_roll
+            .show(sequence(other, 0), None);
+        harness.run();
+        harness.event(Event::Paste("x".to_owned()));
+        harness.run();
+        let pasted = Note { tick: 0, ..HELD };
+        assert_eq!(
+            notes_of(&mut harness, 1),
+            [pasted],
+            "at the view's first cell"
+        );
+        harness.state_mut().piano_roll.show(sequence(uid, 0), None);
+        harness.run();
+        harness.state_mut().model_mut().undo();
+        assert_eq!(notes_of(&mut harness, 1), []);
+        assert_eq!(notes_of(&mut harness, 0), [HELD], "the shown one untouched");
+        harness.state_mut().model_mut().redo();
+        assert_eq!(notes_of(&mut harness, 1), [pasted]);
+        assert_eq!(notes_of(&mut harness, 0), [HELD]);
+    }
+
+    /// Track 0's notes replaced by `held`, all selected.
+    fn holding(harness: &mut AppHarness, uid: NodeId, held: &[Note]) {
+        let events = held.iter().map(|note| note.event()).collect();
+        let model = harness.state_mut().model_mut();
+        model.set_sequences(uid, vec![Sequence::new(0, 40, 4, events)]);
+        let app = harness.state_mut();
+        let song = app.model_mut().song().clone();
+        app.piano_roll.select_all(&song);
+        harness.run();
+    }
+
+    #[test]
+    fn selection_text_counts_its_notes_keys_and_bar() {
+        let (_engine, mut harness, uid) = editing_harness();
+        let grid = |harness: &AppHarness| {
+            let node = harness.get_by_role_and_label(Role::Grid, "Piano roll");
+            node.accesskit_node().value().clone()
+        };
+        assert_eq!(grid(&harness), None);
+        holding(
+            &mut harness,
+            uid,
+            &[note(16, 48, 1), note(20, 55, 1), note(30, 52, 1)],
+        );
+        assert_eq!(grid(&harness).as_deref(), Some("3 notes, C3 to G3, bar 2"));
+        holding(&mut harness, uid, &[HELD]);
+        assert_eq!(grid(&harness).as_deref(), Some("1 note, C4, bar 1"));
+    }
+
+    #[test]
+    fn shift_up_moves_the_selection_an_octave_clamped() {
+        let (_engine, mut harness, uid) = editing_harness();
+        let held = point(8.25, 60);
+        gesture(&mut harness, Tool::Select, held, held);
+        harness.key_press_modifiers(Modifiers::SHIFT, Key::ArrowUp);
+        harness.run();
+        assert_eq!(notes(&mut harness), [Note { key: 72, ..HELD }]);
+        harness.key_press(Key::ArrowRight);
+        harness.run();
+        assert_eq!(
+            notes(&mut harness),
+            [Note {
+                tick: 9,
+                key: 72,
+                ..HELD
+            }],
+            "a cell"
+        );
+        holding(&mut harness, uid, &[note(4, 120, 2), note(10, 125, 2)]);
+        harness.key_press_modifiers(Modifiers::SHIFT, Key::ArrowUp);
+        harness.run();
+        assert_eq!(notes(&mut harness), [note(4, 122, 2), note(10, 127, 2)]);
+    }
+
+    #[test]
+    fn enter_on_an_empty_cell_adds_a_selected_note() {
+        let (_engine, mut harness, _) = editing_harness();
+        let held = point(8.25, 60);
+        gesture(&mut harness, Tool::Select, held, held);
+        let empty = screen(&harness, point(2.5, 62));
+        harness.event(Event::PointerMoved(empty));
+        harness.key_press(Key::Enter);
+        harness.run();
+        let drawn = Note {
+            tick: 2,
+            channel: 0,
+            key: 62,
+            velocity: VELOCITY,
+            length: 1,
+        };
+        assert_eq!(notes(&mut harness), [drawn, HELD]);
+        assert_eq!(harness.state().piano_roll.selection, HashSet::from([drawn]));
+        harness.event(Event::PointerMoved(screen(&harness, held)));
+        harness.key_press(Key::Enter);
+        harness.run();
+        assert_eq!(notes(&mut harness).len(), 2, "not on a note");
     }
 
     #[test]

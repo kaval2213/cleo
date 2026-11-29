@@ -11,6 +11,39 @@ pub enum Item {
     /// One track's bars inside one MIDI sequence: the sequence over them, pasted onto the
     /// selected track.
     Sequence(Sequence),
+    /// A MIDI sequence's notes, pasted into a shown sequence.
+    Notes(Notes),
+}
+
+/// Notes from the first one's tick at `resolution` ticks a quarter.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Notes {
+    pub(crate) resolution: u16,
+    pub(crate) events: Vec<SeqEvent>,
+}
+
+impl Notes {
+    /// The notes from tick `at` of `sequence`, at its resolution: those starting past its end
+    /// dropped, the others ending at its end at the latest.
+    pub(crate) fn placed(&self, sequence: &Sequence, at: u32) -> Vec<SeqEvent> {
+        let (from, to) = (u64::from(self.resolution), u64::from(sequence.resolution()));
+        let scaled = |tick: u32| ((u64::from(tick) * to + from / 2) / from) as u32;
+        let total = u32::from(sequence.bars()) * 4 * u32::from(sequence.resolution());
+        (self.events.iter())
+            .filter_map(|event| {
+                let tick = at + scaled(event.tick);
+                if tick >= total {
+                    return None;
+                }
+                let mut kind = event.kind;
+                if let SeqKind::Note { length, .. } = &mut kind {
+                    let scaled_length = scaled(event.tick + *length) - scaled(event.tick);
+                    *length = scaled_length.max(1).min(total - tick);
+                }
+                Some(SeqEvent { tick, kind })
+            })
+            .collect()
+    }
 }
 
 /// The focused editor, which copy and cut take from and paste writes into.
@@ -227,5 +260,17 @@ mod tests {
         assert_eq!(kept[0].events(), [note(0, 1), note(4, 4)]);
         assert_eq!(kept[1].events()[0], note(0, 1));
         assert_eq!(without(&kept, 0..20), []);
+    }
+
+    #[test]
+    fn pasted_notes_take_the_sequence_resolution_and_stop_at_its_end() {
+        // Copied at 96 ticks a quarter, pasted into a bar at 4: a sixteenth is 24 ticks, then 1.
+        let notes = Notes {
+            resolution: 96,
+            events: vec![note(0, 24), note(40, 96), note(96, 24)],
+        };
+        let sequence = Sequence::new(0, 1, 4, Vec::new());
+        assert_eq!(notes.placed(&sequence, 13), [note(13, 1), note(15, 1)]);
+        assert_eq!(notes.placed(&sequence, 16), []);
     }
 }

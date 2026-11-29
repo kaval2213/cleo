@@ -45,6 +45,10 @@ piano-sequence = { $track } · MIDI { $bar }
 piano-draw = Draw
 piano-erase = Erase
 piano-select = Select
+piano-selection = { $count ->
+    [one] 1 note, { $low }
+   *[other] { $count } notes, { $low } to { $high }
+}, bar { $bar }
 window-title = { $song } — Cleo
 window-title-modified = • { $song } — Cleo
 

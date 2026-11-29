@@ -136,6 +136,7 @@ keys! {
     PIANO_DRAW = "piano-draw",
     PIANO_ERASE = "piano-erase",
     PIANO_SELECT = "piano-select",
+    PIANO_SELECTION = "piano-selection",
     CLOSE = "dialog-close",
     OK = "dialog-ok",
     CANCEL = "dialog-cancel",

@@ -587,6 +587,18 @@ impl App {
             }
             Action::Delete => self.removing = self.selected,
             Action::Up | Action::Down | Action::Left | Action::Right
+                if self.model.owner() == Some(Owner::Notes) =>
+            {
+                let by = match action {
+                    Action::Up => (0, 1),
+                    Action::Down => (0, -1),
+                    Action::Left => (-1, 0),
+                    _ => (1, 0),
+                };
+                let (zoom, shifted) = (self.state.piano_sequence, self.shortcuts.shifted());
+                piano_roll::nudge(&mut self.model, &mut self.piano_roll, zoom, by, shifted);
+            }
+            Action::Up | Action::Down | Action::Left | Action::Right
                 if self.track_view_focused() =>
             {
                 let (down, right) = match action {
@@ -619,8 +631,6 @@ impl App {
         }
     }
 
-    /// Cut, copy and paste on the internal clipboard, with the focused editor; Delete on the
-    /// track view.
     /// A new sequence on each selected track that takes them.
     fn new_sequences(&mut self, selection: TrackSelection, convert: bool) {
         let rows = track_view::rows(self.model.song());
@@ -635,12 +645,14 @@ impl App {
         }
     }
 
+    /// Cut, copy and paste on the internal clipboard, with the focused editor; Delete on the
+    /// track view.
     fn clipboard(&mut self, ctx: &Context, action: Action) {
         let uid = match self.model.owner() {
             Some(Owner::Module(uid)) => uid,
             Some(Owner::Bars) => return self.bars_clipboard(ctx, action),
-            // shortcut: the piano roll copies nothing until notes join the clipboard.
-            Some(Owner::Notes) | None => return,
+            Some(Owner::Notes) => return self.notes_clipboard(ctx, action),
+            None => return,
         };
         let pattern = (self.model.values(StripId::Node(uid)))
             .expect("the owner's strip")
@@ -661,6 +673,23 @@ impl App {
             let module = self.model.song().track(uid).name.clone();
             let name = (self.strings).format(keys::CLIPBOARD_PATTERN, &[("module", module.into())]);
             ctx.copy_text(name);
+        }
+    }
+
+    /// The piano roll's selection: the system clipboard gets its text, as a pattern's name.
+    fn notes_clipboard(&mut self, ctx: &Context, action: Action) {
+        let text = self.piano_roll.text(self.model.song(), &self.strings);
+        let copied = match action {
+            Action::Copy => piano_roll::copy(&mut self.model, &self.piano_roll),
+            Action::Cut => piano_roll::cut(&mut self.model, &mut self.piano_roll),
+            _ => {
+                let zoom = self.state.piano_sequence;
+                piano_roll::paste(&mut self.model, &mut self.piano_roll, zoom);
+                false
+            }
+        };
+        if let (true, Some(text)) = (copied, text) {
+            ctx.copy_text(text);
         }
     }
 
