@@ -105,6 +105,7 @@ keys! {
     TIME_OUT = "track-time-out",
     ROWS_IN = "track-rows-in",
     ROWS_OUT = "track-rows-out",
+    TRACK_SELECTION = "track-selection",
     MIXER = "tab-mixer",
     PIANO_ROLL = "tab-piano-roll",
     CLOSE = "dialog-close",

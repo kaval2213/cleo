@@ -1,7 +1,7 @@
 use crate::browser::{self, Browser, Listened, SampleAsked};
 use crate::connections;
 use crate::dialogs::{self, Buttons, Kind, Notice};
-use crate::editors::track_view::{self, TrackView};
+use crate::editors::track_view::{self, TrackSelection, TrackView};
 use crate::export::ExportDialog;
 use crate::file_dialog::{FileDialog, FileKind, Mode};
 use crate::keys;
@@ -65,6 +65,7 @@ pub struct App {
     next_scope: u64,
     rack: Rack,
     pub(crate) track_view: TrackView,
+    pub(crate) track_selection: Option<TrackSelection>,
     /// The rack's selection; the track headers show and set it too.
     pub(crate) selected: Option<NodeId>,
     /// The module the Remove module question is about.
@@ -122,6 +123,7 @@ impl App {
             next_scope: 0,
             rack: Rack::default(),
             track_view: TrackView::default(),
+            track_selection: None,
             selected: None,
             removing: None,
             browser: Browser::default(),
@@ -447,12 +449,32 @@ impl App {
         self.export = Some(ExportDialog::new(&self.model, None, mp3));
     }
 
-    /// File > Export stems, the selected track checked.
+    /// File > Export stems: the track view's selected tracks over its bars, else the rack's
+    /// selected track over the loop.
     pub fn export_stems(&mut self) {
-        // shortcut: one track checked and the loop's bars, until the track view's selection of
-        // tracks and bars (its editors' step) gives both.
-        let checked = self.selected.map(StripId::Node).into_iter().collect();
-        self.export = Some(ExportDialog::new(&self.model, Some(checked), None));
+        let rows = track_view::rows(self.model.song());
+        let selected = (self.track_selection).and_then(|selection| selection.stems(&rows));
+        let Some((checked, start, end)) = selected else {
+            let checked = self.selected.map(StripId::Node).into_iter().collect();
+            self.export = Some(ExportDialog::new(&self.model, Some(checked), None));
+            return;
+        };
+        let mut export = ExportDialog::new(&self.model, Some(checked), None);
+        (export.start, export.end) = (start, end);
+        self.export = Some(export);
+    }
+
+    /// The track view was the last editor clicked: it has a selection and owns the clipboard.
+    fn track_view_focused(&self) -> bool {
+        (self.model.owner().is_none()) && (self.track_selection.is_some())
+    }
+
+    /// The arrows on the track view: a cell, Shift+Left and Right a group.
+    fn move_bars(&mut self, down: isize, right: isize) {
+        let group = if self.shortcuts.shifted() { 4 } else { 1 };
+        let rows = track_view::rows(self.model.song());
+        self.track_selection = (self.track_selection)
+            .and_then(|selection| selection.moved(&rows, down, right * group));
     }
 
     /// The key map editor, for the shell's Settings.
@@ -511,17 +533,35 @@ impl App {
             Action::Undo => self.model.undo(),
             Action::Redo => self.model.redo(),
             Action::Cut | Action::Copy | Action::Paste => self.clipboard(ctx, action),
+            // shortcut: Delete does nothing on the track view until its bars' cut.
+            Action::Delete if self.track_view_focused() => {}
             Action::Delete => self.removing = self.selected,
+            Action::Up | Action::Down | Action::Left | Action::Right
+                if self.track_view_focused() =>
+            {
+                let (down, right) = match action {
+                    Action::Up => (-1, 0),
+                    Action::Down => (1, 0),
+                    Action::Left => (0, -1),
+                    _ => (0, 1),
+                };
+                self.move_bars(down, right);
+            }
             Action::Up => self.move_selection(false),
             Action::Down => self.move_selection(true),
+            Action::SelectAll => {
+                let rows = track_view::rows(self.model.song());
+                self.track_selection = Some(TrackSelection::all(&rows));
+                self.model.set_owner(None);
+            }
             Action::SongProperties => self.song_properties(),
             // shortcut: these keys do nothing until the steps that draw what they act on: the
-            // track view's bars, static mode, the editors, and the shell's Settings and help.
+            // track view's bar actions, static mode, the editors, and the shell's Settings and
+            // help.
             Action::MuteBars
             | Action::Static
             | Action::Left
             | Action::Right
-            | Action::SelectAll
             | Action::Settings
             | Action::Help => {}
         }
@@ -580,6 +620,7 @@ impl App {
                     self.imports = tempo_jobs.into_iter().collect();
                     self.reopen_scopes();
                     self.track_view.forget_cells();
+                    self.track_selection = None;
                 }
                 Event::Exported(Exported::Stems(_)) => {
                     self.rendering = None;
@@ -1180,10 +1221,14 @@ impl eframe::App for App {
         self.import(browsed.dropped);
         let strings = &self.strings;
         let (song, view, state) = (self.model.song(), &mut self.track_view, &mut self.state);
+        let selection = &mut self.track_selection;
         let tracks = CentralPanel::default().show(ui, |ui| {
-            track_view::show(ui, song, strings, view, state);
+            track_view::show(ui, song, strings, view, state, selection)
         });
         name(&tracks.response, &strings.get(keys::TRACKS));
+        if tracks.inner {
+            self.model.set_owner(None);
+        }
         self.scope_windows(&ctx);
         // After every widget, so a focused one takes its keys first.
         if !self.dialogs(&ctx, frame) {

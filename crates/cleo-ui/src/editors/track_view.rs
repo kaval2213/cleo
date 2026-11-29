@@ -6,14 +6,15 @@ use crate::state::UiState;
 use crate::theme::palette;
 use crate::widgets::pattern_name;
 use crate::{Strings, keys};
-use cleo_engine::{BARS, Lane, NodeId, PatternScore, SeqKind, Sequence};
+use cleo_engine::{BARS, Lane, NodeId, PatternScore, SeqKind, Sequence, StripId};
 use cleo_model::{Colour, Song};
 use egui::{
-    Align2, Color32, FontId, Layout, Painter, Pos2, Rect, ScrollArea, Sense, Shape, Stroke,
-    StrokeKind, Ui, UiBuilder, Vec2, pos2, vec2,
+    Align2, Color32, FontId, Layout, Painter, Pos2, Rect, Response, ScrollArea, Sense, Shape,
+    Stroke, StrokeKind, Ui, UiBuilder, Vec2, WidgetInfo, accesskit::Role, pos2, vec2,
 };
 use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
+use std::ops::RangeInclusive;
 
 /// The track headers' width.
 pub(crate) const HEADER: f32 = 100.0;
@@ -41,6 +42,101 @@ pub(crate) enum Row {
 pub(crate) fn rows(song: &Song) -> Vec<Row> {
     let tracks = song.tracks.iter().map(|track| Row::Track(track.uid));
     tracks.chain([Row::Beatrice, Row::Master]).collect()
+}
+
+fn row_name(song: &Song, strings: &Strings, row: Row) -> String {
+    match row {
+        Row::Track(uid) => song.track(uid).name.clone(),
+        Row::Beatrice => strings.get(keys::BEATRICE),
+        Row::Master => strings.get(keys::MASTER),
+    }
+}
+
+/// The rectangle of rows and bars between the pressed cell and the last one, every cell
+/// between them included in every direction.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct TrackSelection {
+    anchor: (Row, usize),
+    head: (Row, usize),
+}
+
+impl TrackSelection {
+    /// Every bar of every row from the first.
+    pub(crate) fn all(rows: &[Row]) -> Self {
+        Self {
+            anchor: (rows[0], 0),
+            head: (rows[rows.len() - 1], BARS - 1),
+        }
+    }
+
+    /// The rows' indices in `rows` and the bars; `None` once a selected row is gone.
+    pub(crate) fn ranges(
+        &self,
+        rows: &[Row],
+    ) -> Option<(RangeInclusive<usize>, RangeInclusive<usize>)> {
+        let index = |row| rows.iter().position(|&at| at == row);
+        let (first, last) = (index(self.anchor.0)?, index(self.head.0)?);
+        let (start, end) = (self.anchor.1, self.head.1);
+        Some((
+            first.min(last)..=first.max(last),
+            start.min(end)..=start.max(end),
+        ))
+    }
+
+    /// Moved by `down` rows and `right` bars, as far as the rectangle stays in the view.
+    pub(crate) fn moved(&self, rows: &[Row], down: isize, right: isize) -> Option<Self> {
+        let (tracks, bars) = self.ranges(rows)?;
+        let step = |by: isize, range: &RangeInclusive<usize>, count: usize| {
+            by.clamp(
+                -range.start().cast_signed(),
+                (count - 1 - range.end()).cast_signed(),
+            )
+        };
+        let (down, right) = (step(down, &tracks, rows.len()), step(right, &bars, BARS));
+        let at = |(row, bar): (Row, usize)| {
+            let index = rows
+                .iter()
+                .position(|&at| at == row)
+                .expect("a selected row");
+            (
+                rows[index.strict_add_signed(down)],
+                bar.strict_add_signed(right),
+            )
+        };
+        Some(Self {
+            anchor: at(self.anchor),
+            head: at(self.head),
+        })
+    }
+
+    /// "Probe, bars 5–8 of 2 tracks", bars counted from 1.
+    pub(crate) fn text(&self, song: &Song, strings: &Strings, rows: &[Row]) -> Option<String> {
+        let (tracks, bars) = self.ranges(rows)?;
+        let name = row_name(song, strings, rows[*tracks.start()]);
+        Some(strings.format(
+            keys::TRACK_SELECTION,
+            &[
+                ("name", name.into()),
+                ("first", (bars.start() + 1).into()),
+                ("last", (bars.end() + 1).into()),
+                ("bars", bars.count().into()),
+                ("tracks", tracks.count().into()),
+            ],
+        ))
+    }
+
+    /// The selected rows' strips (Beatrice has none) and bars, the end not included.
+    pub(crate) fn stems(&self, rows: &[Row]) -> Option<(Vec<StripId>, u16, u16)> {
+        let (tracks, bars) = self.ranges(rows)?;
+        let strips = (rows[tracks].iter())
+            .filter_map(|&row| match row {
+                Row::Track(uid) => Some(StripId::Node(uid)),
+                Row::Beatrice => None,
+                Row::Master => Some(StripId::Master),
+            })
+            .collect();
+        Some((strips, *bars.start() as u16, *bars.end() as u16 + 1))
+    }
 }
 
 /// What a bar's cell shows.
@@ -156,6 +252,8 @@ pub(crate) struct TrackView {
     wheel: ZoomWheel,
     /// Each drawn cell's signature and when it last changed.
     seen: HashMap<(Row, usize), (u64, f64)>,
+    /// A press in the lanes is extending the selection.
+    selecting: bool,
 }
 
 impl TrackView {
@@ -178,13 +276,15 @@ impl TrackView {
     }
 }
 
+/// True when a selection gesture ended, which focuses the view.
 pub(crate) fn show(
     ui: &mut Ui,
     song: &Song,
     strings: &Strings,
     view: &mut TrackView,
     state: &mut UiState,
-) {
+    selection: &mut Option<TrackSelection>,
+) -> bool {
     let full = ui.available_rect_before_wrap();
     let bottom = ui.spacing().interact_size.y;
     let top = full.top() + LOOP_BAR + RULER;
@@ -197,28 +297,9 @@ pub(crate) fn show(
         (zoom, pointer - lanes.min)
     });
     let buttons = Rect::from_min_max(pos2(lanes.left(), lanes.bottom()), full.max);
-    ui.scope_builder(
-        UiBuilder::new()
-            .max_rect(buttons)
-            .layout(Layout::right_to_left(egui::Align::Center)),
-        |ui| {
-            let anchor = lanes.size() / 2.0;
-            for (text, key, asked) in [
-                ("−", keys::ROWS_OUT, Zoom::Rows(-1)),
-                ("+", keys::ROWS_IN, Zoom::Rows(1)),
-                ("−", keys::TIME_OUT, Zoom::Time(-1)),
-                ("+", keys::TIME_IN, Zoom::Time(1)),
-            ] {
-                if ui
-                    .small_button(text)
-                    .on_hover_text(strings.get(key))
-                    .clicked()
-                {
-                    zoom = Some((asked, anchor));
-                }
-            }
-        },
-    );
+    if let Some(asked) = zoom_buttons(ui, strings, buttons) {
+        zoom = Some((asked, lanes.size() / 2.0));
+    }
     let old = vec2(cell_width(state), state.row_height);
     let mut scroll_to = None;
     match zoom {
@@ -247,7 +328,13 @@ pub(crate) fn show(
     let output = ui.scope_builder(UiBuilder::new().max_rect(lanes), |ui| {
         area.show_viewport(ui, |ui, viewport| {
             let content = vec2(BARS as f32 * size.x, rows.len() as f32 * size.y);
-            let (rect, _) = ui.allocate_exact_size(content, Sense::hover());
+            let (rect, response) = ui.allocate_exact_size(content, Sense::click_and_drag());
+            let released = select(ui, &response, rect, size, &rows, view, selection);
+            let text = selection.and_then(|selection| selection.text(song, strings, &rows));
+            response.widget_info(|| WidgetInfo {
+                current_text_value: text.clone(),
+                ..WidgetInfo::labeled(Role::Grid, true, strings.get(keys::TRACKS))
+            });
             let painter = ui.painter();
             painter.rect_filled(painter.clip_rect(), 0.0, ui.visuals().extreme_bg_color);
             let bars = visible(viewport.x_range(), size.x, BARS);
@@ -271,11 +358,112 @@ pub(crate) fn show(
                     );
                 }
             }
+            if let Some(ranges) = selection.and_then(|selection| selection.ranges(&rows)) {
+                outline(ui, painter, rect.min, size, ranges);
+            }
+            released
         })
     });
     view.offset = output.inner.state.clamped_offset();
     headers(ui, song, strings, &rows, full, lanes, view.offset.y, size.y);
     ruler(ui, full, lanes, view.offset.x, size.x);
+    output.inner.inner
+}
+
+/// The selection's outline over its cells, from the lanes' origin.
+fn outline(
+    ui: &Ui,
+    painter: &Painter,
+    origin: Pos2,
+    size: Vec2,
+    (tracks, bars): (RangeInclusive<usize>, RangeInclusive<usize>),
+) {
+    let min = origin + vec2(*bars.start() as f32, *tracks.start() as f32) * size;
+    let cells = vec2(bars.count() as f32, tracks.count() as f32) * size;
+    let stroke = Stroke::new(2.0, palette(ui).selection);
+    painter.rect_stroke(
+        Rect::from_min_size(min, cells),
+        0.0,
+        stroke,
+        StrokeKind::Inside,
+    );
+}
+
+/// A press clears the selection and starts a rectangle there (Shift+press extends the current
+/// one), the drag extends it, the release ends it; true on the release.
+fn select(
+    ui: &Ui,
+    response: &Response,
+    rect: Rect,
+    size: Vec2,
+    rows: &[Row],
+    view: &mut TrackView,
+    selection: &mut Option<TrackSelection>,
+) -> bool {
+    let at = |pos: Pos2| {
+        let cell = (pos - rect.min) / size;
+        let row = (cell.y.max(0.0) as usize).min(rows.len() - 1);
+        (rows[row], (cell.x.max(0.0) as usize).min(BARS - 1))
+    };
+    let (pressed, shift) =
+        ui.input(|input| (input.pointer.primary_pressed(), input.modifiers.shift));
+    if let (true, true, Some(pos)) = (
+        pressed,
+        response.is_pointer_button_down_on(),
+        response.interact_pointer_pos(),
+    ) {
+        let cell = at(pos);
+        *selection = match *selection {
+            Some(current) if shift => Some(TrackSelection {
+                head: cell,
+                ..current
+            }),
+            _ => Some(TrackSelection {
+                anchor: cell,
+                head: cell,
+            }),
+        };
+        view.selecting = true;
+    }
+    if let (true, Some(pos), Some(current)) = (
+        view.selecting,
+        response.interact_pointer_pos(),
+        selection.as_mut(),
+    ) {
+        current.head = at(pos);
+    }
+    let released = view.selecting && !ui.input(|input| input.pointer.primary_down());
+    if released {
+        view.selecting = false;
+    }
+    released
+}
+
+/// The zoom buttons right to left: the rows' out and in, the time's out and in.
+fn zoom_buttons(ui: &mut Ui, strings: &Strings, rect: Rect) -> Option<Zoom> {
+    let mut zoom = None;
+    ui.scope_builder(
+        UiBuilder::new()
+            .max_rect(rect)
+            .layout(Layout::right_to_left(egui::Align::Center)),
+        |ui| {
+            for (text, key, asked) in [
+                ("−", keys::ROWS_OUT, Zoom::Rows(-1)),
+                ("+", keys::ROWS_IN, Zoom::Rows(1)),
+                ("−", keys::TIME_OUT, Zoom::Time(-1)),
+                ("+", keys::TIME_IN, Zoom::Time(1)),
+            ] {
+                if ui
+                    .small_button(text)
+                    .on_hover_text(strings.get(key))
+                    .clicked()
+                {
+                    zoom = Some(asked);
+                }
+            }
+        },
+    );
+    zoom
 }
 
 fn cell_width(state: &UiState) -> f32 {
@@ -401,11 +589,7 @@ fn headers(
         height,
         rows.len(),
     ) {
-        let name = match rows[index] {
-            Row::Track(uid) => song.track(uid).name.clone(),
-            Row::Beatrice => strings.get(keys::BEATRICE),
-            Row::Master => strings.get(keys::MASTER),
-        };
+        let name = row_name(song, strings, rows[index]);
         let top = lanes.top() + index as f32 * height - offset;
         let at = pos2(column.left() + 4.0, top + height.min(18.0) / 2.0);
         painter.text(
@@ -454,7 +638,8 @@ mod tests {
     use super::*;
     use crate::app::tests::harness;
     use cleo_modules::ModuleState;
-    use egui::{Event, Modifiers, MouseWheelUnit, TouchPhase};
+    use egui::{Event, Key, Modifiers, MouseWheelUnit, TouchPhase};
+    use egui_kittest::kittest::Queryable;
 
     fn song() -> Song {
         let mut song = Song::new(120);
@@ -580,5 +765,124 @@ mod tests {
         harness.event(wheel(Modifiers::NONE, -200.0));
         harness.run();
         assert_eq!(harness.state().track_view.offset.y, 0.0);
+    }
+
+    type AppHarness = egui_kittest::Harness<'static, crate::App>;
+
+    /// The centre of the cell at a row and bar, at the default zoom and row height.
+    fn cell_at(harness: &AppHarness, row: usize, bar: usize) -> Pos2 {
+        let grid = harness.get_by_role(Role::Grid).rect().min;
+        grid + vec2((bar as f32 + 0.5) * 20.0, (row as f32 + 0.5) * 15.0)
+    }
+
+    fn button(pos: Pos2, pressed: bool) -> Event {
+        Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        }
+    }
+
+    /// Presses at one cell and releases at another, Shift held when `shift`.
+    fn drag(harness: &mut AppHarness, from: (usize, usize), to: (usize, usize), shift: bool) {
+        let (from, to) = (
+            cell_at(harness, from.0, from.1),
+            cell_at(harness, to.0, to.1),
+        );
+        if shift {
+            harness.event(Event::ModifiersChanged(Modifiers::SHIFT));
+        }
+        harness.event(Event::PointerMoved(from));
+        harness.event(button(from, true));
+        harness.run();
+        harness.event(Event::PointerMoved(to));
+        harness.run();
+        harness.event(button(to, false));
+        harness.event(Event::ModifiersChanged(Modifiers::NONE));
+        harness.run();
+    }
+
+    fn selected(
+        harness: &mut AppHarness,
+    ) -> Option<(RangeInclusive<usize>, RangeInclusive<usize>)> {
+        let app = harness.state_mut();
+        let rows = rows(app.model_mut().song());
+        app.track_selection?.ranges(&rows)
+    }
+
+    #[test]
+    fn shift_press_extends_the_rectangle() {
+        let (_engine, mut harness) = lanes_harness();
+        drag(&mut harness, (0, 1), (0, 1), false);
+        assert_eq!(selected(&mut harness), Some((0..=0, 1..=1)));
+        drag(&mut harness, (2, 3), (2, 3), true);
+        assert_eq!(selected(&mut harness), Some((0..=2, 1..=3)), "Shift+press");
+        drag(&mut harness, (1, 5), (1, 5), false);
+        assert_eq!(
+            selected(&mut harness),
+            Some((1..=1, 5..=5)),
+            "a press starts anew"
+        );
+    }
+
+    #[test]
+    fn a_drag_up_and_left_keeps_the_pressed_cell() {
+        let (_engine, mut harness) = lanes_harness();
+        drag(&mut harness, (2, 3), (0, 1), false);
+        assert_eq!(selected(&mut harness), Some((0..=2, 1..=3)));
+        assert_eq!(
+            harness.state_mut().model_mut().owner(),
+            None,
+            "the view owns the clipboard"
+        );
+    }
+
+    #[test]
+    fn mod_a_selects_every_bar_from_the_first() {
+        let (_engine, mut harness) = lanes_harness();
+        harness.key_press_modifiers(Modifiers::COMMAND, Key::A);
+        harness.run();
+        assert_eq!(selected(&mut harness), Some((0..=2, 0..=BARS - 1)));
+    }
+
+    #[test]
+    fn selection_text_in_accesskit() {
+        let (_engine, mut harness) = lanes_harness();
+        let grid = |harness: &AppHarness| harness.get_by_role(Role::Grid).value();
+        assert_eq!(grid(&harness), None);
+        harness.key_press_modifiers(Modifiers::COMMAND, Key::A);
+        harness.run();
+        let all = "Probe, bars 1–400 of 3 tracks";
+        assert_eq!(grid(&harness).as_deref(), Some(all));
+        drag(&mut harness, (1, 4), (1, 4), false);
+        assert_eq!(
+            grid(&harness).as_deref(),
+            Some("Beatrice, bar 5 of 1 track")
+        );
+    }
+
+    #[test]
+    fn arrows_move_the_selection_and_stop_at_the_edges() {
+        let (_engine, mut harness) = lanes_harness();
+        drag(&mut harness, (0, 0), (1, 1), false);
+        harness.key_press(Key::ArrowRight);
+        harness.key_press_modifiers(Modifiers::SHIFT, Key::ArrowRight);
+        harness.key_press(Key::ArrowDown);
+        harness.key_press(Key::ArrowDown);
+        harness.run();
+        assert_eq!(
+            selected(&mut harness),
+            Some((1..=2, 5..=6)),
+            "a cell, a group, the last row"
+        );
+        harness.key_press_modifiers(Modifiers::SHIFT, Key::ArrowLeft);
+        harness.key_press_modifiers(Modifiers::SHIFT, Key::ArrowLeft);
+        harness.run();
+        assert_eq!(
+            selected(&mut harness),
+            Some((1..=2, 0..=1)),
+            "the first bar"
+        );
     }
 }

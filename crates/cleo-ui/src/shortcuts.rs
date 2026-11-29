@@ -269,9 +269,15 @@ impl Repeat {
 #[derive(Default)]
 pub struct Shortcuts {
     held: Option<(Key, Action, Repeat)>,
+    shifted: bool,
 }
 
 impl Shortcuts {
+    /// The last arrow was pressed with Shift, to step further; its repeats too.
+    pub fn shifted(&self) -> bool {
+        self.shifted
+    }
+
     /// This frame's actions; called after every widget is drawn.
     pub fn take(&mut self, ctx: &Context, map: &KeyMap) -> Vec<Action> {
         let focused = ctx.memory(|memory| memory.focused().is_some());
@@ -297,9 +303,19 @@ impl Shortcuts {
                             continue;
                         };
                         let free = if shortcut.command { !typing } else { !focused };
-                        if let (true, Some(action)) = (free, map.action(shortcut)) {
+                        // Shift+arrows step further: the arrow's action, which reads Shift.
+                        let action = map.action(shortcut).or_else(|| {
+                            let unshifted = Shortcut {
+                                shift: false,
+                                ..shortcut
+                            };
+                            (shortcut.shift.then(|| map.action(unshifted)).flatten())
+                                .filter(|action| action.repeats())
+                        });
+                        if let (true, Some(action)) = (free, action) {
                             actions.push(action);
                             if action.repeats() {
+                                self.shifted = shortcut.shift;
                                 self.held = Some((key, action, Repeat::new(now)));
                             }
                         }
