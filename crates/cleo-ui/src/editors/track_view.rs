@@ -1,6 +1,6 @@
 //! The central panel: the song's tracks against its bars.
 
-use super::{MIN_WIDTH, Zoom, ZoomWheel, row_height, zoomed_offset};
+use super::{MIN_WIDTH, Zoom, ZoomWheel, row_height, visible, zoom_buttons, zoomed_offset};
 use crate::dialogs::{self, Buttons, bar_name};
 use crate::shortcuts::Action;
 use crate::state::UiState;
@@ -199,10 +199,7 @@ pub(crate) fn cell(song: &Song, row: Row, bar: usize) -> Cell<'_> {
     match row {
         Row::Track(uid) => {
             let track = song.track(uid);
-            let sequence = (track.sequences.iter()).find(|sequence| {
-                let first = usize::from(sequence.first_bar());
-                (first..first + usize::from(sequence.bars())).contains(&bar)
-            });
+            let sequence = sequence_at(&track.sequences, bar);
             let starts = sequence.is_some_and(|sequence| usize::from(sequence.first_bar()) == bar);
             // A sequence hides the pattern under it.
             let label = match (starts, sequence) {
@@ -244,6 +241,14 @@ pub(crate) fn cell(song: &Song, row: Row, bar: usize) -> Cell<'_> {
             content: first_lane(&song.master.lanes).map_or(Content::Empty, Content::Lane),
         },
     }
+}
+
+/// The sequence playing the bar.
+pub(crate) fn sequence_at(sequences: &[Sequence], bar: usize) -> Option<&Sequence> {
+    sequences.iter().find(|sequence| {
+        let first = usize::from(sequence.first_bar());
+        (first..first + usize::from(sequence.bars())).contains(&bar)
+    })
 }
 
 /// The first lane with entries.
@@ -374,6 +379,11 @@ pub(crate) struct Shown {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Asked {
+    /// The piano roll shows the sequence playing the track's bar.
+    Edit {
+        uid: NodeId,
+        bar: u16,
+    },
     Set(BarValue),
     /// Copy, Cut or Paste.
     Clipboard(Action),
@@ -465,7 +475,9 @@ pub(crate) fn show(
     view.offset = offset;
     let (released, response) = output.inner.inner;
     let fit = (lanes.height() / rows.len() as f32).floor();
-    let mut asked = None;
+    // The press before it selected the cell.
+    let double = (response.double_clicked()).then_some(*selection).flatten();
+    let mut asked = double.and_then(|current| edit(model.song(), &rows, current));
     if let Some(current) = *selection {
         response.context_menu(|ui| {
             asked = menu(ui, model, strings, state, &rows, current, fit);
@@ -532,11 +544,17 @@ fn menu(
     {
         toggle_mute(model, selection);
     }
-    // shortcut: shown disabled until static mode and the piano roll exist.
+    // shortcut: shown disabled until static mode exists.
     ui.add_enabled(false, Button::new(strings.get(keys::BARS_STATIC)));
-    ui.add_enabled(false, Button::new(strings.get(keys::BARS_EDIT)));
-    ui.separator();
     let mut asked = None;
+    let edited = edit(model.song(), rows, selection);
+    if ui
+        .add_enabled(edited.is_some(), Button::new(strings.get(keys::BARS_EDIT)))
+        .clicked()
+    {
+        asked = edited;
+    }
+    ui.separator();
     for action in [Action::Copy, Action::Cut, Action::Paste] {
         let enabled = (action != Action::Paste) || model.can_paste();
         if ui
@@ -587,6 +605,20 @@ fn menu(
         state.row_height = fit.clamp(ROWS.0, ROWS.1);
     }
     asked
+}
+
+/// Edit on the selection's first cell: its sequence's; `None` where none plays.
+// shortcut: a pattern bar shows nothing until the piano roll shows patterns.
+fn edit(song: &Song, rows: &[Row], selection: TrackSelection) -> Option<Asked> {
+    let (tracks, bars) = selection.ranges(rows)?;
+    let (Row::Track(uid), bar) = (rows[*tracks.start()], *bars.start()) else {
+        return None;
+    };
+    sequence_at(&song.track(uid).sequences, bar)?;
+    Some(Asked::Edit {
+        uid,
+        bar: bar as u16,
+    })
 }
 
 /// Every selected track's bars to the opposite of the first track's first selected bar.
@@ -845,35 +877,6 @@ fn select(
     released || right.is_some()
 }
 
-/// The zoom buttons right to left: the rows' out and in, the time's out and in; also their
-/// left edge.
-fn zoom_buttons(ui: &mut Ui, strings: &Strings, rect: Rect) -> (Option<Zoom>, f32) {
-    let mut zoom = None;
-    let left = ui.scope_builder(
-        UiBuilder::new()
-            .max_rect(rect)
-            .layout(Layout::right_to_left(egui::Align::Center)),
-        |ui| {
-            for (text, key, asked) in [
-                ("−", keys::ROWS_OUT, Zoom::Rows(-1)),
-                ("+", keys::ROWS_IN, Zoom::Rows(1)),
-                ("−", keys::TIME_OUT, Zoom::Time(-1)),
-                ("+", keys::TIME_IN, Zoom::Time(1)),
-            ] {
-                if ui
-                    .small_button(text)
-                    .on_hover_text(strings.get(key))
-                    .clicked()
-                {
-                    zoom = Some(asked);
-                }
-            }
-            ui.min_rect().left()
-        },
-    );
-    (zoom, left.inner)
-}
-
 /// A press or drag on the overview centres the view on the group under the pointer: the
 /// lanes' offset, `shown` the lanes' width.
 fn centred(ui: &Ui, response: &Response, shown: f32, width: f32) -> Option<f32> {
@@ -928,13 +931,6 @@ fn draw_overview(ui: &Ui, rect: Rect, first: f32, shown: f32, position: f32) {
 
 fn cell_width(state: &UiState) -> f32 {
     10.0 * f32::from(state.track_zoom)
-}
-
-/// The items of `size` each that a range of points shows, of `count`.
-fn visible(range: egui::Rangef, size: f32, count: usize) -> std::ops::Range<usize> {
-    let first = (range.min / size).floor().max(0.0) as usize;
-    let end = (range.max / size).ceil().max(0.0) as usize;
-    first.min(count)..end.min(count)
 }
 
 fn draw_cell(ui: &Ui, painter: &Painter, rect: Rect, cell: &Cell, bar: usize, changed: bool) {

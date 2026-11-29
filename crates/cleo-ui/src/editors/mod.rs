@@ -1,9 +1,12 @@
 //! The views that edit time, each one custom widget drawn through the painter, only what is
 //! visible.
 
+pub(crate) mod piano_roll;
 pub(crate) mod track_view;
 
-use egui::{Rect, Ui, Vec2};
+use crate::{Strings, keys};
+use egui::{Layout, Rect, Ui, UiBuilder, Vec2};
+use std::ops::Range;
 
 /// A drawn item's least width: a narrower one takes its room from the gap after it.
 pub(crate) const MIN_WIDTH: f32 = 3.0;
@@ -63,6 +66,42 @@ pub(crate) fn row_height(height: f32, steps: i32, range: (f32, f32)) -> f32 {
 /// when the content's scale goes from `old` to `new`.
 pub(crate) fn zoomed_offset(offset: f32, anchor: f32, old: f32, new: f32) -> f32 {
     ((offset + anchor) * new / old - anchor).max(0.0)
+}
+
+/// The zoom buttons right to left: the rows' out and in, the time's out and in; also their
+/// left edge.
+pub(crate) fn zoom_buttons(ui: &mut Ui, strings: &Strings, rect: Rect) -> (Option<Zoom>, f32) {
+    let mut zoom = None;
+    let left = ui.scope_builder(
+        UiBuilder::new()
+            .max_rect(rect)
+            .layout(Layout::right_to_left(egui::Align::Center)),
+        |ui| {
+            for (text, key, asked) in [
+                ("−", keys::ROWS_OUT, Zoom::Rows(-1)),
+                ("+", keys::ROWS_IN, Zoom::Rows(1)),
+                ("−", keys::TIME_OUT, Zoom::Time(-1)),
+                ("+", keys::TIME_IN, Zoom::Time(1)),
+            ] {
+                if ui
+                    .small_button(text)
+                    .on_hover_text(strings.get(key))
+                    .clicked()
+                {
+                    zoom = Some(asked);
+                }
+            }
+            ui.min_rect().left()
+        },
+    );
+    (zoom, left.inner)
+}
+
+/// The items of `size` each that a range of points shows, of `count`.
+pub(crate) fn visible(range: egui::Rangef, size: f32, count: usize) -> Range<usize> {
+    let first = (range.min / size).floor().max(0.0) as usize;
+    let end = (range.max / size).ceil().max(0.0) as usize;
+    first.min(count)..end.min(count)
 }
 
 #[cfg(test)]

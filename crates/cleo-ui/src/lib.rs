@@ -23,5 +23,5 @@ pub mod tool_bar;
 pub mod widgets;
 
 pub use app::App;
-pub use state::{BrowserTab, PanelLayout, Tab, UiState, WindowLayout, viewport};
+pub use state::{BrowserTab, PanelLayout, PianoZoom, Tab, UiState, WindowLayout, viewport};
 pub use strings::Strings;

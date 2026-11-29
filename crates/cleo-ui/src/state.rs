@@ -33,6 +33,8 @@ pub struct UiState {
     pub track_zoom: u8,
     /// The track view's row height in points.
     pub row_height: f32,
+    /// The piano roll's zoom on a MIDI sequence.
+    pub piano_sequence: PianoZoom,
     /// The browser's sample folders, in the order added.
     pub favourites: Vec<PathBuf>,
     /// The last author, e-mail and website confirmed in Song properties, for a new song's
@@ -56,6 +58,13 @@ pub struct WindowLayout {
 pub struct PanelLayout {
     pub shown: bool,
     pub size: f32,
+}
+
+/// A piano roll's bar width and row height in points.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PianoZoom {
+    pub bar: f32,
+    pub row: f32,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -89,6 +98,10 @@ impl Default for UiState {
             equaliser_rows: true,
             track_zoom: 2,
             row_height: 15.0,
+            piano_sequence: PianoZoom {
+                bar: 128.0,
+                row: 4.0,
+            },
             favourites: Vec::new(),
             last_author: String::new(),
             last_email: String::new(),

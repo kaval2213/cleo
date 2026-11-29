@@ -423,7 +423,7 @@ pub(crate) fn bar_name(bar: u16) -> String {
 }
 
 /// A MIDI key's name, key 60 `C4`.
-fn note_name(key: u8) -> String {
+pub(crate) fn note_name(key: u8) -> String {
     format!("{}{}", pitch_name(key), i32::from(key / 12) - 1)
 }
 

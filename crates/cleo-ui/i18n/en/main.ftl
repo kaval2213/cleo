@@ -35,6 +35,13 @@ bars-tempo = Tempo of the bars (BPM)
 bars-length = Length of the bars (sixteenths)
 tab-mixer = Mixer
 tab-piano-roll = Piano roll
+piano-grid = Grid
+piano-grid-bar = Bar
+piano-previous = Previous
+piano-next = Next
+piano-history = History
+piano-track = Track
+piano-sequence = { $track } · MIDI { $bar }
 window-title = { $song } — Cleo
 window-title-modified = • { $song } — Cleo
 

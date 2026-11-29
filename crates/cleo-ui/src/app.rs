@@ -1,6 +1,7 @@
 use crate::browser::{self, Browser, Listened, SampleAsked};
 use crate::connections;
 use crate::dialogs::{self, Buttons, Kind, Notice};
+use crate::editors::piano_roll::{self, PianoRoll, Target};
 use crate::editors::track_view::{self, Asked, BarDialog, Row, TrackSelection, TrackView};
 use crate::export::ExportDialog;
 use crate::file_dialog::{FileDialog, FileKind, Mode};
@@ -65,6 +66,7 @@ pub struct App {
     next_scope: u64,
     rack: Rack,
     pub(crate) track_view: TrackView,
+    pub(crate) piano_roll: PianoRoll,
     pub(crate) track_selection: Option<TrackSelection>,
     bar_dialog: Option<BarDialog>,
     /// The rack's selection; the track headers show and set it too.
@@ -124,6 +126,7 @@ impl App {
             next_scope: 0,
             rack: Rack::default(),
             track_view: TrackView::default(),
+            piano_roll: PianoRoll::default(),
             track_selection: None,
             bar_dialog: None,
             selected: None,
@@ -482,6 +485,32 @@ impl App {
         self.export = Some(export);
     }
 
+    /// Edit on a track's bar: the piano roll shows the bar's sequence, scrolled to the bar.
+    fn edit_bar(&mut self, uid: NodeId, bar: u16) {
+        let sequences = &self.model.song().track(uid).sequences;
+        let Some(sequence) = track_view::sequence_at(sequences, usize::from(bar)) else {
+            return;
+        };
+        let first_bar = sequence.first_bar();
+        self.piano_roll
+            .show(Target::Sequence { uid, first_bar }, Some(bar));
+        (self.state.tab, self.state.bottom.shown) = (Tab::PianoRoll, true);
+    }
+
+    /// View > Piano roll: what it shows, else the track view's selected bar's sequence.
+    // shortcut: the rack's selected module's pattern and its first lane join with the piano
+    // roll's patterns and lanes.
+    pub fn show_piano_roll(&mut self) {
+        let rows = track_view::rows(self.model.song());
+        let selected = (self.track_selection).and_then(|selection| selection.ranges(&rows));
+        if let (None, Some((tracks, bars))) = (self.piano_roll.shown(), selected)
+            && let Row::Track(uid) = rows[*tracks.start()]
+        {
+            self.edit_bar(uid, *bars.start() as u16);
+        }
+        (self.state.tab, self.state.bottom.shown) = (Tab::PianoRoll, true);
+    }
+
     /// The track view was the last editor clicked: it has a selection and owns the clipboard.
     fn track_view_focused(&self) -> bool {
         (self.model.owner() == Some(Owner::Bars)) && (self.track_selection.is_some())
@@ -687,6 +716,7 @@ impl App {
                     self.reopen_scopes();
                     self.track_view.forget_cells();
                     self.track_selection = None;
+                    self.piano_roll = PianoRoll::default();
                 }
                 Event::Exported(Exported::Stems(_)) => {
                     self.rendering = None;
@@ -1227,7 +1257,7 @@ impl eframe::App for App {
         let state = &mut self.state;
         let (model, notices) = (&mut self.model, &mut self.notices);
         // First, so it spans the side panels too.
-        bottom(ui, strings, state, model, notices);
+        bottom(ui, strings, state, model, notices, &mut self.piano_roll);
         let label = strings.get(keys::BROWSER);
         let mut browsed = browser::Asked::default();
         let listening = listening(self.listened.as_ref(), model.remote().previewing());
@@ -1287,6 +1317,7 @@ impl eframe::App for App {
             self.model.set_owner(Some(Owner::Bars));
         }
         match (tracks.inner.asked, self.track_selection) {
+            (Some(Asked::Edit { uid, bar }), _) => self.edit_bar(uid, bar),
             (Some(Asked::Clipboard(action)), _) => self.clipboard(&ctx, action),
             (Some(Asked::Set(value)), Some(selection)) => {
                 self.bar_dialog = BarDialog::new(self.model.song(), value, selection);
@@ -1314,6 +1345,7 @@ fn bottom(
     state: &mut UiState,
     model: &mut Model,
     notices: &mut Vec<Notice>,
+    piano: &mut PianoRoll,
 ) {
     if !state.bottom.shown {
         return;
@@ -1337,8 +1369,8 @@ fn bottom(
                         notices.push(Notice::failure(strings, &error));
                     }
                 }
-                // shortcut: the piano roll's tab is empty until its step.
                 Tab::PianoRoll => {
+                    piano_roll::show(ui, model.song(), strings, piano, state);
                     ui.take_available_space();
                 }
             }
