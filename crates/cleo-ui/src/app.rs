@@ -1,4 +1,4 @@
-use crate::browser::{self, Browser};
+use crate::browser::{self, Browser, Listened, SampleAsked};
 use crate::dialogs::{self, Buttons, Kind, Notice};
 use crate::file_dialog::{FileDialog, FileKind, Mode};
 use crate::keys;
@@ -60,10 +60,14 @@ pub struct App {
     /// The module the Remove module question is about.
     removing: Option<NodeId>,
     browser: Browser,
-    /// The file Listen plays, with its decode until it is done.
-    listened: Option<(PathBuf, Option<JobId>)>,
+    /// What Listen plays, with a file's decode until it is done.
+    listened: Option<(Listened, Option<JobId>)>,
     /// The sample a decode or tempo job is for.
     imports: BTreeMap<JobId, u32>,
+    /// The song sample an Export or Locate dialog is for.
+    sample_dialog: Option<u32>,
+    /// The used sample the delete question is about.
+    deleting: Option<u32>,
 }
 
 /// A floating scope window.
@@ -102,6 +106,8 @@ impl App {
             browser: Browser::default(),
             listened: None,
             imports: BTreeMap::new(),
+            sample_dialog: None,
+            deleting: None,
         };
         for scope in saved {
             app.open_scope(scope.point, scope.settings, scope.rect);
@@ -211,16 +217,58 @@ impl App {
         self.rack.scroll_to = Some(uid);
     }
 
-    /// Listen to a file, one at a time, or stop with `None`.
-    fn listen(&mut self, file: Option<PathBuf>) {
+    /// Listen to a file or a song sample, one at a time, or stop with `None`.
+    fn listen(&mut self, listened: Option<Listened>) {
         if let Some((_, Some(job))) = self.listened.take() {
             self.samples.cancel(job);
         }
         self.model.listen(None);
-        self.listened = file.map(|file| {
-            let job = self.samples.submit(Job::Decode(file.clone()));
-            (file, Some(job))
+        self.listened = listened.map(|listened| match listened {
+            Listened::File(file) => {
+                let job = self.samples.submit(Job::Decode(file.clone()));
+                (Listened::File(file), Some(job))
+            }
+            Listened::Sample(id) => {
+                let sample = &self.model.song().samples[&id];
+                let settings = sample.settings.over(sample.file_settings);
+                self.model
+                    .listen(Some((Arc::clone(&sample.data), settings)));
+                (Listened::Sample(id), None)
+            }
         });
+    }
+
+    /// A song sample's context menu item.
+    fn sample_asked(&mut self, frame: &eframe::Frame, id: u32, asked: SampleAsked) {
+        let dialog = |kind, mode| FileDialog::new(&self.strings, &self.state, frame, kind, mode);
+        match asked {
+            SampleAsked::Listen => self.listen(Some(Listened::Sample(id))),
+            SampleAsked::Export => {
+                self.file_dialog = Some(dialog(FileKind::SampleExport, Mode::Save));
+                self.sample_dialog = Some(id);
+            }
+            SampleAsked::Locate => {
+                self.file_dialog = Some(dialog(FileKind::Sample, Mode::Open));
+                self.sample_dialog = Some(id);
+            }
+            SampleAsked::Delete if self.model.song().sample_users(id).is_empty() => {
+                self.delete_sample(id);
+            }
+            SampleAsked::Delete => self.deleting = Some(id),
+        }
+    }
+
+    /// Deletes the sample, cancelling its jobs and its Listen.
+    fn delete_sample(&mut self, id: u32) {
+        let jobs = self.imports.iter().filter(|(_, sample)| **sample == id);
+        for job in jobs.map(|(&job, _)| job).collect::<Vec<_>>() {
+            self.imports.remove(&job);
+            self.samples.cancel(job);
+        }
+        if matches!(self.listened, Some((Listened::Sample(listened), _)) if listened == id) {
+            self.listen(None);
+        }
+        self.model.delete_sample(id);
     }
 
     /// Files dropped from the system: each a sample of the song, its job submitted.
@@ -275,8 +323,8 @@ impl App {
                         self.model.set_detected_tempo(id, bpm);
                     }
                 }
-                // shortcut: a decoding sample's growing overview waits for the song's samples'
-                // group.
+                // shortcut: a decoding sample's growing overview is dropped until a view draws
+                // one (the sample modules' panels).
                 _ => {}
             }
         }
@@ -417,6 +465,7 @@ impl App {
                 Event::Started { tempo_jobs, .. } => {
                     self.selected = None;
                     self.removing = None;
+                    self.deleting = None;
                     // The worker's jobs were cancelled with the old song.
                     self.listened = None;
                     self.imports = tempo_jobs.into_iter().collect();
@@ -442,6 +491,27 @@ impl App {
                     self.state.favourites.push(path);
                 }
             }
+            ((FileKind::SampleExport, Mode::Save), Some(path)) => {
+                let id = self.sample_dialog.expect("an export dialog's sample");
+                if let Err(error) = self.model.export_sample(id, &path) {
+                    self.notices.push(Notice::failure(&self.strings, &error));
+                }
+            }
+            // shortcut: read on the UI's thread, so a long MP3 stalls the frame while it decodes;
+            // decode it on the sample worker if a user minds.
+            ((FileKind::Sample, Mode::Open), Some(path)) => {
+                let id = self.sample_dialog.expect("a locate dialog's sample");
+                match cleo_formats::read_sample(&path) {
+                    Ok(file) => {
+                        if let Some(job) = self.model.locate_sample(id, &path, file) {
+                            self.imports.insert(self.samples.submit(job), id);
+                        }
+                    }
+                    Err(error) => {
+                        (self.notices).push(Notice::format_failure(&self.strings, &error));
+                    }
+                }
+            }
             ((FileKind::Preset, mode), Some(path)) => {
                 let uid = self.preset_track.expect("a preset dialog's track");
                 let done = match mode {
@@ -460,7 +530,7 @@ impl App {
     /// dialog, the key map editor, then the question a file action waits for; true while one
     /// shows.
     fn dialogs(&mut self, ctx: &Context, frame: &eframe::Frame) -> bool {
-        if self.remove_question(ctx) {
+        if self.remove_question(ctx) || self.delete_question(ctx) {
             return true;
         }
         let strings = &self.strings;
@@ -578,6 +648,41 @@ impl App {
     }
 }
 
+impl App {
+    /// Delete of a used sample names its users first; true while it shows.
+    fn delete_question(&mut self, ctx: &Context) -> bool {
+        let Some(id) = self.deleting else {
+            return false;
+        };
+        let strings = &self.strings;
+        let song = self.model.song();
+        let users: Vec<&str> = (song.sample_users(id).into_iter())
+            .map(|uid| song.track(uid).name.as_str())
+            .collect();
+        let args = [
+            ("sample", song.samples[&id].name.as_str().into()),
+            ("tracks", users.join(", ").into()),
+        ];
+        let text = strings.format(keys::DELETE_SAMPLE, &args);
+        // Deletion is destructive, so Cancel is the default.
+        let buttons = Buttons {
+            affirmative: (strings.get(keys::CANCEL), false),
+            others: vec![(strings.get(keys::SAMPLE_DELETE), true)],
+            cancel: false,
+        };
+        let dialog = Id::unique("delete sample");
+        if let Some(delete) =
+            dialogs::message(ctx, strings, dialog, Kind::Warning, &text, None, &buttons)
+        {
+            self.deleting = None;
+            if delete {
+                self.delete_sample(id);
+            }
+        }
+        true
+    }
+}
+
 /// "• name — Cleo", the bullet while the song is modified.
 fn title(model: &Model, strings: &Strings) -> String {
     let key = if model.modified() {
@@ -588,7 +693,6 @@ fn title(model: &Model, strings: &Strings) -> String {
     strings.format(key, &[("song", song_name(model, strings).into())])
 }
 
-/// The song's file name, or Untitled.
 /// A scope's tap point by its track's name.
 fn point_name(model: &Model, strings: &Strings, point: TapPoint) -> String {
     let (key, strip) = match point {
@@ -605,7 +709,8 @@ fn point_name(model: &Model, strings: &Strings, point: TapPoint) -> String {
     }
 }
 
-fn song_name(model: &Model, strings: &Strings) -> String {
+/// The song's file name, or Untitled.
+pub(crate) fn song_name(model: &Model, strings: &Strings) -> String {
     (model.file().and_then(Path::file_stem)).map_or_else(
         || strings.get(keys::UNTITLED),
         |name| name.to_string_lossy().into_owned(),
@@ -698,7 +803,7 @@ impl eframe::App for App {
         let previewing = model.remote().previewing();
         let listening = (self.listened.as_ref())
             .filter(|(_, decoding)| decoding.is_some() || previewing)
-            .map(|(file, _)| file.as_path());
+            .map(|(listened, _)| listened);
         side(
             ui,
             Panel::left("browser"),
@@ -707,7 +812,7 @@ impl eframe::App for App {
             |ui| {
                 let (tab, favourites) = (&mut state.browser_tab, &mut state.favourites);
                 let own = &mut self.browser;
-                browsed = browser::show(ui, strings, own, tab, favourites, listening);
+                browsed = browser::show(ui, strings, model, own, tab, favourites, listening);
             },
         );
         let mut asked = rack::Asked::default();
@@ -734,7 +839,10 @@ impl eframe::App for App {
             self.listen(None);
         }
         if let Some(file) = browsed.listen {
-            self.listen(Some(file));
+            self.listen(Some(Listened::File(file)));
+        }
+        if let Some((id, asked)) = browsed.sample {
+            self.sample_asked(frame, id, asked);
         }
         self.import(browsed.dropped);
         let strings = &self.strings;

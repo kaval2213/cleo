@@ -351,6 +351,20 @@ impl From<Acid> for Settings {
 }
 
 impl Settings {
+    /// The song's values, each unset one the file's.
+    #[must_use]
+    pub fn over(self, file: Self) -> Self {
+        Self {
+            tempo_bpm: self.tempo_bpm.or(file.tempo_bpm),
+            steps: self.steps.or(file.steps),
+            key: self.key.or(file.key),
+            fine_tune_cents: self.fine_tune_cents.or(file.fine_tune_cents),
+            gain_db: self.gain_db.or(file.gain_db),
+            stretch_off: self.stretch_off.or(file.stretch_off),
+            pitch_shift_off: self.pitch_shift_off.or(file.pitch_shift_off),
+        }
+    }
+
     /// The edge rule on values read from a file: clamped to their ranges, a NaN or a tempo or
     /// length of 0 and below none.
     pub(crate) fn clamped(self) -> Self {

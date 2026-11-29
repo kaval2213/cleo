@@ -5,6 +5,7 @@ use crate::keys;
 use crate::state::BrowserTab;
 use crate::strings::Strings;
 use crate::widgets::{ModuleDrag, SampleFileDrag};
+use cleo_model::{Location, Model};
 use cleo_module::{Kind, ModuleType};
 use cleo_modules::MODULE_TYPES;
 use egui::{Label, ScrollArea, Sense, TextEdit, Ui};
@@ -49,6 +50,22 @@ struct Entry {
     folder: bool,
 }
 
+/// What Listen plays: a folder's file or a song sample.
+#[derive(Debug, PartialEq)]
+pub(crate) enum Listened {
+    File(PathBuf),
+    Sample(u32),
+}
+
+/// A song sample's context menu item.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SampleAsked {
+    Listen,
+    Export,
+    Locate,
+    Delete,
+}
+
 /// What a frame of the browser asks of the window.
 #[derive(Default)]
 pub(crate) struct Asked {
@@ -61,16 +78,19 @@ pub(crate) struct Asked {
     pub(crate) stop: bool,
     /// Files dropped from the system over the browser.
     pub(crate) dropped: Vec<PathBuf>,
+    /// A song sample's menu item chosen.
+    pub(crate) sample: Option<(u32, SampleAsked)>,
 }
 
-/// The tabs, the filter and the shown list; `listening` is the file Listen plays.
+/// The tabs, the filter and the shown list; `listening` is what Listen plays.
 pub(crate) fn show(
     ui: &mut Ui,
     strings: &Strings,
+    model: &Model,
     browser: &mut Browser,
     tab: &mut BrowserTab,
     favourites: &mut Vec<PathBuf>,
-    listening: Option<&Path>,
+    listening: Option<&Listened>,
 ) -> Asked {
     let mut asked = Asked::default();
     let ctx = ui.ctx().clone();
@@ -124,7 +144,6 @@ pub(crate) fn show(
                     }
                 }
             }
-            // shortcut: no song's samples until their group.
             BrowserTab::Samples => {
                 let pass = ctx.cumulative_pass_nr();
                 let focused = ctx.input(|input| input.viewport().focused);
@@ -132,6 +151,7 @@ pub(crate) fn show(
                 let hidden = browser.drawn.is_none_or(|drawn| drawn + 1 < pass);
                 (browser.drawn, browser.focused) = (Some(pass), focused);
                 browser.sync(favourites, hidden || regained);
+                song_samples(ui, strings, model, &needle, listening, &mut asked);
                 if ui.button(strings.get(keys::BROWSER_ADD_FOLDER)).clicked() {
                     asked.add_folder = true;
                 }
@@ -178,7 +198,7 @@ impl Folder {
         ui: &mut Ui,
         strings: &Strings,
         needle: &str,
-        listening: Option<&Path>,
+        listening: Option<&Listened>,
         asked: &mut Asked,
     ) -> bool {
         let mut removed = false;
@@ -223,7 +243,7 @@ impl Folder {
             let response = ui.add(label);
             response.dnd_set_drag_payload(SampleFileDrag(entry.path.clone()));
             response.context_menu(|ui| {
-                if listening == Some(entry.path.as_path()) {
+                if matches!(listening, Some(Listened::File(file)) if *file == entry.path) {
                     asked.stop = ui.button(strings.get(keys::BROWSER_STOP)).clicked();
                 } else if ui.button(strings.get(keys::BROWSER_LISTEN)).clicked() {
                     asked.listen = Some(entry.path.clone());
@@ -235,6 +255,76 @@ impl Folder {
             self.shown = folder;
         }
         removed
+    }
+}
+
+/// The song's samples as a group named after the song, in [`natural`] order, each with its
+/// context menu.
+fn song_samples(
+    ui: &mut Ui,
+    strings: &Strings,
+    model: &Model,
+    needle: &str,
+    listening: Option<&Listened>,
+    asked: &mut Asked,
+) {
+    let song = model.song();
+    ui.strong(crate::app::song_name(model, strings));
+    let mut shown: Vec<_> = (song.samples.iter())
+        .filter(|(_, sample)| sample.name.to_lowercase().contains(needle))
+        .collect();
+    shown.sort_by(|(_, a), (_, b)| natural(&a.name, &b.name));
+    for (&id, sample) in shown {
+        let users: Vec<&str> = (song.sample_users(id).into_iter())
+            .map(|uid| song.track(uid).name.as_str())
+            .collect();
+        let broken = sample.broken.is_some();
+        let named = |key| strings.format(key, &[("sample", sample.name.as_str().into())]);
+        let text = match (broken, users.is_empty()) {
+            (true, _) => named(keys::SAMPLE_BROKEN),
+            (false, true) => named(keys::SAMPLE_UNUSED),
+            (false, false) => sample.name.clone(),
+        };
+        let mut tooltip = vec![sample.name.clone()];
+        if broken {
+            tooltip.push(strings.get(keys::SAMPLE_BROKEN_TOOLTIP));
+        }
+        tooltip.push(if users.is_empty() {
+            strings.get(keys::SAMPLE_UNUSED_TOOLTIP)
+        } else {
+            let tracks = users.join(", ");
+            strings.format(keys::SAMPLE_USERS_TOOLTIP, &[("tracks", tracks.into())])
+        });
+        let entry = ui.add(Label::new(text).sense(Sense::click()));
+        let entry = entry.on_hover_text(tooltip.join("\n"));
+        let mut stop = false;
+        let mut item = |ui: &mut Ui, key, chosen| {
+            if ui.button(strings.get(key)).clicked() {
+                asked.sample = Some((id, chosen));
+            }
+        };
+        entry.context_menu(|ui| {
+            if broken {
+                item(ui, keys::SAMPLE_LOCATE, SampleAsked::Locate);
+                item(ui, keys::SAMPLE_DELETE, SampleAsked::Delete);
+                return;
+            }
+            if listening == Some(&Listened::Sample(id)) {
+                stop = ui.button(strings.get(keys::BROWSER_STOP)).clicked();
+            } else {
+                item(ui, keys::BROWSER_LISTEN, SampleAsked::Listen);
+            }
+            // shortcut: disabled until the Sample properties dialog exists.
+            ui.add_enabled(
+                false,
+                egui::Button::new(strings.get(keys::SAMPLE_PROPERTIES)),
+            );
+            if sample.location == Location::Embedded {
+                item(ui, keys::SAMPLE_EXPORT, SampleAsked::Export);
+            }
+            item(ui, keys::SAMPLE_DELETE, SampleAsked::Delete);
+        });
+        asked.stop |= stop;
     }
 }
 
@@ -303,7 +393,7 @@ mod tests {
     use crate::App;
     use crate::state::{BrowserTab, MIN_WINDOW, UiState};
     use cleo_engine::{Engine, EngineSetup};
-    use cleo_model::{FilePreferences, Model, Song};
+    use cleo_model::{Broken, FilePreferences, Model, Song};
     use cleo_module::{Depth, SampleData, Samples};
     use cleo_modules::ModuleState;
     use egui::{DroppedFile, Event, Modifiers, PointerButton, Pos2, Role};
@@ -390,9 +480,22 @@ mod tests {
         harness_with(engine, state)
     }
 
-    fn harness_with(engine: &mut Option<Engine>, mut state: UiState) -> Harness<'static, App> {
+    /// One Probe track, Lead.
+    fn lead_song() -> (Song, cleo_engine::NodeId) {
         let mut song = Song::new(120);
-        song.add(ModuleState::new("probe").unwrap(), "Lead");
+        let lead = song.add(ModuleState::new("probe").unwrap(), "Lead");
+        (song, lead)
+    }
+
+    fn harness_with(engine: &mut Option<Engine>, state: UiState) -> Harness<'static, App> {
+        song_harness(engine, lead_song().0, state)
+    }
+
+    fn song_harness(
+        engine: &mut Option<Engine>,
+        song: Song,
+        mut state: UiState,
+    ) -> Harness<'static, App> {
         let setup = EngineSetup {
             fs: 48000.0,
             max_block: 256,
@@ -630,5 +733,107 @@ mod tests {
             .unwrap()
             .process(&[], &mut [], 64, std::time::Instant::now());
         assert!(!harness.state_mut().model_mut().remote().previewing());
+    }
+
+    /// Lead playing the sample Take, broken if `broken`, and the unused sample Spare, on the
+    /// Samples tab.
+    fn samples_song_harness(engine: &mut Option<Engine>, broken: bool) -> Harness<'static, App> {
+        let (mut song, lead) = lead_song();
+        let data = || SampleData::new(8000.0, Depth::Float, Samples::F32([[0.5; 8].into()].into()));
+        let take = song.create_sample("Take", data());
+        song.create_sample("Spare", data());
+        if broken {
+            song.samples.get_mut(&take).unwrap().broken = Some(Broken {
+                cause: "gone".to_owned(),
+                relative: None,
+            });
+        }
+        if let ModuleState::Probe(probe) = &mut song.track_mut(lead).module {
+            probe.sample = Some(take);
+        }
+        let state = UiState {
+            browser_tab: BrowserTab::Samples,
+            ..UiState::default()
+        };
+        song_harness(engine, song, state)
+    }
+
+    fn sample_names(harness: &mut Harness<'_, App>) -> Vec<String> {
+        let samples = &harness.state_mut().model_mut().song().samples;
+        samples.values().map(|sample| sample.name.clone()).collect()
+    }
+
+    fn choose_on(harness: &mut Harness<'_, App>, entry: &str, item: &str) {
+        harness.get_by_label(entry).click_secondary();
+        harness.run();
+        harness.get_by_label(item).click();
+        harness.run();
+    }
+
+    #[test]
+    fn used_sample_delete_asks_naming_its_users() {
+        let mut engine = None;
+        let mut harness = samples_song_harness(&mut engine, false);
+        assert!(
+            harness.query_by_label("Untitled").is_some(),
+            "the song's group"
+        );
+        choose_on(&mut harness, "Take", "Delete");
+        let question = "Delete the sample Take? Lead will no longer play it.";
+        assert!(harness.query_by_label(question).is_some());
+        harness.key_press(egui::Key::Enter);
+        harness.run();
+        assert!(harness.query_by_label(question).is_none());
+        assert_eq!(
+            sample_names(&mut harness),
+            ["Take", "Spare"],
+            "Cancel the default"
+        );
+        choose_on(&mut harness, "Take", "Delete");
+        harness.get_by_label("Delete").click();
+        harness.run();
+        assert_eq!(sample_names(&mut harness), ["Spare"]);
+        let app = harness.state_mut();
+        let ModuleState::Probe(probe) = &app.model_mut().song().tracks[0].module else {
+            unreachable!("a Probe track");
+        };
+        assert_eq!(probe.sample, None, "its user dropped it");
+    }
+
+    #[test]
+    fn unused_sample_deletes_at_once() {
+        let mut engine = None;
+        let mut harness = samples_song_harness(&mut engine, false);
+        choose_on(&mut harness, "Spare (unused)", "Delete");
+        assert!(harness.query_by_label("Warning").is_none(), "no question");
+        assert_eq!(sample_names(&mut harness), ["Take"]);
+    }
+
+    #[test]
+    fn broken_sample_offers_locate_and_delete() {
+        let mut engine = None;
+        let mut harness = samples_song_harness(&mut engine, true);
+        harness.get_by_label("Take (broken)").click_secondary();
+        harness.run();
+        assert!(harness.query_by_label("Locate…").is_some());
+        assert!(harness.query_by_label("Delete").is_some());
+        assert!(harness.query_by_label("Listen").is_none());
+        assert!(harness.query_by_label("Export…").is_none());
+    }
+
+    #[test]
+    fn song_sample_listens_and_stops() {
+        let mut engine = None;
+        let mut harness = samples_song_harness(&mut engine, false);
+        let mut process = |harness: &mut Harness<'_, App>| {
+            harness.step();
+            let now = std::time::Instant::now();
+            engine.as_mut().unwrap().process(&[], &mut [], 4, now);
+            harness.state_mut().model_mut().remote().previewing()
+        };
+        choose_on(&mut harness, "Take", "Listen");
+        assert!(process(&mut harness));
+        choose_on(&mut harness, "Take", "Stop");
+        assert!(!process(&mut harness));
     }
 }

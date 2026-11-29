@@ -20,6 +20,15 @@ browser-refresh = Refresh
 browser-remove-folder = Remove
 browser-listen = Listen
 browser-stop = Stop
+sample-broken = { $sample } (broken)
+sample-unused = { $sample } (unused)
+sample-broken-tooltip = Broken
+sample-unused-tooltip = Unused
+sample-users-tooltip = Played by { $tracks }
+sample-properties = Properties…
+sample-export = Export…
+sample-locate = Locate…
+sample-delete = Delete
 
 ## Tool bar
 
@@ -137,6 +146,7 @@ unknown-modules = The song holds modules this version of Cleo does not know: { $
 unknown-modules-open = Open without them
 remove-module = Remove { $module }? Removing a module clears the undo history.
 remove-module-remove = Remove
+delete-sample = Delete the sample { $sample }? { $tracks } will no longer play it.
 
 ## File dialogs
 
