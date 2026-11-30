@@ -83,6 +83,16 @@ impl Svf {
         self.ic2 = 2.0 * v2 - self.ic2;
         self.m0 * x + self.m1 * v1 + self.m2 * v2
     }
+
+    /// Whether both states lie below `level`; then they are set to 0, so a tail of silent input
+    /// ends in exact silence.
+    pub fn settle(&mut self, level: f64) -> bool {
+        let settled = (self.ic1.abs() < level) && (self.ic2.abs() < level);
+        if settled {
+            (self.ic1, self.ic2) = (0.0, 0.0);
+        }
+        settled
+    }
 }
 
 #[cfg(test)]
@@ -190,6 +200,21 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_settled_tail_ends_in_exact_silence() {
+        let mut svf = Svf::new(Response::LowPass, 100.0, 20.0, 44100.0);
+        svf.tick(1.0);
+        assert!(!svf.settle(1e-6));
+        let tail = (0..44100)
+            .take_while(|_| {
+                svf.tick(0.0);
+                !svf.settle(1e-6)
+            })
+            .count();
+        assert!(tail < 44100, "the tail settles");
+        assert!((0..100).all(|_| svf.tick(0.0) == 0.0));
     }
 
     #[test]

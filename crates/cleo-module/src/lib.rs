@@ -62,6 +62,11 @@ pub struct ParamDesc {
 }
 
 impl ParamDesc {
+    /// The time a module's `Smoother` glides a new value over, 20 ms unless the descriptor says.
+    pub fn smoothing_s(&self) -> f64 {
+        f64::from(self.smoothing_ms.unwrap_or(20.0)) / 1000.0
+    }
+
     /// A lane entry or a controller's value 0–127 over the range, on its steps.
     pub fn from_midi(&self, value: u8) -> f32 {
         let t = f32::from(value.min(127)) / 127.0;
