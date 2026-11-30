@@ -1,17 +1,18 @@
 //! The drum grid of a drum machine's panel: a row a line against the pattern's first 16 steps,
-//! each cell its hit's level, scrolled by the editors' own scroll bar.
+//! each cell its hit's level, each name its line's mute or solo, scrolled by the editors' own
+//! scroll bar.
 
 use super::gestures::{Along, Editing, Gesture};
 use super::scroll_bar::{self, Scroll};
-use crate::theme::palette;
+use crate::theme::{Palette, palette};
 use crate::{Strings, keys};
 use cleo_engine::NodeId;
 use cleo_model::Model;
 use cleo_model::undo::{self, StepName};
-use cleo_modules::{Line, PatternHits};
+use cleo_modules::{Line, LineState, PatternHits};
 use egui::{
-    Align2, CursorIcon, FontId, Pos2, Rect, Response, Role, Sense, Stroke, Ui, WidgetInfo, pos2,
-    vec2,
+    Align2, Color32, CursorIcon, FontId, Pos2, Rect, Response, Role, Sense, Stroke, Ui, Visuals,
+    WidgetInfo, pos2, vec2,
 };
 use std::ops::Range;
 
@@ -33,6 +34,8 @@ pub struct DrumGrid {
     /// The line pressed last.
     selected: usize,
     editing: Editing,
+    /// The line states the gesture edits, as they are now: taken at the press.
+    states: Option<Vec<LineState>>,
 }
 
 impl Default for DrumGrid {
@@ -45,6 +48,7 @@ impl Default for DrumGrid {
             },
             selected: 0,
             editing: Editing::default(),
+            states: None,
         }
     }
 }
@@ -73,8 +77,8 @@ impl Layout {
     }
 }
 
-/// The drum grid over `uid`'s current pattern, each gesture written through the model as one
-/// undo step named by its pressed line.
+/// The drum grid over `uid`'s current pattern and its line states, each gesture written
+/// through the model as one undo step named by its pressed line.
 pub fn show(ui: &mut Ui, strings: &Strings, grid: &mut DrumGrid, model: &mut Model, uid: NodeId) {
     let Some(mut shown) = grid.editing.begin(model, uid) else {
         return;
@@ -83,22 +87,33 @@ pub fn show(ui: &mut Ui, strings: &Strings, grid: &mut DrumGrid, model: &mut Mod
         return;
     };
     let lines = hits.lines();
-    view(ui, strings, grid, hits, shown.step);
-    let name = StepName {
-        key: undo::DRAW_HITS,
+    let module = &model.song().track(uid).module;
+    let mut states = (grid.states.take()).unwrap_or_else(|| module.line_states().to_vec());
+    view(ui, strings, grid, hits, &mut states, shown.step);
+    let line = lines.get(grid.selected).map(|line| line.name);
+    let name = |key| StepName {
+        key,
         pattern: None,
         count: None,
-        line: lines.get(grid.selected).map(|line| line.name),
+        line,
     };
-    grid.editing.end_step(model, uid, shown, name);
+    if grid.editing.gesture.is_some() {
+        grid.states = Some(states);
+    } else if states != model.song().track(uid).module.line_states() {
+        model.edit_lines(uid, name(undo::LINE_STATES), states);
+    }
+    grid.editing
+        .end_step(model, uid, shown, name(undo::DRAW_HITS));
 }
 
-/// The drum grid over `hits`, edited by the pointer, the `playing` step's column lit.
+/// The drum grid over `hits` and its lines' `states`, edited by the pointer, the `playing`
+/// step's column lit.
 pub fn view(
     ui: &mut Ui,
     strings: &Strings,
     grid: &mut DrumGrid,
     hits: &mut dyn PatternHits,
+    states: &mut [LineState],
     playing: Option<u16>,
 ) {
     let lines = hits.lines();
@@ -124,11 +139,27 @@ pub fn view(
     resize(ui, grid, &layout, count);
     let steps = hits.steps().min(STEPS);
     let response = ui.interact(layout.steps, ui.scope_id().with("drum grid"), Sense::drag());
-    edit(ui, &response, grid, hits, |pos| {
+    let names_id = ui.scope_id().with("drum grid names");
+    let names = ui.interact(layout.names, names_id, Sense::drag());
+    let pointer = Pointer::read(ui);
+    edit_names(&pointer, &names, grid, states, |pos| {
+        row(&layout, &shown, pos)
+    });
+    edit(&pointer, &response, grid, hits, |pos| {
         cell(&layout, &shown, steps, pos)
     });
+    if !pointer.down {
+        grid.editing.gesture = None;
+    }
     draw(ui, &layout, shown.clone(), hits, playing);
-    draw_names(ui, strings, &layout, &lines[shown]);
+    draw_names(
+        ui,
+        strings,
+        &layout,
+        names,
+        &lines[shown.clone()],
+        &states[shown],
+    );
     let text = hits_text(hits, strings);
     response.widget_info(|| WidgetInfo {
         current_text_value: Some(text.clone()),
@@ -136,32 +167,80 @@ pub fn view(
     });
 }
 
+/// This frame's pointer, read once for the names' and the steps' gestures.
+struct Pointer {
+    /// This frame's press, `true` for a right press or a Mod+press.
+    pressed: Option<bool>,
+    down: bool,
+    pos: Option<Pos2>,
+}
+
+impl Pointer {
+    fn read(ui: &Ui) -> Self {
+        ui.input(|input| {
+            let pointer = &input.pointer;
+            let secondary = pointer.secondary_pressed();
+            Self {
+                pressed: ((pointer.primary_pressed()) || (secondary))
+                    .then_some((secondary) || (input.modifiers.command)),
+                down: pointer.any_down(),
+                pos: pointer.latest_pos(),
+            }
+        })
+    }
+
+    /// This frame's press on `response`: where, and whether it is a right press or Mod+press.
+    fn pressed(&self, response: &Response) -> Option<(Pos2, bool)> {
+        let secondary = self
+            .pressed
+            .filter(|_| response.is_pointer_button_down_on())?;
+        Some((response.interact_pointer_pos()?, secondary))
+    }
+}
+
+/// A press toggles the pressed line's mute, a right press or Mod+press its solo; the drag sets
+/// every name from the pressed one to the pointer's to that new state.
+fn edit_names(
+    pointer: &Pointer,
+    response: &Response,
+    grid: &mut DrumGrid,
+    states: &mut [LineState],
+    line_at: impl Fn(Pos2) -> usize,
+) {
+    if let Some((pos, secondary)) = pointer.pressed(response) {
+        let from = line_at(pos);
+        let toggled = if secondary {
+            LineState::Solo
+        } else {
+            LineState::Muted
+        };
+        let state = if states[from] == toggled {
+            LineState::Normal
+        } else {
+            toggled
+        };
+        grid.selected = from;
+        grid.editing.gesture = Some(Gesture::Lines { from, state });
+    }
+    if let (Some(Gesture::Lines { from, state }), Some(pos)) = (grid.editing.gesture, pointer.pos) {
+        let to = line_at(pos);
+        states[from.min(to)..=from.max(to)].fill(state);
+    }
+}
+
 /// A press raises the pressed cell's level, a right press or Mod+press lowers it, both
 /// round; the drag carries the new level on along a row or a column.
 fn edit(
-    ui: &Ui,
+    pointer: &Pointer,
     response: &Response,
     grid: &mut DrumGrid,
     hits: &mut dyn PatternHits,
     cell_at: impl Fn(Pos2) -> (u16, usize),
 ) {
-    let (primary, secondary, command, down, pointer) = ui.input(|input| {
-        let pointer = &input.pointer;
-        (
-            pointer.primary_pressed(),
-            pointer.secondary_pressed(),
-            input.modifiers.command,
-            pointer.any_down(),
-            pointer.latest_pos(),
-        )
-    });
-    if ((primary) || (secondary))
-        && (response.is_pointer_button_down_on())
-        && let Some(pos) = response.interact_pointer_pos()
-    {
+    if let Some((pos, secondary)) = pointer.pressed(response) {
         let from = cell_at(pos);
         let old = hits.level(from.0, from.1);
-        let level = if (secondary) || (command) {
+        let level = if secondary {
             (old + LEVELS - 1) % LEVELS
         } else {
             (old + 1) % LEVELS
@@ -175,12 +254,9 @@ fn edit(
         });
     }
     if let (Some(Gesture::Hits { from, level, along }), Some(pos)) =
-        (grid.editing.gesture.as_mut(), pointer)
+        (grid.editing.gesture.as_mut(), pointer.pos)
     {
         paint(hits, *from, *level, along, cell_at(pos));
-    }
-    if !down {
-        grid.editing.gesture = None;
     }
 }
 
@@ -234,9 +310,14 @@ fn resize(ui: &Ui, grid: &mut DrumGrid, layout: &Layout, count: f32) {
 /// The shown cell under a point, the point held to the pattern's shown steps and rows.
 fn cell(layout: &Layout, shown: &Range<usize>, steps: u16, pos: Pos2) -> (u16, usize) {
     let step = ((pos.x - layout.steps.left()) / STEP).clamp(0.0, f32::from(steps - 1));
+    (step as u16, row(layout, shown, pos))
+}
+
+/// The shown line at a point's height, held to the shown rows.
+fn row(layout: &Layout, shown: &Range<usize>, pos: Pos2) -> usize {
     let last = shown.len().saturating_sub(1) as f32;
     let row = ((pos.y - layout.steps.top()) / ROW).clamp(0.0, last);
-    (step as u16, shown.start + row as usize)
+    shown.start + row as usize
 }
 
 /// The grid and its levels, each a bar of a quarter of the cell a level.
@@ -283,28 +364,40 @@ fn draw(
     }
 }
 
-/// The shown lines' names, the hovered one's MIDI key in its tooltip.
-fn draw_names(ui: &Ui, strings: &Strings, layout: &Layout, shown: &[Line]) {
+/// A name's background and text by its line's state.
+fn name_colours(visuals: &Visuals, palette: &Palette, state: LineState) -> (Color32, Color32) {
+    match state {
+        LineState::Normal => (visuals.faint_bg_color, visuals.text_color()),
+        LineState::Muted => (visuals.faint_bg_color, visuals.weak_text_color()),
+        LineState::Solo => (
+            palette.warning.gamma_multiply(0.5),
+            visuals.strong_text_color(),
+        ),
+    }
+}
+
+/// The shown lines' names coloured by their states, the hovered one's MIDI key in its tooltip.
+fn draw_names(
+    ui: &Ui,
+    strings: &Strings,
+    layout: &Layout,
+    response: Response,
+    shown: &[Line],
+    states: &[LineState],
+) {
     let painter = ui.painter().with_clip_rect(layout.names);
     let visuals = ui.visuals();
     painter.rect_filled(layout.names, 0.0, visuals.faint_bg_color);
     let font = FontId::proportional(11.0);
-    for (row, line) in shown.iter().enumerate() {
-        let at = pos2(
-            layout.names.left() + 2.0,
-            layout.names.top() + (row as f32 + 0.5) * ROW,
-        );
+    for (row, (line, &state)) in shown.iter().zip(states).enumerate() {
+        let top = layout.names.top() + row as f32 * ROW;
+        let (fill, text) = name_colours(visuals, palette(ui), state);
+        let rect = Rect::from_min_size(pos2(layout.names.left(), top), vec2(NAMES, ROW));
+        painter.rect_filled(rect, 0.0, fill);
+        let at = pos2(layout.names.left() + 2.0, top + 0.5 * ROW);
         let name = strings.get(line.name);
-        painter.text(
-            at,
-            Align2::LEFT_CENTER,
-            name,
-            font.clone(),
-            visuals.text_color(),
-        );
+        painter.text(at, Align2::LEFT_CENTER, name, font.clone(), text);
     }
-    let id = ui.scope_id().with("drum grid names");
-    let response = ui.interact(layout.names, id, Sense::hover());
     let hovered = (response.hover_pos())
         .and_then(|pos| shown.get(((pos.y - layout.names.top()) / ROW) as usize));
     if let Some(line) = hovered {
@@ -400,6 +493,7 @@ mod tests {
         grid: DrumGrid,
         strings: Strings,
         hits: Hits,
+        states: Vec<LineState>,
     }
 
     fn harness(hits: Hits) -> Harness<'static, Bench> {
@@ -407,18 +501,23 @@ mod tests {
             grid: DrumGrid::default(),
             strings: Strings::english(),
             hits,
+            states: vec![LineState::Normal; LINES.len()],
         };
-        let mut harness = Harness::builder().with_step_dt(1.0 / 60.0).build_ui_state(
-            |ui, bench: &mut Bench| {
-                let Bench {
-                    grid,
-                    strings,
-                    hits,
-                } = bench;
-                view(ui, strings, grid, hits, None);
-            },
-            bench,
-        );
+        let mut harness = Harness::builder()
+            .with_max_steps(120)
+            .with_step_dt(1.0 / 60.0)
+            .build_ui_state(
+                |ui, bench: &mut Bench| {
+                    let Bench {
+                        grid,
+                        strings,
+                        hits,
+                        states,
+                    } = bench;
+                    view(ui, strings, grid, hits, states, None);
+                },
+                bench,
+            );
         harness.run();
         harness
     }
@@ -460,6 +559,38 @@ mod tests {
             grid.left() + (f32::from(step) + 0.5) * STEP,
             grid.top() + (line as f32 + 0.5) * ROW,
         )
+    }
+
+    /// The middle of the line's name, scrolled to the first line.
+    fn name<S>(harness: &Harness<'_, S>, line: usize) -> Pos2 {
+        pos2(grid(harness).left() - NAMES / 2.0, at(harness, (0, line)).y)
+    }
+
+    #[test]
+    fn a_solos_right_click_colours_its_row() {
+        let mut harness = harness(Hits::default());
+        let pos = name(&harness, 1);
+        drag(&mut harness, &[pos], PointerButton::Secondary);
+        let mod_click = name(&harness, 3);
+        harness.hover_at(mod_click);
+        harness.event(Event::ModifiersChanged(Modifiers::COMMAND));
+        harness.run();
+        drag(&mut harness, &[mod_click], PointerButton::Primary);
+        let states = &harness.state().states;
+        assert_eq!(
+            states[..4],
+            [
+                LineState::Normal,
+                LineState::Solo,
+                LineState::Normal,
+                LineState::Solo
+            ]
+        );
+        let visuals = Visuals::dark();
+        let colours = |state| name_colours(&visuals, &crate::theme::DARK, state);
+        assert_ne!(colours(LineState::Solo), colours(LineState::Normal));
+        assert_ne!(colours(LineState::Muted), colours(LineState::Normal));
+        assert_ne!(colours(LineState::Muted), colours(LineState::Solo));
     }
 
     #[test]
@@ -580,5 +711,56 @@ mod tests {
         assert_eq!(steps(&harness), before, "undone whole");
         assert_eq!(harness.state().model.redo_name(), Some(name));
         assert!(harness.state().model.undo_name().is_none(), "one step");
+    }
+
+    #[test]
+    fn a_mute_drag_over_three_names_applies_the_firsts_new_state_as_one_step() {
+        let (mut model, _engine) = crate::app::tests::model(|_| {});
+        let uid = model.song().tracks[0].uid;
+        let before = [LineState::Normal, LineState::Solo, LineState::Normal];
+        let name = StepName {
+            key: undo::LINE_STATES,
+            pattern: None,
+            count: None,
+            line: None,
+        };
+        model.edit_lines(uid, name, before.to_vec());
+        let bench = ShowBench {
+            grid: DrumGrid::default(),
+            strings: Strings::english(),
+            model,
+        };
+        let mut harness = Harness::builder()
+            .with_max_steps(120)
+            .with_step_dt(1.0 / 60.0)
+            .build_ui_state(
+                move |ui, bench: &mut ShowBench| {
+                    let ShowBench {
+                        grid,
+                        strings,
+                        model,
+                    } = bench;
+                    show(ui, strings, grid, model, uid);
+                },
+                bench,
+            );
+        harness.run();
+        let states = |harness: &Harness<'_, ShowBench>| {
+            harness.state().model.song().tracks[0]
+                .module
+                .line_states()
+                .to_vec()
+        };
+        let points: Vec<_> = (0..3).map(|line| self::name(&harness, line)).collect();
+        drag(&mut harness, &points, PointerButton::Primary);
+        assert_eq!(states(&harness), [LineState::Muted; 3]);
+        let state = harness.state_mut();
+        let name = state.model.undo_name().expect("a step");
+        let args = [("line", "Kick".into())];
+        assert_eq!(state.strings.format(name.key, &args), "Mute or solo Kick");
+        assert_eq!(name.line, Some("Kick"));
+        state.model.undo();
+        assert_eq!(states(&harness), before, "undone whole");
+        assert_eq!(harness.state().model.redo_name(), Some(name), "one step");
     }
 }

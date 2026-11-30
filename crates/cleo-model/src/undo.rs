@@ -1,7 +1,7 @@
 use crate::Beatrice;
 use crate::clipboard::Bars;
 use cleo_engine::{BARS, NodeId, Sequence};
-use cleo_modules::Pattern;
+use cleo_modules::{LineState, Pattern};
 
 /// The catalogue keys of the model's own steps.
 pub const CLEAR_PATTERN: &str = "undo-clear-pattern";
@@ -20,6 +20,7 @@ pub const VELOCITY_NOTES: &str = "undo-velocity-notes";
 pub const DELETE_NOTES: &str = "undo-delete-notes";
 /// The drum grid's, named with its `$line`.
 pub const DRAW_HITS: &str = "undo-draw-hits";
+pub const LINE_STATES: &str = "undo-line-states";
 
 /// An undo step's name: its catalogue key, the pattern the key's `$pattern` names, the
 /// items its `$count` counts and the drum line its `$line` names (a catalogue key).
@@ -48,6 +49,8 @@ pub enum Edit {
     },
     /// Bars of the track view's rows, written where they were taken.
     Bars(Box<Bars>),
+    /// A drum machine's line states whole.
+    Lines { uid: NodeId, states: Vec<LineState> },
     /// A track's sequences whole.
     Sequences {
         uid: NodeId,

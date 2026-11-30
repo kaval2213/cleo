@@ -13,7 +13,7 @@ use cleo_engine::{
     StripId, StripSettings, StripValues, Timeline,
 };
 use cleo_module::{Midi, SampleData, Setup};
-use cleo_modules::{ModuleState, PATTERNS, Pattern};
+use cleo_modules::{LineState, ModuleState, PATTERNS, Pattern};
 use std::ops::{Range, RangeInclusive};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -655,6 +655,13 @@ impl Model {
                 Edit::Beatrice(beatrice)
             }
             Edit::Bars(bars) => Edit::Bars(Box::new(self.write_bars(*bars))),
+            Edit::Lines { uid, states } => {
+                let module = &mut self.song.track_mut(uid).module;
+                let old = module.line_states().to_vec();
+                let edit = module.set_line_states(&states);
+                self.remote.send(Command::Edit { node: uid, edit });
+                Edit::Lines { uid, states: old }
+            }
             Edit::Sequences { uid, sequences } => {
                 self.remote.send(Command::Sequences {
                     node: uid,
@@ -1334,6 +1341,11 @@ impl Model {
     pub fn edit_pattern(&mut self, uid: NodeId, index: u8, name: StepName, pattern: Pattern) {
         let patterns = vec![(index, pattern)];
         self.named_step(name, Edit::Patterns { uid, patterns });
+    }
+
+    /// A drum machine's line states replaced as one step, the drum grid's gesture.
+    pub fn edit_lines(&mut self, uid: NodeId, name: StepName, states: Vec<LineState>) {
+        self.named_step(name, Edit::Lines { uid, states });
     }
 
     /// A pattern replaced without an undo step, the panels' note editors' edit.

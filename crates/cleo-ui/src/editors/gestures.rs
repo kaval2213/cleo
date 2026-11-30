@@ -6,7 +6,7 @@ use super::playing_step;
 use cleo_engine::NodeId;
 use cleo_model::Model;
 use cleo_model::undo::StepName;
-use cleo_modules::{Lane, Pattern, PatternNote, PatternNotes};
+use cleo_modules::{Lane, LineState, Pattern, PatternNote, PatternNotes};
 use egui::{Pos2, Rect, Response, Ui};
 
 /// A value bar's grab zone about its top.
@@ -46,6 +46,11 @@ pub(crate) enum Gesture {
         level: u8,
         along: Option<Along>,
     },
+    /// A drum grid's names from the pressed line to the pointer's set to its new state.
+    Lines {
+        from: usize,
+        state: LineState,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -63,7 +68,8 @@ impl Gesture {
             | Self::Link { .. }
             | Self::Value { .. }
             | Self::Paint { .. }
-            | Self::Hits { .. } => None,
+            | Self::Hits { .. }
+            | Self::Lines { .. } => None,
         }
     }
 }
@@ -252,7 +258,8 @@ pub(crate) fn drag(
         | Gesture::Link { .. }
         | Gesture::Value { .. }
         | Gesture::Paint { .. }
-        | Gesture::Hits { .. } => {}
+        | Gesture::Hits { .. }
+        | Gesture::Lines { .. } => {}
     }
 }
 

@@ -405,6 +405,7 @@ undo-delete-notes = Delete { $count ->
    *[other] { $count } notes
 }
 undo-draw-hits = Draw hits on { $line }
+undo-line-states = Mute or solo { $line }
 
 ## Modules for the tests
 

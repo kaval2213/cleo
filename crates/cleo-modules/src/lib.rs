@@ -198,6 +198,33 @@ pub trait PatternHits {
     fn set_level(&mut self, step: u16, line: usize, level: u8);
 }
 
+/// A drum line's state in its module, which plays the solo lines while any is solo, else
+/// every line not muted. Saved as its number, an unknown one read as `Normal`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "u8", into = "u8")]
+pub enum LineState {
+    #[default]
+    Normal = 0,
+    Muted = 1,
+    Solo = 2,
+}
+
+impl From<u8> for LineState {
+    fn from(value: u8) -> Self {
+        match value {
+            1 => Self::Muted,
+            2 => Self::Solo,
+            _ => Self::Normal,
+        }
+    }
+}
+
+impl From<LineState> for u8 {
+    fn from(state: LineState) -> Self {
+        state as Self
+    }
+}
+
 /// What every module's state type does; the pattern methods are a pattern module's.
 trait State {
     fn module_type(&self) -> &'static ModuleType;
@@ -229,6 +256,16 @@ trait State {
     /// MP3), `None` when the module does not use it.
     fn sample_loaded(&self, _id: u32, _data: Arc<SampleData>) -> Option<Box<dyn Any + Send>> {
         None
+    }
+
+    /// A drum machine's, one a line of its patterns' `PatternHits::lines`.
+    fn line_states(&self) -> &[LineState] {
+        &[]
+    }
+
+    /// Returns the module's edit that plays the states, as many as `line_states`.
+    fn set_line_states(&mut self, _states: &[LineState]) -> Box<dyn Any + Send> {
+        panic!("{} has no drum lines", self.module_type().id)
     }
 
     /// Returns the module's edit that plays the pattern; `pattern` is the module's type.
@@ -337,6 +374,23 @@ impl ModuleState {
     pub fn set_pattern(&mut self, index: u8, pattern: Pattern) -> Box<dyn Any + Send> {
         assert!(self.accepts(&pattern), "a pattern of another module type");
         self.state_mut().set_pattern(index, pattern)
+    }
+
+    /// A drum machine's line states, one a line of its patterns' `PatternHits::lines`; empty
+    /// for any other module.
+    pub fn line_states(&self) -> &[LineState] {
+        self.state().line_states()
+    }
+
+    /// Writes as many states as `line_states` gives; returns the edit that makes its module play
+    /// them, for `Command::Edit`.
+    pub fn set_line_states(&mut self, states: &[LineState]) -> Box<dyn Any + Send> {
+        assert_eq!(
+            states.len(),
+            self.line_states().len(),
+            "a state a drum line",
+        );
+        self.state_mut().set_line_states(states)
     }
 
     fn state(&self) -> &dyn State {

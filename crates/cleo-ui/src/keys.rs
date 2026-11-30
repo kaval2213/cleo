@@ -343,4 +343,5 @@ pub const UNDO: &[&str] = &[
     undo::VELOCITY_NOTES,
     undo::DELETE_NOTES,
     undo::DRAW_HITS,
+    undo::LINE_STATES,
 ];

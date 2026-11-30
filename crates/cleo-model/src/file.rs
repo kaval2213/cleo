@@ -987,7 +987,7 @@ impl From<&Routing> for RoutingFile {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use cleo_modules::{Pattern, ProbeState};
+    use cleo_modules::{LineState, Pattern, ProbeState};
 
     fn path() -> &'static Path {
         Path::new("test.cleo")
@@ -1142,6 +1142,23 @@ pub(crate) mod tests {
         assert_eq!(read, song);
         assert!(!text.contains('\r'));
         assert!(text.ends_with(")\n"));
+    }
+
+    #[test]
+    fn drum_line_states_are_saved() {
+        let mut song = Song::new(120);
+        let mut probe = ModuleState::new("probe").unwrap();
+        probe.set_line_states(&[LineState::Muted, LineState::Normal, LineState::Solo]);
+        song.add(probe, "Drums");
+        let text = song_to_ron(&song, &BTreeMap::new());
+        assert_eq!(read(&text).0, song);
+        let unknown = text.replacen("lines: (1, 0, 2)", "lines: (1, 0, 9)", 1);
+        assert_ne!(unknown, text, "{text}");
+        let states = read(&unknown).0.tracks[0].module.line_states().to_vec();
+        assert_eq!(
+            states,
+            [LineState::Muted, LineState::Normal, LineState::Normal]
+        );
     }
 
     #[test]
