@@ -13,3 +13,8 @@ allow = [
     "Unlicense",
     "Zlib",
 ]
+
+# egui's bundled fonts: Hack and emoji under OFL, Ubuntu-Light under the Ubuntu font licence
+[[licenses.exceptions]]
+crate = "epaint_default_fonts"
+allow = ["OFL-1.1", "Ubuntu-font-1.0"]
