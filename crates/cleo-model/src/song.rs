@@ -78,6 +78,8 @@ pub struct Track {
     pub presets: Vec<Preset>,
     /// The preset last selected, which the preset chooser names.
     pub preset: Option<PresetId>,
+    /// Whether the module takes Beatrice's chords; the engine ignores it for a type that cannot.
+    pub follow: bool,
 }
 
 impl Track {
@@ -173,8 +175,7 @@ pub struct Beatrice {
 impl Beatrice {
     /// The step of `bar`'s `half` (0 or 1) of `pattern_at(bar)`.
     pub fn step_at(&self, bar: usize, half: usize) -> Step {
-        // shortcut: a pattern's steps follow the bar's place in its group of 4, as every
-        // selection the imports make; check against Beatrice's engine part when it lands.
+        // A pattern spans 4 bars, its steps by the bar's place in its group of 4, as she plays.
         self.patterns[usize::from(self.pattern_at(bar))][2 * (bar % 4) + half]
     }
 
@@ -185,14 +186,8 @@ impl Beatrice {
     }
 }
 
-/// The default is C major at octave 0, which transposes nothing.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct Step {
-    /// 0–11 from C.
-    pub key: u8,
-    pub minor: bool,
-    pub octave: bool,
-}
+/// A step of hers is the chord the engine sends the tracks that follow her.
+pub use cleo_module::Chord as Step;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Master {
@@ -293,6 +288,7 @@ impl Song {
             sequences: Vec::new(),
             presets: Vec::new(),
             preset: None,
+            follow: false,
         });
         uid
     }
@@ -513,5 +509,10 @@ mod tests {
         let mut expected = vec![Some(3); 8];
         expected.extend([Some(5), Some(5)]);
         assert_eq!(shown, expected);
+        let beatrice = &mut song.beatrice;
+        beatrice.score[0] = Some(3);
+        beatrice.score[8] = Some(5);
+        let shown: Vec<Option<u8>> = (0..=9).map(|bar| Some(beatrice.pattern_at(bar))).collect();
+        assert_eq!(shown, expected, "Beatrice's row");
     }
 }

@@ -119,6 +119,8 @@ impl Model {
         for track in &song.tracks {
             send_track(&mut remote, song, track);
         }
+        send_beatrice(&mut remote, &song.beatrice);
+        remote.send(Command::SelectBeatricePattern(song.beatrice.pattern));
         let master = &song.master;
         send_strip(
             &mut remote,
@@ -304,6 +306,7 @@ impl Model {
         let mut moved = false;
         let mut lanes = Vec::new();
         let mut scores = Vec::new();
+        let mut beatrice_score = false;
         let mut sequences = Vec::new();
         let recorded: Vec<Recorded> = self.remote.recorded().collect();
         // A track removed since its entries were recorded takes none.
@@ -334,8 +337,10 @@ impl Model {
                         scores.push(node);
                     }
                 }
-                // shortcut: dropped until the model writes her score and sends it back.
-                Recorded::Beatrice { .. } => {}
+                Recorded::Beatrice { bar, pattern } => {
+                    self.song.beatrice.score[usize::from(bar)] = Some(pattern);
+                    beatrice_score = true;
+                }
                 Recorded::Midi {
                     node,
                     bar,
@@ -358,8 +363,15 @@ impl Model {
                 } => learnt = Some((port, channel, controller)),
             }
         }
-        if moved || !(lanes.is_empty() && scores.is_empty() && sequences.is_empty()) {
+        if moved
+            || beatrice_score
+            || !(lanes.is_empty() && scores.is_empty() && sequences.is_empty())
+        {
             self.edits += 1;
+        }
+        if beatrice_score {
+            let score = self.song.beatrice.score.clone();
+            self.remote.send(Command::BeatriceScore(score));
         }
         for (strip, control) in lanes {
             let strip_lanes = lanes_mut(&mut self.song, strip).expect("written above");
@@ -668,11 +680,11 @@ impl Model {
                     patterns: replaced,
                 }
             }
-            // shortcut: the song's alone until Beatrice's engine part (her module's step) sends it.
             Edit::Beatrice(mut beatrice) => {
                 // Her selection is not an undo step.
                 beatrice.pattern = self.song.beatrice.pattern;
                 std::mem::swap(&mut self.song.beatrice, &mut beatrice);
+                send_beatrice(&mut self.remote, &self.song.beatrice);
                 Edit::Beatrice(beatrice)
             }
             Edit::Bars(bars) => Edit::Bars(Box::new(self.write_bars(*bars))),
@@ -698,6 +710,7 @@ impl Model {
             } => {
                 beatrice.pattern = self.song.beatrice.pattern;
                 std::mem::swap(&mut self.song.beatrice, &mut beatrice);
+                send_beatrice(&mut self.remote, &self.song.beatrice);
                 let timeline = &mut self.song.transport.timeline;
                 std::mem::swap(&mut timeline.bar_lengths, &mut *bar_lengths);
                 self.remote
@@ -1049,10 +1062,10 @@ impl Model {
                     }
                     send_track_bars(&mut self.remote, track);
                 }
-                // shortcut: the song's alone until Beatrice's engine part (her module's step)
-                // sends it.
                 Row::Beatrice => {
-                    self.song.beatrice.score[range.clone()].copy_from_slice(&written.patterns);
+                    let score = &mut self.song.beatrice.score;
+                    score[range.clone()].copy_from_slice(&written.patterns);
+                    self.remote.send(Command::BeatriceScore(score.clone()));
                 }
                 Row::Master => {
                     let lanes = &mut self.song.master.lanes;
@@ -1585,16 +1598,24 @@ impl Model {
 
     /// Not an undo step.
     pub fn select_beatrice_pattern(&mut self, pattern: u8) {
-        // shortcut: sends nothing until Beatrice's engine part (her module's step) plays it.
         let pattern = pattern.min(PATTERNS - 1);
         self.song.beatrice.pattern = pattern;
+        self.remote.send(Command::SelectBeatricePattern(pattern));
         self.edits += 1;
         self.record_static(Row::Beatrice, |bars, _| bars.patterns.fill(Some(pattern)));
     }
 
-    // shortcut: the song's alone until Beatrice's engine part (her module's step) sends it.
     pub fn set_beatrice_step(&mut self, pattern: usize, step: usize, value: BeatriceStep) {
         self.song.beatrice.patterns[pattern][step] = value;
+        let patterns = Box::new(self.song.beatrice.patterns);
+        self.remote.send(Command::BeatricePatterns(patterns));
+        self.edits += 1;
+    }
+
+    /// Whether the track takes Beatrice's chords; not an undo step.
+    pub fn set_follow(&mut self, uid: NodeId, on: bool) {
+        self.song.track_mut(uid).follow = on;
+        self.remote.send(Command::Follow { node: uid, on });
         self.edits += 1;
     }
 
@@ -1811,6 +1832,10 @@ fn send_track(remote: &mut Remote, song: &Song, track: &Track) {
         node,
         pattern: track.pattern,
     });
+    remote.send(Command::Follow {
+        node,
+        on: track.follow,
+    });
     remote.send(Command::MuteScore {
         node,
         score: track.mute_score.clone(),
@@ -1819,6 +1844,11 @@ fn send_track(remote: &mut Remote, song: &Song, track: &Track) {
         node,
         sequences: track.sequences.clone().into_boxed_slice(),
     });
+}
+
+fn send_beatrice(remote: &mut Remote, beatrice: &crate::Beatrice) {
+    remote.send(Command::BeatricePatterns(Box::new(beatrice.patterns)));
+    remote.send(Command::BeatriceScore(beatrice.score.clone()));
 }
 
 fn send_strip(remote: &mut Remote, strip: StripId, settings: StripSettings, muted: bool) {
@@ -2268,6 +2298,108 @@ mod tests {
             [(4, 3)],
             "bar 0 is held, bar 1's 3 plays on into bar 4's empty entry",
         );
+    }
+
+    #[test]
+    fn beatrices_recorded_selection_lands_in_her_score_and_plays_next_time() {
+        let (song, _) = song(100);
+        let (mut model, mut engine) = Model::new(song, setup());
+        record(&mut model);
+        run(&mut model, &mut engine, RENDER_BLOCK);
+        model.select_beatrice_pattern(3);
+        run(&mut model, &mut engine, BAR);
+        model.drain_recorded();
+        let score = &model.song().beatrice.score;
+        let entries: Vec<(usize, u8)> = (0..BARS)
+            .filter_map(|bar| Some((bar, score[bar]?)))
+            .collect();
+        assert_eq!(entries, [(0, 0), (1, 3)]);
+        model.remote().send(Command::Locate(0.0));
+        run(&mut model, &mut engine, 4 * BAR + RENDER_BLOCK);
+        let patterns: Vec<(u16, u8)> = model
+            .remote()
+            .recorded()
+            .filter_map(|recorded| match recorded {
+                Recorded::Beatrice { bar, pattern } => Some((bar, pattern)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            patterns,
+            [(4, 3)],
+            "bar 0 is held, bar 1's 3 plays on into bar 4's empty entry",
+        );
+    }
+
+    /// A Rodomonte track playing a note every sixteenth from pattern 0.
+    fn follower_song(follow: bool) -> (Song, NodeId) {
+        let mut song = Song::new(120);
+        let uid = song.add(ModuleState::new("rodomonte").unwrap(), "Bass");
+        let mut pattern = Pattern::Rodomonte(cleo_modules::RodomontePattern::default());
+        for step in 0..16 {
+            pattern.notes_mut().add(cleo_modules::PatternNote {
+                step,
+                key: 36,
+                length: 1,
+                velocity: 127,
+                flags: 0,
+            });
+        }
+        let track = song.track_mut(uid);
+        track.module.set_pattern(0, pattern);
+        track.follow = follow;
+        (song, uid)
+    }
+
+    /// The master's left channel over `blocks` render blocks of live play from bar 0, `edit`
+    /// called after the first.
+    fn play_live(song: Song, blocks: usize, edit: impl FnOnce(&mut Model)) -> Vec<f32> {
+        let (mut model, mut engine) = Model::new(song, setup());
+        model.remote().send(Command::Play);
+        let mut edit = Some(edit);
+        let (mut left, mut right) = (vec![0.0; RENDER_BLOCK], vec![0.0; RENDER_BLOCK]);
+        let mut played = Vec::new();
+        for _ in 0..blocks {
+            let now = std::time::Instant::now();
+            engine.process(&[], &mut [&mut left, &mut right], RENDER_BLOCK, now);
+            model.remote().flush();
+            played.extend_from_slice(&left);
+            if let Some(edit) = edit.take() {
+                edit(&mut model);
+            }
+        }
+        played
+    }
+
+    #[test]
+    fn beatrices_start_patterns_transpose_a_follower_by_nothing() {
+        let following = played(follower_song(true).0, StripId::Master);
+        assert!(following.iter().any(|&sample| sample != 0.0), "it sounds");
+        assert_eq!(following, played(follower_song(false).0, StripId::Master));
+    }
+
+    #[test]
+    fn beatrices_step_edited_while_playing_reaches_a_follower_at_the_next_step() {
+        let g_major = crate::Step {
+            key: 7,
+            minor: false,
+            octave: false,
+        };
+        let blocks = BAR / RENDER_BLOCK;
+        let (mut song, _) = follower_song(true);
+        let unedited = play_live(song.clone(), blocks, |_| {});
+        let edited = play_live(song.clone(), blocks, |model| {
+            model.set_beatrice_step(0, 1, g_major);
+        });
+        song.beatrice.patterns[0][1] = g_major;
+        assert_eq!(
+            edited,
+            play_live(song, blocks, |_| {}),
+            "as if built with it",
+        );
+        let half = BAR / 2;
+        assert_eq!(edited[..half], unedited[..half], "step 0 is unchanged");
+        assert_ne!(edited[half..], unedited[half..], "step 1 plays G");
     }
 
     #[test]
@@ -3154,7 +3286,7 @@ mod tests {
 
     #[test]
     fn every_edit_marks_modified() {
-        let edits: [NamedEdit; 20] = [
+        let edits: [NamedEdit; 21] = [
             ("bar pattern", |model, uid| {
                 model.set_bar_pattern(uid, 2, Some(3));
             }),
@@ -3220,6 +3352,7 @@ mod tests {
                 };
                 model.set_beatrice_step(0, 1, step);
             }),
+            ("follow", |model, uid| model.set_follow(uid, true)),
             ("sample created", |model, _| {
                 model.create_sample("Take", data(0.5, 10));
             }),

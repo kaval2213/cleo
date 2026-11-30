@@ -171,6 +171,7 @@ struct TrackFile<S> {
     presets: Vec<PresetFile>,
     /// `factory:` or `user:` and its index.
     preset: Option<String>,
+    follow: bool,
     state: S,
 }
 
@@ -202,6 +203,7 @@ impl<S: Default> Default for TrackFile<S> {
             sequences: Vec::new(),
             presets: Vec::new(),
             preset: None,
+            follow: false,
             state: S::default(),
         }
     }
@@ -644,6 +646,7 @@ fn fill_track(track: &mut Track, file: &TrackFile<StateIn>) {
         .collect();
     track.preset = (file.preset.as_deref())
         .and_then(|name| preset_id(name, module.presets.len(), track.presets.len()));
+    track.follow = file.follow;
 }
 
 /// The preset `factory:` or `user:` and an index names, `None` for an index past the presets.
@@ -705,6 +708,7 @@ fn track_file(track: &Track) -> TrackFile<StateOut<'_>> {
             PresetId::Factory(index) => format!("{FACTORY}{index}"),
             PresetId::User(index) => format!("{USER}{index}"),
         }),
+        follow: track.follow,
         state: StateOut {
             params: (module.params.iter())
                 .map(|desc| desc.id)
@@ -1138,7 +1142,9 @@ pub(crate) mod tests {
 
     #[test]
     fn song_round_trip_gives_the_same_ron() {
-        let song = full_song();
+        let mut song = full_song();
+        // Not in `full_song`: the version 1 fixture has no `follow`.
+        song.tracks[1].follow = true;
         let text = song_to_ron(&song, &BTreeMap::new());
         let (read, unknown) = read(&text);
         assert_eq!(unknown, Vec::<String>::new());
