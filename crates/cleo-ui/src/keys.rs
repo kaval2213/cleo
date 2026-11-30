@@ -154,6 +154,7 @@ keys! {
     STEP_ROWS = "step-rows",
     NOTE_ROLL = "note-roll",
     NOTE_BARS = "note-bars",
+    NOTE_VALUES = "note-values",
     NOTE_LENGTH = "note-length",
     CLOSE = "dialog-close",
     OK = "dialog-ok",

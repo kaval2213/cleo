@@ -93,6 +93,21 @@ impl Lane {
         range: 0..=127,
         steps: false,
     };
+    pub const VOLUME: Self = Self {
+        label: "lane-volume",
+        range: 0..=127,
+        steps: false,
+    };
+    pub const CUTOFF: Self = Self {
+        label: "lane-cutoff",
+        range: 0..=127,
+        steps: false,
+    };
+    pub const BALANCE: Self = Self {
+        label: "lane-balance",
+        range: 0..=127,
+        steps: false,
+    };
     /// Off or on.
     pub const ACCENT: Self = Self {
         label: "lane-accent",

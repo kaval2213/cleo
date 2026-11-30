@@ -1,6 +1,7 @@
 //! The views that edit time, each one custom widget drawn through the painter, only what is
 //! visible.
 
+mod gestures;
 pub mod note_roll;
 pub(crate) mod piano_roll;
 mod scroll_bar;

@@ -79,8 +79,15 @@ mod tests {
             let name = format!("module-{}", module_type.id);
             [format!("{name}-tooltip"), name]
         });
-        let lanes = [Lane::VELOCITY, Lane::VIBRATO, Lane::ACCENT]
-            .map(|lane| [lane.label.to_owned(), format!("{}-short", lane.label)]);
+        let lanes = [
+            Lane::VELOCITY,
+            Lane::VIBRATO,
+            Lane::ACCENT,
+            Lane::VOLUME,
+            Lane::CUTOFF,
+            Lane::BALANCE,
+        ]
+        .map(|lane| [lane.label.to_owned(), format!("{}-short", lane.label)]);
         (keys::ALL.iter().chain(keys::UNDO))
             .copied()
             .chain(descriptors)

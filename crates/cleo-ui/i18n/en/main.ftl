@@ -62,6 +62,7 @@ step-link = Link
 step-rows = Rows
 note-roll = Note roll
 note-bars = Bars
+note-values = Values
 note-length = { $bars ->
     [one] 1 bar
    *[other] { $bars } bars
@@ -72,6 +73,12 @@ lane-vibrato = Vibrato
 lane-vibrato-short = Vib
 lane-accent = Accent
 lane-accent-short = Acc
+lane-volume = Volume
+lane-volume-short = Vol
+lane-cutoff = Cutoff
+lane-cutoff-short = Cut
+lane-balance = Balance
+lane-balance-short = Bal
 piano-selection = { $count ->
     [one] 1 note, { $low }
    *[other] { $count } notes, { $low } to { $high }

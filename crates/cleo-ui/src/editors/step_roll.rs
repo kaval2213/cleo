@@ -1,14 +1,18 @@
 //! The step roll of a pattern module's panel: the pattern's first 16 steps against its keys, a
 //! row a key, scrolled by the editors' own scroll bar.
 
+use super::gestures::{
+    Editing, Gesture, Placed, Press, drag, drag_value, grab_value, next_step, note_at, press,
+    pressed,
+};
 use super::scroll_bar::{self, Scroll};
-use super::{MIN_WIDTH, black, draw_lane_name, notes_text, playing_step};
+use super::{MIN_WIDTH, black, draw_lane_name, notes_text};
 use crate::dialogs::note_name;
 use crate::theme::palette;
 use crate::{Strings, keys};
 use cleo_engine::NodeId;
 use cleo_model::Model;
-use cleo_modules::{Lane, Pattern, PatternNote, PatternNotes};
+use cleo_modules::{Lane, PatternNote, PatternNotes};
 use egui::{
     Color32, EventFilter, Id, Key, Pos2, Rect, Response, Role, Sense, Stroke, Ui, WidgetInfo, pos2,
     vec2,
@@ -21,10 +25,11 @@ const KEYS: f32 = 28.0;
 const BAR: f32 = 10.0;
 /// The rows shown unless the module's thumb resizes them.
 pub const ROWS: f32 = 24.0;
-/// A placed note's velocity.
-const VELOCITY: u8 = 96;
-/// A value bar's grab zone about its top.
-const GRAB: f32 = 4.0;
+/// A placed note: velocity 96, its lanes the module's.
+const PLACED: Placed = Placed {
+    velocity: 96,
+    values: None,
+};
 /// A value bar's drag: units a point.
 const VALUE_SPEED: f32 = 4.0;
 
@@ -37,45 +42,6 @@ pub enum Mode {
     Lane(usize),
 }
 
-/// A press's gesture, until the release.
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum Gesture {
-    /// The note placed last, by its first step and key.
-    Add {
-        at: (u16, u8),
-    },
-    /// The pressed note, at its key now.
-    Pitch {
-        at: (u16, u8),
-        velocity: u8,
-    },
-    Erase,
-    /// A link from the pressed note, by its first step and key.
-    Link {
-        from: (u16, u8),
-    },
-    /// A note's value bar: its value at the press and the press's height.
-    Value {
-        at: (u16, u8),
-        from: (u8, f32),
-    },
-    /// The step cells passed set to the pressed cell's new value.
-    Paint {
-        value: u8,
-    },
-}
-
-impl Gesture {
-    /// The key and velocity the gesture's note sounds at.
-    fn sounding(self) -> Option<(u8, u8)> {
-        match self {
-            Self::Add { at } => Some((at.1, VELOCITY)),
-            Self::Pitch { at, velocity } => Some((at.1, velocity)),
-            Self::Erase | Self::Link { .. } | Self::Value { .. } | Self::Paint { .. } => None,
-        }
-    }
-}
-
 /// What the panel keeps of its step roll between frames.
 pub struct StepRoll {
     scroll: Scroll,
@@ -83,10 +49,7 @@ pub struct StepRoll {
     pub mode: Mode,
     /// The value lane shown, the last one chosen.
     lane: usize,
-    gesture: Option<Gesture>,
-    /// The pattern a gesture edits, by its index, as it is now: taken at the press.
-    held: Option<(u8, Pattern)>,
-    sounding: Option<u8>,
+    editing: Editing,
     /// The cell the arrows move and Enter fills.
     cursor: Option<(u16, u8)>,
 }
@@ -104,9 +67,7 @@ impl StepRoll {
             rows,
             mode: Mode::Edit,
             lane: 0,
-            gesture: None,
-            held: None,
-            sounding: None,
+            editing: Editing::default(),
             cursor: None,
         }
     }
@@ -149,43 +110,19 @@ pub fn show(
     uid: NodeId,
     height: f32,
 ) -> bool {
-    let transport = model.remote().transport();
-    let (position, playing) = (transport.position(), transport.playing());
-    let track = model.song().track(uid);
-    let current = || (track.module.pattern(track.pattern)).map(|pattern| (track.pattern, pattern));
-    let Some((index, mut pattern)) = roll.held.take().or_else(current) else {
+    let Some(mut shown) = roll.editing.begin(model, uid) else {
         return false;
     };
-    let step = (playing_step(track, index, position))
-        .filter(|_| playing)
-        .and_then(|step| u16::try_from(step).ok());
-    let before = pattern.clone();
-    let piano_roll = view(ui, strings, roll, pattern.notes_mut(), step, height);
-    if pattern != before {
-        model.set_pattern(uid, index, pattern.clone());
-    }
-    sound(model, roll, uid, playing);
-    if roll.gesture.is_some() {
-        roll.held = Some((index, pattern));
-    }
+    let piano_roll = view(
+        ui,
+        strings,
+        roll,
+        shown.pattern.notes_mut(),
+        shown.step,
+        height,
+    );
+    roll.editing.end(model, uid, shown);
     piano_roll
-}
-
-/// Sounds the gesture's note while stopped, ending the one sounding before when it differs.
-fn sound(model: &mut Model, roll: &mut StepRoll, uid: NodeId, playing: bool) {
-    let wanted = (roll.gesture)
-        .and_then(Gesture::sounding)
-        .filter(|_| !playing);
-    if wanted.map(|(key, _)| key) == roll.sounding {
-        return;
-    }
-    if let Some(key) = roll.sounding.take() {
-        model.release_note(uid, key);
-    }
-    if let Some((key, velocity)) = wanted {
-        model.play_note(uid, key, velocity);
-        roll.sounding = Some(key);
-    }
 }
 
 /// The step roll `height` points high over `notes`, its value lane under it, edited by the
@@ -221,8 +158,8 @@ pub fn view(
     if let Mode::Lane(index) = roll.mode {
         roll.lane = index;
     }
-    if (roll.mode != Mode::Link) && (matches!(roll.gesture, Some(Gesture::Link { .. }))) {
-        roll.gesture = None;
+    if (roll.mode != Mode::Link) && (matches!(roll.editing.gesture, Some(Gesture::Link { .. }))) {
+        roll.editing.gesture = None;
     }
     let width = KEYS + f32::from(STEPS) * STEP + BAR;
     let spacing = ui.spacing().item_spacing.y;
@@ -259,7 +196,7 @@ pub fn view(
         value_lane(ui, strings, roll, notes, (lane, chosen), rect);
     }
     let (down, pointer) = ui.input(|input| (input.pointer.any_down(), input.pointer.latest_pos()));
-    let link = match (roll.gesture, pointer) {
+    let link = match (roll.editing.gesture, pointer) {
         (Some(Gesture::Link { from }), Some(pos)) => {
             let over = Some(pos).filter(|pos| layout.steps.contains(*pos));
             let target = over.and_then(|pos| link_target(notes, from, cell(layout, shown, pos)));
@@ -272,7 +209,7 @@ pub fn view(
             let slid = (target.flags & PatternNote::SLIDE) != 0;
             notes.set_slide((target.step, target.key), !slid);
         }
-        roll.gesture = None;
+        roll.editing.gesture = None;
     }
     draw(ui, layout, shown, notes, playing, link.filter(|_| down));
     if let (true, Some(at)) = (response.has_focus(), roll.cursor) {
@@ -295,100 +232,26 @@ fn edit(
     notes: &mut dyn PatternNotes,
     cell_at: impl Fn(Pos2) -> (u16, u8),
 ) -> bool {
-    let (primary, secondary, shift, pointer) = ui.input(|input| {
-        let pointer = &input.pointer;
-        (
-            pointer.primary_pressed(),
-            pointer.secondary_pressed(),
-            input.modifiers.shift,
-            pointer.latest_pos(),
-        )
-    });
-    let pressed = ((primary) || (secondary)) && (response.is_pointer_button_down_on());
-    if let (true, Some(pos)) = (pressed, response.interact_pointer_pos()) {
-        if (primary) && (shift) {
-            return true;
+    match pressed(ui, response) {
+        Some(Press::PianoRoll) => return true,
+        Some(Press::At { pos, secondary }) => {
+            let at = cell_at(pos);
+            roll.cursor = Some(at);
+            roll.editing.gesture = if (!secondary) && (roll.mode == Mode::Link) {
+                note_at(notes, at).map(|note| Gesture::Link {
+                    from: (note.step, note.key),
+                })
+            } else {
+                Some(press(notes, at, secondary, PLACED))
+            };
         }
-        let at = cell_at(pos);
-        response.request_focus();
-        roll.cursor = Some(at);
-        roll.gesture = if secondary {
-            Some(Gesture::Erase)
-        } else if roll.mode == Mode::Link {
-            note_at(notes, at).map(|note| Gesture::Link {
-                from: (note.step, note.key),
-            })
-        } else {
-            Some(press(notes, at))
-        };
+        None => {}
     }
-    if let (Some(gesture), Some(pos)) = (roll.gesture.as_mut(), pointer) {
-        drag(gesture, notes, cell_at(pos));
+    let pointer = ui.input(|input| input.pointer.latest_pos());
+    if let (Some(gesture), Some(pos)) = (roll.editing.gesture.as_mut(), pointer) {
+        drag(gesture, notes, cell_at(pos), PLACED);
     }
     false
-}
-
-/// A press on a note takes its pitch; on an empty cell it places a note.
-fn press(notes: &mut dyn PatternNotes, at: (u16, u8)) -> Gesture {
-    if let Some(note) = note_at(notes, at) {
-        Gesture::Pitch {
-            at: (note.step, note.key),
-            velocity: note.velocity,
-        }
-    } else {
-        notes.add(placed(at));
-        Gesture::Add { at }
-    }
-}
-
-/// The gesture with the pointer over the cell `(step, key)`.
-fn drag(gesture: &mut Gesture, notes: &mut dyn PatternNotes, (step, key): (u16, u8)) {
-    match gesture {
-        Gesture::Add { at } if key != at.1 => {
-            if note_at(notes, (step, key)).is_none() {
-                notes.add(placed((step, key)));
-                *at = (step, key);
-            }
-        }
-        Gesture::Add { at } if notes.lengths() => {
-            notes.resize(*at, step.saturating_sub(at.0) + 1);
-        }
-        Gesture::Pitch { at, .. }
-            if (key != at.1)
-                && (!(notes.notes().iter()).any(|note| (note.step, note.key) == (at.0, key))) =>
-        {
-            notes.move_note(*at, (at.0, key));
-            at.1 = key;
-        }
-        Gesture::Erase => {
-            if let Some(note) = note_at(notes, (step, key)) {
-                delete(notes, note);
-            }
-        }
-        Gesture::Add { .. }
-        | Gesture::Pitch { .. }
-        | Gesture::Link { .. }
-        | Gesture::Value { .. }
-        | Gesture::Paint { .. } => {}
-    }
-}
-
-/// Deletes the note; the note sliding from it then plays with its attack.
-fn delete(notes: &mut dyn PatternNotes, note: PatternNote) {
-    let next = next_step(notes, note.step);
-    notes.delete((note.step, note.key));
-    for after in notes.notes() {
-        if (Some(after.step) == next) && ((after.flags & PatternNote::SLIDE) != 0) {
-            notes.set_slide((after.step, after.key), false);
-        }
-    }
-}
-
-/// The first step after `step` where a note starts.
-fn next_step(notes: &dyn PatternNotes, step: u16) -> Option<u16> {
-    (notes.notes().into_iter())
-        .map(|note| note.step)
-        .find(|&start| start > step)
 }
 
 /// The note under the cell `at` that a link from the note at `from` reaches: one starting at
@@ -427,30 +290,13 @@ fn keyboard(ui: &Ui, id: Id, roll: &mut StepRoll, notes: &mut dyn PatternNotes) 
         key = key.saturating_sub(1).max(*range.start());
     }
     if (pressed(Key::Enter)) && (note_at(notes, (step, key)).is_none()) {
-        notes.add(placed((step, key)));
+        press(notes, (step, key), false, PLACED);
     }
     if roll.cursor.is_some_and(|(_, old)| old != key) {
         let row = f32::from(*range.end() - key);
         scroll.offset = scroll.offset.min(row).max(row - rows + 1.0);
     }
     roll.cursor = Some((step, key));
-}
-
-fn placed((step, key): (u16, u8)) -> PatternNote {
-    PatternNote {
-        step,
-        key,
-        length: 1,
-        velocity: VELOCITY,
-        flags: 0,
-    }
-}
-
-/// The note covering the cell, the last drawn where several do.
-fn note_at(notes: &dyn PatternNotes, (step, key): (u16, u8)) -> Option<PatternNote> {
-    (notes.notes().into_iter().rev()).find(|note| {
-        (note.key == key) && ((note.step..note.step + note.length.max(1)).contains(&step))
-    })
 }
 
 /// The shown cell under a point, the point held to the shown steps and rows.
@@ -602,38 +448,20 @@ fn value_lane(
         response.is_pointer_button_down_on(),
         response.interact_pointer_pos(),
     ) {
-        roll.gesture = if lane.steps {
+        roll.editing.gesture = if lane.steps {
             let on = notes.value((step_at(pos), 0), index) > low;
             Some(Gesture::Paint {
                 value: if on { low } else { high },
             })
         } else {
-            (bars(notes, (index, lane), cells).into_iter().rev())
-                .find(|(_, bar)| {
-                    let grab = bar.top() - GRAB..=bar.top() + GRAB;
-                    (bar.x_range().contains(pos.x)) && (grab.contains(&pos.y))
-                })
-                .map(|(note, _)| Gesture::Value {
-                    at: (note.step, note.key),
-                    from: (notes.value((note.step, note.key), index), pos.y),
-                })
+            grab_value(notes, index, &bars(notes, (index, lane), cells), pos)
         };
     }
-    match (roll.gesture, pointer) {
+    match (roll.editing.gesture, pointer) {
         (Some(Gesture::Paint { value }), Some(pos)) => {
             notes.set_value((step_at(pos), 0), index, value);
         }
-        (
-            Some(Gesture::Value {
-                at,
-                from: (value, y),
-            }),
-            Some(pos),
-        ) => {
-            let moved = f32::from(value) + (y - pos.y) * VALUE_SPEED;
-            let value = moved.round().clamp(f32::from(low), f32::from(high)) as u8;
-            notes.set_value(at, index, value);
-        }
+        (Some(gesture), Some(pos)) => drag_value(gesture, notes, (index, lane), pos.y, VALUE_SPEED),
         _ => {}
     }
     draw_lane(ui, notes, (index, lane), cells);
@@ -695,6 +523,7 @@ fn draw_lane(ui: &Ui, notes: &dyn PatternNotes, (index, lane): (usize, &Lane), c
 mod tests {
     use super::*;
     use cleo_engine::{Command, Engine};
+    use cleo_modules::Pattern;
     use egui::{Event, Modifiers, PointerButton};
     use egui_kittest::Harness;
     use egui_kittest::kittest::Queryable;
@@ -889,7 +718,7 @@ mod tests {
             step,
             key,
             length,
-            velocity: VELOCITY,
+            velocity: PLACED.velocity,
             flags: 0,
         }
     }
@@ -1068,7 +897,7 @@ mod tests {
         let points = [(2, 30), (9, 40)].map(|cell| at(&harness, cell));
         drag(&mut harness, &points, PointerButton::Primary);
         assert!(harness.state().notes.slid().is_empty(), "off a target");
-        assert_eq!(harness.state().roll.gesture, None);
+        assert_eq!(harness.state().roll.editing.gesture, None);
 
         let (from, to) = (at(&harness, (2, 30)), at(&harness, (6, 32)));
         harness.hover_at(from);
@@ -1294,10 +1123,10 @@ mod tests {
         harness.hover_at(pressed);
         button(&mut harness, pressed, PointerButton::Primary, true);
         assert!(sounds(&mut harness), "on at the press");
-        assert_eq!(harness.state().roll.sounding, Some(5));
+        assert_eq!(harness.state().roll.editing.sounding, Some(5));
         harness.hover_at(probe_at(&harness, (3, 8)));
         assert!(sounds(&mut harness), "the new pitch sounds");
-        assert_eq!(harness.state().roll.sounding, Some(8), "a new note");
+        assert_eq!(harness.state().roll.editing.sounding, Some(8), "a new note");
         button(&mut harness, pressed, PointerButton::Primary, false);
         assert!(!sounds(&mut harness), "off at the release");
 
@@ -1308,7 +1137,11 @@ mod tests {
         button(&mut harness, pressed, PointerButton::Primary, true);
         harness.run();
         assert_eq!(probe_steps(&harness, 0)[6], Some(5), "placed while playing");
-        assert_eq!(harness.state().roll.sounding, None, "silent while playing");
+        assert_eq!(
+            harness.state().roll.editing.sounding,
+            None,
+            "silent while playing"
+        );
         button(&mut harness, pressed, PointerButton::Primary, false);
         harness.run();
     }
