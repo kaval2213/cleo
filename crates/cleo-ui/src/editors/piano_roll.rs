@@ -1,6 +1,8 @@
 //! The bottom panel's Piano roll tab: one MIDI sequence or pattern at a time, its notes against
 //! the keys.
 
+mod velocity;
+
 use super::{MIN_WIDTH, Zoom, ZoomWheel, edge_scroll, visible, zoom_buttons, zoomed_offset};
 use crate::dialogs::{bar_name, note_name};
 use crate::state::{PianoZoom, UiState};
@@ -695,6 +697,9 @@ fn write(pattern: &mut dyn PatternNotes, before: &[Note], after: &[Note]) {
                 if from.length != to.length {
                     pattern.resize(at(to), to.length as u16);
                 }
+                if from.velocity != to.velocity {
+                    pattern.set_velocity(at(to), to.velocity);
+                }
             }
         }
     }
@@ -834,6 +839,7 @@ pub(crate) struct PianoRoll {
     /// What the selection is of: another shown clears it.
     selected_in: Option<Target>,
     editing: Option<Editing>,
+    velocity: Option<velocity::Dragging>,
     /// The key the piano roll sounds through a track.
     sounding: Option<(NodeId, u8)>,
     /// The frame time of the last edge scroll, while a gesture is past the view's edge.
@@ -958,7 +964,9 @@ pub(crate) fn show(
         view.selected_in = view.shown;
     }
     let fixed_grid = matches!(view.shown, Some(Target::Pattern { .. }));
-    ui.horizontal(|ui| tool_bar(ui, song, strings, view, fixed_grid));
+    let velocity_shown = &mut state.piano_velocity;
+    ui.horizontal(|ui| tool_bar(ui, song, strings, (view, velocity_shown), fixed_grid));
+    let lane_shown = state.piano_velocity;
     let target = view.shown;
     let content = target.and_then(|target| target.content(song));
     let full = ui.available_rect_before_wrap();
@@ -966,20 +974,14 @@ pub(crate) fn show(
     // shortcut: a drawn note takes the track's MIDI input channel, else channel 1, until a
     // sequence knows its own channel.
     let drawn_channel = channel.unwrap_or(0);
-    let names = content
-        .as_ref()
-        .map_or(Names::Keys, |content| content.names(channel));
+    let names = (content.as_ref()).map_or(Names::Keys, |content| content.names(channel));
     let zoom = match &content {
         Some(content) => content.zoom(state),
         None => &mut state.piano_sequence,
     };
     let labelled = (!matches!(names, Names::Keys)) && (zoom.row >= NAMES);
     let key_width = if labelled { NAMED_KEYS } else { KEYS };
-    let bottom = ui.spacing().interact_size.y;
-    let notes = Rect::from_min_max(
-        pos2(full.left() + key_width, full.top() + RULER),
-        pos2(full.right(), full.bottom() - bottom),
-    );
+    let [notes, lane, buttons] = areas(ui, full, key_width, lane_shown);
     let text =
         (content.as_ref()).and_then(|content| view.selection_text(&content.sequence, strings));
     let enter = (model.owner() == Some(Owner::Notes))
@@ -993,7 +995,7 @@ pub(crate) fn show(
         strings,
         view,
         zoom,
-        (notes, full),
+        (notes, buttons),
         (content.as_ref(), sized),
     );
     let zoom = *zoom;
@@ -1041,16 +1043,35 @@ pub(crate) fn show(
     let held_key = held_key(ui, column, view.offset.y, zoom.row, keys);
     draw_keys(ui, strings, column, (view.offset.y, zoom.row), keys, names);
     let ruled = Rect::from_x_y_ranges(notes.x_range(), full.top()..=notes.top());
-    if let Some(content) = &content {
+    let mut velocity_edit = (false, None);
+    if let (Some(target), Some(content), Some(scale)) = (target, &content, scale) {
         draw_ruler(ui, ruled, view.offset.x, zoom.bar, &content.sequence);
+        let lane_column = Rect::from_x_y_ranges(column.x_range(), lane.y_range());
+        let shown = (target, &*content.sequence, scale);
+        velocity_edit = velocity::show(ui, strings, view, (lane, lane_column), shown);
     }
     drop(content);
     let (pressed, commit) = output.inner.inner;
-    if let Some(commit) = commit {
+    let pressed = (pressed) || (velocity_edit.0);
+    for commit in [commit, velocity_edit.1].into_iter().flatten() {
         commit.apply(model);
     }
     sound(model, view, target, held_key);
     pressed
+}
+
+/// The note area right of the key column and under the ruler, the velocity lane under it
+/// (no height when hidden), the zoom buttons' row at the bottom.
+fn areas(ui: &Ui, full: Rect, key_width: f32, lane_shown: bool) -> [Rect; 3] {
+    let lane = if lane_shown { velocity::HEIGHT } else { 0.0 };
+    let bottom = ui.spacing().interact_size.y;
+    let notes = Rect::from_min_max(
+        pos2(full.left() + key_width, full.top() + RULER),
+        pos2(full.right(), full.bottom() - bottom - lane),
+    );
+    let lane = Rect::from_x_y_ranges(notes.x_range(), notes.bottom()..=notes.bottom() + lane);
+    let buttons = Rect::from_min_max(pos2(notes.left(), lane.bottom()), full.max);
+    [notes, lane, buttons]
 }
 
 /// The scale of what is shown and the note area's size.
@@ -1257,9 +1278,15 @@ fn describe(response: &Response, strings: &Strings, text: Option<&str>) {
     });
 }
 
-/// The tools, the grid (a pattern's `fixed` to its steps), Previous, the history, Next, the
-/// track chooser.
-fn tool_bar(ui: &mut Ui, song: &Song, strings: &Strings, view: &mut PianoRoll, fixed: bool) {
+/// The tools, the velocity lane's toggle, the grid (a pattern's `fixed` to its steps),
+/// Previous, the history, Next, the track chooser.
+fn tool_bar(
+    ui: &mut Ui,
+    song: &Song,
+    strings: &Strings,
+    (view, velocity): (&mut PianoRoll, &mut bool),
+    fixed: bool,
+) {
     for (tool, key) in [
         (Tool::Draw, keys::PIANO_DRAW),
         (Tool::Erase, keys::PIANO_ERASE),
@@ -1267,6 +1294,7 @@ fn tool_bar(ui: &mut Ui, song: &Song, strings: &Strings, view: &mut PianoRoll, f
     ] {
         ui.selectable_value(&mut view.tool, tool, strings.get(key));
     }
+    ui.toggle_value(velocity, strings.get(keys::PIANO_VELOCITY));
     let grid = if fixed { Grid::Sixteenth } else { view.grid };
     let picked = ui.add_enabled_ui(!fixed, |ui| {
         ComboBox::from_id_salt("piano grid")
@@ -1374,14 +1402,13 @@ fn scroll(
     strings: &Strings,
     view: &mut PianoRoll,
     zoom: &mut PianoZoom,
-    (notes, full): (Rect, Rect),
+    (notes, buttons): (Rect, Rect),
     (content, sized): (Option<&Content<'_>>, bool),
 ) -> Option<Vec2> {
     let mut asked = view.wheel.take(ui, notes).map(|zoom| {
         let pointer = ui.ctx().pointer_hover_pos().unwrap_or(notes.center());
         (zoom, pointer - notes.min)
     });
-    let buttons = Rect::from_min_max(pos2(notes.left(), notes.bottom()), full.max);
     if let (Some(zoomed), _) = zoom_buttons(ui, strings, buttons) {
         asked = Some((zoomed, notes.size() / 2.0));
     }
@@ -1619,6 +1646,16 @@ fn draw_keys(
             painter.text(at, Align2::LEFT_CENTER, text, font.clone(), ink);
         }
     }
+}
+
+/// A lane's name in the key column beside it.
+fn draw_lane_name(ui: &Ui, rect: Rect, name: &str) {
+    let painter = ui.painter().with_clip_rect(rect);
+    let visuals = ui.visuals();
+    painter.rect_filled(rect, 0.0, visuals.faint_bg_color);
+    let at = pos2(rect.left() + 2.0, rect.top() + 2.0);
+    let font = FontId::proportional(11.0);
+    painter.text(at, Align2::LEFT_TOP, name, font, visuals.text_color());
 }
 
 /// Each bar's name from the sequence's first bar.
@@ -2060,7 +2097,7 @@ mod tests {
     #[test]
     fn every_piano_roll_edit_marks_the_song_modified() {
         let held = point(8.25, 60);
-        let edits: [(&str, Step); 5] = [
+        let edits: [(&str, Step); 6] = [
             ("Draw 1 note", |harness| {
                 gesture(harness, Tool::Draw, point(2.5, 62), point(4.5, 62));
             }),
@@ -2072,6 +2109,25 @@ mod tests {
             }),
             ("Delete 1 note", |harness| {
                 gesture(harness, Tool::Erase, point(0.5, 60), point(9.0, 60));
+            }),
+            ("Set velocity of 1 note", |harness| {
+                let lane = harness
+                    .get_by_role_and_label(Role::Group, "Velocity")
+                    .rect();
+                let grid = harness
+                    .get_by_role_and_label(Role::Grid, "Piano roll")
+                    .rect();
+                let top = velocity::HEIGHT * (1.0 - f32::from(HELD.velocity) / 127.0);
+                let from = pos2(grid.left() + 8.0 * 8.0 + 1.0, lane.top() + top + 1.0);
+                harness.event(Event::PointerMoved(from));
+                harness.event(button(from, true));
+                harness.run();
+                let to = from - vec2(0.0, 10.0);
+                harness.event(Event::PointerMoved(to));
+                harness.run();
+                harness.event(button(to, false));
+                harness.run();
+                assert_eq!(notes(harness)[0].velocity, HELD.velocity + 10);
             }),
             ("Delete 1 note", |harness| {
                 harness.key_press_modifiers(Modifiers::COMMAND, Key::A);
@@ -2322,6 +2378,12 @@ mod tests {
         fn resize(&mut self, at: (u16, u8), length: u16) {
             if let Some(note) = self.take(at) {
                 self.add(PatternNote { length, ..note });
+            }
+        }
+
+        fn set_velocity(&mut self, at: (u16, u8), velocity: u8) {
+            if let Some(note) = self.take(at) {
+                self.add(PatternNote { velocity, ..note });
             }
         }
 

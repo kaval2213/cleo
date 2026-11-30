@@ -16,6 +16,7 @@ pub const IMPORT_ROMANTEXT: &str = "undo-import-romantext";
 pub const DRAW_NOTES: &str = "undo-draw-notes";
 pub const MOVE_NOTES: &str = "undo-move-notes";
 pub const RESIZE_NOTES: &str = "undo-resize-notes";
+pub const VELOCITY_NOTES: &str = "undo-velocity-notes";
 pub const DELETE_NOTES: &str = "undo-delete-notes";
 
 /// An undo step's name: its catalogue key, the pattern the key's `$pattern` names and the

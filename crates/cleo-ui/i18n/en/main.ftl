@@ -46,6 +46,7 @@ piano-pattern = { $track } · Pattern { $pattern }
 piano-draw = Draw
 piano-erase = Erase
 piano-select = Select
+piano-velocity = Velocity
 piano-selection = { $count ->
     [one] 1 note, { $low }
    *[other] { $count } notes, { $low } to { $high }
@@ -349,6 +350,10 @@ undo-move-notes = Move { $count ->
    *[other] { $count } notes
 }
 undo-resize-notes = Resize { $count ->
+    [one] 1 note
+   *[other] { $count } notes
+}
+undo-velocity-notes = Set velocity of { $count ->
     [one] 1 note
    *[other] { $count } notes
 }

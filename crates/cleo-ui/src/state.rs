@@ -37,6 +37,8 @@ pub struct UiState {
     pub piano_sequence: PianoZoom,
     pub piano_pattern: PianoZoom,
     pub piano_lines: PianoZoom,
+    /// The piano roll's velocity lane shown.
+    pub piano_velocity: bool,
     /// The browser's sample folders, in the order added.
     pub favourites: Vec<PathBuf>,
     /// The last author, e-mail and website confirmed in Song properties, for a new song's
@@ -112,6 +114,7 @@ impl Default for UiState {
                 bar: 512.0,
                 row: 16.0,
             },
+            piano_velocity: true,
             favourites: Vec::new(),
             last_author: String::new(),
             last_email: String::new(),

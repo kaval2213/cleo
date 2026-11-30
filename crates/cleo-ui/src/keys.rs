@@ -138,6 +138,7 @@ keys! {
     PIANO_ERASE = "piano-erase",
     PIANO_SELECT = "piano-select",
     PIANO_SELECTION = "piano-selection",
+    PIANO_VELOCITY = "piano-velocity",
     CLOSE = "dialog-close",
     OK = "dialog-ok",
     CANCEL = "dialog-cancel",
@@ -317,5 +318,6 @@ pub const UNDO: &[&str] = &[
     undo::DRAW_NOTES,
     undo::MOVE_NOTES,
     undo::RESIZE_NOTES,
+    undo::VELOCITY_NOTES,
     undo::DELETE_NOTES,
 ];

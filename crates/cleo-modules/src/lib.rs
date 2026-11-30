@@ -85,6 +85,7 @@ pub trait PatternNotes {
     /// Moves the note at `(step, key)` with what the pattern keeps of it.
     fn move_note(&mut self, from: (u16, u8), to: (u16, u8));
     fn resize(&mut self, at: (u16, u8), length: u16);
+    fn set_velocity(&mut self, at: (u16, u8), velocity: u8);
     fn delete(&mut self, at: (u16, u8));
 }
 

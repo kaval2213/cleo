@@ -142,6 +142,8 @@ impl PatternNotes for [Option<u8>; STEPS] {
     /// Every note is one step long.
     fn resize(&mut self, _at: (u16, u8), _length: u16) {}
 
+    fn set_velocity(&mut self, _at: (u16, u8), _velocity: u8) {}
+
     fn delete(&mut self, (step, key): (u16, u8)) {
         if let Some(held) = self.get_mut(usize::from(step))
             && *held == Some(key)
