@@ -153,6 +153,16 @@ pub(crate) fn visible(range: egui::Rangef, size: f32, count: usize) -> Range<usi
     first.min(count)..end.min(count)
 }
 
+/// A lane's name in the key column beside it.
+pub(crate) fn draw_lane_name(ui: &Ui, rect: Rect, name: &str) {
+    let painter = ui.painter().with_clip_rect(rect);
+    let visuals = ui.visuals();
+    painter.rect_filled(rect, 0.0, visuals.faint_bg_color);
+    let at = egui::pos2(rect.left() + 2.0, rect.top() + 2.0);
+    let font = egui::FontId::proportional(11.0);
+    painter.text(at, egui::Align2::LEFT_TOP, name, font, visuals.text_color());
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

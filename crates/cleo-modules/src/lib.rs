@@ -64,8 +64,41 @@ pub struct PatternNote {
     pub key: u8,
     pub length: u16,
     pub velocity: u8,
-    /// The module's own, such as a slide or an accent.
+    /// The module's own, such as `SLIDE`.
     pub flags: u8,
+}
+
+impl PatternNote {
+    /// The note glides from the note before it, the gate held.
+    pub const SLIDE: u8 = 1;
+}
+
+/// A pattern's value lane: a value of each note, or of each step whether it holds a note.
+#[derive(Debug)]
+pub struct Lane {
+    /// Its catalogue key; `<label>-short` names the lane's column.
+    pub label: &'static str,
+    pub range: RangeInclusive<u8>,
+    pub steps: bool,
+}
+
+impl Lane {
+    pub const VELOCITY: Self = Self {
+        label: "lane-velocity",
+        range: 1..=127,
+        steps: false,
+    };
+    pub const VIBRATO: Self = Self {
+        label: "lane-vibrato",
+        range: 0..=127,
+        steps: false,
+    };
+    /// Off or on.
+    pub const ACCENT: Self = Self {
+        label: "lane-accent",
+        range: 0..=1,
+        steps: true,
+    };
 }
 
 /// What a pattern holds as notes: each module's pattern says what it stores. A note is found
@@ -85,6 +118,24 @@ pub trait PatternNotes {
     fn lengths(&self) -> bool {
         false
     }
+
+    /// Whether a note can slide from the note before it (`PatternNote::SLIDE`).
+    fn slides(&self) -> bool {
+        false
+    }
+
+    fn set_slide(&mut self, _at: (u16, u8), _on: bool) {}
+
+    fn lanes(&self) -> &'static [Lane] {
+        &[]
+    }
+
+    /// The value in `lanes()[lane]` of the note at `at`, or of the step `at.0` in a step lane.
+    fn value(&self, _at: (u16, u8), _lane: usize) -> u8 {
+        0
+    }
+
+    fn set_value(&mut self, _at: (u16, u8), _lane: usize, _value: u8) {}
 
     fn add(&mut self, note: PatternNote);
     /// Moves the note at `(step, key)` with what the pattern keeps of it.

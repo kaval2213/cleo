@@ -5,8 +5,8 @@ mod control_lane;
 mod velocity;
 
 use super::{
-    MIN_WIDTH, Zoom, ZoomWheel, black, draw_cursor, edge_scroll, playing_step, visible,
-    zoom_buttons, zoomed_offset,
+    MIN_WIDTH, Zoom, ZoomWheel, black, draw_cursor, draw_lane_name, edge_scroll, playing_step,
+    visible, zoom_buttons, zoomed_offset,
 };
 use crate::browser::module_name;
 use crate::dialogs::{bar_name, note_name};
@@ -1951,16 +1951,6 @@ fn draw_keys(
             painter.text(at, Align2::LEFT_CENTER, text, font.clone(), ink);
         }
     }
-}
-
-/// A lane's name in the key column beside it.
-fn draw_lane_name(ui: &Ui, rect: Rect, name: &str) {
-    let painter = ui.painter().with_clip_rect(rect);
-    let visuals = ui.visuals();
-    painter.rect_filled(rect, 0.0, visuals.faint_bg_color);
-    let at = pos2(rect.left() + 2.0, rect.top() + 2.0);
-    let font = FontId::proportional(11.0);
-    painter.text(at, Align2::LEFT_TOP, name, font, visuals.text_color());
 }
 
 /// The ruler from `top` to the notes and the cursor down through the lowest lane; the song

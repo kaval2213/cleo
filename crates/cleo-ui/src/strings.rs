@@ -60,7 +60,7 @@ mod tests {
     use super::*;
     use crate::keys;
     use cleo_module::Steps;
-    use cleo_modules::MODULE_TYPES;
+    use cleo_modules::{Lane, MODULE_TYPES};
     use fluent_bundle::FluentResource;
     use fluent_syntax::ast::Entry;
     use std::collections::BTreeSet;
@@ -79,11 +79,14 @@ mod tests {
             let name = format!("module-{}", module_type.id);
             [format!("{name}-tooltip"), name]
         });
+        let lanes = [Lane::VELOCITY, Lane::VIBRATO, Lane::ACCENT]
+            .map(|lane| [lane.label.to_owned(), format!("{}-short", lane.label)]);
         (keys::ALL.iter().chain(keys::UNDO))
             .copied()
             .chain(descriptors)
             .map(str::to_owned)
             .chain(modules)
+            .chain(lanes.into_iter().flatten())
             .collect()
     }
 

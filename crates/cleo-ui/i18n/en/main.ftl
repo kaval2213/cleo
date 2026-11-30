@@ -60,6 +60,12 @@ step-roll = Step roll
 step-edit = Edit
 step-link = Link
 step-rows = Rows
+lane-velocity = Velocity
+lane-velocity-short = Vel
+lane-vibrato = Vibrato
+lane-vibrato-short = Vib
+lane-accent = Accent
+lane-accent-short = Acc
 piano-selection = { $count ->
     [one] 1 note, { $low }
    *[other] { $count } notes, { $low } to { $high }
