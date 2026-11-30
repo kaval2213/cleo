@@ -17,7 +17,7 @@ pub use angelica::{
     AngelicaPattern, AngelicaState, ROWS as ANGELICA_ROWS, Step as AngelicaStep,
     TRANSPOSE as ANGELICA_TRANSPOSE, width as angelica_width,
 };
-pub use astolfo::{AstolfoState, Wavetable};
+pub use astolfo::AstolfoState;
 pub use ferrau::{FerrauPattern, FerrauState};
 pub use note_block::{Note, NotePattern};
 #[cfg(any(test, feature = "test-module"))]

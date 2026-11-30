@@ -4,10 +4,10 @@
 //! second envelope moves.
 
 use crate::rodomonte::{
-    Oscillator, SlewedLowPass, attack_s, decay_tau_s, key_hz, log_curve, position,
+    Oscillator, SlewedFilter, attack_s, decay_tau_s, key_hz, log_curve, position,
 };
 use crate::{PATTERNS, Pattern, PatternNote, PatternNotes, State, exp_curve};
-use cleo_dsp::{AttackDecay, AttackDecayRates, BlepTable, Smoother};
+use cleo_dsp::{AttackDecay, AttackDecayRates, BlepTable, Response, Smoother};
 use cleo_module::{Block, EventKind, Kind, Midi, Module, ModuleType, ParamDesc, Setup, Steps};
 use serde::{Deserialize, Serialize};
 use std::any::Any;
@@ -373,7 +373,7 @@ struct Angelica {
     steps_left: usize,
     modulation: AttackDecay,
     roll_off: RollOff,
-    filter: SlewedLowPass,
+    filter: SlewedFilter,
 }
 
 impl Angelica {
@@ -417,7 +417,12 @@ impl Angelica {
             steps_left: 0,
             modulation: AttackDecay::default(),
             roll_off: RollOff::new(fs),
-            filter: SlewedLowPass::new(cutoff(params[CUTOFF]), q(params[RESONANCE]), fs),
+            filter: SlewedFilter::new(
+                Response::LowPass,
+                cutoff(params[CUTOFF]),
+                q(params[RESONANCE]),
+                fs,
+            ),
         }
     }
 
@@ -983,7 +988,8 @@ mod tests {
         ];
         for (i, stated) in stated.into_iter().enumerate() {
             let position = (16 * i).min(127) as f32;
-            let omega = SlewedLowPass::new(cutoff(position), 1.0, 44100.0).omega();
+            let omega =
+                SlewedFilter::new(Response::LowPass, cutoff(position), 1.0, 44100.0).omega();
             let hz = heard_hz(omega);
             assert!(
                 (hz / stated - 1.0).abs() < 0.01,

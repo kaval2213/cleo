@@ -376,21 +376,29 @@ impl Oscillator {
     }
 }
 
-/// Low-pass Filter's resonant low-pass: an `Svf` at the Hz heard of an analog ω that follows its
-/// target at most 5541.77 rad/s a chunk of the original.
-pub(crate) struct SlewedLowPass {
+/// Low-pass Filter's resonant filter: an `Svf` in a response at the Hz heard of an analog ω that
+/// follows its target at most 5541.77 rad/s a chunk of the original.
+pub(crate) struct SlewedFilter {
+    response: Response,
     omega: f64,
     svf: Svf,
 }
 
-impl SlewedLowPass {
+impl SlewedFilter {
     /// `cutoff` from 0 to 1.
-    pub(crate) fn new(cutoff: f64, q: f64, fs: f64) -> Self {
-        let omega = OMEGA_MIN + OMEGA_RANGE * cutoff;
+    pub(crate) fn new(response: Response, cutoff: f64, q: f64, fs: f64) -> Self {
+        let omega = OMEGA_MIN + OMEGA_RANGE * cutoff.clamp(0.0, 1.0);
         Self {
+            response,
             omega,
-            svf: Svf::new(Response::LowPass, heard_hz(omega), q, fs),
+            svf: Svf::new(response, heard_hz(omega), q, fs),
         }
+    }
+
+    /// Takes the response at once.
+    pub(crate) fn set_response(&mut self, response: Response, q: f64, fs: f64) {
+        self.response = response;
+        self.svf.set(response, heard_hz(self.omega), q, fs);
     }
 
     /// `cutoff` is clamped to 0 to 1; `q_moved` says whether Q changed since the last sample.
@@ -400,7 +408,7 @@ impl SlewedLowPass {
         let step = (target - self.omega).clamp(-slew, slew);
         self.omega += step;
         if q_moved || (step.abs() > 0.0) {
-            self.svf.set(Response::LowPass, heard_hz(self.omega), q, fs);
+            self.svf.set(self.response, heard_hz(self.omega), q, fs);
         }
         self.svf.tick(x)
     }
@@ -441,7 +449,7 @@ struct Rodomonte {
     glide: Glide,
     key: f64,
     oscillator: Oscillator,
-    filter: SlewedLowPass,
+    filter: SlewedFilter,
 }
 
 impl Rodomonte {
@@ -472,7 +480,12 @@ impl Rodomonte {
             glide: Glide::new(60.0),
             key: 60.0,
             oscillator: Oscillator::default(),
-            filter: SlewedLowPass::new(cutoff(params[CUTOFF]), q(params[RESONANCE]), fs),
+            filter: SlewedFilter::new(
+                Response::LowPass,
+                cutoff(params[CUTOFF]),
+                q(params[RESONANCE]),
+                fs,
+            ),
         }
     }
 

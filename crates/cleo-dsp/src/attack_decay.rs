@@ -37,14 +37,17 @@ impl AttackDecayRates {
 enum Stage {
     Attack,
     Decay,
+    Sustain,
     Idle,
 }
 
-/// An exponential attack towards 1 that turns into a decay at [`ATTACK_END`]; the decay holds at
-/// the sustain level while the gate is held and falls by the release once it is not.
+/// An exponential attack towards 1 that turns into a decay at [`ATTACK_END`], or goes on to a
+/// sustain level above it while the gate is held; the decay holds at the sustain level, and
+/// follows it, while the gate is held and falls by the release once it is not.
 #[derive(Clone, Debug)]
 pub struct AttackDecay {
-    level: f32,
+    // f64, so a slow attack's step a sample is not lost to rounding near its end
+    level: f64,
     stage: Stage,
 }
 
@@ -68,29 +71,42 @@ impl AttackDecay {
     }
 
     pub fn tick(&mut self, rates: &AttackDecayRates, gate: bool) -> f32 {
-        let level = f64::from(self.level);
+        let sustain = f64::from(rates.sustain);
         match self.stage {
             Stage::Idle => {}
             Stage::Attack => {
-                self.level = (level + (1.0 - level) * rates.attack) as f32;
-                if self.level >= ATTACK_END {
+                let risen = self.level + (1.0 - self.level) * rates.attack;
+                // The attack only nears 1, so it ends within END_LEVEL of a sustain there.
+                let end = if gate && (rates.sustain > ATTACK_END) {
+                    self.level = risen.min(sustain.max(self.level));
+                    sustain - f64::from(END_LEVEL)
+                } else {
+                    self.level = risen;
+                    f64::from(ATTACK_END)
+                };
+                if self.level >= end {
                     self.stage = Stage::Decay;
                 }
             }
-            Stage::Decay if (gate && (self.level <= rates.sustain)) => {}
-            Stage::Decay => {
+            Stage::Sustain if gate => self.level = sustain,
+            Stage::Decay if (gate && (self.level <= sustain)) => {
+                self.level = sustain;
+                self.stage = Stage::Sustain;
+            }
+            Stage::Decay | Stage::Sustain => {
                 self.level = if gate {
-                    ((level * rates.decay) as f32).max(rates.sustain)
+                    (self.level * rates.decay).max(sustain)
                 } else {
-                    (level * rates.release) as f32
+                    self.stage = Stage::Decay;
+                    self.level * rates.release
                 };
-                if self.level < END_LEVEL {
-                    self.level = 0.0;
-                    self.stage = Stage::Idle;
-                }
             }
         }
-        self.level
+        if (self.stage != Stage::Attack) && (self.level < f64::from(END_LEVEL)) {
+            self.level = 0.0;
+            self.stage = Stage::Idle;
+        }
+        self.level as f32
     }
 }
 
@@ -177,6 +193,48 @@ mod tests {
         envelope.trigger();
         let levels = render(&mut envelope, &rates, true, 48000);
         assert_eq!(levels[24000..], vec![0.5; 24000]);
+    }
+
+    #[test]
+    fn the_held_level_follows_the_sustain() {
+        let mut rates = AttackDecayRates::from_times(0.001, 0.01, 0.01, 0.5, 48000.0);
+        let mut envelope = AttackDecay::default();
+        envelope.trigger();
+        render(&mut envelope, &rates, true, 4800);
+        for sustain in [0.6, 0.2, 0.5] {
+            rates.sustain = sustain;
+            assert_eq!(envelope.tick(&rates, true), sustain);
+        }
+    }
+
+    #[test]
+    fn the_attack_goes_on_to_a_sustain_above_its_end() {
+        for fs in RATES {
+            for sustain in [0.95, 1.0] {
+                let rates = AttackDecayRates::from_times(0.01, 0.01, 0.01, sustain, fs);
+                let mut envelope = AttackDecay::default();
+                envelope.trigger();
+                let levels = render(&mut envelope, &rates, true, fs as usize);
+                assert!(
+                    levels.windows(2).all(|pair| pair[1] >= pair[0]),
+                    "{fs} Hz, {sustain}: rises without a step down"
+                );
+                assert_eq!(levels[levels.len() - 1], sustain, "{fs} Hz");
+            }
+        }
+    }
+
+    #[test]
+    fn a_slow_attack_still_rises_near_its_end() {
+        // 138 s at 96000 Hz: a step a sample under half an f32's precision at 0.85
+        let rates = AttackDecayRates::from_times(138.0, 1.0, 1.0, 1.0, 96000.0);
+        let mut envelope = AttackDecay {
+            level: 0.85,
+            stage: Stage::Attack,
+        };
+        let before = envelope.level;
+        render(&mut envelope, &rates, true, 1000);
+        assert!(envelope.level > before);
     }
 
     #[test]

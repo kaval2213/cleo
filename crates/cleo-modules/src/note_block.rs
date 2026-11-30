@@ -279,6 +279,133 @@ impl NotePlayer {
     }
 }
 
+/// A note waiting for its voice: the samples left of the sounding note's fade, and whether its
+/// key is still held.
+#[derive(Clone, Copy, Debug)]
+struct Next<N> {
+    note: N,
+    wait: u32,
+    gate: bool,
+}
+
+/// A voice's part in the voice policy: the note it plays, and the one taking it.
+#[derive(Clone, Debug)]
+pub(crate) struct Slot<N> {
+    pub(crate) note: N,
+    /// Whether the note's key is held.
+    pub(crate) gate: bool,
+    /// Whether the note still sounds; the voice clears it when its envelope ends.
+    pub(crate) sounding: bool,
+    /// When it was taken, counted in notes.
+    taken: u64,
+    next: Option<Next<N>>,
+}
+
+impl<N> Slot<N> {
+    pub(crate) const fn new(note: N) -> Self {
+        Self {
+            note,
+            gate: false,
+            sounding: false,
+            taken: 0,
+            next: None,
+        }
+    }
+}
+
+/// What a voice does this sample.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Turn {
+    /// Its sounding note, at this share of its level.
+    Sound(f32),
+    /// Its next note starts from silence: the voice resets and plays the slot's note.
+    Start,
+}
+
+/// The voice policy: a note takes a free voice, else the oldest released, else the oldest held,
+/// whose note fades out over 1 ms before the new one starts. The notes of one instant start
+/// together: when one of them waits for a fade, they all do, so none waits for another.
+pub(crate) struct VoicePolicy {
+    taken: u64,
+    fade: u32,
+}
+
+impl VoicePolicy {
+    pub(crate) fn new(fs: f64) -> Self {
+        Self {
+            taken: 0,
+            fade: cleo_dsp::time::samples(0.001, fs) as u32,
+        }
+    }
+
+    pub(crate) fn note_on<N>(&mut self, slots: &mut [Slot<N>], note: N) {
+        let open = |slot: &&Slot<N>| slot.next.is_none();
+        let oldest = |held: bool| {
+            (slots.iter().enumerate())
+                .filter(|(_, slot)| open(slot) && slot.sounding && (slot.gate == held))
+                .min_by_key(|(_, slot)| slot.taken)
+                .map(|(index, _)| index)
+        };
+        let free = (slots.iter()).position(|slot| open(&slot) && !slot.sounding);
+        // Every voice is already taken at this instant: more notes at once than voices.
+        let Some(index) = free.or_else(|| oldest(false)).or_else(|| oldest(true)) else {
+            return;
+        };
+        let stolen = free.is_none();
+        let fading_now = (slots.iter()).any(|slot| {
+            slot.next
+                .as_ref()
+                .is_some_and(|next| next.wait == self.fade)
+        });
+        if stolen {
+            // the notes taken at this instant by free voices wait for this one's fade
+            for next in slots.iter_mut().filter_map(|slot| slot.next.as_mut()) {
+                if next.wait == 0 {
+                    next.wait = self.fade;
+                }
+            }
+        }
+        self.taken += 1;
+        let slot = &mut slots[index];
+        slot.taken = self.taken;
+        slot.next = Some(Next {
+            note,
+            wait: if stolen || fading_now { self.fade } else { 0 },
+            gate: true,
+        });
+    }
+
+    /// Releases every note `is_key` names, sounding or waiting.
+    pub(crate) fn release<N>(slots: &mut [Slot<N>], is_key: impl Fn(&N) -> bool) {
+        for slot in slots {
+            if is_key(&slot.note) {
+                slot.gate = false;
+            }
+            if let Some(next) = slot.next.as_mut().filter(|next| is_key(&next.note)) {
+                next.gate = false;
+            }
+        }
+    }
+
+    pub(crate) fn release_all<N>(slots: &mut [Slot<N>]) {
+        Self::release(slots, |_| true);
+    }
+
+    pub(crate) fn tick<N: Copy>(&self, slot: &mut Slot<N>) -> Turn {
+        let Some(next) = slot.next.as_mut() else {
+            return Turn::Sound(1.0);
+        };
+        if next.wait == 0 {
+            (slot.note, slot.gate, slot.sounding) = (next.note, next.gate, true);
+            slot.next = None;
+            return Turn::Start;
+        }
+        let share = next.wait as f32 / self.fade as f32;
+        next.wait -= 1;
+        Turn::Sound(share)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -428,5 +555,26 @@ mod tests {
         );
         pattern.move_note((5, 62), (16, 62));
         assert_eq!(pattern.notes.len(), 1, "a move past the end is refused");
+    }
+
+    #[test]
+    fn a_stolen_note_fades_out_over_its_fade() {
+        let mut policy = VoicePolicy::new(48000.0);
+        let mut slots = [Slot::new(0_u8)];
+        policy.note_on(&mut slots, 1);
+        assert_eq!(
+            policy.tick(&mut slots[0]),
+            Turn::Start,
+            "a free voice at once"
+        );
+        policy.note_on(&mut slots, 2);
+        let shares: Vec<_> = (0..=policy.fade)
+            .map(|_| policy.tick(&mut slots[0]))
+            .collect();
+        let fade = policy.fade as f32;
+        assert_eq!(shares[0], Turn::Sound(1.0));
+        assert_eq!(shares[policy.fade as usize - 1], Turn::Sound(1.0 / fade));
+        assert_eq!(shares[policy.fade as usize], Turn::Start);
+        assert_eq!(slots[0].note, 2);
     }
 }

@@ -2,11 +2,16 @@
 //! wave a list of harmonics played band-limited at any pitch.
 
 use crate::astolfo_waves::{FAMILIES, MODELLED};
-use crate::note_block::{NotePattern, NotePlayer, Play};
-use crate::rodomonte::{CHUNK_S, attack_s, decay_tau_s, log_curve};
+use crate::note_block::{NotePattern, NotePlayer, Play, Slot, Turn, VoicePolicy};
+use crate::rodomonte::{CHUNK_S, SlewedFilter, attack_s, decay_tau_s, key_hz, log_curve};
 use crate::{PATTERNS, Pattern, State, exp_curve};
-use cleo_dsp::{BAND_EDGE, Kernel, fixed_point};
-use cleo_module::{Block, EventKind, Kind, Module, ModuleType, ParamDesc, Setup, Steps, Unit};
+use cleo_dsp::{
+    AttackDecay, AttackDecayRates, BAND_EDGE, BlepEdges, BlepTable, Kernel, Noise, Response,
+    Smoother, fixed_point,
+};
+use cleo_module::{
+    Block, EventKind, Kind, Midi, Module, ModuleType, ParamDesc, Setup, Steps, Unit,
+};
 use realfft::RealFftPlanner;
 use realfft::num_complex::Complex;
 use serde::{Deserialize, Serialize};
@@ -271,8 +276,12 @@ fn attack_rise(position: f32) -> f64 {
 }
 
 /// From 0 to 0.9, at least the chunk the original's rise of 1 took.
+fn attack_time_s(position: f32) -> f64 {
+    attack_s(attack_rise(position)).max(CHUNK_S)
+}
+
 fn attack_ms(position: f32) -> f32 {
-    (1000.0 * attack_s(attack_rise(position)).max(CHUNK_S)) as f32
+    (1000.0 * attack_time_s(position)) as f32
 }
 
 fn decay_tau(position: f32) -> f64 {
@@ -335,11 +344,8 @@ impl State for AstolfoState {
         &mut self.params
     }
 
-    fn build(&self, _setup: &Setup) -> Box<dyn Module> {
-        Box::new(Astolfo {
-            patterns: self.patterns.clone(),
-            player: NotePlayer::new(),
-        })
+    fn build(&self, setup: &Setup) -> Box<dyn Module> {
+        Box::new(Astolfo::new(self, setup.fs))
     }
 
     fn pattern(&self, index: u8) -> Option<Pattern> {
@@ -359,36 +365,447 @@ impl State for AstolfoState {
     }
 }
 
-// shortcut: it plays its patterns to no voice and sounds nothing, until its voices are written.
+const OSC1_FAMILY: usize = 0;
+const COARSE: usize = 1;
+const FINE: usize = 2;
+const SYNC: usize = 3;
+const OSC2_FAMILY: usize = 4;
+const FM: usize = 5;
+const PAD_X: usize = 6;
+const PAD_Y: usize = 7;
+const BALANCE: usize = 8;
+const CUTOFF: usize = 9;
+const RESONANCE: usize = 10;
+const AMOUNT: usize = 11;
+const KEYBOARD: usize = 12;
+const MODE: usize = 13;
+/// Each envelope's attack, decay, sustain and release, the amplitude's first.
+const ENVELOPES: [usize; 2] = [14, 18];
+const SUSTAIN: usize = 2;
+
+const VOICES: usize = 16;
+/// The family whose B adds noise above pad y 0.75.
+const NOISE_FAMILY: usize = 0;
+const RESPONSES: [Response; 4] = [
+    Response::LowPass,
+    Response::BandPass,
+    Response::HighPass,
+    Response::Notch,
+];
+/// The pad's fastest move: 0.005 a chunk of the original, per second.
+const PAD_SLEW: f64 = 0.005 / CHUNK_S;
+
+fn cutoff(position: f32) -> f64 {
+    exp_curve(t(position), 4.26893)
+}
+
+fn amount(position: f32) -> f64 {
+    exp_curve(t(position), 2.91005)
+}
+
+fn q(position: f32) -> f64 {
+    0.1 + 99.9 * exp_curve(t(position), 3.90056)
+}
+
+/// Oscillator A's frequency factor.
+fn fine(position: f32) -> f64 {
+    0.98 + 0.04 * t(position)
+}
+
+/// The FM depth `D` at rest: the knob's times 1.05, without LFO 1 on FM.
+fn fm_depth(position: f32) -> f64 {
+    16.0 * exp_curve(t(position), 2.95917) * (0.1 + 0.95)
+}
+
+fn sustain_level(position: f32) -> f32 {
+    exp_curve(t(position), 1.64941) as f32
+}
+
+/// The noise's level at pad y `y`, for B's family `family`.
+fn noise_level(family: usize, y: f64) -> f32 {
+    if (family == NOISE_FAMILY) && (y > 0.75) {
+        (4.0 * (y - 0.75)) as f32
+    } else {
+        0.0
+    }
+}
+
+/// A's (plus the noise's) and B's weights at a balance `b` of 0 to 1.
+fn balance_weights(b: f64) -> (f64, f64) {
+    let (sin, cos) = (FRAC_PI_2 * b.clamp(0.0, 1.0)).sin_cos();
+    (cos, sin)
+}
+
+/// The envelope whose attack is `params[first]`.
+fn envelope_rates(params: &[f32; PARAMS], first: usize, fs: f64) -> AttackDecayRates {
+    AttackDecayRates::from_times(
+        attack_time_s(params[first]),
+        decay_tau(params[first + 1]),
+        release_tau(params[first + 3]),
+        sustain_level(params[first + SUSTAIN]),
+        fs,
+    )
+}
+
+/// A note as a voice plays it.
+#[derive(Clone, Copy, Debug)]
+struct VoiceNote {
+    key: u8,
+    /// `v / 127`.
+    velocity: f32,
+    /// The cutoff byte's `((b − 64) / 64)³` and the balance byte's `(b − 64) / 64`.
+    cutoff: f64,
+    balance: f64,
+}
+
+impl VoiceNote {
+    fn new(key: u8, velocity: u8, cutoff: u8, balance: u8) -> Self {
+        let offset = |byte: u8| (f64::from(byte.min(127)) - 64.0) / 64.0;
+        Self {
+            key,
+            velocity: f32::from(velocity.min(127)) / 127.0,
+            cutoff: offset(cutoff).powi(3),
+            balance: offset(balance),
+        }
+    }
+}
+
+/// What every voice reads this sample.
+struct Controls {
+    fs: f64,
+    family: [usize; 2],
+    pad: [f32; 2],
+    sync: bool,
+    fine: f64,
+    depth: f64,
+    noise: f32,
+    balance: f64,
+    cutoff: f64,
+    amount: f64,
+    /// The keyboard's share of B's Hz in the cutoff: `1 / 44100` on, else 0.
+    keyboard: f64,
+    q: f64,
+    q_moved: bool,
+    response: Response,
+}
+
+struct Voice {
+    /// A's and B's frequencies, before fine.
+    hz: [f64; 2],
+    /// A's, B's and the sync master's phases in cycles.
+    phases: [f64; 3],
+    /// A's sync restarts, band-limited.
+    edges: BlepEdges,
+    noise: Noise,
+    amp: AttackDecay,
+    filter_envelope: AttackDecay,
+    /// Made at the voice's first sample, at its target.
+    filter: Option<SlewedFilter>,
+}
+
+impl Voice {
+    fn new(seed: u32) -> Self {
+        Self {
+            hz: [0.0; 2],
+            phases: [0.0; 3],
+            edges: BlepEdges::new(),
+            noise: Noise::new(seed),
+            amp: AttackDecay::default(),
+            filter_envelope: AttackDecay::default(),
+            filter: None,
+        }
+    }
+
+    /// From silence: the phases at 0, both envelopes from 0; A `coarse` semitones off the key.
+    fn start(&mut self, key: u8, coarse: f32) {
+        self.hz = [
+            key_hz(f64::from(key) + f64::from(coarse)),
+            key_hz(f64::from(key)),
+        ];
+        self.phases = [0.0; 3];
+        self.edges = BlepEdges::new();
+        self.amp = AttackDecay::default();
+        self.amp.trigger();
+        self.filter_envelope = AttackDecay::default();
+        self.filter_envelope.trigger();
+        self.filter = None;
+    }
+
+    /// A and B. A synced restarts at each wrap of a phase at B's frequency without FM, at the
+    /// master's fraction times A's increment over B's; its jump in value and slope there take
+    /// `Blep`'s residuals, so A lags its phase by `LATENCY`. B's frequency follows A's output.
+    fn oscillators(&mut self, table: &Wavetable, blep: &BlepTable, c: &Controls) -> (f32, f32) {
+        let increments = [self.hz[0] * c.fine / c.fs, self.hz[1] / c.fs];
+        let before = self.phases[0];
+        self.phases[0] += increments[0];
+        self.phases[2] += increments[1];
+        if self.phases[2] >= 1.0 {
+            self.phases[2] -= 1.0;
+            if c.sync {
+                let read = |phase: f64| {
+                    table.read(c.family[0], c.pad[0], increments[0], phase.rem_euclid(1.0))
+                };
+                // A's slope a sample, by a central difference over a hundredth of a sample
+                let step = 0.01 * increments[0];
+                let slope = |phase: f64| (read(phase + step) - read(phase - step)) / 0.02;
+                let after = self.phases[2] / increments[1];
+                let wrapped = before + increments[0] * (1.0 - after);
+                self.edges.add(
+                    blep,
+                    after,
+                    read(0.0) - read(wrapped),
+                    slope(0.0) - slope(wrapped),
+                );
+                self.phases[0] = after * increments[0];
+            }
+        }
+        self.phases[0] = self.phases[0].rem_euclid(1.0);
+        let naive = table.read(c.family[0], c.pad[0], increments[0], self.phases[0]);
+        let a = self.edges.push(naive);
+        let b_increment = increments[1] * (1.0 + c.depth * f64::from(a));
+        self.phases[1] = (self.phases[1] + b_increment).rem_euclid(1.0);
+        let b = table.read(c.family[1], c.pad[1], b_increment, self.phases[1]);
+        (a, b)
+    }
+
+    fn tick(
+        &mut self,
+        table: &Wavetable,
+        blep: &BlepTable,
+        c: &Controls,
+        rates: &[AttackDecayRates; 2],
+        note: &VoiceNote,
+        gate: bool,
+    ) -> f32 {
+        let (a, b) = self.oscillators(table, blep, c);
+        let noise = if c.noise > 0.0 {
+            c.noise * self.noise.next().expect("endless")
+        } else {
+            0.0
+        };
+        let (a_weight, b_weight) = balance_weights(c.balance + note.balance);
+        let x = f64::from(a + noise) * a_weight + f64::from(b) * b_weight;
+        let e = f64::from(self.filter_envelope.tick(&rates[1], gate));
+        let target = c.cutoff + c.amount * e + note.cutoff + c.keyboard * self.hz[1];
+        let filter =
+            (self.filter).get_or_insert_with(|| SlewedFilter::new(c.response, target, c.q, c.fs));
+        let y = filter.tick(x, target, c.q, c.q_moved, c.fs);
+        y as f32 * self.amp.tick(&rates[0], gate) * note.velocity
+    }
+}
+
 struct Astolfo {
+    fs: f64,
+    table: &'static Wavetable,
+    blep: BlepTable,
     patterns: Vec<NotePattern>,
     player: NotePlayer,
+    params: [f32; PARAMS],
+    fine: Smoother,
+    fm: Smoother,
+    balance: Smoother,
+    cutoff: Smoother,
+    resonance: Smoother,
+    amount: Smoother,
+    sustains: [Smoother; 2],
+    rates: [AttackDecayRates; 2],
+    pad: [f64; 2],
+    policy: VoicePolicy,
+    slots: [Slot<VoiceNote>; VOICES],
+    voices: [Voice; VOICES],
+}
+
+impl Astolfo {
+    fn new(state: &AstolfoState, fs: f64) -> Self {
+        let params = state.params;
+        let smoother =
+            |index: usize| Smoother::new(params[index], ASTOLFO.params[index].smoothing_s(), fs);
+        Self {
+            fs,
+            table: Wavetable::shared(),
+            blep: BlepTable::new(),
+            patterns: state.patterns.clone(),
+            player: NotePlayer::new(),
+            params,
+            fine: smoother(FINE),
+            fm: smoother(FM),
+            balance: smoother(BALANCE),
+            cutoff: smoother(CUTOFF),
+            resonance: smoother(RESONANCE),
+            amount: smoother(AMOUNT),
+            sustains: ENVELOPES.map(|first| smoother(first + SUSTAIN)),
+            rates: ENVELOPES.map(|first| envelope_rates(&params, first, fs)),
+            pad: [PAD_X, PAD_Y].map(|index| f64::from(params[index])),
+            policy: VoicePolicy::new(fs),
+            slots: std::array::from_fn(|_| Slot::new(VoiceNote::new(0, 0, 64, 64))),
+            // the golden ratio's odd multiples: a different nonzero seed a voice
+            voices: std::array::from_fn(|i| {
+                Voice::new(0x9E37_79B9_u32.wrapping_mul(2 * i as u32 + 1))
+            }),
+        }
+    }
+
+    fn set_param(&mut self, index: usize, value: f32) {
+        self.params[index] = value;
+        match index {
+            FINE => self.fine.set_target(value),
+            FM => self.fm.set_target(value),
+            BALANCE => self.balance.set_target(value),
+            CUTOFF => self.cutoff.set_target(value),
+            RESONANCE => self.resonance.set_target(value),
+            AMOUNT => self.amount.set_target(value),
+            COARSE => {
+                for (voice, slot) in self.voices.iter_mut().zip(&self.slots) {
+                    voice.hz[0] =
+                        key_hz(f64::from(slot.note.key) + f64::from(coarse_semitones(value)));
+                }
+            }
+            MODE => {
+                let (response, q) = (self.response(), q(self.resonance.value()));
+                for filter in self
+                    .voices
+                    .iter_mut()
+                    .filter_map(|voice| voice.filter.as_mut())
+                {
+                    filter.set_response(response, q, self.fs);
+                }
+            }
+            _ => {
+                for (envelope, &first) in ENVELOPES.iter().enumerate() {
+                    if index == first + SUSTAIN {
+                        self.sustains[envelope].set_target(value);
+                    } else if (first..first + 4).contains(&index) {
+                        self.rates[envelope] = envelope_rates(&self.params, first, self.fs);
+                    }
+                }
+            }
+        }
+    }
+
+    fn response(&self) -> Response {
+        RESPONSES[(self.params[MODE] as usize).min(RESPONSES.len() - 1)]
+    }
+
+    fn render(&mut self, outputs: &mut [&mut [f32]; 2], frames: std::ops::Range<usize>) {
+        let family = [OSC1_FAMILY, OSC2_FAMILY]
+            .map(|index| (self.params[index] as usize).min(FAMILIES.len() - 1));
+        let keyboard = if self.params[KEYBOARD] >= 0.5 {
+            1.0 / 44100.0
+        } else {
+            0.0
+        };
+        let slew = PAD_SLEW / self.fs;
+        for i in frames {
+            for (pad, index) in self.pad.iter_mut().zip([PAD_X, PAD_Y]) {
+                *pad += (f64::from(self.params[index]) - *pad).clamp(-slew, slew);
+            }
+            for (rates, sustain) in self.rates.iter_mut().zip(&mut self.sustains) {
+                rates.sustain = sustain_level(sustain.tick());
+            }
+            let q_moved = self.resonance.is_moving();
+            let c = Controls {
+                fs: self.fs,
+                family,
+                pad: self.pad.map(|place| place as f32),
+                sync: self.params[SYNC] >= 0.5,
+                fine: fine(self.fine.tick()),
+                depth: fm_depth(self.fm.tick()),
+                noise: noise_level(family[1], self.pad[1]),
+                balance: t(self.balance.tick()),
+                cutoff: cutoff(self.cutoff.tick()),
+                amount: amount(self.amount.tick()),
+                keyboard,
+                q: q(self.resonance.tick()),
+                q_moved,
+                response: self.response(),
+            };
+            let mut sum = 0.0;
+            for (slot, voice) in self.slots.iter_mut().zip(&mut self.voices) {
+                let share = match self.policy.tick(slot) {
+                    Turn::Start => {
+                        voice.start(slot.note.key, coarse_semitones(self.params[COARSE]));
+                        1.0
+                    }
+                    Turn::Sound(share) => share,
+                };
+                if !slot.sounding {
+                    continue;
+                }
+                let y = voice.tick(
+                    self.table,
+                    &self.blep,
+                    &c,
+                    &self.rates,
+                    &slot.note,
+                    slot.gate,
+                );
+                sum += share * y;
+                slot.sounding = !voice.amp.is_idle();
+            }
+            outputs[0][i] = sum;
+            outputs[1][i] = sum;
+        }
+    }
+
+    fn end_all(&mut self) {
+        self.player.end_all(&mut |_| {});
+        VoicePolicy::release_all(&mut self.slots);
+    }
+}
+
+/// A pattern's or a MIDI note on the voices.
+fn play(policy: &mut VoicePolicy, slots: &mut [Slot<VoiceNote>], play: Play) {
+    match play {
+        Play::On {
+            key,
+            velocity,
+            cutoff,
+            balance,
+        } => policy.note_on(slots, VoiceNote::new(key, velocity, cutoff, balance)),
+        Play::Off { key } => VoicePolicy::release(slots, |note| note.key == key),
+    }
 }
 
 impl Module for Astolfo {
     fn process(&mut self, block: &mut Block<'_>) {
-        let mut silent = |_: Play| {};
+        let mut start = 0;
         for i in 0..block.events().len() {
-            match block.events()[i].kind {
+            let event = block.events()[i];
+            self.render(&mut block.outputs, start..event.frame);
+            start = event.frame;
+            let Self {
+                player,
+                patterns,
+                policy,
+                slots,
+                ..
+            } = self;
+            let mut on_voices = |kind: Play| play(policy, slots, kind);
+            match event.kind {
+                EventKind::Midi(Midi::NoteOn { key, velocity, .. }) => on_voices(Play::On {
+                    key,
+                    velocity,
+                    cutoff: 64,
+                    balance: 64,
+                }),
+                EventKind::Midi(Midi::NoteOff { key, .. }) => on_voices(Play::Off { key }),
+                EventKind::Param { index, value } => self.set_param(usize::from(index), value),
                 EventKind::Step {
                     sixteenth,
                     sequence: false,
                     ..
                 } => {
-                    let pattern = &self.patterns[usize::from(self.player.playing())];
-                    self.player.step(pattern, sixteenth, &mut silent);
+                    let pattern = &patterns[usize::from(player.playing())];
+                    player.step(pattern, sixteenth, &mut on_voices);
                 }
-                EventKind::Pattern { index, since } => {
-                    self.player.pattern(index, since, &mut silent);
-                }
-                EventKind::Chord(chord) => self.player.chord(chord),
-                EventKind::Play | EventKind::Stop => self.player.end_all(&mut silent),
-                EventKind::Midi(_) | EventKind::Param { .. } | EventKind::Step { .. } => {}
+                EventKind::Pattern { index, since } => player.pattern(index, since, &mut on_voices),
+                EventKind::Chord(chord) => player.chord(chord),
+                EventKind::Play | EventKind::Stop => self.end_all(),
+                EventKind::Midi(_) | EventKind::Step { .. } => {}
             }
         }
-        for output in &mut block.outputs {
-            output.fill(0.0);
-        }
+        let frames = block.frames();
+        self.render(&mut block.outputs, start..frames);
     }
 
     /// The edit is the state's `(index, pattern)`; it goes back holding the pattern it replaced.
@@ -400,7 +817,7 @@ impl Module for Astolfo {
     }
 
     fn stop(&mut self) {
-        self.player.end_all(&mut |_| {});
+        self.end_all();
     }
 }
 
@@ -530,7 +947,7 @@ fn level(cycles: f64) -> Option<usize> {
 /// Every wave of Astolfo's families as 85 band-limited levels a semitone apart, from 255
 /// harmonics to one. The levels' harmonics and sizes do not depend on the rate, only the level a
 /// frequency picks does, so one table serves every instance at every rate.
-pub struct Wavetable {
+struct Wavetable {
     kernel: Kernel,
     /// Each level's start in a wave's samples and its cycle's length.
     levels: [(usize, usize); LEVELS],
@@ -543,7 +960,7 @@ pub struct Wavetable {
 impl Wavetable {
     /// The table every Astolfo shares, built at the first call (about 4.5 MB): call it off the
     /// audio thread.
-    pub fn shared() -> &'static Self {
+    fn shared() -> &'static Self {
         static TABLE: OnceLock<Wavetable> = OnceLock::new();
         TABLE.get_or_init(Self::new)
     }
@@ -608,7 +1025,7 @@ impl Wavetable {
 
     /// Family `family`'s sound at pad place `place` (0 to 1: waves 1–2, 2–3 and 3–4 crossfaded
     /// on its thirds), at `cycles` a sample and phase `phase` (0 to 1).
-    pub fn read(&self, family: usize, place: f32, cycles: f64, phase: f64) -> f32 {
+    fn read(&self, family: usize, place: f32, cycles: f64, phase: f64) -> f32 {
         let Some(level) = level(cycles) else {
             return 0.0;
         };
@@ -870,5 +1287,518 @@ mod tests {
         }
         assert!(table.wave(1, 0, 0.0).abs() < 1e-4);
         assert!((table.wave(1, 0, 0.25) - 1.0).abs() < 1e-4);
+    }
+
+    use crate::rodomonte::heard_hz;
+    use crate::test_events::{BLOCK, attack_ms as rise_ms, note, note_off, process, step, tau_ms};
+    use cleo_dsp::test_util::{period_frequency, silent_from};
+
+    fn state(params: &[(usize, f32)]) -> AstolfoState {
+        let mut state = AstolfoState::default();
+        for &(index, value) in params {
+            state.params[index] = value;
+        }
+        state
+    }
+
+    /// The sine on both oscillators, the filter open and flat, the amplitude held at 1.
+    fn sine_state(params: &[(usize, f32)]) -> AstolfoState {
+        let mut all = vec![
+            (OSC1_FAMILY, 1.0),
+            (OSC2_FAMILY, 1.0),
+            (CUTOFF, 127.0),
+            (RESONANCE, 8.0),
+            (AMOUNT, 0.0),
+            (ENVELOPES[0] + SUSTAIN, 127.0),
+        ];
+        all.extend_from_slice(params);
+        state(&all)
+    }
+
+    fn play_notes(
+        state: &AstolfoState,
+        fs: f64,
+        len: usize,
+        events: &[(usize, EventKind)],
+    ) -> Vec<f32> {
+        process(&mut Astolfo::new(state, fs), len, BLOCK, events)
+    }
+
+    fn one_sample(module: &mut Astolfo) {
+        let mut outputs = [&mut [0.0][..], &mut [0.0][..]];
+        module.render(&mut outputs, 0..1);
+    }
+
+    fn keys(module: &Astolfo) -> Vec<u8> {
+        module.slots.iter().map(|slot| slot.note.key).collect()
+    }
+
+    #[test]
+    fn indexes_name_their_parameters() {
+        for (index, id) in [
+            (OSC1_FAMILY, "osc1-family"),
+            (COARSE, "osc1-coarse"),
+            (FINE, "osc1-fine"),
+            (SYNC, "osc1-sync"),
+            (OSC2_FAMILY, "osc2-family"),
+            (FM, "osc2-fm"),
+            (PAD_X, "pad-x"),
+            (PAD_Y, "pad-y"),
+            (BALANCE, "balance"),
+            (CUTOFF, "cutoff"),
+            (RESONANCE, "resonance"),
+            (AMOUNT, "envelope-amount"),
+            (KEYBOARD, "keyboard"),
+            (MODE, "mode"),
+            (ENVELOPES[0], "amp-attack"),
+            (ENVELOPES[0] + SUSTAIN, "amp-sustain"),
+            (ENVELOPES[1], "filter-attack"),
+            (ENVELOPES[1] + 3, "filter-release"),
+        ] {
+            assert_eq!(param(id).0, index, "{id}");
+        }
+    }
+
+    #[test]
+    fn each_oscillator_sounds_at_its_key_and_coarse_and_fine_move_a_only() {
+        let measure = |state: &AstolfoState, key: u8, fs: f64| {
+            let hz = key_hz(f64::from(key));
+            let skip = 1024;
+            let len = ((8.0 * fs / hz) as usize).max(4096);
+            let y = play_notes(state, fs, skip + len, &[(0, note(key, 127))]);
+            period_frequency(&y[skip..], fs).expect("a periodic tone")
+        };
+        let at_rest = fine(64.0);
+        for fs in RATES {
+            for (balance, factor) in [(0.0, at_rest), (127.0, 1.0)] {
+                let state = sine_state(&[(BALANCE, balance)]);
+                for key in 0..=127 {
+                    let stated = key_hz(f64::from(key)) * factor;
+                    let cents = 1200.0 * (measure(&state, key, fs) / stated).log2();
+                    assert!(
+                        cents.abs() < 1.0,
+                        "balance {balance} key {key} at {fs} Hz: {cents} cents"
+                    );
+                }
+            }
+            for (coarse, fine_position) in [(0.0, 0.0), (127.0, 127.0), (45.0, 64.0)] {
+                for (balance, stated) in [
+                    (
+                        0.0,
+                        key_hz(69.0 + f64::from(coarse_semitones(coarse))) * fine(fine_position),
+                    ),
+                    (127.0, 440.0),
+                ] {
+                    let state =
+                        sine_state(&[(BALANCE, balance), (COARSE, coarse), (FINE, fine_position)]);
+                    let cents = 1200.0 * (measure(&state, 69, fs) / stated).log2();
+                    assert!(
+                        cents.abs() < 1.0,
+                        "coarse {coarse} fine {fine_position} balance {balance} at {fs} Hz: \
+                         {cents} cents"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn sync_restarts_at_every_wrap() {
+        let state = sine_state(&[(SYNC, 1.0), (COARSE, 45.0), (OSC1_FAMILY, 2.0)]);
+        for fs in RATES {
+            let mut module = Astolfo::new(&state, fs);
+            // 233 Hz: no wrap lands on a sample, where rounding may put it on either side
+            process(&mut module, 1, 1, &[(0, note(58, 127))]);
+            let a = key_hz(58.0 - 7.0) * fine(64.0) / fs;
+            let b = key_hz(58.0) / fs;
+            for n in 1..(0.2 * fs) as usize {
+                let master = (n as f64 * b).rem_euclid(1.0);
+                let expected = (master / b * a).rem_euclid(1.0);
+                let error = (module.voices[0].phases[0] - expected + 0.5).rem_euclid(1.0) - 0.5;
+                assert!(
+                    (error / a).abs() < 1e-9,
+                    "sample {n} at {fs} Hz: {} samples off",
+                    error / a
+                );
+                one_sample(&mut module);
+            }
+        }
+    }
+
+    #[test]
+    fn synced_smooth_waves_stay_band_limited() {
+        let fs = 44100.0;
+        // A a fifth under B, so it restarts two thirds through its cycle; the sines, the organ
+        // and the strings, smooth at phase 0
+        for family in [1.0, 5.0, 8.0] {
+            let state = sine_state(&[(SYNC, 1.0), (COARSE, 45.0), (OSC1_FAMILY, family)]);
+            for key in [45, 69] {
+                let skip = 4096;
+                let y = play_notes(&state, fs, skip + (1 << 16), &[(0, note(key, 127))]);
+                let alias = alias_db(&y[skip..], key_hz(f64::from(key)), fs);
+                assert!(alias < -100.0, "family {family} key {key}: {alias:.1} dB");
+            }
+        }
+    }
+
+    #[test]
+    fn fm_moves_b_by_as_output() {
+        for (position, stated) in [(0.0, 0.0), (64.0, 3.1635), (127.0, 16.8)] {
+            assert!((fm_depth(position) - stated).abs() < 1e-4, "{position}");
+        }
+        let (table, blep) = (Wavetable::shared(), BlepTable::new());
+        for fs in RATES {
+            for position in [0.0, 64.0, 127.0] {
+                let c = Controls {
+                    fs,
+                    family: [1, 2],
+                    pad: [0.0, 0.0],
+                    sync: false,
+                    fine: 1.0,
+                    depth: fm_depth(position),
+                    noise: 0.0,
+                    balance: 0.0,
+                    cutoff: 1.0,
+                    amount: 0.0,
+                    keyboard: 0.0,
+                    q: 0.7,
+                    q_moved: false,
+                    response: Response::LowPass,
+                };
+                let mut voice = Voice::new(1);
+                voice.start(57, -12.0);
+                let b = key_hz(57.0) / fs;
+                for _ in 0..4096 {
+                    let before = voice.phases[1];
+                    let (a, _) = voice.oscillators(table, &blep, &c);
+                    let moved = (voice.phases[1] - before + 0.5).rem_euclid(1.0) - 0.5;
+                    let stated = b * (1.0 + c.depth * f64::from(a));
+                    assert!(
+                        (moved - stated).abs() < 1e-6 * b,
+                        "FM {position} at {fs} Hz: {moved} for {stated}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn balance_and_noise_follow_their_laws() {
+        let half = std::f64::consts::FRAC_1_SQRT_2;
+        for (b, (a_weight, b_weight)) in [
+            (0.0, (1.0, 0.0)),
+            (0.5, (half, half)),
+            (1.0, (0.0, 1.0)),
+            (1.5, (0.0, 1.0)),
+        ] {
+            let (a, w) = balance_weights(b);
+            assert!(
+                (a - a_weight).abs() < 1e-6 && (w - b_weight).abs() < 1e-6,
+                "{b}"
+            );
+        }
+        for (y, level) in [(0.5, 0.0), (0.75, 0.0), (0.875, 0.5), (1.0, 1.0)] {
+            assert!((noise_level(NOISE_FAMILY, y) - level).abs() < 1e-6, "{y}");
+            assert_eq!(noise_level(2, y), 0.0);
+        }
+    }
+
+    #[test]
+    fn noise_family_is_named_and_sounds() {
+        assert_eq!(FAMILIES[NOISE_FAMILY].0, "Noise");
+        let catalogue = include_str!("../../cleo-ui/i18n/en/main.ftl");
+        let line = format!("{} = Noise", FAMILY_LABELS[NOISE_FAMILY]);
+        assert!(catalogue.lines().any(|l| l == line), "{line}");
+        let noise = |osc2_family: f32, y: f32| {
+            let state = sine_state(&[
+                (OSC1_FAMILY, NOISE_FAMILY as f32),
+                (OSC2_FAMILY, osc2_family),
+                (PAD_Y, y),
+            ]);
+            play_notes(&state, 48000.0, 4800, &[(0, note(60, 127))])
+        };
+        assert!(rms_db(&noise(0.0, 1.0)) > -30.0, "noise at the pad's top");
+        assert!(noise(0.0, 0.75).iter().all(|&x| x == 0.0), "none at y 0.75");
+        assert!(
+            noise(2.0, 1.0).iter().all(|&x| x == 0.0),
+            "none for another family"
+        );
+    }
+
+    #[test]
+    fn envelope_times_follow_their_curves() {
+        let attack = [
+            (0.0, 1.00),
+            (2.0, 1.25),
+            (32.0, 35.60),
+            (64.0, 586.98),
+            (96.0, 9409.0),
+        ];
+        let decay = [
+            (0.0, 9.470),
+            (2.0, 39.364),
+            (32.0, 118.592),
+            (64.0, 236.189),
+            (127.0, 9976.8),
+        ];
+        let release = [
+            (0.0, 9.470),
+            (2.0, 38.206),
+            (32.0, 115.160),
+            (64.0, 229.447),
+            (127.0, 9976.8),
+        ];
+        let sustain = [(2.0, 0.0063), (32.0, 0.1226), (64.0, 0.3083), (127.0, 1.0)];
+        let close = |measured: f64, stated: f64| (measured / stated - 1.0).abs() < 0.01;
+        for fs in RATES {
+            for first in ENVELOPES {
+                let rates = |position: f32| envelope_rates(&[position; PARAMS], first, fs);
+                for (position, ms) in attack {
+                    let measured = rise_ms(&rates(position), fs);
+                    assert!(
+                        close(measured, ms),
+                        "{first} attack {position} at {fs} Hz: {measured}"
+                    );
+                }
+                for (position, ms) in decay {
+                    let measured = tau_ms(rates(position).decay, fs);
+                    assert!(close(measured, ms), "{first} decay {position} at {fs} Hz");
+                }
+                for (position, ms) in release {
+                    let measured = tau_ms(rates(position).release, fs);
+                    assert!(close(measured, ms), "{first} release {position} at {fs} Hz");
+                }
+                for (position, level) in sustain {
+                    let mut envelope = AttackDecay::default();
+                    envelope.trigger();
+                    // the attack at once, so the top sustain is reached within the second held
+                    let mut params = [position; PARAMS];
+                    params[first] = 0.0;
+                    let rates = envelope_rates(&params, first, fs);
+                    let held = (0..fs as usize).map(|_| envelope.tick(&rates, true)).last();
+                    let db = 20.0 * (f64::from(held.unwrap()) / level).log10();
+                    assert!(
+                        db.abs() < 0.1,
+                        "{first} sustain {position} at {fs} Hz: {db} dB"
+                    );
+                }
+                assert_eq!(rates(0.0).sustain, 0.0);
+            }
+        }
+    }
+
+    #[test]
+    fn cutoff_is_heard_at_its_curves_hz_and_the_keyboard_adds_twice_bs_hz() {
+        let stated = [
+            99.9, 990.1, 2492.2, 4921.2, 8427.0, 12471.6, 15977.8, 18407.4, 19836.9,
+        ];
+        let omega = |params: &[(usize, f32)], key: u8, fs: f64| {
+            let mut all = vec![(AMOUNT, 0.0)];
+            all.extend_from_slice(params);
+            let mut module = Astolfo::new(&state(&all), fs);
+            process(&mut module, 1, 1, &[(0, note(key, 127))]);
+            module.voices[0].filter.as_ref().expect("sounding").omega()
+        };
+        for fs in RATES {
+            for (i, stated) in stated.into_iter().enumerate() {
+                let position = (16 * i).min(127) as f32;
+                let hz = heard_hz(omega(&[(CUTOFF, position)], 45, fs));
+                assert!(
+                    (hz / stated - 1.0).abs() < 0.01,
+                    "{position} at {fs} Hz: {hz} Hz"
+                );
+            }
+            for (key, added) in [(45, 1382.3), (69, 5529.2), (93, 22116.8)] {
+                let off = omega(&[(CUTOFF, 0.0)], key, fs);
+                let on = omega(&[(CUTOFF, 0.0), (KEYBOARD, 1.0)], key, fs);
+                assert!(
+                    ((on - off) / added - 1.0).abs() < 0.01,
+                    "key {key} at {fs} Hz"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn cutoff_rises_at_most_its_slew() {
+        let state = state(&[(CUTOFF, 0.0), (AMOUNT, 127.0), (ENVELOPES[1], 16.0)]);
+        for fs in RATES {
+            let mut module = Astolfo::new(&state, fs);
+            process(&mut module, 1, 1, &[(0, note(45, 127))]);
+            let mut steepest: f64 = 0.0;
+            for _ in 0..(0.2 * fs) as usize {
+                let omega = |module: &Astolfo| module.voices[0].filter.as_ref().unwrap().omega();
+                let before = omega(&module);
+                one_sample(&mut module);
+                steepest = steepest.max((omega(&module) - before) * fs);
+            }
+            let error_percent = 100.0 * (steepest / 5.5544e6 - 1.0);
+            assert!(error_percent.abs() < 1.0, "{fs} Hz: {steepest} rad/s²");
+        }
+    }
+
+    #[test]
+    fn sixteen_notes_sound_and_a_seventeenth_takes_the_oldest() {
+        let mut module = Astolfo::new(&AstolfoState::default(), 48000.0);
+        let held: Vec<_> = (40..56).map(|key| (0, note(key, 127))).collect();
+        process(&mut module, BLOCK, BLOCK, &held);
+        assert_eq!(keys(&module), (40..56).collect::<Vec<_>>());
+        assert!(module.slots.iter().all(|slot| slot.sounding && slot.gate));
+        let fade = cleo_dsp::time::samples(0.001, 48000.0) as usize;
+        process(&mut module, fade + 1, BLOCK, &[(0, note(70, 127))]);
+        assert_eq!(keys(&module)[0], 70, "the oldest held");
+        process(
+            &mut module,
+            fade + 1,
+            BLOCK,
+            &[(0, note_off(45)), (0, note(71, 127))],
+        );
+        assert_eq!(keys(&module)[5], 71, "a released one before the held");
+    }
+
+    #[test]
+    fn stolen_voice_fades_and_chord_starts_together() {
+        let fs = 48000.0;
+        let mut module = Astolfo::new(&AstolfoState::default(), fs);
+        let fade = cleo_dsp::time::samples(0.001, fs) as usize;
+        let held: Vec<_> = (40..56).map(|key| (0, note(key, 127))).collect();
+        process(&mut module, BLOCK, BLOCK, &held);
+        process(
+            &mut module,
+            BLOCK,
+            BLOCK,
+            &[(0, note_off(44)), (0, note_off(46))],
+        );
+        let chord = [60, 64, 67].map(|key| (0, note(key, 127)));
+        process(&mut module, 1, 1, &chord);
+        // The released voices 4 and 6 and the oldest held, 0, each fade for the chord.
+        let mut expected = keys(&module);
+        assert_eq!(
+            &expected[..7],
+            [40, 41, 42, 43, 44, 45, 46],
+            "fading, not yet started"
+        );
+        for _ in 1..fade {
+            one_sample(&mut module);
+        }
+        assert_eq!(keys(&module), expected, "the old notes still fade");
+        one_sample(&mut module);
+        (expected[4], expected[6], expected[0]) = (60, 64, 67);
+        assert_eq!(
+            keys(&module),
+            expected,
+            "all three start at the same sample"
+        );
+        for index in [0, 4, 6] {
+            assert!(module.slots[index].gate && module.slots[index].sounding);
+        }
+        // A free voice waits for a stolen one of the same instant.
+        let mut module = Astolfo::new(&AstolfoState::default(), fs);
+        let held: Vec<_> = (40..55).map(|key| (0, note(key, 127))).collect();
+        process(&mut module, BLOCK, BLOCK, &held);
+        process(
+            &mut module,
+            fade,
+            BLOCK,
+            &[(0, note(60, 127)), (0, note(64, 127))],
+        );
+        assert_eq!((keys(&module)[15], keys(&module)[0]), (0, 40), "both wait");
+        one_sample(&mut module);
+        assert_eq!(
+            (keys(&module)[15], keys(&module)[0]),
+            (60, 64),
+            "both start"
+        );
+    }
+
+    #[test]
+    fn no_release_tail_is_cut() {
+        let state = state(&[(ENVELOPES[0] + 3, 32.0)]);
+        let fs = 48000.0;
+        let at = |s: f64| (s * fs) as usize;
+        let mut module = Astolfo::new(&state, fs);
+        let mut events: Vec<_> = (40..56).map(|key| (0, note(key, 127))).collect();
+        events.extend((40..56).map(|key| (at(0.1), note_off(key))));
+        process(&mut module, at(0.6), BLOCK, &events);
+        assert!(
+            module.slots.iter().all(|slot| slot.sounding && !slot.gate),
+            "all 16 still release"
+        );
+        let t60_s = release_tau(32.0) * 1000.0_f64.ln();
+        process(&mut module, at(2.0 * t60_s + 0.5), BLOCK, &[]);
+        assert!(
+            module.slots.iter().all(|slot| !slot.sounding),
+            "each ends by its envelope"
+        );
+    }
+
+    #[test]
+    fn notes_take_their_bytes_and_midi_the_middle() {
+        let mut state = AstolfoState::default();
+        state.patterns[0].notes.push(crate::Note {
+            step: 0,
+            key: 60,
+            length: 1,
+            velocity: 100,
+            cutoff: 127,
+            balance: 0,
+        });
+        let mut module = Astolfo::new(&state, 48000.0);
+        let events = [
+            (0, EventKind::Pattern { index: 0, since: 0 }),
+            (0, step(0)),
+            (0, note(72, 32)),
+        ];
+        process(&mut module, BLOCK, BLOCK, &events);
+        let [pattern, midi] = [0, 1].map(|i| module.slots[i].note);
+        assert_eq!((pattern.key, pattern.velocity), (60, 100.0 / 127.0));
+        assert_eq!(
+            (pattern.cutoff, pattern.balance),
+            ((63.0_f64 / 64.0).powi(3), -1.0)
+        );
+        assert_eq!((midi.key, midi.velocity), (72, 32.0 / 127.0));
+        assert_eq!((midi.cutoff, midi.balance), (0.0, 0.0));
+        process(&mut module, BLOCK, BLOCK, &[(0, step(1))]);
+        assert!(!module.slots[0].gate && module.slots[1].gate, "a step long");
+        process(&mut module, BLOCK, BLOCK, &[(0, EventKind::Stop)]);
+        assert!(!module.slots[1].gate, "a stop ends every note");
+    }
+
+    #[test]
+    fn velocity_scales_its_voice() {
+        let state = sine_state(&[]);
+        for fs in RATES {
+            let len = (0.1 * fs) as usize;
+            let db = |velocity| rms_db(&play_notes(&state, fs, len, &[(0, note(60, velocity))]));
+            for velocity in [32, 64] {
+                let measured = db(velocity) - db(127);
+                let stated = 20.0 * (f64::from(velocity) / 127.0).log10();
+                assert!(
+                    (measured - stated).abs() < 0.1,
+                    "{velocity} at {fs} Hz: {measured} dB"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn silent_without_a_note_and_after_a_released_chord() {
+        for fs in RATES {
+            let y = play_notes(&AstolfoState::default(), fs, fs as usize, &[]);
+            assert!(y.iter().all(|&x| x == 0.0));
+            for params in [&[][..], &[(CUTOFF, 0.0), (RESONANCE, 127.0)]] {
+                let state = state(params);
+                let released = (0.125 * fs) as usize;
+                let mut events: Vec<_> = [48, 52, 55].map(|key| (0, note(key, 127))).to_vec();
+                events.extend([48, 52, 55].map(|key| (released, note_off(key))));
+                let release = state.params[ENVELOPES[0] + 3];
+                let t60_s = release_tau(release) * 1000.0_f64.ln();
+                let bound = released + ((2.0 * t60_s + 1.0) * fs) as usize;
+                let y = play_notes(&state, fs, bound + 1, &events);
+                let silent = silent_from(&y).expect("the chord ends");
+                assert!(silent <= bound, "{params:?} at {fs} Hz: {silent}");
+                assert!(y[..silent].iter().any(|&x| x != 0.0), "the chord sounds");
+            }
+        }
     }
 }
