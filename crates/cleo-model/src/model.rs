@@ -705,6 +705,12 @@ impl Model {
                     bar_lengths,
                 }
             }
+            Edit::Several(edits) => {
+                let mut inverses: Vec<Edit> =
+                    edits.into_iter().map(|edit| self.apply(edit)).collect();
+                inverses.reverse();
+                Edit::Several(inverses)
+            }
         }
     }
 
@@ -955,7 +961,7 @@ impl Model {
     }
 
     /// The rows' bars over `bars` as they are; a track removed since is skipped.
-    fn take_bars(&self, rows: &[Row], bars: Range<usize>) -> Bars {
+    pub(crate) fn take_bars(&self, rows: &[Row], bars: Range<usize>) -> Bars {
         let lanes = |lanes: &[(Control, Box<Lane>)]| {
             (lanes.iter())
                 .map(|(control, lane)| (*control, lane[16 * bars.start..16 * bars.end].to_vec()))

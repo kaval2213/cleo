@@ -1,7 +1,7 @@
 use crate::browser::{self, Browser, Listened, SampleAsked};
 use crate::connections;
 use crate::dialogs::{self, Buttons, Kind, Notice, SkippedAnswer};
-use crate::editors::assistant::{self, AssistantWindow};
+use crate::editors::assistant::{self, AssistantWindow, At};
 use crate::editors::beatrice;
 use crate::editors::piano_roll::{self, PianoRoll, Target};
 use crate::editors::track_view::{
@@ -197,8 +197,14 @@ impl App {
         let (model, strings) = (&mut self.model, &self.strings);
         beatrice::window(ctx, model, strings, &mut self.tool_bar.beatrice);
         if let Some(window) = &mut self.assistant {
-            let tempo = model.song().transport.timeline.tempo_at(bar);
-            assistant::window(ctx, strings, model, window, tempo);
+            let at = At {
+                bar,
+                tempo: model.song().transport.timeline.tempo_at(bar),
+                colour: self.tool_bar.colour,
+            };
+            if let Some(error) = assistant::window(ctx, strings, model, window, &at) {
+                self.notices.push(Notice::failure(strings, &error));
+            }
         }
     }
 

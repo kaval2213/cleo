@@ -356,7 +356,14 @@ assistant-chords-per-bar = Chords per bar
 assistant-unsupported = Not a supported figure: { $figure }
 assistant-no-transition = No voice leading from { $from } to { $to }
 assistant-no-voicing = No voicing for { $figure }
-assistant-track = Track
+assistant-chords = Chords
+assistant-parts = Parts
+assistant-bass = Bass
+assistant-tenor = Tenor
+assistant-alto = Alto
+assistant-soprano = Soprano
+assistant-beatrice = Beatrice's steps
+assistant-place = Place
 assistant-play = Play
 assistant-stop = Stop
 delete-sample = Delete the sample { $sample }? { $tracks } will no longer play it.
@@ -441,6 +448,7 @@ undo-import-key = Set the imported key
 undo-import-romantext = Import RomanText
 undo-use-key = Beatrice: use { $key }
 undo-static = Static recording
+undo-place-progression = Place progression
 undo-draw-notes = Draw { $count ->
     [one] 1 note
    *[other] { $count } notes

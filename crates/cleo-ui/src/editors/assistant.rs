@@ -1,5 +1,5 @@
 //! The progression assistant's window: Roman numeral figures in a key, their chord names and
-//! their four-part realization, played through a track.
+//! their four-part realization, played through a track and placed into the song.
 
 use crate::dialogs::note_name;
 use crate::keys;
@@ -7,12 +7,12 @@ use crate::strings::Strings;
 use crate::theme::palette;
 use crate::tool_bar::flats;
 use cleo_engine::NodeId;
-use cleo_model::{Model, Step};
+use cleo_model::{Colour, Error, Model, Placement, Step};
 use cleo_theory::chordname::{self, spell};
 use cleo_theory::realize::{Ranges, RealizeError, realize};
 use cleo_theory::roman::{self, Chord, RomanError};
 use cleo_theory::{Key, PitchClass};
-use egui::{Button, ComboBox, Context, RichText, TextEdit, Ui, Window};
+use egui::{Button, Checkbox, ComboBox, Context, Id, RichText, TextEdit, Ui, Window};
 use std::time::{Duration, Instant};
 
 /// What the window keeps between frames; one per song, not saved.
@@ -24,9 +24,29 @@ pub(crate) struct AssistantWindow {
     /// 1 or 2.
     pub(crate) chords_per_bar: u8,
     progression: Option<Progression>,
-    /// The track Play sounds through, the first listed when it is not.
+    /// The track Play sounds through and the chords are placed on, the first listed when it
+    /// is not.
     track: Option<NodeId>,
     playing: Option<Playing>,
+    place: Choices,
+    /// Bass to soprano; each the listed track of its voice's index when it is not listed.
+    parts: [Option<NodeId>; 4],
+}
+
+/// Place's check boxes: the chords on the window's track, the parts on its parts' tracks,
+/// Beatrice's steps.
+struct Choices {
+    chords: bool,
+    parts: bool,
+    beatrice: bool,
+}
+
+/// Where the window plays and places: the track view's first selected bar, the song's tempo
+/// there and the tool bar's colour.
+pub(crate) struct At {
+    pub(crate) bar: usize,
+    pub(crate) tempo: u16,
+    pub(crate) colour: Option<Colour>,
 }
 
 /// The realization sounding through a track, a chord at a time from `start`.
@@ -131,6 +151,12 @@ impl AssistantWindow {
             progression: None,
             track: None,
             playing: None,
+            place: Choices {
+                chords: true,
+                parts: false,
+                beatrice: true,
+            },
+            parts: [None; 4],
         }
     }
 
@@ -172,24 +198,69 @@ impl AssistantWindow {
         }
         self.progression.as_ref().expect("made above")
     }
+
+    /// What Place writes by the choices, `None` with no parsed chord or nothing chosen; the
+    /// realized parts only when the realization succeeded.
+    fn placement(&mut self, at: &At) -> Option<Placement> {
+        let progression = self.progression();
+        let voicings = progression.voicings.clone().unwrap_or_default();
+        let steps: Vec<Step> = (progression.chords.iter())
+            .filter_map(|(_, chord)| chord.as_ref().ok())
+            .map(|chord| {
+                let key = chord.beatrice_step();
+                Step {
+                    key: key.tonic.value(),
+                    minor: key.minor,
+                    octave: false,
+                }
+            })
+            .collect();
+        if steps.is_empty() {
+            return None;
+        }
+        let voice = |index: usize| voicings.iter().map(|chord| chord[index]).collect();
+        let chords = (self.place.chords.then_some(self.track).flatten()).map(|track| {
+            (0..4)
+                .map(|index| (track, voice(index)))
+                .collect::<Vec<_>>()
+        });
+        let parts = (self.place.parts.then_some(self.parts.iter().enumerate()))
+            .into_iter()
+            .flatten()
+            .filter_map(|(index, track)| Some(((*track)?, voice(index))));
+        let mut voices: Vec<(NodeId, Vec<u8>)> = chords.into_iter().flatten().collect();
+        voices.extend(parts);
+        if voicings.is_empty() {
+            voices.clear();
+        }
+        let placement = Placement {
+            at: at.bar,
+            chords_per_bar: self.chords_per_bar,
+            voices,
+            steps: self.place.beatrice.then_some(steps),
+            colour: at.colour,
+        };
+        ((!placement.voices.is_empty()) || (placement.steps.is_some())).then_some(placement)
+    }
 }
 
-/// The floating window; Place is not here yet. `tempo` is the song's at the first selected bar.
+/// The floating window; a refused Place's error.
 pub(crate) fn window(
     ctx: &Context,
     strings: &Strings,
     model: &mut Model,
     assistant: &mut AssistantWindow,
-    tempo: u16,
-) {
+    at: &At,
+) -> Option<Error> {
     let mut open = assistant.open;
-    Window::new(strings.get(keys::ASSISTANT))
+    let shown = Window::new(strings.get(keys::ASSISTANT))
         .open(&mut open)
-        .show(ctx, |ui| view(ui, strings, model, assistant, tempo));
+        .show(ctx, |ui| view(ui, strings, model, assistant, at));
     assistant.open = open;
     if !open {
         assistant.stop(model);
     }
+    shown.and_then(|shown| shown.inner).flatten()
 }
 
 pub(crate) fn view(
@@ -197,8 +268,8 @@ pub(crate) fn view(
     strings: &Strings,
     model: &mut Model,
     assistant: &mut AssistantWindow,
-    tempo: u16,
-) {
+    at: &At,
+) -> Option<Error> {
     ui.horizontal(|ui| {
         let label = ui.label(strings.get(keys::ASSISTANT_KEY));
         let key = &mut assistant.key;
@@ -266,64 +337,107 @@ pub(crate) fn view(
             failure_text(strings, &progression.parsed_figures(), failure),
         );
     }
-    play(ui, strings, model, assistant, tempo);
+    targets(ui, strings, model, assistant, at)
 }
 
 enum Asked {
     Play(Vec<[u8; 4]>),
     Stop,
+    Place(Placement),
 }
 
-/// The track selector and Play or Stop.
-fn play(
+/// A track selector labelled by `label`: `track` becomes the listed track it is, else the one
+/// at `default`, else the first.
+fn selector(
+    ui: &mut Ui,
+    label: Id,
+    listed: &[(NodeId, &str)],
+    track: &mut Option<NodeId>,
+    default: usize,
+) {
+    let target = (listed.iter())
+        .find(|(uid, _)| Some(*uid) == *track)
+        .or(listed.get(default))
+        .or(listed.first());
+    *track = target.map(|(uid, _)| *uid);
+    ComboBox::from_id_salt(label)
+        .selected_text(target.map_or("", |(_, name)| *name))
+        .show_ui(ui, |ui| {
+            for &(uid, name) in listed {
+                ui.selectable_value(track, Some(uid), name);
+            }
+        })
+        .response
+        .labelled_by(label);
+}
+
+/// Place's three choices with their track selectors, Play or Stop beside the chords' track,
+/// and Place; a refused Place's error.
+fn targets(
     ui: &mut Ui,
     strings: &Strings,
     model: &mut Model,
     assistant: &mut AssistantWindow,
-    tempo: u16,
-) {
+    at: &At,
+) -> Option<Error> {
     let song_playing = model.remote().transport().playing();
     let listed: Vec<(NodeId, &str)> = (model.song().tracks.iter())
         .filter(|track| track.module.module_type().sequences)
         .map(|track| (track.uid, track.name.as_str()))
         .collect();
-    let target = (listed.iter())
-        .find(|(uid, _)| Some(*uid) == assistant.track)
-        .or(listed.first());
-    let mut track = target.map(|(uid, _)| *uid);
-    let shown = target.map_or("", |(_, name)| name);
+    let realized = assistant.progression().voicings.clone().ok();
+    let playable = realized.filter(|voicings| !voicings.is_empty());
     let mut asked = None;
     ui.horizontal(|ui| {
-        let label = ui.label(strings.get(keys::ASSISTANT_TRACK));
-        ComboBox::from_id_salt(label.id)
-            .selected_text(shown)
-            .show_ui(ui, |ui| {
-                for &(uid, name) in &listed {
-                    ui.selectable_value(&mut track, Some(uid), name);
-                }
-            })
-            .response
-            .labelled_by(label.id);
+        let chords = Checkbox::new(
+            &mut assistant.place.chords,
+            strings.get(keys::ASSISTANT_CHORDS),
+        );
+        let label = ui.add_enabled(playable.is_some(), chords).id;
+        selector(ui, label, &listed, &mut assistant.track, 0);
         if assistant.playing.is_some() {
             if ui.button(strings.get(keys::ASSISTANT_STOP)).clicked() {
                 asked = Some(Asked::Stop);
             }
             return;
         }
-        let realized = assistant.progression().voicings.clone().ok();
-        let playable = realized.filter(|voicings| !voicings.is_empty());
-        let enabled = (playable.is_some()) && (track.is_some()) && (!song_playing);
+        let enabled = (playable.is_some()) && (assistant.track.is_some()) && (!song_playing);
         let button = Button::new(strings.get(keys::ASSISTANT_PLAY));
         if ui.add_enabled(enabled, button).clicked() {
-            asked = playable.map(Asked::Play);
+            asked = playable.clone().map(Asked::Play);
         }
     });
-    assistant.track = track;
+    ui.horizontal(|ui| {
+        let parts = Checkbox::new(
+            &mut assistant.place.parts,
+            strings.get(keys::ASSISTANT_PARTS),
+        );
+        ui.add_enabled(playable.is_some(), parts);
+        let voices = [
+            keys::ASSISTANT_BASS,
+            keys::ASSISTANT_TENOR,
+            keys::ASSISTANT_ALTO,
+            keys::ASSISTANT_SOPRANO,
+        ];
+        for (index, voice) in voices.into_iter().enumerate() {
+            let label = ui.label(strings.get(voice)).id;
+            selector(ui, label, &listed, &mut assistant.parts[index], index);
+        }
+    });
+    ui.checkbox(
+        &mut assistant.place.beatrice,
+        strings.get(keys::ASSISTANT_BEATRICE),
+    );
+    let placement = assistant.placement(at);
+    let button = Button::new(strings.get(keys::ASSISTANT_PLACE));
+    if ui.add_enabled(placement.is_some(), button).clicked() {
+        asked = placement.map(Asked::Place);
+    }
     match asked {
         Some(Asked::Play(voicings)) => {
-            let bar = 240.0 / f64::from(tempo);
+            let bar = 240.0 / f64::from(at.tempo);
             assistant.playing = Some(Playing {
-                uid: track.expect("Play is enabled with a track"),
+                uid: assistant.track.expect("Play is enabled with a track"),
                 voicings,
                 start: Instant::now(),
                 chord: Duration::from_secs_f64(bar / f64::from(assistant.chords_per_bar)),
@@ -332,8 +446,10 @@ fn play(
             ui.ctx().request_repaint();
         }
         Some(Asked::Stop) => assistant.stop(model),
+        Some(Asked::Place(placement)) => return model.place_progression(&placement).err(),
         None => {}
     }
+    None
 }
 
 /// "No voice leading from V7 to vi", "No voicing for V7": `figures` are the parsed chords'.
@@ -356,6 +472,9 @@ fn failure_text(strings: &Strings, figures: &[&str], failure: RealizeError) -> S
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cleo_model::Song;
+    use cleo_model::undo::PLACE_PROGRESSION;
+    use cleo_modules::ModuleState;
     use egui_kittest::Harness;
     use egui_kittest::kittest::{NodeT, Queryable};
 
@@ -373,9 +492,13 @@ mod tests {
     };
 
     fn harness(figures: &str) -> Harness<'static, Bench> {
+        harness_with(figures, |_| {})
+    }
+
+    fn harness_with(figures: &str, song_with: impl FnOnce(&mut Song)) -> Harness<'static, Bench> {
         let mut assistant = AssistantWindow::new(C_MAJOR);
         assistant.figures = figures.to_owned();
-        let (model, engine) = crate::app::tests::model(|_| {});
+        let (model, engine) = crate::app::tests::model(song_with);
         let bench = Bench {
             strings: Strings::english(),
             model,
@@ -390,7 +513,12 @@ mod tests {
                     assistant,
                     ..
                 } = bench;
-                view(ui, strings, model, assistant, 120);
+                let at = At {
+                    bar: 0,
+                    tempo: 120,
+                    colour: None,
+                };
+                view(ui, strings, model, assistant, &at);
             },
             bench,
         );
@@ -507,5 +635,43 @@ mod tests {
         harness.run();
         let play = harness.get_by_label("Play");
         assert!(play.accesskit_node().is_disabled(), "nothing to play");
+    }
+
+    #[test]
+    fn place_is_one_undo_step_undone_whole() {
+        let mut harness = harness_with("ii65 V7 I", |song| {
+            for name in ["Tenor", "Alto", "Soprano"] {
+                song.add(ModuleState::new("probe").unwrap(), name);
+            }
+        });
+        let before = harness.state().model.song().clone();
+        harness.get_by_label("Parts").click();
+        harness.run();
+        harness.get_by_label("Place").click();
+        harness.run();
+        let model = &harness.state().model;
+        assert_eq!(
+            model.undo_name().map(|name| name.key),
+            Some(PLACE_PROGRESSION)
+        );
+        let tracks = &model.song().tracks;
+        let notes = |track: usize| {
+            let [sequence] = &tracks[track].sequences[..] else {
+                panic!("one sequence on track {track}")
+            };
+            assert_eq!((sequence.first_bar(), sequence.bars()), (0, 3));
+            sequence.events().len()
+        };
+        assert_eq!(notes(0), 4 * 3 + 3, "the chords and the bass");
+        assert_eq!([notes(1), notes(2), notes(3)], [3, 3, 3]);
+        let beatrice = &model.song().beatrice;
+        let roots: Vec<(u8, bool)> = (0..3)
+            .flat_map(|bar| [beatrice.step_at(bar, 0), beatrice.step_at(bar, 1)])
+            .map(|step| (step.key, step.minor))
+            .collect();
+        let (d_minor, g, c) = ((2, true), (7, false), (0, false));
+        assert_eq!(roots, [d_minor, d_minor, g, g, c, c]);
+        harness.state_mut().model.undo();
+        assert_eq!(*harness.state().model.song(), before);
     }
 }

@@ -111,11 +111,12 @@ pub(crate) fn apply(model: &mut Model, import: &RomanTextImport) -> Result<(), E
     if import.groups.is_empty() {
         return Ok(());
     }
-    let (_, beatrice) = with_patterns(&model.song().beatrice, &import.groups).map_err(|group| {
-        Error::NoFreePattern {
-            bar: (GROUP_BARS * group) as u16,
-        }
-    })?;
+    let (_, beatrice) =
+        with_patterns(&model.song().beatrice, &import.groups, 0).map_err(|group| {
+            Error::NoFreePattern {
+                bar: (GROUP_BARS * group) as u16,
+            }
+        })?;
     let mut bar_lengths = Box::new(model.song().transport.timeline.bar_lengths);
     bar_lengths[..import.bar_lengths.len()].copy_from_slice(&import.bar_lengths);
     model.step(

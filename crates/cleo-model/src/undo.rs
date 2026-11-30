@@ -15,6 +15,7 @@ pub const IMPORT_ROMANTEXT: &str = "undo-import-romantext";
 /// Named with its `$key`.
 pub const USE_KEY: &str = "undo-use-key";
 pub const STATIC: &str = "undo-static";
+pub const PLACE_PROGRESSION: &str = "undo-place-progression";
 /// The piano roll's, named with their `$count` of notes.
 pub const DRAW_NOTES: &str = "undo-draw-notes";
 pub const MOVE_NOTES: &str = "undo-move-notes";
@@ -61,6 +62,8 @@ pub enum Edit {
         uid: NodeId,
         sequences: Vec<Sequence>,
     },
+    /// Edits applied in order.
+    Several(Vec<Edit>),
 }
 
 /// One finished gesture: its catalogue key and the edit that takes it back or forth.

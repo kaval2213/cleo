@@ -10,6 +10,7 @@ mod model;
 mod musicxml;
 mod overview;
 mod preset;
+mod progression;
 mod romantext;
 mod samples;
 mod song;
@@ -27,6 +28,7 @@ pub use model::{Model, Static};
 pub use musicxml::MusicXmlJob;
 pub use overview::{BLOCK, Overview};
 pub use preset::{open_preset, save_preset};
+pub use progression::Placement;
 pub use romantext::RomanTextImport;
 pub use samples::{Broken, Imported, Location, Missing, Sample, SaveMode, Settings};
 pub use song_worker::{SaveJob, Saved, SongDone, SongJob, SongWorker};
@@ -94,8 +96,8 @@ pub enum Error {
         bar: u16,
         key: u8,
     },
-    /// A `RomanText` import's group of 4 bars from `bar` has no pattern: every one is in
-    /// Beatrice's score and none holds its steps.
+    /// A `RomanText` import's or a placed progression's group of 4 bars from `bar` has no
+    /// pattern: every one is in Beatrice's score and none holds its steps.
     NoFreePattern {
         bar: u16,
     },

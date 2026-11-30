@@ -337,6 +337,7 @@ impl Files {
                         Some((key, runner_up)) => match with_patterns(
                             &model.song().beatrice,
                             &vec![[key; 8]; usize::from(bars.div_ceil(4))],
+                            0,
                         ) {
                             Ok((patterns, beatrice)) => {
                                 let pattern = patterns[0];
