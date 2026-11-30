@@ -3,11 +3,13 @@
 #[cfg(any(test, feature = "test-module"))]
 mod probe;
 
+mod angelica;
 mod ferrau;
 mod rodomonte;
 #[cfg(test)]
 mod test_events;
 
+pub use angelica::{AngelicaPattern, AngelicaState};
 pub use ferrau::{FerrauPattern, FerrauState};
 #[cfg(any(test, feature = "test-module"))]
 pub use probe::{ProbeEffectState, ProbeState};
@@ -27,6 +29,7 @@ pub const PATTERNS: u8 = 64;
 pub static MODULE_TYPES: &[&ModuleType] = &[
     &rodomonte::RODOMONTE,
     &ferrau::FERRAU,
+    &angelica::ANGELICA,
     #[cfg(any(test, feature = "test-module"))]
     &probe::PROBE,
     #[cfg(any(test, feature = "test-module"))]
@@ -40,6 +43,7 @@ pub static MODULE_TYPES: &[&ModuleType] = &[
 pub enum ModuleState {
     Rodomonte(rodomonte::RodomonteState),
     Ferrau(ferrau::FerrauState),
+    Angelica(angelica::AngelicaState),
     #[cfg(any(test, feature = "test-module"))]
     Probe(probe::ProbeState),
     #[cfg(any(test, feature = "test-module"))]
@@ -51,6 +55,7 @@ pub enum ModuleState {
 pub enum Pattern {
     Rodomonte(rodomonte::RodomontePattern),
     Ferrau(ferrau::FerrauPattern),
+    Angelica(angelica::AngelicaPattern),
     #[cfg(any(test, feature = "test-module"))]
     Probe([Option<u8>; probe::STEPS]),
 }
@@ -62,6 +67,7 @@ impl Pattern {
             Self::Probe(ref steps) => steps,
             Self::Rodomonte(ref pattern) => pattern,
             Self::Ferrau(ref pattern) => pattern,
+            Self::Angelica(ref pattern) => pattern,
         }
     }
 
@@ -71,6 +77,7 @@ impl Pattern {
             Self::Probe(ref mut steps) => steps,
             Self::Rodomonte(ref mut pattern) => pattern,
             Self::Ferrau(ref mut pattern) => pattern,
+            Self::Angelica(ref mut pattern) => pattern,
         }
     }
 
@@ -79,7 +86,7 @@ impl Pattern {
         match *self {
             #[cfg(any(test, feature = "test-module"))]
             Self::Probe(ref steps) => Some(steps),
-            Self::Rodomonte(_) | Self::Ferrau(_) => None,
+            Self::Rodomonte(_) | Self::Ferrau(_) | Self::Angelica(_) => None,
         }
     }
 
@@ -87,7 +94,7 @@ impl Pattern {
         match *self {
             #[cfg(any(test, feature = "test-module"))]
             Self::Probe(ref mut steps) => Some(steps),
-            Self::Rodomonte(_) | Self::Ferrau(_) => None,
+            Self::Rodomonte(_) | Self::Ferrau(_) | Self::Angelica(_) => None,
         }
     }
 }
@@ -344,6 +351,7 @@ impl ModuleState {
         match id {
             "rodomonte" => Some(Self::Rodomonte(rodomonte::RodomonteState::default())),
             "ferrau" => Some(Self::Ferrau(ferrau::FerrauState::default())),
+            "angelica" => Some(Self::Angelica(angelica::AngelicaState::default())),
             #[cfg(any(test, feature = "test-module"))]
             "probe" => Some(Self::Probe(probe::ProbeState::default())),
             #[cfg(any(test, feature = "test-module"))]
@@ -365,6 +373,7 @@ impl ModuleState {
         Ok(match id {
             "rodomonte" => Some(Self::Rodomonte(Deserialize::deserialize(deserializer)?)),
             "ferrau" => Some(Self::Ferrau(Deserialize::deserialize(deserializer)?)),
+            "angelica" => Some(Self::Angelica(Deserialize::deserialize(deserializer)?)),
             #[cfg(any(test, feature = "test-module"))]
             "probe" => Some(Self::Probe(Deserialize::deserialize(deserializer)?)),
             #[cfg(any(test, feature = "test-module"))]
@@ -426,6 +435,7 @@ impl ModuleState {
         match *self {
             Self::Rodomonte(_) => Some(Pattern::Rodomonte(rodomonte::RodomontePattern::default())),
             Self::Ferrau(_) => Some(Pattern::Ferrau(ferrau::FerrauPattern::default())),
+            Self::Angelica(_) => Some(Pattern::Angelica(angelica::AngelicaPattern::default())),
             #[cfg(any(test, feature = "test-module"))]
             Self::Probe(_) => Some(Pattern::Probe([None; probe::STEPS])),
             #[cfg(any(test, feature = "test-module"))]
@@ -467,6 +477,7 @@ impl ModuleState {
         match *self {
             Self::Rodomonte(ref state) => state,
             Self::Ferrau(ref state) => state,
+            Self::Angelica(ref state) => state,
             #[cfg(any(test, feature = "test-module"))]
             Self::Probe(ref state) => state,
             #[cfg(any(test, feature = "test-module"))]
@@ -478,6 +489,7 @@ impl ModuleState {
         match *self {
             Self::Rodomonte(ref mut state) => state,
             Self::Ferrau(ref mut state) => state,
+            Self::Angelica(ref mut state) => state,
             #[cfg(any(test, feature = "test-module"))]
             Self::Probe(ref mut state) => state,
             #[cfg(any(test, feature = "test-module"))]

@@ -236,6 +236,14 @@ impl Blep {
         }
     }
 
+    /// Starts at `phase`, 0 to 1, rather than at the period's start.
+    pub const fn at_phase(phase: f64) -> Self {
+        Self {
+            phase,
+            ..Self::new()
+        }
+    }
+
     /// The next sample. `increment` is the frequency over the rate for this sample, 0 to 0.5; the
     /// edges within it are solved from the phase before and after. `sync` restarts the phase that
     /// many samples (0 to 1) before this one: a master's `wrap()`.

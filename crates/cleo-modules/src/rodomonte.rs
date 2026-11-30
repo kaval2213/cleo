@@ -13,7 +13,7 @@ use std::f64::consts::PI;
 use std::ops::RangeInclusive;
 
 /// A knob of positions 0–127, which the module maps by its curve.
-const fn position(id: &'static str, name: &'static str, default: f32) -> ParamDesc {
+pub(crate) const fn position(id: &'static str, name: &'static str, default: f32) -> ParamDesc {
     ParamDesc {
         id,
         name,
@@ -266,7 +266,7 @@ impl State for RodomonteState {
 }
 
 /// The original's envelopes and filter slew ran per chunk of 44 frames at 44100 Hz.
-const CHUNK_S: f64 = 44.0 / 44100.0;
+pub(crate) const CHUNK_S: f64 = 44.0 / 44100.0;
 const SUSTAIN: f32 = 0.5;
 /// The original's shortest pulse: 5 samples at 44100 Hz.
 const MIN_PULSE_S: f64 = 5.0 / 44100.0;
@@ -289,17 +289,17 @@ const AMOUNT: usize = 6;
 const MOD_ATTACK: usize = 7;
 const MOD_DECAY: usize = 8;
 
-fn log_curve(t: f64, from: f64, to: f64, k: f64) -> f64 {
+pub(crate) fn log_curve(t: f64, from: f64, to: f64, k: f64) -> f64 {
     from + (to - from) * (k * t).ln_1p() / k.ln_1p()
 }
 
 /// The time from 0 to the attack's end of a factor `a` a chunk.
-fn attack_s(a: f64) -> f64 {
+pub(crate) fn attack_s(a: f64) -> f64 {
     CHUNK_S * 0.1_f64.ln() / (-a).ln_1p()
 }
 
 /// The time constant of a multiplier `d` a chunk.
-fn decay_tau_s(d: f64) -> f64 {
+pub(crate) fn decay_tau_s(d: f64) -> f64 {
     -CHUNK_S / d.ln()
 }
 
@@ -332,7 +332,7 @@ fn q(position: f32) -> f64 {
 
 /// The Hz heard of the filter's analog ω, which the original took through the bilinear transform
 /// at 44100 Hz without prewarping.
-fn heard_hz(omega: f64) -> f64 {
+pub(crate) fn heard_hz(omega: f64) -> f64 {
     44100.0 / PI * (omega / 88200.0).atan()
 }
 
@@ -342,31 +342,77 @@ pub fn width(position: f32, hz: f64) -> f64 {
     (f64::from(position) / 254.0).max(MIN_PULSE_S * hz).min(0.5)
 }
 
-fn key_hz(key: f64) -> f64 {
+pub(crate) fn key_hz(key: f64) -> f64 {
     440.0 * ((key - 69.0) / 12.0).exp2()
 }
 
-/// The two waves on one phase: the pulse, high for `width` of the period, and the saw, which
-/// falls by `2 + 4 width` over the period from +1 and steps back up to +1 at `width` of it and
-/// at its end. Neither carries a mean.
+/// The two waves on one phase: the pulse, from −1 to +1 and high for `width` of the period, and
+/// the saw, which falls by `2 + 4 width` over the period from +1 and steps back up to +1 at
+/// `width` of it and at its end. Neither carries a mean.
 #[derive(Default)]
-struct Oscillator {
+pub(crate) struct Oscillator {
     saw: Blep,
     pulse: Blep,
 }
 
 impl Oscillator {
-    /// `width` lies in 0 to 0.5.
-    fn tick(&mut self, table: &BlepTable, increment: f64, width: f64, pulse: bool) -> f32 {
+    pub(crate) const fn at_phase(phase: f64) -> Self {
+        Self {
+            saw: Blep::at_phase(phase),
+            pulse: Blep::at_phase(phase),
+        }
+    }
+
+    /// The pulse and the saw; `width` lies in 0 to 0.5.
+    pub(crate) fn tick(&mut self, table: &BlepTable, increment: f64, width: f64) -> (f32, f32) {
         let saw = self.saw.tick(table, increment, Wave::Saw, None);
         let high = self.pulse.tick(table, increment, Wave::Pulse(width), None);
         let high = high - (2.0 * width - 1.0) as f32;
-        if pulse {
-            high
-        } else {
-            // The rising saw and the pulse at its width, both of mean 0, sum to the two ramps.
-            -(1.0 + 2.0 * width as f32) * (saw + width as f32 * high)
+        // The rising saw and the pulse at its width, both of mean 0, sum to the two ramps.
+        (
+            high,
+            -(1.0 + 2.0 * width as f32) * (saw + width as f32 * high),
+        )
+    }
+}
+
+/// Low-pass Filter's resonant low-pass: an `Svf` at the Hz heard of an analog ω that follows its
+/// target at most 5541.77 rad/s a chunk of the original.
+pub(crate) struct SlewedLowPass {
+    omega: f64,
+    svf: Svf,
+}
+
+impl SlewedLowPass {
+    /// `cutoff` from 0 to 1.
+    pub(crate) fn new(cutoff: f64, q: f64, fs: f64) -> Self {
+        let omega = OMEGA_MIN + OMEGA_RANGE * cutoff;
+        Self {
+            omega,
+            svf: Svf::new(Response::LowPass, heard_hz(omega), q, fs),
         }
+    }
+
+    /// `cutoff` is clamped to 0 to 1; `q_moved` says whether Q changed since the last sample.
+    pub(crate) fn tick(&mut self, x: f64, cutoff: f64, q: f64, q_moved: bool, fs: f64) -> f64 {
+        let target = OMEGA_MIN + OMEGA_RANGE * cutoff.clamp(0.0, 1.0);
+        let slew = OMEGA_SLEW / fs;
+        let step = (target - self.omega).clamp(-slew, slew);
+        self.omega += step;
+        if q_moved || (step.abs() > 0.0) {
+            self.svf.set(Response::LowPass, heard_hz(self.omega), q, fs);
+        }
+        self.svf.tick(x)
+    }
+
+    /// Ends a silent input's tail in exact silence.
+    pub(crate) fn settle(&mut self) {
+        self.svf.settle(f64::from(END_LEVEL));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn omega(&self) -> f64 {
+        self.omega
     }
 }
 
@@ -395,8 +441,7 @@ struct Rodomonte {
     glide: Glide,
     key: f64,
     oscillator: Oscillator,
-    omega: f64,
-    filter: Svf,
+    filter: SlewedLowPass,
 }
 
 impl Rodomonte {
@@ -404,7 +449,6 @@ impl Rodomonte {
         let params = state.params;
         let smoother =
             |index: usize| Smoother::new(params[index], RODOMONTE.params[index].smoothing_s(), fs);
-        let omega = OMEGA_MIN + OMEGA_RANGE * cutoff(params[CUTOFF]);
         Self {
             fs,
             table: BlepTable::new(),
@@ -428,8 +472,7 @@ impl Rodomonte {
             glide: Glide::new(60.0),
             key: 60.0,
             oscillator: Oscillator::default(),
-            omega,
-            filter: Svf::new(Response::LowPass, heard_hz(omega), q(params[RESONANCE]), fs),
+            filter: SlewedLowPass::new(cutoff(params[CUTOFF]), q(params[RESONANCE]), fs),
         }
     }
 
@@ -507,31 +550,23 @@ impl Rodomonte {
 
     fn render(&mut self, outputs: &mut [&mut [f32]; 2], frames: std::ops::Range<usize>) {
         let pulse = self.params[WAVE_PARAM] >= 0.5;
-        let slew = OMEGA_SLEW / self.fs;
         for i in frames {
             self.key = self.glide.tick();
             let hz = key_hz(self.key);
             let width = width(self.width.tick(), hz);
-            let wave = self
-                .oscillator
-                .tick(&self.table, hz / self.fs, width, pulse);
+            let (high, saw) = self.oscillator.tick(&self.table, hz / self.fs, width);
+            let wave = if pulse { high } else { saw };
             let velocity = self.velocity.tick();
             let amp = self.amp.tick(&self.amp_rates, self.gate);
             let modulation = f64::from(self.modulation.tick(&self.mod_rates, self.gate));
             let sweep = amount(self.amount.tick()) * modulation * f64::from(velocity);
-            let target =
-                OMEGA_MIN + OMEGA_RANGE * (cutoff(self.cutoff.tick()) + sweep).clamp(0.0, 1.0);
-            let step = (target - self.omega).clamp(-slew, slew);
-            self.omega += step;
-            let resonance_moves = self.resonance.is_moving();
+            let cutoff = cutoff(self.cutoff.tick()) + sweep;
+            let q_moved = self.resonance.is_moving();
             let q = q(self.resonance.tick());
-            if resonance_moves || (step.abs() > 0.0) {
-                self.filter
-                    .set(Response::LowPass, heard_hz(self.omega), q, self.fs);
-            }
-            let y = self.filter.tick(f64::from(wave * amp * velocity)) as f32;
+            let x = f64::from(wave * amp * velocity);
+            let y = self.filter.tick(x, cutoff, q, q_moved, self.fs) as f32;
             if self.amp.is_idle() {
-                self.filter.settle(f64::from(END_LEVEL));
+                self.filter.settle();
             }
             outputs[0][i] = y;
             outputs[1][i] = y;
@@ -585,7 +620,7 @@ impl Module for Rodomonte {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_events::{BLOCK, note, note_off, process, step};
+    use crate::test_events::{BLOCK, attack_ms, note, note_off, process, step, tau_ms};
     use cleo_dsp::test_util::{RATES, alias_db, period_frequency, rms_db, silent_from};
     use cleo_module::Chord;
 
@@ -611,7 +646,10 @@ mod tests {
         let mut oscillator = Oscillator::default();
         let width = width(position, hz);
         (0..len + 64)
-            .map(|_| oscillator.tick(&table, hz / fs, width, pulse))
+            .map(|_| {
+                let (high, saw) = oscillator.tick(&table, hz / fs, width);
+                if pulse { high } else { saw }
+            })
             .skip(64)
             .collect()
     }
@@ -701,26 +739,6 @@ mod tests {
                 }
             }
         }
-    }
-
-    /// The time an envelope takes from 0 to the attack's end, between samples linearly.
-    fn attack_ms(rates: &AttackDecayRates, fs: f64) -> f64 {
-        let mut envelope = AttackDecay::default();
-        envelope.trigger();
-        let mut before = 0.0;
-        for n in 1.. {
-            let level = envelope.tick(rates, true);
-            if level >= cleo_dsp::ATTACK_END {
-                let fraction = (cleo_dsp::ATTACK_END - before) / (level - before);
-                return 1000.0 * (f64::from(n - 1) + f64::from(fraction)) / fs;
-            }
-            before = level;
-        }
-        unreachable!()
-    }
-
-    fn tau_ms(multiplier: f64, fs: f64) -> f64 {
-        -1000.0 / (fs * multiplier.ln())
     }
 
     #[test]
@@ -866,9 +884,9 @@ mod tests {
             let mut outputs = [&mut vec![0.0; 1][..], &mut vec![0.0; 1][..]];
             let mut steepest: f64 = 0.0;
             for _ in 0..(0.2 * fs) as usize {
-                let before = module.omega;
+                let before = module.filter.omega();
                 module.render(&mut outputs, 0..1);
-                steepest = steepest.max((module.omega - before) * fs);
+                steepest = steepest.max((module.filter.omega() - before) * fs);
             }
             let error_percent = 100.0 * (steepest / 5.5544e6 - 1.0);
             assert!(error_percent.abs() < 1.0, "{fs} Hz: {steepest} rad/s²");

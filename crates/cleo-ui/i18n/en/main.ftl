@@ -503,6 +503,19 @@ module-ferrau-tooltip = A monophonic plucked-string bass: a string tuned to ever
 ferrau-attack-filter = Attack filter
 ferrau-release-filter = Release filter
 ferrau-vibrato-rate = Vibrato rate
+module-angelica = Angelica
+module-angelica-tooltip = A three-voice chord synthesizer: two detuned oscillators a voice through a resonant low-pass
+angelica-wave = Wave
+angelica-wave-saw = Saw
+angelica-wave-pulse = Pulse
+angelica-width = Width
+angelica-decay = Decay
+angelica-release = Release
+angelica-cutoff = Cutoff
+angelica-resonance = Resonance
+angelica-amount = Amount
+angelica-mod-attack = Filter envelope attack
+angelica-mod-decay = Filter envelope decay
 
 ## Modules for the tests
 

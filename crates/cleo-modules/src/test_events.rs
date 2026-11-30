@@ -1,6 +1,28 @@
 //! Events and a block loop for the instruments' tests.
 
+use cleo_dsp::{ATTACK_END, AttackDecay, AttackDecayRates};
 use cleo_module::{Block, Event, EventKind, Midi, Module, Transport};
+
+/// The time an envelope takes from 0 to the attack's end, between samples linearly.
+pub fn attack_ms(rates: &AttackDecayRates, fs: f64) -> f64 {
+    let mut envelope = AttackDecay::default();
+    envelope.trigger();
+    let mut before = 0.0;
+    for n in 1.. {
+        let level = envelope.tick(rates, true);
+        if level >= ATTACK_END {
+            let fraction = (ATTACK_END - before) / (level - before);
+            return 1000.0 * (f64::from(n - 1) + f64::from(fraction)) / fs;
+        }
+        before = level;
+    }
+    unreachable!()
+}
+
+/// The time constant of a multiplier a sample.
+pub fn tau_ms(multiplier: f64, fs: f64) -> f64 {
+    -1000.0 / (fs * multiplier.ln())
+}
 
 pub const BLOCK: usize = 256;
 
