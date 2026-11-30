@@ -2382,6 +2382,7 @@ pub(crate) mod tests {
             steps: cleo_module::Steps::Count(128),
             unit: None,
             smoothing_ms: None,
+            shown: None,
             automated: true,
         }],
         indicators: &[],

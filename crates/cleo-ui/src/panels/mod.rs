@@ -1,9 +1,11 @@
 //! Each module type's panel, the rack's body below its header: its groups left to right in one
 //! row, scrolled horizontally when wider than the rack.
 
+mod ferrau;
 mod rodomonte;
 
 use crate::editors::step_roll::StepRoll;
+use crate::keys;
 use crate::strings::Strings;
 use crate::widgets::{self, Param, Size};
 use cleo_engine::NodeId;
@@ -13,6 +15,8 @@ use std::collections::HashMap;
 
 /// A knob's column, its label wrapping under it.
 const KNOB_COLUMN: f32 = 56.0;
+/// The step roll's height with its modes and its value lane.
+const ROLL_HEIGHT: f32 = 300.0;
 
 /// What the panels keep between frames, by module.
 #[derive(Default)]
@@ -32,15 +36,18 @@ pub(crate) fn panel(
     let draw: fn(&mut Ui, &mut Model, &Strings, &mut Panels, NodeId) -> bool =
         match model.song().track(uid).module.module_type().id {
             "rodomonte" => rodomonte::panel,
+            "ferrau" => ferrau::panel,
             _ => return false,
         };
-    ScrollArea::horizontal()
-        .id_salt(("panel", uid))
-        .show(ui, |ui| {
+    // Its own scope, so that the editors' ids differ between two modules' panels.
+    ui.push_id(("panel", uid), |ui| {
+        ScrollArea::horizontal().show(ui, |ui| {
             ui.horizontal_top(|ui| draw(ui, model, strings, panels, uid))
                 .inner
         })
-        .inner
+    })
+    .inner
+    .inner
 }
 
 /// A group: its title above a frame holding `content` in a row, one AccessKit group node
@@ -57,6 +64,14 @@ fn group<R>(ui: &mut Ui, title: &str, content: impl FnOnce(&mut Ui) -> R) -> R {
             .inner
     })
     .inner
+}
+
+/// An instrument's first group: the 64 layout of the pattern chooser.
+fn pattern_group(ui: &mut Ui, model: &mut Model, strings: &Strings, uid: NodeId) {
+    group(ui, &strings.get(keys::GROUP_PATTERN), |ui| {
+        let chooser = widgets::Chooser::Module(uid);
+        widgets::pattern_chooser(ui, model, strings, chooser, widgets::Layout::Banks);
+    });
 }
 
 /// The index of the module's parameter of that id.
@@ -93,9 +108,8 @@ mod tests {
     use egui_kittest::kittest::{NodeT, Queryable};
 
     /// The types whose panel is drawn: not the test modules.
-    // shortcut: Ferrau's panel is the next step; drop its id here with it.
     fn with_panels() -> impl Iterator<Item = &'static &'static ModuleType> {
-        (MODULE_TYPES.iter()).filter(|t| (!t.id.starts_with("probe")) && (t.id != "ferrau"))
+        (MODULE_TYPES.iter()).filter(|t| !t.id.starts_with("probe"))
     }
 
     /// A track of each module type with a panel, the rack wide enough for any panel.

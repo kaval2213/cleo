@@ -170,6 +170,8 @@ keys! {
     GROUP_AMPLIFIER = "group-amplifier",
     GROUP_FILTER = "group-filter",
     GROUP_FILTER_ENVELOPE = "group-filter-envelope",
+    GROUP_STRING = "group-string",
+    GROUP_VIBRATO = "group-vibrato",
     NOTE_ROLL = "note-roll",
     NOTE_BARS = "note-bars",
     NOTE_VALUES = "note-values",

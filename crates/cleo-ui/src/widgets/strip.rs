@@ -16,6 +16,7 @@ const fn desc(name: &'static str, default: u8) -> ParamDesc {
         steps: Steps::Count(128),
         unit: None,
         smoothing_ms: None,
+        shown: None,
         automated: true,
     }
 }

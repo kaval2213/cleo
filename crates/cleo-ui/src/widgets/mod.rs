@@ -664,6 +664,7 @@ pub(crate) fn value_text(strings: &Strings, desc: &ParamDesc, value: f32) -> Str
     if let Steps::Labels(labels) = desc.steps {
         return strings.get(labels[step_of(desc, value, labels.len())]);
     }
+    let value = desc.shown.map_or(value, |shown| shown(value));
     match desc.unit {
         Some(Unit::Hz) => scaled(value, "Hz", "kHz"),
         Some(Unit::Ms) => scaled(value, "ms", "s"),
@@ -764,6 +765,12 @@ fn parse_value(desc: &ParamDesc, strings: &Strings, text: &str) -> Option<f32> {
         }
     }
     let number = parse_number(text, desc.unit)? as f32;
+    if let (Some(shown), Some(count)) = (desc.shown, count(desc)) {
+        let off = |value: f32| (shown(value) - number).abs();
+        return (0..count)
+            .map(|step| at_step(desc, step as f32, count))
+            .min_by(|a, b| off(*a).total_cmp(&off(*b)));
+    }
     Some(match (desc.unit, count(desc)) {
         (None, Some(128)) => desc.from_midi(number.round().clamp(0.0, 127.0) as u8),
         (_, Some(count)) => at_step(desc, step_of(desc, number, count) as f32, count),
@@ -795,6 +802,7 @@ mod tests {
             steps,
             unit,
             smoothing_ms: None,
+            shown: None,
             automated: true,
         }
     }
@@ -1140,6 +1148,27 @@ mod tests {
             parse_value(&classic, &strings, "127"),
             Some(1.0),
             "as shown, 0–127"
+        );
+    }
+
+    #[test]
+    fn a_curved_position_shows_and_takes_its_curves_value() {
+        let strings = Strings::english();
+        let curved = ParamDesc {
+            shown: Some(|position| 2f32.powf(position / 12.7)),
+            ..desc(0.0, 127.0, Steps::Count(128), Some(Unit::Hz))
+        };
+        assert_eq!(value_text(&strings, &curved, 127.0), "1.02 kHz");
+        assert_eq!(parse_value(&curved, &strings, "1k"), Some(127.0));
+        assert_eq!(
+            parse_value(&curved, &strings, "32.9 Hz"),
+            Some(64.0),
+            "the nearest"
+        );
+        assert_eq!(
+            parse_value(&curved, &strings, "0.1"),
+            Some(0.0),
+            "the lowest"
         );
     }
 

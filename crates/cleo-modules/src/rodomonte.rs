@@ -23,6 +23,7 @@ const fn position(id: &'static str, name: &'static str, default: f32) -> ParamDe
         steps: Steps::Count(128),
         unit: None,
         smoothing_ms: None,
+        shown: None,
         automated: true,
     }
 }
@@ -36,6 +37,7 @@ const WAVE: ParamDesc = ParamDesc {
     steps: Steps::Labels(&["rodomonte-wave-saw", "rodomonte-wave-pulse"]),
     unit: None,
     smoothing_ms: None,
+    shown: None,
     automated: true,
 };
 

@@ -59,6 +59,9 @@ pub struct ParamDesc {
     pub steps: Steps,
     pub unit: Option<Unit>,
     pub smoothing_ms: Option<f32>,
+    /// The value in `unit` a 128-step control shows at a value, where its module maps the value
+    /// by a curve (a pluck's corner in Hz from a position 0–127).
+    pub shown: Option<fn(f32) -> f32>,
     /// Whether it has a control lane and can be learned.
     pub automated: bool,
 }
@@ -166,6 +169,7 @@ mod tests {
             steps,
             unit: None,
             smoothing_ms: None,
+            shown: None,
             automated: true,
         }
     }

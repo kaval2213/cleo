@@ -550,6 +550,7 @@ mod tests {
         steps: Steps::Count(25),
         unit: Some(Unit::Semitones),
         smoothing_ms: None,
+        shown: None,
         automated: true,
     };
 

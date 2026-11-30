@@ -20,6 +20,7 @@ const LEVEL: ParamDesc = ParamDesc {
     steps: Steps::Count(128),
     unit: None,
     smoothing_ms: None,
+    shown: None,
     automated: true,
 };
 
@@ -33,6 +34,7 @@ const SHAPE: ParamDesc = ParamDesc {
     steps: Steps::Labels(&["probe-shape-sine", "probe-shape-square", "probe-shape-saw"]),
     unit: None,
     smoothing_ms: None,
+    shown: None,
     automated: false,
 };
 

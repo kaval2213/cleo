@@ -21,6 +21,7 @@ const GAIN: ParamDesc = ParamDesc {
     steps: Steps::Continuous,
     unit: Some(Unit::Db),
     smoothing_ms: None,
+    shown: None,
     automated: false,
 };
 /// Linear gain at the slider's ends past silence.

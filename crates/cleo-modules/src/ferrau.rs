@@ -5,14 +5,21 @@
 
 use crate::{Lane, PATTERNS, Pattern, PatternNote, PatternNotes, State, exp_curve};
 use cleo_dsp::{END_LEVEL, Glide, Smoother, time, written_buffer};
-use cleo_module::{Block, EventKind, Kind, Midi, Module, ModuleType, ParamDesc, Setup, Steps};
+use cleo_module::{
+    Block, EventKind, Kind, Midi, Module, ModuleType, ParamDesc, Setup, Steps, Unit,
+};
 use serde::{Deserialize, Serialize};
 use std::any::Any;
 use std::f64::consts::{PI, TAU};
 use std::ops::RangeInclusive;
 
-/// A knob of positions 0–127, which the module maps by its curve.
-const fn position(id: &'static str, name: &'static str, default: f32) -> ParamDesc {
+/// A knob of positions 0–127, which the module maps by its curve; `shown` its value in Hz.
+const fn position(
+    id: &'static str,
+    name: &'static str,
+    default: f32,
+    shown: Option<fn(f32) -> f32>,
+) -> ParamDesc {
     ParamDesc {
         id,
         name,
@@ -20,8 +27,13 @@ const fn position(id: &'static str, name: &'static str, default: f32) -> ParamDe
         max: 127.0,
         default,
         steps: Steps::Count(128),
-        unit: None,
+        unit: if shown.is_some() {
+            Some(Unit::Hz)
+        } else {
+            None
+        },
         smoothing_ms: None,
+        shown,
         automated: true,
     }
 }
@@ -31,9 +43,19 @@ pub(crate) static FERRAU: ModuleType = ModuleType {
     kind: Kind::Instrument,
     inputs: 0,
     params: &[
-        position("attack-filter", "ferrau-attack-filter", 82.0),
-        position("release-filter", "ferrau-release-filter", 58.0),
-        position("vibrato-rate", "ferrau-vibrato-rate", 63.0),
+        position(
+            "attack-filter",
+            "ferrau-attack-filter",
+            82.0,
+            Some(attack_corner_hz),
+        ),
+        position("release-filter", "ferrau-release-filter", 58.0, None),
+        position(
+            "vibrato-rate",
+            "ferrau-vibrato-rate",
+            63.0,
+            Some(vibrato_rate_hz),
+        ),
     ],
     indicators: &[],
     uses_patterns: true,
@@ -307,8 +329,17 @@ fn release_pole(position: f32) -> f64 {
     0.99 - 0.99 * exp_curve(f64::from(position) / 127.0, 2.13238)
 }
 
+/// The corner of each of the pluck filter's one-poles at velocity 0, 7.02 Hz to 4.87 kHz.
+fn attack_corner_hz(position: f32) -> f32 {
+    (-ORIGINAL_FS / TAU * attack_pole(position).ln()) as f32
+}
+
 fn vibrato_hz(position: f32) -> f64 {
     2.0 + 8.0 * exp_curve(f64::from(position) / 127.0, 1.56755)
+}
+
+fn vibrato_rate_hz(position: f32) -> f32 {
+    vibrato_hz(position) as f32
 }
 
 /// The pluck filter's pole at `fs`: the velocity raises the pole at 44100 Hz to a power from 1

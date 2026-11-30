@@ -37,6 +37,7 @@ const BEND: ParamDesc = ParamDesc {
     steps: Steps::Continuous,
     unit: Some(Unit::Semitones),
     smoothing_ms: None,
+    shown: None,
     automated: true,
 };
 
@@ -809,6 +810,7 @@ mod tests {
             steps: Steps::Continuous,
             unit: Some(Unit::Ms),
             smoothing_ms: None,
+            shown: None,
             automated: true,
         };
         assert_eq!(entry_text(&strings, &desc, 127), "2.00 s");

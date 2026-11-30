@@ -1,6 +1,6 @@
 //! Rodomonte's panel: Pattern, Notes, Oscillator, Amplifier, Filter, Filter envelope.
 
-use super::{Panels, group, index, knob, param};
+use super::{Panels, ROLL_HEIGHT, group, index, knob, param, pattern_group};
 use crate::dialogs::note_name;
 use crate::editors::step_roll::{self, ROWS, StepRoll};
 use crate::strings::Strings;
@@ -10,8 +10,6 @@ use cleo_model::Model;
 use cleo_modules::{Pattern, PatternNotes, rodomonte_width};
 use egui::{Align, Layout, Role, Sense, Shape, Stroke, Ui, UiBuilder, pos2, vec2};
 
-/// The step roll's height with its modes and its value lane.
-const ROLL_HEIGHT: f32 = 300.0;
 const OCTAVES: u8 = 4;
 const PICTURE: egui::Vec2 = vec2(40.0, 16.0);
 
@@ -22,11 +20,7 @@ pub(super) fn panel(
     panels: &mut Panels,
     uid: NodeId,
 ) -> bool {
-    let title = strings.get(keys::GROUP_PATTERN);
-    group(ui, &title, |ui| {
-        let chooser = widgets::Chooser::Module(uid);
-        widgets::pattern_chooser(ui, model, strings, chooser, widgets::Layout::Banks);
-    });
+    pattern_group(ui, model, strings, uid);
     let roll = (panels.step_rolls.entry(uid)).or_insert_with(|| StepRoll::new(ROWS..=ROWS));
     let piano_roll = group(ui, &strings.get(keys::GROUP_NOTES), |ui| {
         let asked = step_roll::show(ui, strings, roll, model, uid, ROLL_HEIGHT);
