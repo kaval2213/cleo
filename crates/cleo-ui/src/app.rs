@@ -600,7 +600,11 @@ impl App {
             Action::Undo => self.model.undo(),
             Action::Redo => self.model.redo(),
             Action::Cut | Action::Copy | Action::Paste => self.clipboard(ctx, action),
-            Action::Delete if self.track_view_focused() => self.clipboard(ctx, action),
+            Action::Delete
+                if (self.track_view_focused()) || (self.model.owner() == Some(Owner::Lane)) =>
+            {
+                self.clipboard(ctx, action);
+            }
             Action::Delete if self.model.owner() == Some(Owner::Notes) => {
                 piano_roll::delete(&mut self.model, &mut self.piano_roll);
             }
@@ -671,6 +675,7 @@ impl App {
             Some(Owner::Module(uid)) => uid,
             Some(Owner::Bars) => return self.bars_clipboard(ctx, action),
             Some(Owner::Notes) => return self.notes_clipboard(ctx, action),
+            Some(Owner::Lane) => return self.lane_clipboard(ctx, action),
             None => return,
         };
         let pattern = (self.model.values(StripId::Node(uid)))
@@ -707,6 +712,20 @@ impl App {
             }
         };
         if let (true, Some(text)) = (copied, text) {
+            ctx.copy_text(text);
+        }
+    }
+
+    /// The control lane's selection: the system clipboard gets its lane's name, as a pattern's.
+    fn lane_clipboard(&mut self, ctx: &Context, action: Action) {
+        let lane = self.piano_roll.lane();
+        let copied = match action {
+            Action::Copy => lane.copy(&mut self.model),
+            Action::Cut => lane.cut(&mut self.model),
+            Action::Delete => return lane.delete(&mut self.model),
+            _ => return lane.paste(&mut self.model),
+        };
+        if let (true, Some(text)) = (copied, lane.text(self.model.song(), &self.strings)) {
             ctx.copy_text(text);
         }
     }
@@ -1424,8 +1443,8 @@ fn bottom(
                     }
                 }
                 Tab::PianoRoll => {
-                    if piano_roll::show(ui, model, strings, piano, state) {
-                        model.set_owner(Some(Owner::Notes));
+                    if let Some(owner) = piano_roll::show(ui, model, strings, piano, state) {
+                        model.set_owner(Some(owner));
                     }
                     ui.take_available_space();
                 }

@@ -771,7 +771,8 @@ impl Model {
                 self.song.track(uid).module.accepts(pasted)
             }
             (Some(Item::Bars(_) | Item::Sequence(_)), Some(Owner::Bars))
-            | (Some(Item::Notes(_)), Some(Owner::Notes)) => true,
+            | (Some(Item::Notes(_)), Some(Owner::Notes))
+            | (Some(Item::Lane { .. }), Some(Owner::Lane)) => true,
             _ => false,
         }
     }
@@ -835,7 +836,7 @@ impl Model {
                     .collect();
                 (bars, copied)
             }
-            Item::Pattern(_) | Item::Notes(_) => return None,
+            Item::Pattern(_) | Item::Notes(_) | Item::Lane { .. } => return None,
         };
         let colours = pasted.rows.iter_mut().flat_map(|(_, row)| &mut row.colours);
         for bar in colours.filter(|bar| bar.is_none()) {
@@ -1284,6 +1285,21 @@ impl Model {
             resolution: sequence.resolution(),
             events,
         }));
+    }
+
+    /// Copies a control lane's points, each value up to `max`.
+    pub fn copy_points(&mut self, values: Vec<Option<u16>>, max: u16) {
+        self.clipboard = Some(Item::Lane { values, max });
+    }
+
+    /// The copied points rescaled to values up to `max`, for the UI to write.
+    pub fn copied_points(&self, max: u16) -> Option<Vec<Option<u16>>> {
+        let Some(Item::Lane { values, max: from }) = &self.clipboard else {
+            return None;
+        };
+        let (from, to) = (u32::from(*from), u32::from(max));
+        let scaled = |value: u16| ((u32::from(value) * to + from / 2) / from) as u16;
+        Some(values.iter().map(|value| value.map(scaled)).collect())
     }
 
     /// Pastes copied notes into the track's sequence at `first_bar` from tick `at`, keys kept,
@@ -2474,6 +2490,20 @@ mod tests {
         timeline.bar_lengths[3] = 12;
         let (model, _engine) = Model::new(song, setup());
         (model, first, second)
+    }
+
+    #[test]
+    fn copied_points_paste_rescaled_and_only_into_a_lane() {
+        let (mut model, _, _) = bars_model();
+        model.copy_points(vec![Some(127), None, Some(64)], 127);
+        model.set_owner(Some(Owner::Notes));
+        assert!(!model.can_paste());
+        model.set_owner(Some(Owner::Lane));
+        assert!(model.can_paste());
+        assert_eq!(
+            model.copied_points(16383),
+            Some(vec![Some(16383), None, Some(8256)])
+        );
     }
 
     #[test]

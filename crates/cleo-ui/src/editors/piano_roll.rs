@@ -930,6 +930,11 @@ impl PianoRoll {
         self.shown
     }
 
+    /// The control lane, its selection the clipboard's while it owns it.
+    pub(crate) fn lane(&self) -> &control_lane::State {
+        &self.lanes
+    }
+
     /// Shows `target` scrolled to `bar` (its first when `None`); the one shown before goes to
     /// the history.
     pub(crate) fn show(&mut self, target: Target, bar: Option<u16>) {
@@ -1026,14 +1031,14 @@ impl PianoRoll {
     }
 }
 
-/// Whether a press on the notes focused the view.
+/// The clipboard's owner a press focused: the notes or the control lane.
 pub(crate) fn show(
     ui: &mut Ui,
     model: &mut Model,
     strings: &Strings,
     view: &mut PianoRoll,
     state: &mut UiState,
-) -> bool {
+) -> Option<Owner> {
     let transport = Arc::clone(model.remote().transport());
     let song = model.song();
     view.forget_gone(song);
@@ -1129,7 +1134,7 @@ pub(crate) fn show(
         drawing.finish(model);
     }
     sound(model, view, target, held_key);
-    (pressed) || (below.pressed)
+    below.pressed.or(pressed.then_some(Owner::Notes))
 }
 
 /// The tools on the shown notes, Enter's note on the hovered cell, and the notes drawn over
@@ -1163,7 +1168,8 @@ fn note_area(
 #[derive(Default)]
 struct Below {
     located: Option<f64>,
-    pressed: bool,
+    /// The editor a press on a lane focused.
+    pressed: Option<Owner>,
     commit: Option<Commit>,
     drawing: Option<control_lane::Drawing>,
 }
@@ -1194,10 +1200,14 @@ fn below(
         )
     };
     let (pressed, commit) = velocity::show(ui, strings, view, beside(lane), shown);
+    let (_, sequence, scale) = shown;
+    let control = control.map(|control| {
+        let span = control_lane::Span::new(control, sequence, scale, view.grid);
+        (control, span)
+    });
+    view.lanes.keep_selection(control);
     let (drawn, drawing) = match control {
-        Some(control) => {
-            let (_, sequence, scale) = shown;
-            let span = control_lane::Span::new(control, sequence, scale, view.grid);
+        Some((control, span)) => {
             let gesture = (&mut view.lanes, view.tool);
             let rects = beside(control_rect);
             let lane = (control, span);
@@ -1205,9 +1215,14 @@ fn below(
         }
         None => (false, None),
     };
+    let pressed = match (pressed, drawn) {
+        (_, true) => Some(Owner::Lane),
+        (true, false) => Some(Owner::Notes),
+        (false, false) => None,
+    };
     Below {
         located,
-        pressed: (pressed) || (drawn),
+        pressed,
         commit,
         drawing,
     }
@@ -2353,6 +2368,84 @@ mod tests {
         let drawn = [Some(127), Some(95), Some(64), Some(32), Some(0), None];
         assert_eq!(lanes[0].1[..6], drawn);
         assert!(model.modified());
+    }
+
+    /// A harness showing Probe's Volume lane at 64 points a bar, with Select, and its strip.
+    fn lane_harness() -> (Option<cleo_engine::Engine>, AppHarness, StripId) {
+        let mut engine = None;
+        let mut state = UiState::default();
+        (state.browser.shown, state.rack.shown) = (false, false);
+        (state.tab, state.piano_velocity, state.bottom.size) = (Tab::PianoRoll, false, 320.0);
+        let mut harness = harness(&mut engine, state);
+        let strip = StripId::Node(harness.state_mut().model_mut().song().tracks[0].uid);
+        let roll = &mut harness.state_mut().piano_roll;
+        roll.tool = Tool::Select;
+        let control = Control::Volume;
+        roll.show(Target::Lane { strip, control }, None);
+        harness.run();
+        (engine, harness, strip)
+    }
+
+    /// Select's drag over the shown lane's sixteenths `from` to `to`, 4 points each.
+    fn select_sixteenths(harness: &mut AppHarness, name: &str, (from, to): (usize, usize)) {
+        let lane = harness.get_by_role_and_label(Role::Group, name).rect();
+        let at =
+            |sixteenth: usize| pos2(lane.left() + 4.0 * sixteenth as f32 + 1.0, lane.center().y);
+        harness.event(Event::PointerMoved(at(from)));
+        harness.event(button(at(from), true));
+        harness.run();
+        harness.event(Event::PointerMoved(at(to)));
+        harness.run();
+        harness.event(button(at(to), false));
+        harness.run();
+    }
+
+    fn lane(harness: &mut AppHarness, strip: StripId, control: Control) -> Vec<Option<u8>> {
+        let song = harness.state_mut().model_mut().song();
+        let lanes = control_lane::lanes(song, strip).iter();
+        let mut held = lanes.filter(|(held, _)| *held == control);
+        held.next().map_or_else(Vec::new, |(_, lane)| lane.to_vec())
+    }
+
+    #[test]
+    fn four_sixteenths_copied_paste_into_another_lane() {
+        let (_engine, mut harness, strip) = lane_harness();
+        let copied = vec![Some(10), Some(20), None, Some(40)];
+        let model = harness.state_mut().model_mut();
+        model.set_lane(strip, Control::Volume, 0, copied.clone());
+        select_sixteenths(&mut harness, "Volume", (0, 3));
+        harness.event(Event::Copy);
+        harness.run();
+        let roll = &mut harness.state_mut().piano_roll;
+        let control = Control::Pan;
+        roll.show(Target::Lane { strip, control }, None);
+        harness.run();
+        select_sixteenths(&mut harness, "Pan", (8, 8));
+        harness.event(Event::Paste("x".to_owned()));
+        harness.run();
+        let pan = lane(&mut harness, strip, Control::Pan);
+        assert_eq!(pan[7..13], [None, Some(10), Some(20), None, Some(40), None]);
+        let volume = lane(&mut harness, strip, Control::Volume);
+        assert_eq!(volume[..4], copied, "copy leaves the lane");
+    }
+
+    #[test]
+    fn a_cut_leaves_the_lane_holding_its_last_value() {
+        let (_engine, mut harness, strip) = lane_harness();
+        let entries = vec![Some(50), None, Some(60), Some(70), Some(80)];
+        let model = harness.state_mut().model_mut();
+        model.set_lane(strip, Control::Volume, 0, entries);
+        select_sixteenths(&mut harness, "Volume", (4, 2));
+        harness.event(Event::Cut);
+        harness.run();
+        let volume = lane(&mut harness, strip, Control::Volume);
+        assert_eq!(volume[..6], [Some(50), None, None, None, None, None]);
+        let model = harness.state_mut().model_mut();
+        assert_eq!(
+            model.copied_points(127),
+            Some(vec![Some(60), Some(70), Some(80)])
+        );
+        assert_eq!(model.undo_name(), None, "not an undo step");
     }
 
     fn midi(tick: u32, midi: Midi) -> SeqEvent {

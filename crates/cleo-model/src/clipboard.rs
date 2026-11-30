@@ -13,6 +13,11 @@ pub enum Item {
     Sequence(Sequence),
     /// A MIDI sequence's notes, pasted into a shown sequence.
     Notes(Notes),
+    /// A control lane's points, empty ones included, each value up to `max`.
+    Lane {
+        values: Vec<Option<u16>>,
+        max: u16,
+    },
 }
 
 /// Notes from the first one's tick at `resolution` ticks a quarter.
@@ -53,8 +58,10 @@ pub enum Owner {
     Module(NodeId),
     /// The track view; its selection is passed to each call.
     Bars,
-    /// The piano roll.
+    /// The piano roll's notes.
     Notes,
+    /// The piano roll's control lane; its selection is the UI's.
+    Lane,
 }
 
 /// A row of the track view.

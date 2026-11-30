@@ -339,6 +339,7 @@ key-map-press = Press a key…
 key-map-taken = { $key } is taken by { $action }.
 key-map-reset = Reset
 clipboard-pattern = { $module } pattern
+clipboard-lane = { $lane } values
 
 ## Undo steps
 

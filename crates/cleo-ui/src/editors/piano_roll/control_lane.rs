@@ -1,6 +1,6 @@
 //! The piano roll's control lane: a strip's lane, a value 0–127 at each sixteenth of the song,
-//! or a MIDI sequence's channel messages of one kind, a value at each grid cell; drawn, moved
-//! and erased; not undoable.
+//! or a MIDI sequence's channel messages of one kind, a value at each grid cell; drawn, moved,
+//! erased, selected for the clipboard; not undoable.
 
 use super::{Cells, Grid, Scale, Tool, draw_lane_name, sequence, track, with_sequence};
 use crate::theme::palette;
@@ -235,7 +235,7 @@ impl Shown {
         }
     }
 
-    fn max(self) -> u16 {
+    pub(super) fn max(self) -> u16 {
         match self {
             Self::Lane(..) => MAX,
             Self::Messages { message, .. } => message.max(),
@@ -308,6 +308,17 @@ impl Span {
                 }
             }
         }
+    }
+
+    /// Whether both have the same points, whatever their width.
+    fn same_points(self, other: Self) -> bool {
+        (self.first, self.count, self.ticks.to_bits())
+            == (other.first, other.count, other.ticks.to_bits())
+    }
+
+    /// The span's points within `points`.
+    fn range(self) -> std::ops::Range<usize> {
+        self.first..self.first + self.count
     }
 
     fn sixteenths(sequence: &Sequence, bar: f32) -> Self {
@@ -497,50 +508,163 @@ impl Drawing {
 
     /// The points the gesture changed into the song.
     pub(super) fn finish(self, model: &mut Model) {
-        let differs = |(before, after): (&Option<u16>, &Option<u16>)| before != after;
-        let pairs = || self.before.iter().zip(self.points.iter());
-        let (Some(first), Some(last)) = (pairs().position(differs), pairs().rposition(differs))
-        else {
+        write(model, (self.shown, self.span), &self.before, &self.points);
+    }
+}
+
+/// The points that differ from `before` into the song.
+fn write(
+    model: &mut Model,
+    (shown, span): (Shown, Span),
+    before: &[Option<u16>],
+    points: &[Option<u16>],
+) {
+    let differs = |(before, after): (&Option<u16>, &Option<u16>)| before != after;
+    let pairs = || before.iter().zip(points.iter());
+    let (Some(first), Some(last)) = (pairs().position(differs), pairs().rposition(differs)) else {
+        return;
+    };
+    match shown {
+        Shown::Lane(strip, control) => {
+            let entries = points[first..=last].iter();
+            let entries = entries
+                .map(|entry| entry.map(|value| value as u8))
+                .collect();
+            model.set_lane(strip, control, first, entries);
+        }
+        Shown::Messages {
+            uid,
+            first_bar,
+            message,
+        } => {
+            let Some(track) = track(model.song(), uid) else {
+                return;
+            };
+            let Some(held) = sequence(track, first_bar) else {
+                return;
+            };
+            let changed = (first..=last, points);
+            let events = rewritten(held.events(), (message, channel(track)), span, changed);
+            let written = Sequence::new(first_bar, held.bars(), held.resolution(), events);
+            let sequences = with_sequence(track, written);
+            model.set_sequences(uid, sequences);
+        }
+    }
+}
+
+/// Points of a lane selected with Select, for the clipboard.
+#[derive(Clone, Debug)]
+struct Selection {
+    shown: Shown,
+    span: Span,
+    points: RangeInclusive<usize>,
+}
+
+impl Selection {
+    /// Copy: the selected points, empty ones included.
+    fn copy(&self, model: &mut Model) {
+        let points = self.shown.points(model.song(), self.span);
+        let values = points[self.points.clone()].to_vec();
+        model.copy_points(values, self.shown.max());
+    }
+
+    /// Delete: the selected points emptied, so the lane holds its last value.
+    fn clear(&self, model: &mut Model) {
+        let before = self.shown.points(model.song(), self.span);
+        let mut points = before.clone();
+        points[self.points.clone()].fill(None);
+        write(model, (self.shown, self.span), &before, &points);
+    }
+
+    /// Paste: the copied points from the selection's start, cut at the span's end.
+    fn paste(&self, model: &mut Model) {
+        let Some(values) = model.copied_points(self.shown.max()) else {
             return;
         };
-        match self.shown {
-            Shown::Lane(strip, control) => {
-                let entries = self.points[first..=last].iter();
-                let entries = entries
-                    .map(|entry| entry.map(|value| value as u8))
-                    .collect();
-                model.set_lane(strip, control, first, entries);
-            }
-            Shown::Messages {
-                uid,
-                first_bar,
-                message,
-            } => {
-                let Some(track) = track(model.song(), uid) else {
-                    return;
-                };
-                let Some(held) = sequence(track, first_bar) else {
-                    return;
-                };
-                let changed = (first..=last, &self.points[..]);
-                let events =
-                    rewritten(held.events(), (message, channel(track)), self.span, changed);
-                let written = Sequence::new(first_bar, held.bars(), held.resolution(), events);
-                let sequences = with_sequence(track, written);
-                model.set_sequences(uid, sequences);
-            }
-        }
+        let before = self.shown.points(model.song(), self.span);
+        let mut points = before.clone();
+        let start = *self.points.start();
+        let end = self.span.range().end.min(start + values.len());
+        points[start..end].copy_from_slice(&values[..end - start]);
+        write(model, (self.shown, self.span), &before, &points);
     }
 }
 
 /// The control lane's state: the lane picked, the gesture, the last point drawn.
 #[derive(Default)]
-pub(super) struct State {
+pub(crate) struct State {
     /// The lane the chooser picked under a sequence or a pattern; `None` hides it.
     pub(super) chosen: Option<Chosen>,
     drawing: Option<Drawing>,
     /// What the last gesture drew on and the point it left, Shift+press's line's start.
     last: Option<(Shown, (usize, u16))>,
+    selection: Option<Selection>,
+    /// The point Select's press took, while held.
+    selecting: Option<usize>,
+}
+
+impl State {
+    /// Forgets a selection of points no longer shown.
+    pub(super) fn keep_selection(&mut self, shown: Option<(Shown, Span)>) {
+        let kept = |selection: &Selection| {
+            shown.is_some_and(|(shown, span)| {
+                (selection.shown == shown) && (selection.span.same_points(span))
+            })
+        };
+        if !self.selection.as_ref().is_some_and(kept) {
+            self.selection = None;
+            self.selecting = None;
+        }
+    }
+
+    /// Copy: whether points were selected.
+    pub(crate) fn copy(&self, model: &mut Model) -> bool {
+        self.selection
+            .as_ref()
+            .inspect(|selection| selection.copy(model))
+            .is_some()
+    }
+
+    /// Cut: copies the selected points and empties them; whether points were selected.
+    pub(crate) fn cut(&self, model: &mut Model) -> bool {
+        let copied = self.copy(model);
+        self.delete(model);
+        copied
+    }
+
+    pub(crate) fn delete(&self, model: &mut Model) {
+        if let Some(selection) = &self.selection {
+            selection.clear(model);
+        }
+    }
+
+    /// Paste: at the selection's start; nothing without a selection.
+    pub(crate) fn paste(&self, model: &mut Model) {
+        if let Some(selection) = &self.selection {
+            selection.paste(model);
+        }
+    }
+
+    /// "Volume values": the selected lane's name, for the system clipboard.
+    pub(crate) fn text(&self, song: &Song, strings: &Strings) -> Option<String> {
+        let name = self.selection.as_ref()?.shown.name(song, strings);
+        Some(strings.format(keys::CLIPBOARD_LANE, &[("lane", name.into())]))
+    }
+
+    /// Select's press and drag: the points from the pressed one to the pointer's.
+    fn select(&mut self, (shown, span): (Shown, Span), pressed: bool, at: Option<usize>) {
+        if let (true, Some(at)) = (pressed, at) {
+            self.selecting = Some(at);
+        }
+        if let (Some(from), Some(to)) = (self.selecting, at) {
+            let points = from.min(to)..=from.max(to);
+            self.selection = Some(Selection {
+                shown,
+                span,
+                points,
+            });
+        }
+    }
 }
 
 /// The lane `shown` at `rect` over `span`, its name in the key column's `named`, scrolled with
@@ -572,6 +696,10 @@ pub(super) fn show(
     });
     let pressed = (pressed) && (response.is_pointer_button_down_on());
     let points = shown.points(song, span);
+    if tool == Tool::Select {
+        let at = pointer.filter(|_| down).map(|pos| point(pos).0);
+        state.select((shown, span), pressed, at);
+    }
     if let (true, Some(pos)) = (pressed, response.interact_pointer_pos()) {
         let from = (state.last)
             .filter(|&(held, _)| (shifted) && (held == shown))
@@ -586,7 +714,16 @@ pub(super) fn show(
     let drawn = (state.drawing.as_ref())
         .filter(|drawing| drawing.shown == shown)
         .map(|drawing| &drawing.points[..]);
-    draw(ui, rect, (span, offset, scale.1), drawn.unwrap_or(&points));
+    let selected = state
+        .selection
+        .as_ref()
+        .map(|selection| selection.points.clone());
+    draw(
+        ui,
+        rect,
+        (span, offset, scale.1),
+        (drawn.unwrap_or(&points), selected),
+    );
     draw_lane_name(ui, named, &name);
     if let Some(pos) = response.hover_pos() {
         response.on_hover_text_at_pointer(shown.text(song, strings, point(pos).1));
@@ -594,6 +731,7 @@ pub(super) fn show(
     if down {
         return (pressed, None);
     }
+    state.selecting = None;
     let finished = state.drawing.take();
     if let Some(at) = finished.as_ref().and_then(Drawing::last_point) {
         state.last = Some((shown, at));
@@ -601,10 +739,26 @@ pub(super) fn show(
     (pressed, finished)
 }
 
-/// The held value as steps, a dot at each point with a value in the span shown.
-fn draw(ui: &Ui, rect: Rect, (span, offset, max): (Span, f32, u16), points: &[Option<u16>]) {
+/// The selected points' band, then the held value as steps, a dot at each point with a value
+/// in the span shown.
+fn draw(
+    ui: &Ui,
+    rect: Rect,
+    (span, offset, max): (Span, f32, u16),
+    (points, selected): (&[Option<u16>], Option<RangeInclusive<usize>>),
+) {
     let painter = ui.painter().with_clip_rect(rect);
     painter.rect_filled(rect, 0.0, ui.visuals().extreme_bg_color);
+    if let Some(selected) = selected {
+        let x = |point: usize| rect.left() - offset + span.x(point);
+        let band =
+            Rect::from_x_y_ranges(x(*selected.start())..=x(selected.end() + 1), rect.y_range());
+        painter.rect_filled(
+            band,
+            0.0,
+            ui.visuals().selection.bg_fill.gamma_multiply(0.5),
+        );
+    }
     let ink = palette(ui).accent;
     let scale = (rect.height(), max);
     let at = |x: f32, value: u16| pos2(x, rect.top() + y(value, scale));
