@@ -356,6 +356,9 @@ assistant-chords-per-bar = Chords per bar
 assistant-unsupported = Not a supported figure: { $figure }
 assistant-no-transition = No voice leading from { $from } to { $to }
 assistant-no-voicing = No voicing for { $figure }
+assistant-track = Track
+assistant-play = Play
+assistant-stop = Stop
 delete-sample = Delete the sample { $sample }? { $tracks } will no longer play it.
 
 ## File dialogs

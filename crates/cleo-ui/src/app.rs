@@ -40,7 +40,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::Ordering::Relaxed;
 use std::task::Poll;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Meters move and the transport runs at this frame time.
 const FRAME: Duration = Duration::from_millis(33);
@@ -193,10 +193,12 @@ impl App {
     /// The scopes, Beatrice's and the assistant's windows.
     fn floating_windows(&mut self, ctx: &Context) {
         self.scope_windows(ctx);
+        let bar = self.first_selected_bar();
         let (model, strings) = (&mut self.model, &self.strings);
         beatrice::window(ctx, model, strings, &mut self.tool_bar.beatrice);
         if let Some(window) = &mut self.assistant {
-            assistant::window(ctx, strings, window);
+            let tempo = model.song().transport.timeline.tempo_at(bar);
+            assistant::window(ctx, strings, model, window, tempo);
         }
     }
 
@@ -556,14 +558,22 @@ impl App {
     /// Studio > Progression assistant: its window, at first in Beatrice's key at the track
     /// view's first selected bar.
     pub fn show_assistant(&mut self) {
-        let rows = track_view::rows(self.model.song());
-        let selected = (self.track_selection).and_then(|selection| selection.ranges(&rows));
-        let bar = selected.map_or(0, |(_, bars)| *bars.start());
-        let key = self.model.song().beatrice.step_at(bar, 0);
+        let key = self
+            .model
+            .song()
+            .beatrice
+            .step_at(self.first_selected_bar(), 0);
         (self
             .assistant
             .get_or_insert_with(|| AssistantWindow::new(key)))
         .open = true;
+    }
+
+    /// The track view's first selected bar, bar 0 without a selection.
+    fn first_selected_bar(&self) -> usize {
+        let rows = track_view::rows(self.model.song());
+        let selected = (self.track_selection).and_then(|selection| selection.ranges(&rows));
+        selected.map_or(0, |(_, bars)| *bars.start())
     }
 
     /// Static mode's target: the track view's selection, nothing without one, and the
@@ -1371,6 +1381,11 @@ impl eframe::App for App {
         if title != self.title {
             ctx.send_viewport_cmd(ViewportCommand::Title(title.clone()));
             self.title = title;
+        }
+        if let Some(assistant) = &mut self.assistant
+            && let Some(next) = assistant.advance(&mut self.model, Instant::now())
+        {
+            ctx.request_repaint_after(next);
         }
         self.model.remote().flush();
         let tracks = self.model.song().tracks.iter();
