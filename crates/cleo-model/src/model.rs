@@ -334,6 +334,8 @@ impl Model {
                         scores.push(node);
                     }
                 }
+                // shortcut: dropped until the model writes her score and sends it back.
+                Recorded::Beatrice { .. } => {}
                 Recorded::Midi {
                     node,
                     bar,

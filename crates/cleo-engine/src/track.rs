@@ -3,8 +3,8 @@ use crate::midi;
 use crate::record::{HeldInput, Recorded};
 use crate::remote::{NodeId, StripId};
 use crate::sequence::{self, Sequences};
-use crate::transport::{BARS, Tick, Timeline};
-use cleo_module::{Event, EventKind, Kind, Midi, ModuleType, ParamDesc, Transport};
+use crate::transport::{BARS, Playhead};
+use cleo_module::{Chord, Event, EventKind, Kind, Midi, ModuleType, ParamDesc, Transport};
 
 /// The UI's channel messages a track takes in a block.
 pub(crate) const UI_ROOM: usize = 64;
@@ -23,10 +23,99 @@ pub(crate) struct Cues {
     pub(crate) start: bool,
 }
 
+/// A pattern score and the selection, by the rules every pattern player shares: a module's
+/// track and Beatrice.
+pub(crate) struct Patterns {
+    pub(crate) score: Box<PatternScore>,
+    pattern: u8,
+    /// Chosen while playing, plays from the next bar start.
+    selection: Option<u8>,
+    /// Chosen while stopped, or a start: announced in the next block.
+    announce: bool,
+}
+
+impl Patterns {
+    pub(crate) fn new() -> Self {
+        Self {
+            score: Box::new([None; BARS]),
+            pattern: 0,
+            selection: None,
+            announce: false,
+        }
+    }
+
+    pub(crate) fn playing(&self) -> u8 {
+        self.pattern
+    }
+
+    /// The playing pattern and the selection waiting for its bar start.
+    pub(crate) fn state(&self) -> (u8, Option<u8>) {
+        (self.pattern, self.selection)
+    }
+
+    /// At once while stopped, at the next bar start while playing.
+    pub(crate) fn select(&mut self, pattern: u8, playing: bool) {
+        if playing {
+            self.selection = Some(pattern);
+        } else {
+            self.pattern = pattern;
+            self.selection = None;
+            self.announce = true;
+        }
+    }
+
+    /// A selection waiting for its bar start plays at once.
+    pub(crate) fn stopped(&mut self) {
+        if let Some(pattern) = self.selection.take() {
+            self.select(pattern, false);
+        }
+    }
+
+    /// Play or a locate at `bar`: the score's last entry at or before it plays.
+    pub(crate) fn start(&mut self, bar: u16) {
+        let bar = usize::from(bar);
+        if let Some(pattern) = self.score[..=bar].iter().rev().find_map(|&p| p) {
+            self.pattern = pattern;
+        }
+        self.announce = true;
+    }
+
+    /// The selection plays from `bar`, else the bar's entry; whether it was a selection.
+    pub(crate) fn bar_start(&mut self, bar: u16) -> bool {
+        let selection = self.selection.take();
+        if let Some(pattern) = selection.or(self.score[usize::from(bar)]) {
+            self.pattern = pattern;
+        }
+        selection.is_some()
+    }
+
+    /// Whether recording writes the playing pattern at a start of `bar`: a selection at its bar
+    /// start, the playing pattern into an empty entry every 4 bars.
+    pub(crate) fn records(&self, bar: u16, selected: bool) -> bool {
+        selected || (bar.is_multiple_of(4) && self.score[usize::from(bar)].is_none())
+    }
+
+    pub(crate) fn take_announce(&mut self) -> bool {
+        std::mem::take(&mut self.announce)
+    }
+}
+
+/// Whether Beatrice's chords reach the module.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Following {
+    /// Its type cannot follow.
+    Cannot,
+    Off,
+    On,
+    /// Turned off since the last block: C major goes at the next block's first frame.
+    Ending,
+}
+
 /// A node's scores, lanes and sequences, and the events and strip changes they make each block.
 pub(crate) struct Track {
     id: NodeId,
     uses_patterns: bool,
+    following: Following,
     /// Only instruments take MIDI input.
     kind: Kind,
     /// 0–15, `None` for All.
@@ -41,14 +130,9 @@ pub(crate) struct Track {
     /// Each parameter's value as a lane entry, for recording.
     values: Box<[u8]>,
     pub(crate) strip_lanes: StripLanes,
-    pub(crate) patterns: Box<PatternScore>,
+    pub(crate) patterns: Patterns,
     pub(crate) mutes: Box<MuteScore>,
     pub(crate) sequences: Sequences,
-    pattern: u8,
-    /// Chosen while playing, plays from the next bar start.
-    selection: Option<u8>,
-    /// Chosen while stopped, announced in the next block.
-    announce: bool,
     /// Built with room for every event a block can have, so pushing never allocates.
     pub(crate) events: Vec<Event>,
     /// The notes recorded MIDI input holds.
@@ -63,6 +147,11 @@ impl Track {
         Self {
             id,
             uses_patterns: module_type.uses_patterns,
+            following: if module_type.follows {
+                Following::Off
+            } else {
+                Following::Cannot
+            },
             kind: module_type.kind,
             channel: None,
             armed: false,
@@ -75,18 +164,15 @@ impl Track {
                 .map(|param| param.to_midi(param.default))
                 .collect(),
             strip_lanes: StripLanes::new(fs, max_ticks),
-            patterns: Box::new([None; BARS]),
+            patterns: Patterns::new(),
             mutes: Box::new([false; BARS]),
             sequences: Sequences::new(),
-            pattern: 0,
-            selection: None,
-            announce: false,
-            // Per sixteenth a pattern, a step and the parameters' lane entries, the first
-            // sixteenth's, play and stop, the UI's values and messages; then the sequences' events
-            // and the MIDI input.
+            // Per sixteenth a pattern, a chord, a step and the parameters' lane entries, the
+            // first sixteenth's, play, stop and Follow off's chord, the UI's values and messages;
+            // then the sequences' events and the MIDI input.
             events: Vec::with_capacity(
-                (2 + params.len()) * (max_ticks + 1)
-                    + 2
+                (3 + params.len()) * (max_ticks + 1)
+                    + 3
                     + params.len()
                     + UI_ROOM
                     + sequence::ROOM
@@ -135,44 +221,32 @@ impl Track {
         taken
     }
 
-    /// The playing pattern and the selection waiting for its bar start.
-    pub(crate) fn patterns(&self) -> (u8, Option<u8>) {
-        (self.pattern, self.selection)
-    }
-
-    /// At once while stopped, at the next bar start while playing.
-    pub(crate) fn select(&mut self, pattern: u8, playing: bool) {
-        if playing {
-            self.selection = Some(pattern);
-        } else {
-            self.pattern = pattern;
-            self.selection = None;
-            self.announce = true;
-        }
-    }
-
-    /// A selection waiting for its bar start plays at once.
-    pub(crate) fn stopped(&mut self) {
-        if let Some(pattern) = self.selection.take() {
-            self.select(pattern, false);
-        }
+    /// Ignored for a type that cannot follow.
+    pub(crate) fn follow(&mut self, on: bool) {
+        self.following = match (self.following, on) {
+            (Following::Cannot, _) => Following::Cannot,
+            (_, true) => Following::On,
+            (Following::On, false) => Following::Ending,
+            (off, false) => off,
+        };
     }
 
     pub(crate) fn muted(&self, transport: &Transport) -> bool {
         transport.playing && self.mutes[usize::from(transport.bar)]
     }
 
-    /// The block's events and strip changes: `transport` is at its first frame, `ticks` start
-    /// within it, its `frames` play `positions` while playing.
+    /// The block's events and strip changes: `transport` is at its first frame, the playhead's
+    /// ticks start within it and its `frames` play the playhead's positions while playing;
+    /// Beatrice's `chords` are at steps.
     pub(crate) fn fill(
         &mut self,
         cues: Cues,
         transport: &Transport,
-        ticks: &[Tick],
-        positions: &[f64],
-        timeline: &Timeline,
+        playhead: &Playhead,
+        chords: &[(usize, Chord)],
         frames: usize,
     ) {
+        let ticks = playhead.ticks();
         self.events.clear();
         self.recorded.clear();
         let recording = transport.playing && transport.recording;
@@ -191,33 +265,37 @@ impl Track {
         for midi in self.ui_midi.drain(..) {
             push(&mut self.events, 0, EventKind::Midi(midi));
         }
+        if self.following == Following::Ending {
+            push(&mut self.events, 0, EventKind::Chord(Chord::default()));
+            self.following = Following::Off;
+        }
         if transport.playing && cues.start {
-            let bar = usize::from(transport.bar);
-            if let Some(pattern) = self.patterns[..=bar].iter().rev().find_map(|&p| p) {
-                self.pattern = pattern;
-            }
-            self.announce = true;
+            self.patterns.start(transport.bar);
             if recording && (transport.sixteenth == 0) {
                 self.record_pattern(transport.bar, false);
             }
         }
-        if self.announce && self.uses_patterns {
-            push(&mut self.events, 0, EventKind::Pattern(self.pattern));
+        if self.patterns.take_announce() && self.uses_patterns {
+            let pattern = self.patterns.playing();
+            push(&mut self.events, 0, EventKind::Pattern(pattern));
         }
-        self.announce = false;
+        let mut next_chord = 0;
         if transport.playing && cues.start {
+            self.take_chords(chords, &mut next_chord, 0);
             self.step(0, transport.bar, transport.sixteenth, recording);
         }
         for tick in ticks.iter().filter(|tick| tick.tick == 0) {
             if tick.sixteenth == 0 {
                 self.bar_start(tick.frame, tick.bar, recording);
             }
+            self.take_chords(chords, &mut next_chord, tick.frame);
             self.step(tick.frame, tick.bar, tick.sixteenth, recording);
         }
         if cues.start || cues.stop {
             self.sequences.restart(&mut self.events);
         }
-        self.sequences.play(positions, timeline, &mut self.events);
+        self.sequences
+            .play(playhead.positions(), playhead.timeline(), &mut self.events);
         self.param_lanes.elapse(frames);
         self.strip_lanes.fill(cues, transport, ticks);
     }
@@ -242,29 +320,35 @@ impl Track {
     }
 
     fn bar_start(&mut self, frame: usize, bar: u16, recording: bool) {
-        let selection = self.selection.take();
-        if let Some(pattern) = selection.or(self.patterns[usize::from(bar)]) {
-            self.pattern = pattern;
-        }
+        let selected = self.patterns.bar_start(bar);
         if self.uses_patterns {
-            push(&mut self.events, frame, EventKind::Pattern(self.pattern));
+            let pattern = self.patterns.playing();
+            push(&mut self.events, frame, EventKind::Pattern(pattern));
         }
         if recording {
-            self.record_pattern(bar, selection.is_some());
+            self.record_pattern(bar, selected);
         }
     }
 
-    /// A selection goes into the score at its bar start, the playing pattern into an empty entry
-    /// every 4 bars.
     fn record_pattern(&mut self, bar: u16, selected: bool) {
-        if self.uses_patterns
-            && (selected || (bar.is_multiple_of(4) && self.patterns[usize::from(bar)].is_none()))
-        {
+        if self.uses_patterns && self.patterns.records(bar, selected) {
             self.record(Recorded::Pattern {
                 node: self.id,
                 bar,
-                pattern: self.pattern,
+                pattern: self.patterns.playing(),
             });
+        }
+    }
+
+    /// Beatrice's chords up to `frame`, before its step, while following.
+    fn take_chords(&mut self, chords: &[(usize, Chord)], next: &mut usize, frame: usize) {
+        while let Some(&(at, chord)) = chords.get(*next)
+            && (at <= frame)
+        {
+            if self.following == Following::On {
+                push(&mut self.events, at, EventKind::Chord(chord));
+            }
+            *next += 1;
         }
     }
 

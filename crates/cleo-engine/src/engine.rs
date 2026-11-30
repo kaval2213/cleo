@@ -1,3 +1,4 @@
+use crate::beatrice::{Beatrice, ChordPatterns};
 use crate::lanes::{Control, Lane, Lanes, StripChange, StripLanes, sixteenths};
 use crate::load::{CpuLoad, LoadMeter};
 use crate::midi::{self, InputQueues, Learned, PortId};
@@ -10,7 +11,7 @@ use crate::strip::{
 };
 use crate::sync::{self, SyncMessage, SyncMode, Synchroniser};
 use crate::tap::{self, Beat, Tap, TapId, TapPoint};
-use crate::track::{Cues, Track};
+use crate::track::{Cues, PatternScore, Track};
 use crate::transport::{Playhead, TransportValues, max_ticks};
 use cleo_dsp::written_buffer;
 use cleo_module::{Block, Midi, Module, ModuleType, Transport, VoiceGroup};
@@ -57,6 +58,7 @@ pub struct Engine {
     load: LoadMeter,
     master: Master,
     pub(crate) playhead: Playhead,
+    pub(crate) beatrice: Beatrice,
     cues: Cues,
     transport: Arc<TransportValues>,
     driver_inputs: Vec<DriverInput>,
@@ -257,7 +259,7 @@ impl Node {
     fn publish(&self) {
         self.values.publish(&self.strip, self.send_levels());
         self.values.publish_params(&self.track.events);
-        let (pattern, queued) = self.track.patterns();
+        let (pattern, queued) = self.track.patterns.state();
         self.values.publish_pattern(pattern, queued);
     }
 
@@ -418,6 +420,7 @@ impl Engine {
                 values,
             },
             playhead: Playhead::new(setup.fs, setup.max_block),
+            beatrice: Beatrice::new(max_ticks(setup.fs, setup.max_block)),
             cues: Cues::default(),
             transport: Arc::default(),
             driver_inputs: (0..setup.driver_inputs)
@@ -525,6 +528,11 @@ impl Engine {
         let frames = range.len();
         self.follow_master(start, frames);
         let transport = self.playhead.advance(frames, &self.clocks);
+        let (recorder, values) = (&mut self.recorder, &self.transport);
+        self.beatrice
+            .fill(self.cues, &transport, &self.playhead, |recorded| {
+                recorder.push(recorded, values);
+            });
         self.play_tracks(&transport, frames);
         self.tap_beats(&transport);
         let jump = jump_back(self.last_position, self.playhead.positions());
@@ -602,6 +610,7 @@ impl Engine {
             node.publish();
         }
         self.master.values.publish(&self.master.strip, [0; 3]);
+        self.beatrice.publish();
         self.transport.publish(&self.playhead.transport());
         self.previewing.store(self.preview.playing(), Relaxed);
     }
@@ -645,9 +654,8 @@ impl Engine {
             node.track.fill(
                 self.cues,
                 transport,
-                self.playhead.ticks(),
-                self.playhead.positions(),
-                self.playhead.timeline(),
+                &self.playhead,
+                &self.beatrice.chords,
                 frames,
             );
             for recorded in node.track.recorded.drain(..) {
@@ -958,10 +966,14 @@ impl Engine {
             }
             Command::PatternScore { node, mut score } => {
                 if let Some(i) = self.find(node) {
-                    std::mem::swap(&mut self.nodes[i].track.patterns, &mut score);
+                    std::mem::swap(&mut self.nodes[i].track.patterns.score, &mut score);
                 }
                 self.discard(Garbage::PatternScore(score));
             }
+            Command::BeatricePatterns(patterns) => self.set_beatrice_patterns(patterns),
+            Command::BeatriceScore(score) => self.set_beatrice_score(score),
+            Command::SelectBeatricePattern(pattern) => self.select_beatrice_pattern(pattern),
+            Command::Follow { node, on } => self.follow(node, on),
             Command::MuteScore { node, mut score } => {
                 if let Some(i) = self.find(node) {
                     std::mem::swap(&mut self.nodes[i].track.mutes, &mut score);
@@ -1007,13 +1019,36 @@ impl Engine {
             }
             Command::CloseTap(id) => self.close_tap(id),
             Command::Preview(preview) => self.discard_preview(preview),
-            Command::SelectPattern { node, pattern } => {
-                let playing = self.playhead.transport().playing;
-                if let Some(i) = self.find(node) {
-                    self.nodes[i].track.select(pattern, playing);
-                }
-            }
+            Command::SelectPattern { node, pattern } => self.select_pattern(node, pattern),
             Command::Edit { node, edit } => self.edit(node, edit),
+        }
+    }
+
+    fn select_pattern(&mut self, node: NodeId, pattern: u8) {
+        let playing = self.playhead.transport().playing;
+        if let Some(i) = self.find(node) {
+            self.nodes[i].track.patterns.select(pattern, playing);
+        }
+    }
+
+    fn select_beatrice_pattern(&mut self, pattern: u8) {
+        let playing = self.playhead.transport().playing;
+        self.beatrice.player.select(pattern, playing);
+    }
+
+    fn set_beatrice_patterns(&mut self, mut patterns: Box<ChordPatterns>) {
+        std::mem::swap(&mut self.beatrice.patterns, &mut patterns);
+        self.discard(Garbage::BeatricePatterns(patterns));
+    }
+
+    fn set_beatrice_score(&mut self, mut score: Box<PatternScore>) {
+        std::mem::swap(&mut self.beatrice.player.score, &mut score);
+        self.discard(Garbage::PatternScore(score));
+    }
+
+    fn follow(&mut self, node: NodeId, on: bool) {
+        if let Some(i) = self.find(node) {
+            self.nodes[i].track.follow(on);
         }
     }
 
@@ -1093,8 +1128,9 @@ impl Engine {
         self.playhead.stop();
         self.stop_modules();
         for node in &mut self.nodes {
-            node.track.stopped();
+            node.track.patterns.stopped();
         }
+        self.beatrice.player.stopped();
         self.cues.stop = true;
         self.cues.play = false;
     }
@@ -1377,7 +1413,7 @@ pub(crate) mod tests {
     use crate::remote::Remote;
     use crate::tap::{Chunk, TapRings};
     use crate::{Band, MidiInput, Recorded, SeqEvent, SeqKind, Sequence};
-    use cleo_module::{Depth, EventKind, Kind, Midi, SampleData, Samples};
+    use cleo_module::{Chord, Depth, EventKind, Kind, Midi, SampleData, Samples};
     use std::f32::consts::FRAC_1_SQRT_2;
 
     const FS: f64 = 48000.0;
@@ -1392,6 +1428,7 @@ pub(crate) mod tests {
         params: &[],
         indicators: &[],
         uses_patterns: false,
+        follows: false,
         sequences: true,
         presets: &[],
     };
@@ -1403,6 +1440,7 @@ pub(crate) mod tests {
         params: &[],
         indicators: &[],
         uses_patterns: false,
+        follows: false,
         sequences: false,
         presets: &[],
     };
@@ -1471,6 +1509,7 @@ pub(crate) mod tests {
         params: &[],
         indicators: &[],
         uses_patterns: true,
+        follows: true,
         sequences: true,
         presets: &[],
     };
@@ -2347,6 +2386,7 @@ pub(crate) mod tests {
         }],
         indicators: &[],
         uses_patterns: false,
+        follows: false,
         sequences: true,
         presets: &[],
     };
@@ -2573,10 +2613,19 @@ pub(crate) mod tests {
         Sequence::new(0, 1, 4, events)
     }
 
-    /// A pattern module playing its score, and the instrument's first bar muted; the module.
+    /// A pattern module playing its score and following Beatrice playing hers, and the
+    /// instrument's first bar muted; the module.
     fn scores(remote: &mut Remote, instrument: NodeId) -> NodeId {
         let patterns = NodeId(200);
         remote.add_node(patterns, &PATTERNS, Box::new(Dc(0.1)));
+        remote.send(Command::Follow {
+            node: patterns,
+            on: true,
+        });
+        remote.send(Command::BeatricePatterns(Box::new(
+            [[Chord::default(); 8]; 64],
+        )));
+        remote.send(Command::BeatriceScore(Box::new([Some(1); crate::BARS])));
         let mut score = Box::new([None; crate::BARS]);
         score[0] = Some(1);
         remote.send(Command::PatternScore {
@@ -2932,7 +2981,11 @@ pub(crate) mod tests {
             .into_iter()
             .map(|(.., sixteenth, _)| sixteenth)
             .collect();
-        assert_eq!(sixteenths, [0, 1, 2, 3], "the newest dropped");
+        assert_eq!(
+            sixteenths,
+            [0, 1, 2],
+            "after Beatrice's bar 0 entry, the newest dropped"
+        );
         assert!(values.take_incomplete(), "marked incomplete");
         run(&mut engine, 0.0, 8 * SIXTEENTH);
         assert!(!values.take_incomplete(), "told once a recording");
@@ -3036,6 +3089,157 @@ pub(crate) mod tests {
             patterns,
             [(0, 0), (4, 2), (6, 3), (8, 3)],
             "bar 2's entry is kept, the selection lands at bar 6",
+        );
+    }
+
+    fn chord(key: u8) -> Chord {
+        Chord {
+            key,
+            ..Chord::default()
+        }
+    }
+
+    fn chords_heard(heard: &Heard) -> Vec<(usize, Chord)> {
+        let heard = heard.lock().expect("the engine holds no lock");
+        (heard.iter())
+            .filter_map(|&(frame, kind)| match kind {
+                EventKind::Chord(chord) => Some((frame, chord)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// A track of `PATTERNS` following Beatrice.
+    fn follower(remote: &mut Remote, id: u32) -> Heard {
+        let heard = recorder(remote, id, &PATTERNS);
+        remote.send(Command::Follow {
+            node: NodeId(id),
+            on: true,
+        });
+        heard
+    }
+
+    #[test]
+    fn beatrices_selection_plays_from_the_next_bar_start_or_at_once_while_stopped() {
+        let (mut engine, mut remote) = engine(0, 2);
+        tempo(&mut remote, 120);
+        let heard = follower(&mut remote, 0);
+        let mut patterns = Box::new([[Chord::default(); 8]; 64]);
+        patterns[5] = [chord(7); 8];
+        remote.send(Command::BeatricePatterns(patterns));
+        let values = Arc::clone(remote.beatrice());
+        remote.send(Command::Play);
+        run(&mut engine, 0.0, BAR / 2 + BLOCK);
+        remote.send(Command::SelectBeatricePattern(5));
+        run(&mut engine, 0.0, BLOCK);
+        assert_eq!((values.pattern(), values.queued()), (0, Some(5)), "queued");
+        run(&mut engine, 0.0, BAR / 2);
+        assert_eq!(
+            chords_heard(&heard),
+            [(0, chord(0)), (BAR / 2, chord(0)), (BAR, chord(7))],
+        );
+        assert_eq!((values.pattern(), values.queued()), (5, None), "playing");
+        remote.send(Command::Stop);
+        remote.send(Command::SelectBeatricePattern(2));
+        run(&mut engine, 0.0, BLOCK);
+        assert_eq!((values.pattern(), values.queued()), (2, None), "at once");
+    }
+
+    #[test]
+    fn chords_start_at_sixteenths_0_and_8_of_each_bar() {
+        let (mut engine, mut remote) = engine(0, 2);
+        let heard = follower(&mut remote, 0);
+        let mut timeline = Box::new(crate::Timeline {
+            tempo: 120,
+            ..crate::Timeline::default()
+        });
+        timeline.bar_lengths[1] = 12;
+        remote.send(Command::Timeline(timeline));
+        let mut patterns = Box::new([[Chord::default(); 8]; 64]);
+        patterns[0] = std::array::from_fn(|step| chord(step as u8));
+        remote.send(Command::BeatricePatterns(patterns));
+        remote.send(Command::Play);
+        run(&mut engine, 0.0, 37 * SIXTEENTH);
+        let at = |sixteenth: usize, key: u8| (sixteenth * SIXTEENTH, chord(key));
+        assert_eq!(
+            chords_heard(&heard),
+            [
+                at(0, 0),
+                at(8, 1),
+                at(16, 2),
+                at(24, 3),
+                at(28, 4),
+                at(36, 5)
+            ],
+            "bar 1 is 12 sixteenths long",
+        );
+    }
+
+    #[test]
+    fn recording_writes_beatrices_selections_and_fills_every_fourth_bar() {
+        let (mut engine, mut remote) = engine(0, 2);
+        tempo(&mut remote, 120);
+        let mut score = Box::new([None; crate::BARS]);
+        score[2] = Some(2);
+        remote.send(Command::BeatriceScore(score));
+        remote.send(Command::Record(true));
+        remote.send(Command::Play);
+        run(&mut engine, 0.0, 5 * BAR + SIXTEENTH);
+        remote.send(Command::SelectBeatricePattern(3));
+        run(&mut engine, 0.0, 4 * BAR);
+        let patterns: Vec<(u16, u8)> = remote
+            .recorded()
+            .filter_map(|recorded| match recorded {
+                Recorded::Beatrice { bar, pattern } => Some((bar, pattern)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            patterns,
+            [(0, 0), (4, 2), (6, 3), (8, 3)],
+            "bar 2's entry is kept, the selection lands at bar 6",
+        );
+    }
+
+    #[test]
+    fn chords_reach_only_followers_before_their_step() {
+        let (mut engine, mut remote) = engine(0, 2);
+        tempo(&mut remote, 120);
+        let following = follower(&mut remote, 0);
+        let not_following = recorder(&mut remote, 1, &PATTERNS);
+        let cannot_follow = recorder(&mut remote, 2, &INSTRUMENT);
+        remote.send(Command::Follow {
+            node: NodeId(2),
+            on: true,
+        });
+        let mut patterns = Box::new([[Chord::default(); 8]; 64]);
+        patterns[0][1] = chord(2);
+        remote.send(Command::BeatricePatterns(patterns));
+        remote.send(Command::Play);
+        run(&mut engine, 0.0, BAR / 2 + BLOCK);
+        let at_half: Vec<EventKind> = (following.lock().expect("the engine holds no lock"))
+            .iter()
+            .filter(|&&(frame, _)| frame == BAR / 2)
+            .map(|&(_, kind)| kind)
+            .collect();
+        let step = EventKind::Step {
+            bar: 0,
+            sixteenth: 8,
+            sequence: false,
+        };
+        assert_eq!(at_half, [EventKind::Chord(chord(2)), step]);
+        assert_eq!(chords_heard(&not_following), []);
+        assert_eq!(chords_heard(&cannot_follow), []);
+        remote.send(Command::Follow {
+            node: NodeId(0),
+            on: false,
+        });
+        run(&mut engine, 0.0, BAR);
+        let off = BAR / 2 + BLOCK;
+        assert_eq!(
+            chords_heard(&following)[2..],
+            [(off, Chord::default())],
+            "C major once, then nothing",
         );
     }
 

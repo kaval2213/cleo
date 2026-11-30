@@ -1,3 +1,4 @@
+use crate::beatrice::ChordPatterns;
 use crate::engine::{Engine, EngineSetup, Node, Room};
 use crate::lanes::{Control, Lane};
 use crate::load::CpuLoad;
@@ -106,6 +107,16 @@ pub enum Command {
         node: NodeId,
         pattern: u8,
     },
+    BeatricePatterns(Box<ChordPatterns>),
+    BeatriceScore(Box<PatternScore>),
+    /// Like `SelectPattern`.
+    SelectBeatricePattern(u8),
+    /// Whether the track takes Beatrice's chords; off sends C major once. Ignored for a type
+    /// that cannot follow.
+    Follow {
+        node: NodeId,
+        on: bool,
+    },
     /// Replaces a control's lane; `None` empties it. A module parameter's lane is a node's.
     Lane {
         strip: StripId,
@@ -180,6 +191,7 @@ pub(crate) enum Garbage {
     Plugs(Box<[usize]>),
     Timeline(Box<Timeline>),
     PatternScore(Box<PatternScore>),
+    BeatricePatterns(Box<ChordPatterns>),
     MuteScore(Box<MuteScore>),
     Sequences(Box<[Sequence]>),
     Lane(Option<Box<Lane>>),
@@ -199,6 +211,8 @@ pub struct Remote {
     recorded: Consumer<Recorded>,
     setup: EngineSetup,
     master: Arc<StripValues>,
+    /// Her playing and queued patterns.
+    beatrice: Arc<StripValues>,
     /// Each node's, until the engine hands the node back.
     values: Vec<(NodeId, Arc<StripValues>)>,
     transport: Arc<TransportValues>,
@@ -246,6 +260,7 @@ impl Engine {
             sync,
         );
         let master = Arc::clone(engine.master_values());
+        let beatrice = Arc::clone(&engine.beatrice.values);
         let previewing = Arc::clone(&engine.previewing);
         let transport = Arc::clone(engine.transport_values());
         let cpu_load = Arc::clone(engine.cpu_load());
@@ -257,6 +272,7 @@ impl Engine {
             recorded: entries,
             setup,
             master,
+            beatrice,
             values: Vec::new(),
             transport,
             cpu_load,
@@ -295,6 +311,11 @@ impl Remote {
 
     pub fn transport(&self) -> &Arc<TransportValues> {
         &self.transport
+    }
+
+    /// Beatrice's playing and queued patterns.
+    pub fn beatrice(&self) -> &Arc<StripValues> {
+        &self.beatrice
     }
 
     pub fn cpu_load(&self) -> &Arc<CpuLoad> {
@@ -404,6 +425,7 @@ impl Remote {
                 Garbage::Plugs(plugs) => drop(plugs),
                 Garbage::Timeline(timeline) => drop(timeline),
                 Garbage::PatternScore(score) => drop(score),
+                Garbage::BeatricePatterns(patterns) => drop(patterns),
                 Garbage::MuteScore(score) => drop(score),
                 Garbage::Sequences(sequences) => drop(sequences),
                 Garbage::Lane(lane) => drop(lane),

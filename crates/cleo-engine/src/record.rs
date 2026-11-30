@@ -23,6 +23,8 @@ pub enum Recorded {
     },
     /// A pattern score's entry.
     Pattern { node: NodeId, bar: u16, pattern: u8 },
+    /// An entry of Beatrice's pattern score.
+    Beatrice { bar: u16, pattern: u8 },
     /// A channel message of MIDI input a track took, at its song position; `tick` is in the bar,
     /// 24 a beat. The model builds the notes.
     Midi {

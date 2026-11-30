@@ -234,8 +234,9 @@ impl Midi {
     }
 }
 
-/// The chord a module that follows the chord sequencer transposes to.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// The chord a module that follows the chord sequencer transposes to; the default, C major at
+/// octave 0, transposes nothing.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Chord {
     /// 0 is C, 11 is B.
     pub key: u8,

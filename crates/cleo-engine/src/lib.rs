@@ -1,6 +1,7 @@
 //! Cleo's audio-thread graph: the transport, track playback, the strips, sends and master, and
 //! the routing to and from the driver's channels.
 
+mod beatrice;
 #[cfg(test)]
 mod counting_alloc;
 mod engine;
@@ -19,6 +20,7 @@ mod tap;
 mod track;
 mod transport;
 
+pub use beatrice::ChordPatterns;
 pub use engine::{Engine, EngineSetup};
 pub use lanes::{Control, Lane};
 pub use load::CpuLoad;

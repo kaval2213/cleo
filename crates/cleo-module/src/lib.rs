@@ -22,6 +22,8 @@ pub struct ModuleType {
     pub indicators: &'static [IndicatorDesc],
     /// Whether the module plays a pattern score and shows its patterns in the bars.
     pub uses_patterns: bool,
+    /// Whether it can follow Beatrice: its track then takes her chords.
+    pub follows: bool,
     /// Whether its track takes MIDI sequences.
     pub sequences: bool,
     /// The module's own presets, a group's together; a song names one by its index here.

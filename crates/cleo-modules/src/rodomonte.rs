@@ -56,6 +56,7 @@ pub(crate) static RODOMONTE: ModuleType = ModuleType {
     ],
     indicators: &[],
     uses_patterns: true,
+    follows: true,
     sequences: true,
     presets: &[],
 };
