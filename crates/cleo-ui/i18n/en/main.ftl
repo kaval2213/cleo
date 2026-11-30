@@ -67,6 +67,10 @@ note-length = { $bars ->
     [one] 1 bar
    *[other] { $bars } bars
 }
+beatrice-wheel = Chord wheel
+beatrice-steps = Steps
+beatrice-step = Step { $step }: { $chord }
+beatrice-step-octave = Step { $step }: { $chord }, octave up
 drum-grid = Drum grid
 drum-lines = Lines
 drum-line-tooltip = { $line } · key { $key }

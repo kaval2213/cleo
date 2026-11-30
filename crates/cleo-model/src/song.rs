@@ -169,13 +169,17 @@ pub struct Beatrice {
 }
 
 impl Beatrice {
-    /// The step of `bar`'s `half` (0 or 1): of the pattern last selected at or before the bar,
-    /// pattern 0 before any.
+    /// The step of `bar`'s `half` (0 or 1) of `pattern_at(bar)`.
     pub fn step_at(&self, bar: usize, half: usize) -> Step {
-        let pattern = self.score[..=bar].iter().rev().find_map(|&pattern| pattern);
         // shortcut: a pattern's steps follow the bar's place in its group of 4, as every
         // selection the imports make; check against Beatrice's engine part when it lands.
-        self.patterns[usize::from(pattern.unwrap_or(0))][2 * (bar % 4) + half]
+        self.patterns[usize::from(self.pattern_at(bar))][2 * (bar % 4) + half]
+    }
+
+    /// The pattern last selected at or before `bar`, pattern 0 before any.
+    pub fn pattern_at(&self, bar: usize) -> u8 {
+        let pattern = self.score[..=bar].iter().rev().find_map(|&pattern| pattern);
+        pattern.unwrap_or(0)
     }
 }
 

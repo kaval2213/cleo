@@ -1,6 +1,7 @@
 use crate::browser::{self, Browser, Listened, SampleAsked};
 use crate::connections;
 use crate::dialogs::{self, Buttons, Kind, Notice};
+use crate::editors::beatrice;
 use crate::editors::piano_roll::{self, PianoRoll, Target};
 use crate::editors::track_view::{self, Asked, BarDialog, Row, TrackSelection, TrackView};
 use crate::export::ExportDialog;
@@ -1402,6 +1403,12 @@ impl eframe::App for App {
             (_, _) => {}
         }
         self.scope_windows(&ctx);
+        beatrice::window(
+            &ctx,
+            &mut self.model,
+            &self.strings,
+            &mut self.tool_bar.beatrice,
+        );
         // After every widget, so a focused one takes its keys first.
         if !self.dialogs(&ctx, frame) {
             for action in self.shortcuts.take(&ctx, &self.state.keys) {
@@ -1894,6 +1901,50 @@ pub(crate) mod tests {
         assert!(
             toggled(&harness, "Beatrice's key: G"),
             "the play position's"
+        );
+    }
+
+    #[test]
+    fn key_button_opens_beatrice_on_the_play_positions_pattern() {
+        let mut engine = None;
+        let mut harness = harness(&mut engine, UiState::default());
+        let mut score = harness.state().model.song().beatrice.clone();
+        score.score[2] = Some(5);
+        let edit = cleo_model::undo::Edit::Beatrice(Box::new(score));
+        harness
+            .state_mut()
+            .model
+            .step(cleo_model::undo::IMPORT_KEY, edit);
+        harness
+            .state_mut()
+            .model
+            .remote()
+            .send(Command::Locate(2.5));
+        process(&mut engine);
+        harness.run();
+        assert!(harness.query_by_label("Chord wheel").is_none());
+        harness.get_by_label_contains("Beatrice's key").click();
+        harness.run();
+        assert_eq!(harness.state().tool_bar.beatrice.pattern, 5);
+        let wheel = harness.get_by_label("Chord wheel").rect();
+        let g = wheel.center() + vec2(40.0 * 0.5, -40.0 * 0.75_f32.sqrt());
+        harness.hover_at(g);
+        let press = |pressed| egui::Event::PointerButton {
+            pos: g,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::default(),
+        };
+        // A press on a window repaints until released.
+        harness.event(press(true));
+        harness.step();
+        harness.event(press(false));
+        harness.run();
+        let step = harness.state().model.song().beatrice.patterns[5][0];
+        assert_eq!(
+            (step.key, step.minor),
+            (7, false),
+            "G set on the shown pattern"
         );
     }
 

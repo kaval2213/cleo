@@ -2,6 +2,7 @@
 //! recording colour, Beatrice's key, the CPU load and the xruns.
 
 use crate::dialogs::{self, bar_name};
+use crate::editors::beatrice::BeatriceWindow;
 use crate::keys;
 use crate::shortcuts::Action;
 use crate::strings::Strings;
@@ -87,6 +88,7 @@ pub(crate) struct ToolBar {
     /// Beatrice's key (pitch class, minor) at the last frame, and when it last changed.
     key: Option<(u8, bool)>,
     key_changed: Option<f64>,
+    pub(crate) beatrice: BeatriceWindow,
 }
 
 /// Draws the tool bar from the model's and the engine's state each frame, so no transport
@@ -196,8 +198,10 @@ fn buttons(
     colour_button(ui, strings, &mut tool_bar.colour);
     ui.separator();
     let step = key_at(model, position);
-    // shortcut: the button opens nothing until Beatrice's window exists.
-    let _open = key_button(ui, strings, tool_bar, step);
+    if key_button(ui, strings, tool_bar, step).clicked() {
+        let bar = position.clamp(0.0, LAST) as usize;
+        tool_bar.beatrice.show_at(model, bar);
+    }
     ui.separator();
     cpu_load(ui, strings, model);
     xrun_counter(ui, strings, tool_bar);
@@ -213,7 +217,7 @@ fn key_at(model: &Model, position: f64) -> Step {
 }
 
 /// A step's chord name, "C" or "Am", spelled as the key's signature.
-fn key_name(step: Step) -> String {
+pub(crate) fn key_name(step: Step) -> String {
     let (third, flats) = if step.minor {
         (3, [3, 10].contains(&step.key))
     } else {
