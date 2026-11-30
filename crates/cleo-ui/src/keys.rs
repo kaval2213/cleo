@@ -133,6 +133,7 @@ keys! {
     PIANO_HISTORY = "piano-history",
     PIANO_TRACK = "piano-track",
     PIANO_SEQUENCE = "piano-sequence",
+    PIANO_PATTERN = "piano-pattern",
     PIANO_DRAW = "piano-draw",
     PIANO_ERASE = "piano-erase",
     PIANO_SELECT = "piano-select",

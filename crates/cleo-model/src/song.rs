@@ -81,15 +81,23 @@ pub struct Track {
 }
 
 impl Track {
-    /// The pattern playing the bar (the score's last entry at or before it, held and looped) as
-    /// its key range and the notes starting in the bar, steps from the bar's start.
-    pub fn pattern_notes(&self, bar: usize) -> Option<(RangeInclusive<u8>, Vec<PatternNote>)> {
+    /// The pattern playing the bar (the score's last entry at or before it, held and looped)
+    /// and which of its bars plays there.
+    pub fn pattern_at(&self, bar: usize) -> Option<(u8, u16)> {
         let (entry, index) = (self.pattern_score[..=bar].iter().enumerate().rev())
             .find_map(|(entry, index)| index.map(|index| (entry, index)))?;
+        let steps = self.module.pattern(index)?.notes().steps();
+        let bars = usize::from(steps.div_ceil(16).max(1));
+        Some((index, ((bar - entry) % bars) as u16))
+    }
+
+    /// The pattern playing the bar as its key range and the notes starting in the bar, steps
+    /// from the bar's start.
+    pub fn pattern_notes(&self, bar: usize) -> Option<(RangeInclusive<u8>, Vec<PatternNote>)> {
+        let (index, pattern_bar) = self.pattern_at(bar)?;
         let pattern = self.module.pattern(index)?;
         let notes = pattern.notes();
-        let bars = usize::from(notes.steps().div_ceil(16).max(1));
-        let first = ((bar - entry) % bars * 16) as u16;
+        let first = pattern_bar * 16;
         let steps = first..first + 16;
         let in_bar = (notes.notes().into_iter())
             .filter(|note| steps.contains(&note.step))

@@ -1294,6 +1294,12 @@ impl Model {
         self.named_step(name, Edit::Sequences { uid, sequences });
     }
 
+    /// A pattern replaced as one step, the piano roll's gesture.
+    pub fn edit_pattern(&mut self, uid: NodeId, index: u8, name: StepName, pattern: Pattern) {
+        let patterns = vec![(index, pattern)];
+        self.named_step(name, Edit::Patterns { uid, patterns });
+    }
+
     pub fn set_sequences(&mut self, uid: NodeId, sequences: Vec<Sequence>) {
         self.remote.send(Command::Sequences {
             node: uid,

@@ -33,8 +33,10 @@ pub struct UiState {
     pub track_zoom: u8,
     /// The track view's row height in points.
     pub row_height: f32,
-    /// The piano roll's zoom on a MIDI sequence.
+    /// The piano roll's zoom on a MIDI sequence, a pattern of keys and one of drum lines.
     pub piano_sequence: PianoZoom,
+    pub piano_pattern: PianoZoom,
+    pub piano_lines: PianoZoom,
     /// The browser's sample folders, in the order added.
     pub favourites: Vec<PathBuf>,
     /// The last author, e-mail and website confirmed in Song properties, for a new song's
@@ -101,6 +103,14 @@ impl Default for UiState {
             piano_sequence: PianoZoom {
                 bar: 128.0,
                 row: 4.0,
+            },
+            piano_pattern: PianoZoom {
+                bar: 512.0,
+                row: 8.0,
+            },
+            piano_lines: PianoZoom {
+                bar: 512.0,
+                row: 16.0,
             },
             favourites: Vec::new(),
             last_author: String::new(),

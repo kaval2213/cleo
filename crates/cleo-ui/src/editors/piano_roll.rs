@@ -1,27 +1,34 @@
-//! The bottom panel's Piano roll tab: one MIDI sequence at a time, its notes against the keys.
+//! The bottom panel's Piano roll tab: one MIDI sequence or pattern at a time, its notes against
+//! the keys.
 
 use super::{MIN_WIDTH, Zoom, ZoomWheel, edge_scroll, visible, zoom_buttons, zoomed_offset};
 use crate::dialogs::{bar_name, note_name};
 use crate::state::{PianoZoom, UiState};
 use crate::theme::palette;
+use crate::widgets::pattern_name;
 use crate::{Strings, keys};
 use cleo_engine::{NodeId, SeqEvent, SeqKind, Sequence};
 use cleo_model::clipboard::Owner;
 use cleo_model::undo::{self, StepName};
-use cleo_model::{Model, Song};
+use cleo_model::{Model, Song, Track};
+use cleo_modules::{PATTERNS, PatternNote, PatternNotes};
 use egui::{
     Align2, ComboBox, FontId, Key, Pos2, Rect, Response, ScrollArea, Sense, Stroke, Ui, UiBuilder,
     Vec2, WidgetInfo, accesskit::Role, pos2, vec2,
 };
+use std::borrow::Cow;
+use std::cmp::{Ordering, Reverse};
 use std::collections::HashSet;
 use std::ops::Range;
 
-/// The key column's width, and with a percussion name a row.
+/// The key column's width, and with a key's or a line's name a row.
 const KEYS: f32 = 32.0;
 const NAMED_KEYS: f32 = 120.0;
 const RULER: f32 = 16.0;
-/// A sequence's keys 0–127.
-const ROWS: u8 = 128;
+/// A sequence's keys, the lowest and the highest.
+const ALL_KEYS: (u8, u8) = (0, 127);
+/// A pattern's steps as ticks: a sixteenth at 4 ticks a quarter.
+const STEP_RESOLUTION: u16 = 4;
 /// The least row height that shows a key's name.
 const NAMES: f32 = 10.0;
 /// A bar's width and a row's height, each zoomed in × 2 steps.
@@ -41,28 +48,155 @@ const VELOCITY: u8 = 112;
 const RESIZE: f32 = 6.0;
 const RESIZE_SHARE: f32 = 1.0 / 3.0;
 
-/// What the piano roll shows: a track's sequence by its first bar.
+/// What the piano roll shows: a track's sequence by its first bar, or a pattern by its index.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Target {
     Sequence { uid: NodeId, first_bar: u16 },
+    Pattern { uid: NodeId, index: u8 },
 }
 
 impl Target {
-    fn sequence(self, song: &Song) -> Option<&Sequence> {
-        let Self::Sequence { uid, first_bar } = self;
-        let track = song.tracks.iter().find(|track| track.uid == uid)?;
-        (track.sequences.iter()).find(|sequence| sequence.first_bar() == first_bar)
+    fn uid(self) -> NodeId {
+        match self {
+            Self::Sequence { uid, .. } | Self::Pattern { uid, .. } => uid,
+        }
+    }
+
+    /// What the song holds of it; `None` once gone.
+    fn content(self, song: &Song) -> Option<Content<'_>> {
+        let track = track(song, self.uid())?;
+        match self {
+            Self::Sequence { first_bar, .. } => {
+                Some(Content::sequence(sequence(track, first_bar)?))
+            }
+            Self::Pattern { index, .. } => {
+                Some(Content::pattern(track.module.pattern(index)?.notes()))
+            }
+        }
     }
 
     fn name(self, song: &Song, strings: &Strings) -> String {
-        let Self::Sequence { uid, first_bar } = self;
-        let track = song.track(uid).name.clone();
-        let bar = bar_name(first_bar);
-        strings.format(
-            keys::PIANO_SEQUENCE,
-            &[("track", track.into()), ("bar", bar.into())],
-        )
+        let track = song.track(self.uid()).name.clone();
+        match self {
+            Self::Sequence { first_bar, .. } => strings.format(
+                keys::PIANO_SEQUENCE,
+                &[("track", track.into()), ("bar", bar_name(first_bar).into())],
+            ),
+            Self::Pattern { index, .. } => strings.format(
+                keys::PIANO_PATTERN,
+                &[
+                    ("track", track.into()),
+                    ("pattern", pattern_name(index).into()),
+                ],
+            ),
+        }
     }
+
+    /// The bar it shows first: a sequence's first bar, a pattern's 0.
+    fn first_bar(self) -> u16 {
+        match self {
+            Self::Sequence { first_bar, .. } => first_bar,
+            Self::Pattern { .. } => 0,
+        }
+    }
+}
+
+fn track(song: &Song, uid: NodeId) -> Option<&Track> {
+    song.tracks.iter().find(|track| track.uid == uid)
+}
+
+fn sequence(track: &Track, first_bar: u16) -> Option<&Sequence> {
+    (track.sequences.iter()).find(|sequence| sequence.first_bar() == first_bar)
+}
+
+/// A target's notes as a sequence the tools edit, and what bounds them.
+struct Content<'a> {
+    /// A pattern's from bar 0, a step a tick.
+    sequence: Cow<'a, Sequence>,
+    /// Its length: a pattern's steps.
+    ticks: u32,
+    /// The lowest and the highest key, the top row's.
+    keys: (u8, u8),
+    /// A drum machine's line names' catalogue keys, from the lowest key up.
+    names: Option<&'static [&'static str]>,
+    pattern: bool,
+}
+
+impl<'a> Content<'a> {
+    fn sequence(sequence: &'a Sequence) -> Self {
+        Self {
+            sequence: Cow::Borrowed(sequence),
+            ticks: ticks(sequence),
+            keys: ALL_KEYS,
+            names: None,
+            pattern: false,
+        }
+    }
+
+    fn pattern(notes: &dyn PatternNotes) -> Self {
+        let events = (notes.notes().into_iter())
+            .map(|note| {
+                Note {
+                    tick: note.step.into(),
+                    channel: 0,
+                    key: note.key,
+                    velocity: note.velocity,
+                    length: note.length.into(),
+                }
+                .event()
+            })
+            .collect();
+        let steps = notes.steps();
+        let bars = steps.div_ceil(16).max(1);
+        Self {
+            sequence: Cow::Owned(Sequence::new(0, bars, STEP_RESOLUTION, events)),
+            ticks: steps.into(),
+            keys: (*notes.keys().start(), *notes.keys().end()),
+            names: notes.names(),
+            pattern: true,
+        }
+    }
+
+    /// A pattern's grid is its steps.
+    fn grid(&self, chosen: Grid) -> Grid {
+        if self.pattern {
+            Grid::Sixteenth
+        } else {
+            chosen
+        }
+    }
+
+    /// Its kind's zoom.
+    fn zoom<'s>(&self, state: &'s mut UiState) -> &'s mut PianoZoom {
+        match (self.pattern, self.names) {
+            (false, _) => &mut state.piano_sequence,
+            (true, None) => &mut state.piano_pattern,
+            (true, Some(_)) => &mut state.piano_lines,
+        }
+    }
+
+    fn scale(&self, state: &mut UiState) -> Scale {
+        Scale::new(*self.zoom(state), self.sequence.resolution(), self.keys)
+    }
+
+    /// What its key column names on a track of MIDI channel `channel`.
+    fn names(&self, channel: Option<u8>) -> Names {
+        match self.names {
+            Some(lines) => Names::Lines(lines, self.keys.0),
+            None if (!self.pattern) && (channel == Some(PERCUSSION)) => Names::Percussion,
+            None => Names::Keys,
+        }
+    }
+}
+
+/// What the key column names: each C, or from a row of `NAMES` points a percussion key's or a
+/// drum line's name.
+#[derive(Clone, Copy, Debug)]
+enum Names {
+    Keys,
+    Percussion,
+    /// Catalogue keys from the lowest key up.
+    Lines(&'static [&'static str], u8),
 }
 
 /// The grid's step, which snaps edits and is a new note's length.
@@ -190,18 +324,20 @@ fn split(sequence: &Sequence) -> (Vec<Note>, Vec<SeqEvent>) {
     (notes, others.into_iter().copied().collect())
 }
 
-/// The note area's scale: points a bar and a row, ticks a bar.
+/// The note area's scale: points a bar and a row, ticks a bar, the lowest and highest key.
 #[derive(Clone, Copy, Debug)]
 struct Scale {
     zoom: PianoZoom,
     per_bar: f32,
+    keys: (u8, u8),
 }
 
 impl Scale {
-    fn new(zoom: PianoZoom, resolution: u16) -> Self {
+    fn new(zoom: PianoZoom, resolution: u16, keys: (u8, u8)) -> Self {
         Self {
             zoom,
             per_bar: 4.0 * f32::from(resolution),
+            keys,
         }
     }
 
@@ -215,12 +351,13 @@ impl Scale {
 
     /// The key of the row at a content point, clamped to the keys.
     fn key(self, y: f32) -> u8 {
-        (i64::from(ROWS - 1) - self.row(y)).clamp(0, i64::from(ROWS - 1)) as u8
+        let (low, high) = self.keys;
+        (i64::from(high) - self.row(y)).clamp(low.into(), high.into()) as u8
     }
 
     /// A note as drawn, in content points.
     fn rect(self, note: Note) -> Rect {
-        let top = f32::from(ROWS - 1 - note.key) * self.zoom.row;
+        let top = f32::from(self.keys.1 - note.key) * self.zoom.row;
         let (left, right) = note_span(self.x(note.tick.into()), self.x(note.end()));
         Rect::from_x_y_ranges(left..=right, top..=top + self.zoom.row - GAP)
     }
@@ -311,13 +448,14 @@ fn changed(
     (notes, now)
 }
 
-/// The selected notes `ticks` later and `keys` higher, clamped to the keys and the sequence's
+/// The selected notes `ticks` later and `keys` higher, clamped to the `range` of keys and to
 /// `total` ticks with their intervals kept.
 fn moved(
     notes: &[Note],
     selected: &HashSet<Note>,
     (ticks, keys): (i64, i64),
     total: u32,
+    range: (u8, u8),
 ) -> (Vec<Note>, HashSet<Note>) {
     let chosen = || notes.iter().filter(|note| selected.contains(note));
     let first = chosen().map(|note| note.tick).min();
@@ -328,7 +466,10 @@ fn moved(
         return (notes.to_vec(), HashSet::new());
     };
     let ticks = (ticks.min(i64::from(total) - 1 - i64::from(last))).max(-i64::from(first));
-    let keys = keys.clamp(-i64::from(low), i64::from(ROWS - 1 - high));
+    let keys = keys.clamp(
+        i64::from(range.0) - i64::from(low),
+        i64::from(range.1) - i64::from(high),
+    );
     changed(notes, selected, |note| Note {
         tick: (i64::from(note.tick) + ticks) as u32,
         key: (i64::from(note.key) + keys) as u8,
@@ -354,7 +495,7 @@ fn in_rectangle(
 
 /// A gesture on the note area from its press to its release.
 struct Editing {
-    /// The sequence it edits, whatever is shown meanwhile, and its ticks.
+    /// What it edits, whatever is shown meanwhile, and its ticks.
     target: Target,
     total: u32,
     /// The sequence's notes at the press, and its other events, which no tool touches.
@@ -410,7 +551,8 @@ impl Editing {
             Gesture::Move { selected } => {
                 let rows = scale.row(self.press.y) - scale.row(at.y);
                 let by = (cells.tick(moved_cells), rows);
-                (self.notes, *selection) = moved(&self.before, selected, by, self.total);
+                let total = self.total;
+                (self.notes, *selection) = moved(&self.before, selected, by, total, scale.keys);
             }
             Gesture::Resize { selected, pressed } => {
                 let length = (i64::from(pressed.length) + cells.tick(moved_cells)).max(1) as u32;
@@ -465,38 +607,104 @@ fn step_name(key: &'static str, count: usize) -> StepName {
     }
 }
 
-/// A finished gesture's notes into its sequence, as one step.
+/// A finished gesture's notes into what it edits, as one step.
 struct Commit {
     target: Target,
     name: StepName,
+    /// The notes before and after, and a sequence's other events.
+    before: Vec<Note>,
     notes: Vec<Note>,
     others: Vec<SeqEvent>,
 }
 
 impl Commit {
     fn apply(self, model: &mut Model) {
-        let Some(sequence) = self.target.sequence(model.song()) else {
+        let Some(track) = track(model.song(), self.target.uid()) else {
             return;
         };
-        let Target::Sequence { uid, first_bar } = self.target;
-        let events = (self.notes.into_iter().map(Note::event))
-            .chain(self.others)
-            .collect();
-        let written = Sequence::new(first_bar, sequence.bars(), sequence.resolution(), events);
-        let mut sequences = model.song().track(uid).sequences.clone();
-        if let Some(sequence) = (sequences.iter_mut()).find(|held| held.first_bar() == first_bar) {
-            *sequence = written;
+        match self.target {
+            Target::Sequence { uid, first_bar } => {
+                let Some(sequence) = sequence(track, first_bar) else {
+                    return;
+                };
+                let events = (self.notes.into_iter().map(Note::event))
+                    .chain(self.others)
+                    .collect();
+                let written =
+                    Sequence::new(first_bar, sequence.bars(), sequence.resolution(), events);
+                let mut sequences = track.sequences.clone();
+                if let Some(sequence) =
+                    (sequences.iter_mut()).find(|held| held.first_bar() == first_bar)
+                {
+                    *sequence = written;
+                }
+                model.edit_sequences(uid, self.name, sequences);
+            }
+            Target::Pattern { uid, index } => {
+                let Some(held) = track.module.pattern(index) else {
+                    return;
+                };
+                let mut pattern = held.clone();
+                write(pattern.notes_mut(), &self.before, &self.notes);
+                if pattern != held {
+                    model.edit_pattern(uid, index, self.name, pattern);
+                }
+            }
         }
-        model.edit_sequences(uid, self.name, sequences);
     }
 }
 
-/// A sequence's ticks.
+/// A gesture's notes into a pattern: those it added, moved, resized or deleted.
+fn write(pattern: &mut dyn PatternNotes, before: &[Note], after: &[Note]) {
+    let at = |note: &Note| (note.tick as u16, note.key);
+    match after.len().cmp(&before.len()) {
+        Ordering::Greater => {
+            for note in &after[before.len()..] {
+                pattern.add(PatternNote {
+                    step: note.tick as u16,
+                    key: note.key,
+                    length: note.length as u16,
+                    velocity: note.velocity,
+                    flags: 0,
+                });
+            }
+        }
+        Ordering::Less => {
+            for note in before.iter().filter(|note| !after.contains(note)) {
+                pattern.delete(at(note));
+            }
+        }
+        Ordering::Equal => {
+            let mut changed: Vec<_> = (before.iter().zip(after))
+                .filter(|(before, after)| before != after)
+                .collect();
+            // A move shifts every note alike: the one furthest in its direction moves first, so
+            // none lands on a note still to move.
+            let ahead =
+                |from: u32, to: u32| (i64::from(to) - i64::from(from)).signum() * i64::from(from);
+            changed.sort_by_key(|(from, to)| {
+                Reverse((
+                    ahead(from.tick, to.tick),
+                    ahead(from.key.into(), to.key.into()),
+                ))
+            });
+            for (from, to) in changed {
+                if at(from) != at(to) {
+                    pattern.move_note(at(from), at(to));
+                }
+                if from.length != to.length {
+                    pattern.resize(at(to), to.length as u16);
+                }
+            }
+        }
+    }
+}
+
 fn ticks(sequence: &Sequence) -> u32 {
     u32::from(sequence.bars()) * 4 * u32::from(sequence.resolution())
 }
 
-/// Delete: the shown sequence's selected notes, as one step.
+/// Delete: the shown selected notes, as one step.
 pub(crate) fn delete(model: &mut Model, view: &mut PianoRoll) {
     remove_selected(model, view, undo::DELETE_NOTES);
 }
@@ -505,10 +713,10 @@ fn remove_selected(model: &mut Model, view: &mut PianoRoll, key: &'static str) {
     let Some(target) = view.shown else {
         return;
     };
-    let Some(sequence) = target.sequence(model.song()) else {
+    let Some(content) = target.content(model.song()) else {
         return;
     };
-    let (before, others) = split(sequence);
+    let (before, others) = split(&content.sequence);
     let notes: Vec<Note> = (before.iter().copied())
         .filter(|note| !view.selection.contains(note))
         .collect();
@@ -519,6 +727,7 @@ fn remove_selected(model: &mut Model, view: &mut PianoRoll, key: &'static str) {
         Commit {
             target,
             name,
+            before,
             notes,
             others,
         }
@@ -527,15 +736,17 @@ fn remove_selected(model: &mut Model, view: &mut PianoRoll, key: &'static str) {
 }
 
 /// Copy: the shown sequence's selected notes; whether there were any.
+// shortcut: the clipboard's notes are a sequence's, so Copy, Cut and Paste do nothing on a
+// pattern, until the clipboard holds a pattern's notes.
 pub(crate) fn copy(model: &mut Model, view: &PianoRoll) -> bool {
-    let Some(target) = view.shown else {
+    let Some(Target::Sequence { uid, first_bar }) = view.shown else {
         return false;
     };
-    let Some(sequence) = target.sequence(model.song()) else {
+    let Some(sequence) = track(model.song(), uid).and_then(|track| sequence(track, first_bar))
+    else {
         return false;
     };
     let notes: Vec<SeqEvent> = view.selected(sequence).map(Note::event).collect();
-    let Target::Sequence { uid, first_bar } = target;
     model.copy_notes(uid, first_bar, &notes);
     !notes.is_empty()
 }
@@ -543,23 +754,24 @@ pub(crate) fn copy(model: &mut Model, view: &PianoRoll) -> bool {
 /// Cut: copies the selected notes and deletes them as one step.
 pub(crate) fn cut(model: &mut Model, view: &mut PianoRoll) -> bool {
     let copied = copy(model, view);
-    remove_selected(model, view, undo::CUT);
+    if copied {
+        remove_selected(model, view, undo::CUT);
+    }
     copied
 }
 
 /// Paste: the copied notes at the selection's start, else at the first cell the view shows,
 /// selected.
-pub(crate) fn paste(model: &mut Model, view: &mut PianoRoll, zoom: PianoZoom) {
-    let Some(target) = view.shown else {
+pub(crate) fn paste(model: &mut Model, view: &mut PianoRoll, state: &mut UiState) {
+    let Some(target @ Target::Sequence { uid, first_bar }) = view.shown else {
         return;
     };
-    let Some(sequence) = target.sequence(model.song()) else {
+    let Some(content) = target.content(model.song()) else {
         return;
     };
-    let start = view.selected(sequence).map(|note| note.tick).min();
-    let cells = Cells::new(view.grid, Scale::new(zoom, sequence.resolution()));
+    let start = view.selected(&content.sequence).map(|note| note.tick).min();
+    let cells = Cells::new(view.grid, content.scale(state));
     let at = start.unwrap_or_else(|| cells.tick(cells.at(view.offset.x)) as u32);
-    let Target::Sequence { uid, first_bar } = target;
     let pasted = model.paste_notes(uid, first_bar, at);
     view.selection = pasted.iter().filter_map(Note::of).collect();
 }
@@ -569,25 +781,25 @@ pub(crate) fn paste(model: &mut Model, view: &mut PianoRoll, zoom: PianoZoom) {
 pub(crate) fn nudge(
     model: &mut Model,
     view: &mut PianoRoll,
-    zoom: PianoZoom,
+    state: &mut UiState,
     (right, up): (i64, i64),
     shifted: bool,
 ) {
     let Some(target) = view.shown else {
         return;
     };
-    let Some(sequence) = target.sequence(model.song()) else {
+    let Some(content) = target.content(model.song()) else {
         return;
     };
-    let scale = Scale::new(zoom, sequence.resolution());
+    let scale = content.scale(state);
     let (cell, row) = if shifted {
         (scale.per_bar as i64, 12)
     } else {
-        (Cells::new(view.grid, scale).tick(1), 1)
+        (Cells::new(content.grid(view.grid), scale).tick(1), 1)
     };
-    let (before, others) = split(sequence);
+    let (before, others) = split(&content.sequence);
     let by = (right * cell, up * row);
-    let (notes, selection) = moved(&before, &view.selection, by, ticks(sequence));
+    let (notes, selection) = moved(&before, &view.selection, by, content.ticks, content.keys);
     let count = (before.iter().zip(&notes))
         .filter(|(before, after)| before != after)
         .count();
@@ -599,6 +811,7 @@ pub(crate) fn nudge(
     Commit {
         target,
         name,
+        before,
         notes,
         others,
     }
@@ -616,7 +829,7 @@ pub(crate) struct PianoRoll {
     forward: Vec<Target>,
     pub(crate) tool: Tool,
     pub(crate) grid: Grid,
-    /// The shown sequence's selected notes; they stay selected while the sequence holds them.
+    /// The shown notes selected; they stay selected while what is shown holds them.
     selection: HashSet<Note>,
     /// What the selection is of: another shown clears it.
     selected_in: Option<Target>,
@@ -626,7 +839,9 @@ pub(crate) struct PianoRoll {
     /// The frame time of the last edge scroll, while a gesture is past the view's edge.
     edge: Option<f64>,
     offset: Vec2,
-    /// The bar to scroll to at the next draw, with the notes' keys centred.
+    /// The note area's size last frame, which the scroll area clamps a scroll to.
+    size: Vec2,
+    /// The bar to scroll to once the note area keeps its size, with the notes' keys centred.
     pending: Option<u16>,
     wheel: ZoomWheel,
 }
@@ -639,8 +854,7 @@ impl PianoRoll {
     /// Shows `target` scrolled to `bar` (its first when `None`); the one shown before goes to
     /// the history.
     pub(crate) fn show(&mut self, target: Target, bar: Option<u16>) {
-        let Target::Sequence { first_bar, .. } = target;
-        self.pending = Some(bar.unwrap_or(first_bar));
+        self.pending = Some(bar.unwrap_or(target.first_bar()));
         if self.shown == Some(target) {
             return;
         }
@@ -651,14 +865,14 @@ impl PianoRoll {
     pub(crate) fn previous(&mut self) {
         if let Some(target) = self.back.pop() {
             self.forward.extend(self.shown.replace(target));
-            self.pending = Some(first_bar(target));
+            self.pending = Some(target.first_bar());
         }
     }
 
     pub(crate) fn next(&mut self) {
         if let Some(target) = self.forward.pop() {
             self.back.extend(self.shown.replace(target));
-            self.pending = Some(first_bar(target));
+            self.pending = Some(target.first_bar());
         }
     }
 
@@ -703,33 +917,30 @@ impl PianoRoll {
         ))
     }
 
-    /// The shown sequence's selection as text, for the system clipboard.
+    /// The selection as text, for the system clipboard.
     pub(crate) fn text(&self, song: &Song, strings: &Strings) -> Option<String> {
-        let sequence = self.shown?.sequence(song)?;
-        self.selection_text(sequence, strings)
+        let content = self.shown?.content(song)?;
+        self.selection_text(&content.sequence, strings)
     }
 
-    /// Mod+A: every note of the shown sequence.
+    /// Mod+A: every note shown.
     pub(crate) fn select_all(&mut self, song: &Song) {
-        let sequence = self.shown.and_then(|target| target.sequence(song));
-        let notes = sequence.map(|sequence| sequence.events().iter().filter_map(Note::of));
-        self.selection = notes.into_iter().flatten().collect();
+        let content = self.shown.and_then(|target| target.content(song));
+        let events = content
+            .as_ref()
+            .map_or(&[][..], |content| content.sequence.events());
+        self.selection = events.iter().filter_map(Note::of).collect();
     }
 
     /// Forgets what the song no longer holds.
     fn forget_gone(&mut self, song: &Song) {
-        let held = |target: &Target| target.sequence(song).is_some();
+        let held = |target: &Target| target.content(song).is_some();
         self.back.retain(held);
         self.forward.retain(held);
         if !self.shown.as_ref().is_some_and(held) {
             self.shown = self.back.pop();
         }
     }
-}
-
-fn first_bar(target: Target) -> u16 {
-    let Target::Sequence { first_bar, .. } = target;
-    first_bar
 }
 
 /// Whether a press on the notes focused the view.
@@ -746,28 +957,45 @@ pub(crate) fn show(
         view.selection.clear();
         view.selected_in = view.shown;
     }
-    ui.horizontal(|ui| tool_bar(ui, song, strings, view));
-    let full = ui.available_rect_before_wrap();
+    let fixed_grid = matches!(view.shown, Some(Target::Pattern { .. }));
+    ui.horizontal(|ui| tool_bar(ui, song, strings, view, fixed_grid));
     let target = view.shown;
-    let channel = target.and_then(|Target::Sequence { uid, .. }| song.track(uid).channel);
+    let content = target.and_then(|target| target.content(song));
+    let full = ui.available_rect_before_wrap();
+    let channel = target.and_then(|target| song.track(target.uid()).channel);
     // shortcut: a drawn note takes the track's MIDI input channel, else channel 1, until a
     // sequence knows its own channel.
     let drawn_channel = channel.unwrap_or(0);
-    let percussion = channel == Some(PERCUSSION);
-    let zoom = &mut state.piano_sequence;
-    let named = (percussion) && (zoom.row >= NAMES);
-    let keys = if named { NAMED_KEYS } else { KEYS };
+    let names = content
+        .as_ref()
+        .map_or(Names::Keys, |content| content.names(channel));
+    let zoom = match &content {
+        Some(content) => content.zoom(state),
+        None => &mut state.piano_sequence,
+    };
+    let labelled = (!matches!(names, Names::Keys)) && (zoom.row >= NAMES);
+    let key_width = if labelled { NAMED_KEYS } else { KEYS };
     let bottom = ui.spacing().interact_size.y;
     let notes = Rect::from_min_max(
-        pos2(full.left() + keys, full.top() + RULER),
+        pos2(full.left() + key_width, full.top() + RULER),
         pos2(full.right(), full.bottom() - bottom),
     );
-    let sequence = target.and_then(|target| target.sequence(song));
-    let text = sequence.and_then(|sequence| view.selection_text(sequence, strings));
+    let text =
+        (content.as_ref()).and_then(|content| view.selection_text(&content.sequence, strings));
     let enter = (model.owner() == Some(Owner::Notes))
         && (ui.memory(|memory| memory.focused().is_none()))
         && (ui.input(|input| input.key_pressed(Key::Enter)));
-    let scroll_to = scroll(ui, strings, view, zoom, notes, full, sequence);
+    let keys = content.as_ref().map_or(ALL_KEYS, |content| content.keys);
+    let (scale, size) = measured(content.as_ref(), *zoom, keys);
+    let sized = size == std::mem::replace(&mut view.size, size);
+    let scroll_to = scroll(
+        ui,
+        strings,
+        view,
+        zoom,
+        (notes, full),
+        (content.as_ref(), sized),
+    );
     let zoom = *zoom;
     let mut area = ScrollArea::both()
         .id_salt("piano notes")
@@ -775,24 +1003,21 @@ pub(crate) fn show(
     if let Some(offset) = scroll_to {
         area = area.scroll_offset(offset);
     }
-    let bars = sequence.map_or(0, Sequence::bars);
     let output = ui.scope_builder(UiBuilder::new().max_rect(notes), |ui| {
         area.show_viewport(ui, |ui, viewport| {
-            let content = vec2(f32::from(bars) * zoom.bar, f32::from(ROWS) * zoom.row);
-            let (rect, response) = ui.allocate_exact_size(content, Sense::click_and_drag());
+            let (rect, response) = ui.allocate_exact_size(size, Sense::click_and_drag());
             describe(&response, strings, text.as_deref());
             let painter = ui.painter();
             painter.rect_filled(painter.clip_rect(), 0.0, ui.visuals().extreme_bg_color);
-            let (Some(target), Some(sequence)) = (target, sequence) else {
+            let (Some(target), Some(content), Some(scale)) = (target, &content, scale) else {
                 return (false, None);
             };
-            let scale = Scale::new(zoom, sequence.resolution());
-            let cells = Cells::new(view.grid, scale);
+            let cells = Cells::new(content.grid(view.grid), scale);
             let hovered = response.hover_pos().filter(|_| view.editing.is_none());
             let edited = if let (true, Some(pos)) = (enter, hovered) {
                 let at = (pos - rect.min).to_pos2();
                 let measures = (scale, cells);
-                let entered = entered(view, (target, sequence), measures, at, drawn_channel);
+                let entered = entered(view, (target, content), measures, at, drawn_channel);
                 (false, entered)
             } else {
                 edit(
@@ -800,58 +1025,72 @@ pub(crate) fn show(
                     &response,
                     rect,
                     view,
-                    (target, sequence),
+                    (target, content),
                     (scale, cells),
                     drawn_channel,
                 )
             };
-            draw_rows(ui, rect, viewport, zoom.row);
-            draw_grid(ui, rect, viewport, zoom.bar, view.grid);
-            draw_notes(ui, rect, viewport, scale, sequence, view);
+            draw_rows(ui, rect, viewport, zoom.row, keys);
+            draw_grid(ui, rect, viewport, zoom.bar, cells.width);
+            draw_notes(ui, rect, viewport, scale, &content.sequence, view);
             edited
         })
     });
     view.offset = output.inner.state.clamped_offset();
     let column = Rect::from_x_y_ranges(full.left()..=notes.left(), notes.y_range());
-    let held_key = held_key(ui, column, view.offset.y, zoom.row);
-    draw_keys(ui, column, view.offset.y, zoom.row, percussion);
+    let held_key = held_key(ui, column, view.offset.y, zoom.row, keys);
+    draw_keys(ui, strings, column, (view.offset.y, zoom.row), keys, names);
     let ruled = Rect::from_x_y_ranges(notes.x_range(), full.top()..=notes.top());
-    if let Some(sequence) = sequence {
-        draw_ruler(
-            ui,
-            ruled,
-            view.offset.x,
-            zoom.bar,
-            sequence.first_bar(),
-            bars,
-        );
+    if let Some(content) = &content {
+        draw_ruler(ui, ruled, view.offset.x, zoom.bar, &content.sequence);
     }
+    drop(content);
     let (pressed, commit) = output.inner.inner;
     if let Some(commit) = commit {
         commit.apply(model);
     }
+    sound(model, view, target, held_key);
+    pressed
+}
+
+/// The scale of what is shown and the note area's size.
+fn measured(
+    content: Option<&Content<'_>>,
+    zoom: PianoZoom,
+    keys: (u8, u8),
+) -> (Option<Scale>, Vec2) {
+    let scale = content.map(|content| Scale::new(zoom, content.sequence.resolution(), keys));
+    let width = (scale.zip(content)).map_or(0.0, |(scale, content)| scale.x(content.ticks.into()));
+    (scale, vec2(width, rows(keys) as f32 * zoom.row))
+}
+
+/// The number of keys from `low` to `high`.
+fn rows((low, high): (u8, u8)) -> usize {
+    usize::from(high - low) + 1
+}
+
+/// The key column's key under the held button.
+fn held_key(ui: &Ui, column: Rect, offset: f32, row: f32, keys: (u8, u8)) -> Option<u8> {
+    let response = ui.interact(column, egui::Id::unique("piano keys"), Sense::drag());
+    let pos = response
+        .interact_pointer_pos()
+        .filter(|_| response.is_pointer_button_down_on())?;
+    key_at(
+        ((pos.y - column.top() + offset) / row).max(0.0) as usize,
+        keys,
+    )
+}
+
+/// Sounds the key column's `held_key`, else while stopped the note a gesture places, through
+/// the target's track, ending the key sounding before when it differs.
+fn sound(model: &mut Model, view: &mut PianoRoll, target: Option<Target>, held_key: Option<u8>) {
     let playing = model.remote().transport().playing();
     let placed = (view.editing.as_ref())
         .filter(|_| !playing)
         .and_then(Editing::sounding)
         .map(|note| (note.key, note.velocity));
     let wanted = target.zip(held_key.map(|key| (key, VELOCITY)).or(placed));
-    sound(model, view, wanted);
-    pressed
-}
-
-/// The key column's key under the held button.
-fn held_key(ui: &Ui, column: Rect, offset: f32, row: f32) -> Option<u8> {
-    let response = ui.interact(column, egui::Id::unique("piano keys"), Sense::drag());
-    let pos = response
-        .interact_pointer_pos()
-        .filter(|_| response.is_pointer_button_down_on())?;
-    key_at(((pos.y - column.top() + offset) / row).max(0.0) as usize)
-}
-
-/// Sounds `wanted` through its track, ending the key sounding before when it differs.
-fn sound(model: &mut Model, view: &mut PianoRoll, wanted: Option<(Target, (u8, u8))>) {
-    let wanted = wanted.map(|(Target::Sequence { uid, .. }, (key, velocity))| (uid, key, velocity));
+    let wanted = wanted.map(|(target, (key, velocity))| (target.uid(), key, velocity));
     if wanted.map(|(uid, key, _)| (uid, key)) == view.sounding {
         return;
     }
@@ -870,12 +1109,12 @@ fn edit(
     response: &Response,
     rect: Rect,
     view: &mut PianoRoll,
-    (target, sequence): (Target, &Sequence),
+    (target, content): (Target, &Content<'_>),
     measures: (Scale, Cells),
     channel: u8,
 ) -> (bool, Option<Commit>) {
     let inside = (rect.size() - Vec2::splat(0.5)).to_pos2();
-    let content = |pos: Pos2| (pos - rect.min).to_pos2().clamp(Pos2::ZERO, inside);
+    let content_point = |pos: Pos2| (pos - rect.min).to_pos2().clamp(Pos2::ZERO, inside);
     let (pressed, modifiers, down, pointer) = ui.input(|input| {
         let pointer = &input.pointer;
         (
@@ -890,15 +1129,15 @@ fn edit(
         let keep = (modifiers.command) || (modifiers.shift);
         view.editing = Some(press(
             view,
-            (target, sequence),
+            (target, content),
             measures,
-            content(pos),
+            content_point(pos),
             keep,
             channel,
         ));
     }
     if let (Some(editing), Some(pos)) = (view.editing.as_mut(), pointer) {
-        editing.drag(&mut view.selection, measures, content(pos));
+        editing.drag(&mut view.selection, measures, content_point(pos));
     }
     if down {
         return (pressed, None);
@@ -908,6 +1147,7 @@ fn edit(
         Some(Commit {
             target: editing.target,
             name,
+            before: editing.before,
             notes: editing.notes,
             others: editing.others,
         })
@@ -918,13 +1158,13 @@ fn edit(
 /// A press's gesture by the tool and what it lands on; the selection as the press leaves it.
 fn press(
     view: &mut PianoRoll,
-    (target, sequence): (Target, &Sequence),
+    (target, content): (Target, &Content<'_>),
     (scale, cells): (Scale, Cells),
     at: Pos2,
     keep: bool,
     channel: u8,
 ) -> Editing {
-    let (before, others) = split(sequence);
+    let (before, others) = split(&content.sequence);
     let mut notes = before.clone();
     let selection = &mut view.selection;
     let pointed = hit(&before, scale, at);
@@ -970,7 +1210,7 @@ fn press(
     };
     Editing {
         target,
-        total: ticks(sequence),
+        total: content.ticks,
         before,
         others,
         notes,
@@ -983,13 +1223,13 @@ fn press(
 /// Enter: a note a grid step long on the empty cell at `at`, selected.
 fn entered(
     view: &mut PianoRoll,
-    (target, sequence): (Target, &Sequence),
+    (target, content): (Target, &Content<'_>),
     (scale, cells): (Scale, Cells),
     at: Pos2,
     channel: u8,
 ) -> Option<Commit> {
-    let (mut notes, others) = split(sequence);
-    if in_rectangle(&notes, (scale, cells), at, at)
+    let (before, others) = split(&content.sequence);
+    if in_rectangle(&before, (scale, cells), at, at)
         .next()
         .is_some()
     {
@@ -997,11 +1237,13 @@ fn entered(
     }
     let cell = cells.at(at.x);
     let note = drawn(cells, (cell, cell), scale.key(at.y), channel);
+    let mut notes = before.clone();
     notes.push(note);
     view.selection = HashSet::from([note]);
     Some(Commit {
         target,
         name: step_name(undo::DRAW_NOTES, 1),
+        before,
         notes,
         others,
     })
@@ -1015,8 +1257,9 @@ fn describe(response: &Response, strings: &Strings, text: Option<&str>) {
     });
 }
 
-/// The tools, the grid, Previous, the history, Next, the track chooser.
-fn tool_bar(ui: &mut Ui, song: &Song, strings: &Strings, view: &mut PianoRoll) {
+/// The tools, the grid (a pattern's `fixed` to its steps), Previous, the history, Next, the
+/// track chooser.
+fn tool_bar(ui: &mut Ui, song: &Song, strings: &Strings, view: &mut PianoRoll, fixed: bool) {
     for (tool, key) in [
         (Tool::Draw, keys::PIANO_DRAW),
         (Tool::Erase, keys::PIANO_ERASE),
@@ -1024,17 +1267,20 @@ fn tool_bar(ui: &mut Ui, song: &Song, strings: &Strings, view: &mut PianoRoll) {
     ] {
         ui.selectable_value(&mut view.tool, tool, strings.get(key));
     }
-    let grid = view.grid;
-    let picked = ComboBox::from_id_salt("piano grid")
-        .selected_text(grid.name(strings))
-        .show_ui(ui, |ui| {
-            (Grid::ALL.into_iter())
-                .filter(|&each| {
-                    ui.selectable_label(each == grid, each.name(strings))
-                        .clicked()
-                })
-                .last()
-        });
+    let grid = if fixed { Grid::Sixteenth } else { view.grid };
+    let picked = ui.add_enabled_ui(!fixed, |ui| {
+        ComboBox::from_id_salt("piano grid")
+            .selected_text(grid.name(strings))
+            .show_ui(ui, |ui| {
+                (Grid::ALL.into_iter())
+                    .filter(|&each| {
+                        ui.selectable_label(each == grid, each.name(strings))
+                            .clicked()
+                    })
+                    .last()
+            })
+    });
+    let picked = picked.inner;
     label(ui, &picked.response, &strings.get(keys::PIANO_GRID));
     if let Some(Some(picked)) = picked.inner {
         view.grid = picked;
@@ -1076,15 +1322,27 @@ fn tool_bar(ui: &mut Ui, song: &Song, strings: &Strings, view: &mut PianoRoll) {
             let mut picked = None;
             for track in &song.tracks {
                 ui.label(&track.name);
+                let mut choose = |target: Target, text: String| {
+                    if ui.selectable_label(shown == Some(target), text).clicked() {
+                        picked = Some(target);
+                    }
+                };
+                for index in listed_patterns(track) {
+                    let target = Target::Pattern {
+                        uid: track.uid,
+                        index,
+                    };
+                    choose(target, format!("    {}", pattern_name(index)));
+                }
                 for sequence in &track.sequences {
                     let target = Target::Sequence {
                         uid: track.uid,
                         first_bar: sequence.first_bar(),
                     };
-                    let text = format!("    MIDI {}", bar_name(sequence.first_bar()));
-                    if ui.selectable_label(shown == Some(target), text).clicked() {
-                        picked = Some(target);
-                    }
+                    choose(
+                        target,
+                        format!("    MIDI {}", bar_name(sequence.first_bar())),
+                    );
                 }
             }
             picked
@@ -1095,19 +1353,29 @@ fn tool_bar(ui: &mut Ui, song: &Song, strings: &Strings, view: &mut PianoRoll) {
     }
 }
 
+/// The track chooser's patterns: those not cleared, and the current one.
+fn listed_patterns(track: &Track) -> impl Iterator<Item = u8> + '_ {
+    let module = &track.module;
+    let cleared = module.cleared_pattern();
+    (0..PATTERNS).filter(move |&index| {
+        let pattern = module.pattern(index);
+        (pattern.is_some()) && ((index == track.pattern) || (pattern != cleared))
+    })
+}
+
 fn label(ui: &Ui, response: &Response, label: &str) {
     (ui.ctx()).accesskit_node_builder(response.id, |node| node.set_label(label));
 }
 
-/// The scroll a zoom or a newly shown sequence asks.
+/// The scroll a zoom or a newly shown sequence or pattern asks; the latter once the note
+/// area is `sized` as last frame.
 fn scroll(
     ui: &mut Ui,
     strings: &Strings,
     view: &mut PianoRoll,
     zoom: &mut PianoZoom,
-    notes: Rect,
-    full: Rect,
-    sequence: Option<&Sequence>,
+    (notes, full): (Rect, Rect),
+    (content, sized): (Option<&Content<'_>>, bool),
 ) -> Option<Vec2> {
     let mut asked = view.wheel.take(ui, notes).map(|zoom| {
         let pointer = ui.ctx().pointer_hover_pos().unwrap_or(notes.center());
@@ -1138,15 +1406,21 @@ fn scroll(
     if view.edge.is_some() {
         ui.ctx().request_repaint();
     }
+    let sequence = content.map(|content| &*content.sequence);
     if (offset.is_none()) && (by != 0.0) {
         let width = f32::from(sequence.map_or(0, Sequence::bars)) * zoom.bar;
         let end = (width - notes.width()).max(0.0);
         offset = Some(vec2((view.offset.x + by).clamp(0.0, end), view.offset.y));
     }
-    if let (Some(bar), Some(sequence)) = (view.pending.take(), sequence) {
+    if !sized {
+        ui.ctx().request_repaint();
+    } else if let (Some(bar), Some(content)) = (view.pending.take(), content) {
+        let sequence = &content.sequence;
         let x = f32::from(bar.saturating_sub(sequence.first_bar())) * zoom.bar;
-        let (low, high) = keys(sequence).unwrap_or((MIDDLE_C, MIDDLE_C));
-        let middle = f32::from(ROWS - 1) - f32::midpoint(f32::from(low), f32::from(high));
+        let (low, high) = content.keys;
+        let middle = MIDDLE_C.clamp(low, high);
+        let (lowest, highest) = notes_keys(sequence).unwrap_or((middle, middle));
+        let middle = f32::from(high) - f32::midpoint(f32::from(lowest), f32::from(highest));
         let y = ((middle + 0.5) * zoom.row - notes.height() / 2.0).max(0.0);
         offset = Some(vec2(x, y));
     }
@@ -1159,7 +1433,7 @@ fn doubled(size: f32, steps: i32, (least, most): (f32, f32)) -> f32 {
 }
 
 /// The lowest and highest key of the sequence's notes.
-fn keys(sequence: &Sequence) -> Option<(u8, u8)> {
+fn notes_keys(sequence: &Sequence) -> Option<(u8, u8)> {
     (sequence.events().iter())
         .filter_map(|event| match event.kind {
             SeqKind::Note { key, .. } => Some(key),
@@ -1171,20 +1445,31 @@ fn keys(sequence: &Sequence) -> Option<(u8, u8)> {
         })
 }
 
-/// The key a row shows, key 127 the top row; `None` below the last.
-fn key_at(row: usize) -> Option<u8> {
-    (usize::from(ROWS - 1))
-        .checked_sub(row)
-        .map(|key| key as u8)
+/// The key a row shows, the highest key the top row; `None` below the lowest.
+fn key_at(row: usize, (low, high): (u8, u8)) -> Option<u8> {
+    let key = usize::from(high).checked_sub(row)?;
+    (key >= usize::from(low)).then_some(key as u8)
 }
 
-/// A row's text: a percussion name from a row of `NAMES` points, else each C's name.
-fn key_label(key: u8, row: f32, percussion: bool) -> Option<String> {
-    let name = (percussion && (row >= NAMES)).then(|| cleo_theory::gm::percussion_name(key));
-    match name.flatten() {
-        Some(name) => Some(name.to_owned()),
-        None => (key.is_multiple_of(12)).then(|| note_name(key)),
+/// A row's text: from a row of `NAMES` points a percussion key's or a drum line's name, else
+/// each C's name (a drum line has none).
+fn key_label(key: u8, row: f32, names: Names, strings: &Strings) -> Option<String> {
+    let tall = row >= NAMES;
+    match names {
+        Names::Lines(lines, low) => (tall)
+            .then(|| lines.get(usize::from(key - low)))
+            .flatten()
+            .map(|line| strings.get(line)),
+        Names::Percussion if tall => match cleo_theory::gm::percussion_name(key) {
+            Some(name) => Some(name.to_owned()),
+            None => c_name(key),
+        },
+        Names::Percussion | Names::Keys => c_name(key),
     }
+}
+
+fn c_name(key: u8) -> Option<String> {
+    (key.is_multiple_of(12)).then(|| note_name(key))
 }
 
 /// The notes sounding in the ticks: from the ticks' start less the longest note, by binary
@@ -1257,11 +1542,11 @@ fn draw_notes(
 }
 
 /// Each black key's row shaded, a line under each C.
-fn draw_rows(ui: &Ui, rect: Rect, viewport: Rect, row: f32) {
+fn draw_rows(ui: &Ui, rect: Rect, viewport: Rect, row: f32, keys: (u8, u8)) {
     let painter = ui.painter();
     let visuals = ui.visuals();
-    for index in visible(viewport.y_range(), row, usize::from(ROWS)) {
-        let Some(key) = key_at(index) else {
+    for index in visible(viewport.y_range(), row, rows(keys)) {
+        let Some(key) = key_at(index, keys) else {
             continue;
         };
         let top = rect.top() + index as f32 * row;
@@ -1279,11 +1564,11 @@ fn draw_rows(ui: &Ui, rect: Rect, viewport: Rect, row: f32) {
     }
 }
 
-/// A line each bar, and each grid step while they stand `GRID_LINES` points apart.
-fn draw_grid(ui: &Ui, rect: Rect, viewport: Rect, bar: f32, grid: Grid) {
+/// A line each bar, and each grid step of `step` points while they stand `GRID_LINES` points
+/// apart.
+fn draw_grid(ui: &Ui, rect: Rect, viewport: Rect, bar: f32, step: f32) {
     let painter = ui.painter();
     let visuals = ui.visuals();
-    let step = bar * grid.share();
     let steps = if step >= GRID_LINES { step } else { bar };
     for index in visible(
         viewport.x_range(),
@@ -1304,13 +1589,20 @@ fn black(key: u8) -> bool {
     matches!(key % 12, 1 | 3 | 6 | 8 | 10)
 }
 
-/// The keys beside their rows, scrolled with them.
-fn draw_keys(ui: &Ui, rect: Rect, offset: f32, row: f32, percussion: bool) {
+/// The keys beside their rows, scrolled with them by `offset`, each `row` points high.
+fn draw_keys(
+    ui: &Ui,
+    strings: &Strings,
+    rect: Rect,
+    (offset, row): (f32, f32),
+    keys: (u8, u8),
+    names: Names,
+) {
     let painter = ui.painter().with_clip_rect(rect);
     let font = FontId::proportional((row - 1.0).min(11.0));
     let shown = (offset..=offset + rect.height()).into();
-    for index in visible(shown, row, usize::from(ROWS)) {
-        let Some(key) = key_at(index) else {
+    for index in visible(shown, row, rows(keys)) {
+        let Some(key) = key_at(index, keys) else {
             continue;
         };
         let top = rect.top() + index as f32 * row - offset;
@@ -1322,7 +1614,7 @@ fn draw_keys(ui: &Ui, rect: Rect, offset: f32, row: f32, percussion: bool) {
             (egui::Color32::from_gray(235), egui::Color32::from_gray(20))
         };
         painter.rect_filled(key_rect, 0.0, fill);
-        if let Some(text) = key_label(key, row, percussion) {
+        if let Some(text) = key_label(key, row, names, strings) {
             let at = pos2(key_rect.left() + 2.0, key_rect.center().y);
             painter.text(at, Align2::LEFT_CENTER, text, font.clone(), ink);
         }
@@ -1330,11 +1622,12 @@ fn draw_keys(ui: &Ui, rect: Rect, offset: f32, row: f32, percussion: bool) {
 }
 
 /// Each bar's name from the sequence's first bar.
-fn draw_ruler(ui: &Ui, rect: Rect, offset: f32, bar: f32, first: u16, bars: u16) {
+fn draw_ruler(ui: &Ui, rect: Rect, offset: f32, bar: f32, sequence: &Sequence) {
     let painter = ui.painter().with_clip_rect(rect);
     let visuals = ui.visuals();
     let shown = (offset..=offset + rect.width()).into();
-    for index in visible(shown, bar, usize::from(bars)) {
+    let first = sequence.first_bar();
+    for index in visible(shown, bar, usize::from(sequence.bars())) {
         let x = rect.left() + index as f32 * bar - offset;
         painter.vline(x, rect.y_range(), visuals.widgets.noninteractive.fg_stroke);
         let name = bar_name(first + index as u16);
@@ -1354,8 +1647,10 @@ mod tests {
     use super::*;
     use crate::Tab;
     use crate::app::tests::{harness, harness_with};
+    use cleo_modules::Pattern;
     use egui::{Event, Key, Modifiers, PointerButton};
     use egui_kittest::kittest::{NodeT, Queryable};
+    use std::ops::RangeInclusive;
 
     fn sequence(uid: NodeId, first_bar: u16) -> Target {
         Target::Sequence { uid, first_bar }
@@ -1428,11 +1723,11 @@ mod tests {
 
     #[test]
     fn sequence_shows_key_127() {
-        assert_eq!(key_at(0), Some(127));
-        assert_eq!(key_at(127), Some(0));
-        assert_eq!(key_at(128), None);
-        let rows = visible((0.0..=f32::from(ROWS) * 4.0).into(), 4.0, usize::from(ROWS));
-        assert_eq!(rows, 0..128);
+        assert_eq!(key_at(0, ALL_KEYS), Some(127));
+        assert_eq!(key_at(127, ALL_KEYS), Some(0));
+        assert_eq!(key_at(128, ALL_KEYS), None);
+        let shown = visible((0.0..=128.0 * 4.0).into(), 4.0, rows(ALL_KEYS));
+        assert_eq!(shown, 0..128);
     }
 
     #[test]
@@ -1472,11 +1767,17 @@ mod tests {
 
     #[test]
     fn percussion_names_show_from_a_row_of_10_points() {
-        assert_eq!(key_label(38, 10.0, true).as_deref(), Some("Acoustic Snare"));
-        assert_eq!(key_label(38, 9.0, true), None);
-        assert_eq!(key_label(36, 9.0, true).as_deref(), Some("C2"));
-        assert_eq!(key_label(38, 10.0, false), None);
-        assert_eq!(key_label(0, 4.0, false).as_deref(), Some("C-1"));
+        let strings = Strings::english();
+        let label = |key, row, names| key_label(key, row, names, &strings);
+        let percussion = Names::Percussion;
+        assert_eq!(
+            label(38, 10.0, percussion).as_deref(),
+            Some("Acoustic Snare")
+        );
+        assert_eq!(label(38, 9.0, percussion), None);
+        assert_eq!(label(36, 9.0, percussion).as_deref(), Some("C2"));
+        assert_eq!(label(38, 10.0, Names::Keys), None);
+        assert_eq!(label(0, 4.0, Names::Keys).as_deref(), Some("C-1"));
     }
 
     #[test]
@@ -1513,6 +1814,7 @@ mod tests {
             row: 4.0,
         },
         per_bar: 16.0,
+        keys: ALL_KEYS,
     };
 
     fn note(tick: u32, key: u8, length: u32) -> Note {
@@ -1527,7 +1829,7 @@ mod tests {
 
     /// The content point `x` points into a tick, in a key's row.
     fn point(tick: f32, key: u8) -> Pos2 {
-        pos2(tick * 8.0, (f32::from(ROWS - 1 - key) + 0.5) * 4.0)
+        pos2(tick * 8.0, (f32::from(127 - key) + 0.5) * 4.0)
     }
 
     #[test]
@@ -1540,7 +1842,9 @@ mod tests {
         for step in 0..8 {
             let at = point(3.0, 60) + vec2(step as f32 + 0.5, 0.0);
             let mut view = PianoRoll::default();
-            let mut editing = press(&mut view, (target, &sequence), (SCALE, cells), at, false, 0);
+            let content = Content::sequence(&sequence);
+            let measures = (SCALE, cells);
+            let mut editing = press(&mut view, (target, &content), measures, at, false, 0);
             editing.drag(&mut view.selection, (SCALE, cells), at + vec2(1.0, 0.0));
             let tick = if step == 7 { 4 } else { 3 };
             assert_eq!(
@@ -1562,14 +1866,14 @@ mod tests {
     fn move_above_the_range_is_clamped() {
         let notes = [note(4, 120, 2), note(10, 125, 2), note(0, 60, 2)];
         let selected = HashSet::from([notes[0], notes[1]]);
-        let (moved_up, now) = moved(&notes, &selected, (-20, 10), 64);
+        let (moved_up, now) = moved(&notes, &selected, (-20, 10), 64, ALL_KEYS);
         assert_eq!(
             moved_up,
             [note(0, 122, 2), note(6, 127, 2), notes[2]],
             "the intervals kept"
         );
         assert_eq!(now, HashSet::from([moved_up[0], moved_up[1]]));
-        let (moved_late, _) = moved(&notes, &selected, (100, -130), 64);
+        let (moved_late, _) = moved(&notes, &selected, (100, -130), 64, ALL_KEYS);
         assert_eq!(moved_late[..2], [note(57, 0, 2), note(63, 5, 2)]);
     }
 
@@ -1588,14 +1892,20 @@ mod tests {
     #[test]
     fn grid_change_keeps_every_tick() {
         // 96 ticks a quarter: a sixteenth is 24 ticks, an eighth triplet 32.
-        let scale = Scale::new(SCALE.zoom, 96);
+        let scale = Scale::new(SCALE.zoom, 96, ALL_KEYS);
         let off_grid = note(5, 60, 30);
         let selected = HashSet::from([off_grid]);
         let sixteenth = Cells::new(Grid::Sixteenth, scale);
-        let (once, now) = moved(&[off_grid], &selected, (sixteenth.tick(1), 0), 1536);
+        let (once, now) = moved(
+            &[off_grid],
+            &selected,
+            (sixteenth.tick(1), 0),
+            1536,
+            ALL_KEYS,
+        );
         assert_eq!(once, [note(29, 60, 30)], "a step later, not snapped");
         let triplet = Cells::new(Grid::EighthTriplet, scale);
-        let (twice, _) = moved(&once, &now, (triplet.tick(1), 0), 1536);
+        let (twice, _) = moved(&once, &now, (triplet.tick(1), 0), 1536, ALL_KEYS);
         assert_eq!(twice, [note(61, 60, 30)]);
     }
 
@@ -1967,5 +2277,175 @@ mod tests {
         }
         harness.event(button(key, false));
         assert!(!sounds(&mut harness), "off at the second release");
+    }
+
+    /// A drum machine's pattern: three named lines, each hit kept whole.
+    struct Lines(Vec<PatternNote>);
+
+    impl Lines {
+        fn take(&mut self, (step, key): (u16, u8)) -> Option<PatternNote> {
+            let at = (self.0.iter()).position(|note| (note.step, note.key) == (step, key))?;
+            Some(self.0.remove(at))
+        }
+    }
+
+    impl PatternNotes for Lines {
+        fn notes(&self) -> Vec<PatternNote> {
+            let mut notes = self.0.clone();
+            notes.sort_by_key(|note| (note.step, note.key));
+            notes
+        }
+
+        fn steps(&self) -> u16 {
+            16
+        }
+
+        fn keys(&self) -> RangeInclusive<u8> {
+            0..=2
+        }
+
+        fn names(&self) -> Option<&'static [&'static str]> {
+            Some(&["Kick", "Snare", "Hat"])
+        }
+
+        fn add(&mut self, note: PatternNote) {
+            self.take((note.step, note.key));
+            self.0.push(note);
+        }
+
+        fn move_note(&mut self, from: (u16, u8), (step, key): (u16, u8)) {
+            if let Some(note) = self.take(from) {
+                self.add(PatternNote { step, key, ..note });
+            }
+        }
+
+        fn resize(&mut self, at: (u16, u8), length: u16) {
+            if let Some(note) = self.take(at) {
+                self.add(PatternNote { length, ..note });
+            }
+        }
+
+        fn delete(&mut self, at: (u16, u8)) {
+            self.take(at);
+        }
+    }
+
+    fn hit(step: u16, key: u8, velocity: u8, flags: u8) -> PatternNote {
+        PatternNote {
+            step,
+            key,
+            length: 1,
+            velocity,
+            flags,
+        }
+    }
+
+    #[test]
+    fn a_drum_lines_name_shows_from_a_row_height_of_10_points() {
+        let content = Content::pattern(&Lines(Vec::new()));
+        let names = content.names(None);
+        let strings = Strings::english();
+        assert_eq!(
+            key_label(1, 10.0, names, &strings).as_deref(),
+            Some("Snare")
+        );
+        assert_eq!(key_label(1, 9.0, names, &strings), None);
+        assert_eq!(key_label(0, 9.0, names, &strings), None, "no C's name");
+        let zoom = *content.zoom(&mut UiState::default());
+        assert_eq!((zoom.bar, zoom.row), (512.0, 16.0));
+    }
+
+    #[test]
+    fn hits_moved_onto_each_other_keep_their_values() {
+        let mut lines = Lines(vec![hit(0, 1, 90, 1), hit(1, 1, 60, 0), hit(5, 2, 30, 0)]);
+        let content = Content::pattern(&lines);
+        let (before, _) = split(&content.sequence);
+        let selected = (before.iter().copied())
+            .filter(|note| note.key == 1)
+            .collect();
+        let (after, _) = moved(&before, &selected, (1, 0), content.ticks, content.keys);
+        write(&mut lines, &before, &after);
+        assert_eq!(
+            lines.notes(),
+            [hit(1, 1, 90, 1), hit(2, 1, 60, 0), hit(5, 2, 30, 0)]
+        );
+        let (after, _) = moved(&before, &selected, (-1, 5), content.ticks, content.keys);
+        let mut lines = Lines(vec![hit(0, 1, 90, 1), hit(1, 1, 60, 0), hit(5, 2, 30, 0)]);
+        write(&mut lines, &before, &after);
+        assert_eq!(
+            lines.notes(),
+            [hit(0, 2, 90, 1), hit(1, 2, 60, 0), hit(5, 2, 30, 0)],
+            "clamped to the top line"
+        );
+    }
+
+    /// Probe's pattern 0 holding key 60 at step 8, shown in the piano roll; the song unmodified.
+    fn pattern_harness() -> (Option<cleo_engine::Engine>, AppHarness, NodeId) {
+        let mut engine = None;
+        let mut state = UiState::default();
+        (state.browser.shown, state.rack.shown) = (false, false);
+        state.tab = Tab::PianoRoll;
+        let mut harness = harness_with(&mut engine, state, |song| {
+            let mut steps = [None; 16];
+            steps[8] = Some(60);
+            song.tracks[0].module.set_pattern(0, Pattern::Probe(steps));
+        });
+        let uid = harness.state_mut().model_mut().song().tracks[0].uid;
+        let target = Target::Pattern { uid, index: 0 };
+        harness.state_mut().piano_roll.show(target, None);
+        harness.run();
+        (engine, harness, uid)
+    }
+
+    fn probe_steps(harness: &mut AppHarness) -> [Option<u8>; 16] {
+        let song = harness.state_mut().model_mut().song();
+        let Some(Pattern::Probe(steps)) = song.tracks[0].module.pattern(0) else {
+            panic!("Probe has patterns");
+        };
+        steps
+    }
+
+    /// A content point of a pattern at 512 points a bar and 8 a row: a step is 32 points.
+    fn step_point(step: f32, key: u8) -> Pos2 {
+        pos2(step * 32.0, (f32::from(127 - key) + 0.5) * 8.0)
+    }
+
+    #[test]
+    fn a_patterns_undo_restores_a_note_whole() {
+        let (_engine, mut harness, _) = pattern_harness();
+        let with = |held: &[(usize, u8)]| {
+            let mut steps = [None; 16];
+            for &(step, key) in held {
+                steps[step] = Some(key);
+            }
+            steps
+        };
+        let (empty, moved) = (step_point(2.5, 62), step_point(11.5, 61));
+        let gestures = [
+            (
+                Tool::Draw,
+                empty,
+                step_point(4.5, 62),
+                with(&[(2, 62), (8, 60)]),
+            ),
+            (
+                Tool::Draw,
+                step_point(8.5, 60),
+                moved,
+                with(&[(2, 62), (11, 61)]),
+            ),
+            (Tool::Erase, moved, moved, with(&[(2, 62)])),
+        ];
+        let mut states = vec![probe_steps(&mut harness)];
+        for (tool, from, to, after) in gestures {
+            gesture(&mut harness, tool, from, to);
+            assert_eq!(probe_steps(&mut harness), after, "{tool:?}");
+            states.push(after);
+        }
+        assert!(harness.state_mut().model_mut().modified());
+        for before in states.iter().rev().skip(1) {
+            harness.state_mut().model_mut().undo();
+            assert_eq!(&probe_steps(&mut harness), before);
+        }
     }
 }

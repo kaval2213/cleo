@@ -118,6 +118,37 @@ impl PatternNotes for [Option<u8>; STEPS] {
     fn keys(&self) -> RangeInclusive<u8> {
         0..=127
     }
+
+    /// A step holds one key; the note's length and velocity are dropped.
+    fn add(&mut self, note: PatternNote) {
+        if let Some(step) = self.get_mut(usize::from(note.step)) {
+            *step = Some(note.key);
+        }
+    }
+
+    fn move_note(&mut self, from: (u16, u8), (step, key): (u16, u8)) {
+        if self.get(usize::from(from.0)) == Some(&Some(from.1)) {
+            self.delete(from);
+            self.add(PatternNote {
+                step,
+                key,
+                length: 1,
+                velocity: VELOCITY,
+                flags: 0,
+            });
+        }
+    }
+
+    /// Every note is one step long.
+    fn resize(&mut self, _at: (u16, u8), _length: u16) {}
+
+    fn delete(&mut self, (step, key): (u16, u8)) {
+        if let Some(held) = self.get_mut(usize::from(step))
+            && *held == Some(key)
+        {
+            *held = None;
+        }
+    }
 }
 
 /// A pattern module's patterns in a file: every one but the empty ones, by its index.

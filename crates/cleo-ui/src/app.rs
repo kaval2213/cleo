@@ -485,21 +485,26 @@ impl App {
         self.export = Some(export);
     }
 
-    /// Edit on a track's bar: the piano roll shows the bar's sequence, scrolled to the bar.
+    /// Edit on a track's bar: the piano roll shows the bar's sequence scrolled to the bar,
+    /// else the pattern playing there scrolled to the pattern's bar.
     fn edit_bar(&mut self, uid: NodeId, bar: u16) {
-        let sequences = &self.model.song().track(uid).sequences;
-        let Some(sequence) = track_view::sequence_at(sequences, usize::from(bar)) else {
-            return;
-        };
-        let first_bar = sequence.first_bar();
-        self.piano_roll
-            .show(Target::Sequence { uid, first_bar }, Some(bar));
+        let track = self.model.song().track(uid);
+        let (target, bar) =
+            if let Some(sequence) = track_view::sequence_at(&track.sequences, usize::from(bar)) {
+                let first_bar = sequence.first_bar();
+                (Target::Sequence { uid, first_bar }, bar)
+            } else if let Some((index, bar)) = track.pattern_at(usize::from(bar)) {
+                (Target::Pattern { uid, index }, bar)
+            } else {
+                return;
+            };
+        self.piano_roll.show(target, Some(bar));
         (self.state.tab, self.state.bottom.shown) = (Tab::PianoRoll, true);
     }
 
-    /// View > Piano roll: what it shows, else the track view's selected bar's sequence.
-    // shortcut: the rack's selected module's pattern and its first lane join with the piano
-    // roll's patterns and lanes.
+    /// View > Piano roll: what it shows, else the track view's selected bar's sequence or
+    /// pattern, else the rack's module's current pattern.
+    // shortcut: the rack's module's first lane joins with the piano roll's lanes.
     pub fn show_piano_roll(&mut self) {
         let rows = track_view::rows(self.model.song());
         let selected = (self.track_selection).and_then(|selection| selection.ranges(&rows));
@@ -507,6 +512,13 @@ impl App {
             && let Row::Track(uid) = rows[*tracks.start()]
         {
             self.edit_bar(uid, *bars.start() as u16);
+        }
+        if let (None, Some(uid)) = (self.piano_roll.shown(), self.selected) {
+            let track = self.model.song().track(uid);
+            let index = track.pattern;
+            if track.module.pattern(index).is_some() {
+                self.piano_roll.show(Target::Pattern { uid, index }, None);
+            }
         }
         (self.state.tab, self.state.bottom.shown) = (Tab::PianoRoll, true);
     }
@@ -595,8 +607,8 @@ impl App {
                     Action::Left => (-1, 0),
                     _ => (1, 0),
                 };
-                let (zoom, shifted) = (self.state.piano_sequence, self.shortcuts.shifted());
-                piano_roll::nudge(&mut self.model, &mut self.piano_roll, zoom, by, shifted);
+                let (state, shifted) = (&mut self.state, self.shortcuts.shifted());
+                piano_roll::nudge(&mut self.model, &mut self.piano_roll, state, by, shifted);
             }
             Action::Up | Action::Down | Action::Left | Action::Right
                 if self.track_view_focused() =>
@@ -683,8 +695,7 @@ impl App {
             Action::Copy => piano_roll::copy(&mut self.model, &self.piano_roll),
             Action::Cut => piano_roll::cut(&mut self.model, &mut self.piano_roll),
             _ => {
-                let zoom = self.state.piano_sequence;
-                piano_roll::paste(&mut self.model, &mut self.piano_roll, zoom);
+                piano_roll::paste(&mut self.model, &mut self.piano_roll, &mut self.state);
                 false
             }
         };

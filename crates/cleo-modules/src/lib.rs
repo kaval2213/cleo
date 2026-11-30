@@ -48,6 +48,13 @@ impl Pattern {
             Self::Probe(ref steps) => steps,
         }
     }
+
+    pub fn notes_mut(&mut self) -> &mut dyn PatternNotes {
+        match *self {
+            #[cfg(any(test, feature = "test-module"))]
+            Self::Probe(ref mut steps) => steps,
+        }
+    }
 }
 
 /// A pattern's note as the editors read it; a step is a sixteenth from the pattern's start.
@@ -61,12 +68,24 @@ pub struct PatternNote {
     pub flags: u8,
 }
 
-/// What a pattern holds as notes: each module's pattern says what it stores.
+/// What a pattern holds as notes: each module's pattern says what it stores. A note is found
+/// by its step and key; what the pattern cannot hold of an edit it drops.
 pub trait PatternNotes {
     /// By step.
     fn notes(&self) -> Vec<PatternNote>;
     fn steps(&self) -> u16;
     fn keys(&self) -> RangeInclusive<u8>;
+
+    /// A drum machine's line names' catalogue keys, from the lowest key up.
+    fn names(&self) -> Option<&'static [&'static str]> {
+        None
+    }
+
+    fn add(&mut self, note: PatternNote);
+    /// Moves the note at `(step, key)` with what the pattern keeps of it.
+    fn move_note(&mut self, from: (u16, u8), to: (u16, u8));
+    fn resize(&mut self, at: (u16, u8), length: u16);
+    fn delete(&mut self, at: (u16, u8));
 }
 
 /// What every module's state type does; the pattern methods are a pattern module's.

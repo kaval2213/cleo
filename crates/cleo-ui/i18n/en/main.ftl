@@ -42,6 +42,7 @@ piano-next = Next
 piano-history = History
 piano-track = Track
 piano-sequence = { $track } · MIDI { $bar }
+piano-pattern = { $track } · Pattern { $pattern }
 piano-draw = Draw
 piano-erase = Erase
 piano-select = Select

@@ -385,7 +385,7 @@ pub(crate) struct Shown {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Asked {
-    /// The piano roll shows the sequence playing the track's bar.
+    /// The piano roll shows the sequence or the pattern playing the track's bar.
     Edit {
         uid: NodeId,
         bar: u16,
@@ -613,14 +613,16 @@ fn menu(
     asked
 }
 
-/// Edit on the selection's first cell: its sequence's; `None` where none plays.
-// shortcut: a pattern bar shows nothing until the piano roll shows patterns.
+/// Edit on the selection's first cell: its sequence's or pattern's; `None` where none plays.
 fn edit(song: &Song, rows: &[Row], selection: TrackSelection) -> Option<Asked> {
     let (tracks, bars) = selection.ranges(rows)?;
     let (Row::Track(uid), bar) = (rows[*tracks.start()], *bars.start()) else {
         return None;
     };
-    sequence_at(&song.track(uid).sequences, bar)?;
+    let track = song.track(uid);
+    if (sequence_at(&track.sequences, bar).is_none()) && (track.pattern_at(bar).is_none()) {
+        return None;
+    }
     Some(Asked::Edit {
         uid,
         bar: bar as u16,
