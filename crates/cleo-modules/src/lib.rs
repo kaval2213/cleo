@@ -81,6 +81,11 @@ pub trait PatternNotes {
         None
     }
 
+    /// Whether a note can last more than one step.
+    fn lengths(&self) -> bool {
+        false
+    }
+
     fn add(&mut self, note: PatternNote);
     /// Moves the note at `(step, key)` with what the pattern keeps of it.
     fn move_note(&mut self, from: (u16, u8), to: (u16, u8));

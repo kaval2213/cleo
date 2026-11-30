@@ -8,6 +8,7 @@ pub(crate) mod track_view;
 
 use crate::theme::palette;
 use crate::{Strings, keys};
+use cleo_model::Track;
 use egui::{Layout, Rangef, Rect, Stroke, Ui, UiBuilder, Vec2};
 use std::ops::Range;
 
@@ -128,6 +129,17 @@ pub(crate) fn edge_scroll(
     };
     let elapsed = since.replace(now).map_or(0.0, |then| now - then);
     side * EDGE_SPEED * view.span() * elapsed as f32
+}
+
+/// The shown pattern's step at a song position: the pattern playing the position's bar at
+/// that bar's sixteenth, `None` while another one plays there.
+// shortcut: the step comes from the score, not the module: a pattern running in its own time,
+// or the one the engine goes on playing in a bar no score entry precedes, needs
+// `IndicatorDesc`'s playing step, its module's stage.
+pub(crate) fn playing_step(track: &Track, index: u8, position: f64) -> Option<i64> {
+    let (playing, pattern_bar) = track.pattern_at(position as usize)?;
+    let sixteenth = (position.fract() * 16.0) as i64;
+    (playing == index).then_some(i64::from(pattern_bar) * 16 + sixteenth)
 }
 
 pub(crate) fn black(key: u8) -> bool {

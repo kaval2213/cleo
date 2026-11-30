@@ -1331,6 +1331,13 @@ impl Model {
         self.named_step(name, Edit::Patterns { uid, patterns });
     }
 
+    /// A pattern replaced without an undo step, the panels' note editors' edit.
+    pub fn set_pattern(&mut self, uid: NodeId, index: u8, pattern: Pattern) {
+        let patterns = vec![(index, pattern)];
+        self.apply(Edit::Patterns { uid, patterns });
+        self.edits += 1;
+    }
+
     pub fn set_sequences(&mut self, uid: NodeId, sequences: Vec<Sequence>) {
         self.remote.send(Command::Sequences {
             node: uid,

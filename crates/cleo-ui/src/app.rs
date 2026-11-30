@@ -1514,7 +1514,7 @@ pub(crate) mod tests {
             .unwrap_or_else(|| panic!("{label} in {pane}"))
     }
 
-    fn model(song_with: impl FnOnce(&mut Song)) -> (Model, Engine) {
+    pub(crate) fn model(song_with: impl FnOnce(&mut Song)) -> (Model, Engine) {
         let mut song = Song::new(120);
         song.add(ModuleState::new("probe").unwrap(), "Probe");
         song_with(&mut song);
