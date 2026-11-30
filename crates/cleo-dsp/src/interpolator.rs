@@ -54,7 +54,9 @@ impl Interpolator {
 }
 
 impl Kernel {
-    fn new(stretch: f64) -> Self {
+    /// The kernel for reading `stretch` source frames a sample; 1 reads the band under 0.94 of
+    /// the source's Nyquist frequency.
+    pub fn new(stretch: f64) -> Self {
         let taps = (BASE_TAPS as f64 * stretch / LANES as f64).ceil() as usize * LANES;
         let cutoff = BASE_CUTOFF / stretch;
         let half = taps as f64 / 2.0;

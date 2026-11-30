@@ -6,13 +6,16 @@ use crate::interpolator::bessel_i0;
 const TAPS: usize = 24;
 const PHASES: usize = 128;
 const BETA: f64 = 9.0;
-const CUTOFF: f64 = 0.85;
 // The grid the residuals are integrated on, in points a sample; a multiple of PHASES.
 const GRAIN: usize = 1024;
 const BUFFER: usize = 64;
 
 /// The output's lag behind the naive waveform, in samples.
 pub const LATENCY: usize = TAPS / 2;
+
+/// The sinc's cutoff, the band edge of every band-limited wave, as a fraction of the Nyquist
+/// frequency.
+pub const BAND_EDGE: f64 = 0.85;
 
 /// The residuals of a band-limited step (Stilson and Smith 1996, "Alias-Free Digital Synthesis of
 /// Classic Analog Waveforms") and of a band-limited ramp (Välimäki and Huovilainen 2007,
@@ -39,10 +42,10 @@ impl BlepTable {
         let t = |k: usize| k as f64 / GRAIN as f64 - half;
         let kernel: Vec<f64> = (0..points)
             .map(|k| {
-                let x = PI * CUTOFF * t(k);
+                let x = PI * BAND_EDGE * t(k);
                 let sinc = if x == 0.0 { 1.0 } else { x.sin() / x };
                 let window = bessel_i0(BETA * (1.0 - (t(k) / half).powi(2)).max(0.0).sqrt());
-                CUTOFF * sinc * window
+                BAND_EDGE * sinc * window
             })
             .collect();
         // Both integrals by the trapezoid, the unit step's value at 0 its midpoint, so the ramp's
