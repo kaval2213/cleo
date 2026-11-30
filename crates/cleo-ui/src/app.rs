@@ -22,7 +22,7 @@ use cleo_formats::SampleFile;
 use cleo_model::clipboard::Owner;
 use cleo_model::{
     Answer, Done, Event, Export, Exported, FilePreferences, Files, Job, JobId, Loop, Model,
-    Request, SampleWorker, SaveMode, Settings,
+    Request, SampleWorker, SaveMode, Settings, Static,
 };
 use cleo_module::ModuleType;
 use cleo_modules::ModuleState;
@@ -531,6 +531,21 @@ impl App {
         (self.state.tab, self.state.bottom.shown) = (Tab::PianoRoll, true);
     }
 
+    /// Static mode's target: the track view's selection, nothing without one, and the
+    /// recording colour.
+    fn static_target(&self) -> Static {
+        let rows = track_view::rows(self.model.song());
+        let selected = (self.track_selection).and_then(|selection| selection.ranges(&rows));
+        let (rows, bars) = selected.map_or((Vec::new(), 0..=0), |(tracks, bars)| {
+            (rows[tracks].to_vec(), bars)
+        });
+        Static {
+            rows,
+            bars,
+            colour: self.tool_bar.colour,
+        }
+    }
+
     /// The track view was the last editor clicked: it has a selection and owns the clipboard.
     fn track_view_focused(&self) -> bool {
         (self.model.owner() == Some(Owner::Bars)) && (self.track_selection.is_some())
@@ -563,22 +578,28 @@ impl App {
     }
 
     fn act(&mut self, ctx: &Context, frame: &eframe::Frame, action: Action) {
+        let in_static = self.model.static_target().is_some();
         let remote = self.model.remote();
         let transport = remote.transport();
         let bar = transport.position().round();
         match action {
-            Action::PlayStop => {
-                let command = if transport.playing() {
-                    Command::Stop
-                } else {
-                    self.track_view.follow = true;
-                    Command::Play
-                };
-                remote.send(command);
+            Action::PlayStop if transport.playing() => {
+                remote.send(Command::Stop);
+                self.model.set_static(None);
             }
-            Action::Record => {
-                let recording = transport.recording();
-                remote.send(Command::Record(!recording));
+            Action::PlayStop => {
+                self.track_view.follow = true;
+                remote.send(Command::Play);
+            }
+            Action::Record if in_static => {}
+            Action::Record => remote.send(Command::Record(!transport.recording())),
+            Action::Static if in_static => self.model.set_static(None),
+            Action::Static => {
+                if transport.recording() {
+                    remote.send(Command::Record(false));
+                }
+                let target = self.static_target();
+                self.model.set_static(Some(target));
             }
             Action::ToStart => remote.send(Command::Locate(0.0)),
             Action::Back => remote.send(Command::Locate((bar - 1.0).max(0.0))),
@@ -650,8 +671,8 @@ impl App {
                 }
             }
             // shortcut: these keys do nothing until the steps that draw what they act on: the
-            // static mode, the editors, and the shell's Settings and help.
-            Action::Static | Action::Left | Action::Right | Action::Settings | Action::Help => {}
+            // editors, and the shell's Settings and help.
+            Action::Left | Action::Right | Action::Settings | Action::Help => {}
         }
     }
 
@@ -1327,6 +1348,10 @@ impl eframe::App for App {
 
     fn ui(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        if self.model.static_target().is_some() {
+            let target = self.static_target();
+            self.model.set_static(Some(target));
+        }
         let asked = tool_bar::show(ui, &self.strings, &mut self.model, &mut self.tool_bar);
         for action in asked {
             self.act(&ctx, frame, action);
@@ -1384,7 +1409,10 @@ impl eframe::App for App {
         let (model, view, state) = (&mut self.model, &mut self.track_view, &mut self.state);
         let (selection, selected) = (&mut self.track_selection, self.selected);
         let tracks = CentralPanel::default().show(ui, |ui| {
-            track_view::show(ui, model, strings, view, state, selection, selected)
+            let ended = track_view::static_strip(ui, model, strings);
+            let mut shown = track_view::show(ui, model, strings, view, state, selection, selected);
+            shown.asked = shown.asked.or(ended);
+            shown
         });
         name(&tracks.response, &strings.get(keys::TRACKS));
         if let Some(uid) = tracks.inner.picked {
@@ -1404,6 +1432,7 @@ impl eframe::App for App {
             (Some(Asked::NewSequence { convert }), Some(selection)) => {
                 self.new_sequences(selection, convert);
             }
+            (Some(Asked::Static), _) => self.act(&ctx, frame, Action::Static),
             (_, _) => {}
         }
         self.scope_windows(&ctx);
@@ -1758,6 +1787,47 @@ pub(crate) mod tests {
         harness.run();
         assert!(toggled(&harness, "Record on or off"), "recording");
         assert!(!toggled(&harness, "Play or stop"));
+    }
+
+    #[test]
+    fn static_item_reads_end_while_recording() {
+        let mut engine = None;
+        let mut harness = harness(&mut engine, UiState::default());
+        harness.run();
+        let item = |harness: &Harness<'_, App>| {
+            let app = harness.state();
+            tool_bar::static_item(&app.strings, &app.model)
+        };
+        assert_eq!(item(&harness), "Begin static recording");
+        harness.get_by_label("Record on or off").click();
+        harness.run();
+        process(&mut engine);
+        harness.key_press(egui::Key::S);
+        harness.run();
+        process(&mut engine);
+        harness.run();
+        assert_eq!(item(&harness), "End static recording");
+        assert!(toggled(&harness, "End static recording"), "the button");
+        assert!(!toggled(&harness, "Record on or off"), "recording stops");
+        let record = harness.get_by_label("Record on or off");
+        assert!(record.accesskit_node().is_disabled(), "record is disabled");
+        harness.key_press(egui::Key::R);
+        harness.run();
+        process(&mut engine);
+        harness.run();
+        assert!(!toggled(&harness, "Record on or off"), "the R key");
+        harness.get_by_role_and_label(Role::Button, "End").click();
+        harness.run();
+        assert_eq!(item(&harness), "Begin static recording", "the strip's End");
+        harness.key_press(egui::Key::S);
+        harness.run();
+        harness.get_by_label("Play or stop").click();
+        harness.run();
+        process(&mut engine);
+        harness.run();
+        harness.get_by_label("Play or stop").click();
+        harness.run();
+        assert_eq!(item(&harness), "Begin static recording", "stop");
     }
 
     #[test]

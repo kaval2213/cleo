@@ -23,6 +23,9 @@ track-channel-all = All
 bars-mute = Mute
 bars-unmute = Unmute
 bars-static = Begin static recording
+bars-static-end = End static recording
+static-strip = Static recording: a control or pattern you set is written into the selected bars
+static-end = End
 bars-edit = Edit
 bars-set-tempo = Set tempo…
 bars-set-length = Set length…
@@ -389,6 +392,7 @@ undo-paste = Paste
 undo-delete-bars = Delete bars
 undo-import-key = Set the imported key
 undo-import-romantext = Import RomanText
+undo-static = Static recording
 undo-draw-notes = Draw { $count ->
     [one] 1 note
    *[other] { $count } notes

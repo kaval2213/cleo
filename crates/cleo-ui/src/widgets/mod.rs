@@ -923,6 +923,47 @@ mod tests {
     }
 
     #[test]
+    fn a_static_knob_drag_writes_a_step_a_value_into_the_selected_bars() {
+        let mut harness = harness();
+        harness.run();
+        let uid = harness.state().uid();
+        harness
+            .state_mut()
+            .model
+            .set_static(Some(cleo_model::Static {
+                rows: vec![cleo_model::clipboard::Row::Track(uid)],
+                bars: 2..=3,
+                colour: None,
+            }));
+        let centre = centre(&harness);
+        harness.hover_at(centre);
+        harness.event(button(centre, true));
+        harness.run();
+        for up in 1..=3 {
+            harness.event(Event::PointerMoved(centre - vec2(0.0, up as f32)));
+            harness.run();
+        }
+        harness.event(button(centre - vec2(0.0, 3.0), false));
+        harness.run();
+        let model = &harness.state().model;
+        let (_, lane) = &model.song().track(uid).lanes[0];
+        assert!(lane[32..64].iter().all(|&entry| entry == Some(67)));
+        assert_eq!((lane[31], lane[64]), (None, None));
+        let model = &mut harness.state_mut().model;
+        for value in [66, 65] {
+            model.undo();
+            let (_, lane) = &model.song().track(uid).lanes[0];
+            assert_eq!(lane[32], Some(value), "one step a value");
+        }
+        model.undo();
+        assert!(
+            model.song().track(uid).lanes.is_empty(),
+            "the first value made it"
+        );
+        assert!(model.undo_name().is_none());
+    }
+
+    #[test]
     fn drag_moves_from_the_press_and_shift_a_tenth() {
         let mut harness = harness();
         harness.run();

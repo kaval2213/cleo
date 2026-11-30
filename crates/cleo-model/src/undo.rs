@@ -12,6 +12,7 @@ pub const PASTE: &str = "undo-paste";
 pub const DELETE_BARS: &str = "undo-delete-bars";
 pub const IMPORT_KEY: &str = "undo-import-key";
 pub const IMPORT_ROMANTEXT: &str = "undo-import-romantext";
+pub const STATIC: &str = "undo-static";
 /// The piano roll's, named with their `$count` of notes.
 pub const DRAW_NOTES: &str = "undo-draw-notes";
 pub const MOVE_NOTES: &str = "undo-move-notes";

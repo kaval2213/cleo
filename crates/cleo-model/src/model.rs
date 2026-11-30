@@ -42,6 +42,16 @@ pub struct Model {
     interpolator: Option<Arc<Interpolator>>,
     /// The tracks taking MIDI input on channel All; not saved.
     armed: Vec<NodeId>,
+    static_target: Option<Static>,
+}
+
+/// Static mode's target: the track view's selected rows and bars, and the colour the bars it
+/// writes take where they have none.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Static {
+    pub rows: Vec<Row>,
+    pub bars: RangeInclusive<usize>,
+    pub colour: Option<Colour>,
 }
 
 struct HeldNote {
@@ -84,6 +94,7 @@ impl Model {
                 inputs: Vec::new(),
                 interpolator: None,
                 armed: Vec::new(),
+                static_target: None,
             },
             engine,
         )
@@ -990,11 +1001,15 @@ impl Model {
                     track.pattern_score[range.clone()].copy_from_slice(&written.patterns);
                     track.colours[range.clone()].copy_from_slice(&written.colours);
                     track.mute_score[range.clone()].copy_from_slice(&written.mutes);
-                    let sequence_bars = range.start as u16..range.end as u16;
-                    let mut sequences = clipboard::without(&track.sequences, sequence_bars);
-                    sequences.extend(written.sequences);
-                    sequences.sort_by_key(Sequence::first_bar);
-                    track.sequences = sequences;
+                    // Rewritten only when changed: a rewrite splits the sequences across the
+                    // range's ends.
+                    if written.sequences != before.sequences {
+                        let sequence_bars = range.start as u16..range.end as u16;
+                        let mut sequences = clipboard::without(&track.sequences, sequence_bars);
+                        sequences.extend(written.sequences);
+                        sequences.sort_by_key(Sequence::first_bar);
+                        track.sequences = sequences;
+                    }
                     send_track_bars(&mut self.remote, track);
                 }
                 // shortcut: the song's alone until Beatrice's engine part (her module's step)
@@ -1028,6 +1043,7 @@ impl Model {
         slot: usize,
         send: Option<SendSettings>,
     ) -> Result<(), Error> {
+        let old = self.song.track(uid).sends[slot];
         self.song.set_send(uid, slot, send)?;
         let send = self.song.track(uid).sends[slot];
         self.remote.send(Command::Send {
@@ -1036,19 +1052,76 @@ impl Model {
             send,
         });
         self.edits += 1;
+        if let (Some(old), Some(send)) = (old, send)
+            && (old.level != send.level)
+        {
+            self.record_static_lane(Row::Track(uid), Control::Send(slot), send.level);
+        }
         Ok(())
     }
 
-    /// A module parameter's value, clamped to its range; not an undo step.
+    /// A module parameter's value, clamped to its range; not an undo step, but in static mode
+    /// an automated one's is written into the target's bars as one.
     pub fn set_param(&mut self, uid: NodeId, index: usize, value: f32) {
         let module = &mut self.song.track_mut(uid).module;
         module.set_param(index, value);
+        let value = module.params()[index];
+        let desc = &module.module_type().params[index];
         self.remote.send(Command::Param {
             node: uid,
             index: index as u16,
-            value: module.params()[index],
+            value,
         });
         self.edits += 1;
+        if desc.automated {
+            let control = Control::Param(index as u16);
+            self.record_static_lane(Row::Track(uid), control, desc.to_midi(value));
+        }
+    }
+
+    /// Starts static mode on `target`, or ends it with `None`; the UI keeps the target its
+    /// selection and colour.
+    pub fn set_static(&mut self, target: Option<Static>) {
+        self.static_target = target;
+    }
+
+    pub fn static_target(&self) -> Option<&Static> {
+        self.static_target.as_ref()
+    }
+
+    /// In static mode, `entry` in every sixteenth of the target's bars of the row's lane.
+    fn record_static_lane(&mut self, row: Row, control: Control, entry: u8) {
+        self.record_static(row, |bars, len| {
+            let entries = vec![Some(entry); 16 * len];
+            match bars.lanes.iter_mut().find(|(held, _)| *held == control) {
+                Some((_, lane)) => *lane = entries,
+                None => bars.lanes.push((control, entries)),
+            }
+        });
+    }
+
+    /// In static mode, one undo step writing the target's bars of `row` (given with their
+    /// count) when it is a target row; the bars without a colour take the target's.
+    fn record_static(&mut self, row: Row, write: impl FnOnce(&mut RowBars, usize)) {
+        let Some(target) = &self.static_target else {
+            return;
+        };
+        if !target.rows.contains(&row) {
+            return;
+        }
+        let colour = target.colour;
+        let range = *target.bars.start()..target.bars.end() + 1;
+        let mut bars = self.take_bars(&[row], range);
+        let before = bars.clone();
+        let len = bars.len();
+        let (_, written) = &mut bars.rows[0];
+        write(written, len);
+        for bar in written.colours.iter_mut().filter(|bar| bar.is_none()) {
+            *bar = colour;
+        }
+        if bars != before {
+            self.step(undo::STATIC, Edit::Bars(Box::new(bars)));
+        }
     }
 
     /// A key the UI sounds through the track, on its MIDI channel (All: channel 1), until
@@ -1106,6 +1179,20 @@ impl Model {
             _ => self.remote.send(Command::Strip { strip, control }),
         }
         self.edits += 1;
+        let lane = match control {
+            StripControl::Volume(level) => Some((Control::Volume, level)),
+            StripControl::Pan(level) => Some((Control::Pan, level)),
+            StripControl::Band(band, level) => Some((Control::Band(band), level)),
+            StripControl::MediumFrequency(level) => Some((Control::MediumFrequency, level)),
+            StripControl::Mute(_) | StripControl::Equaliser(_) => None,
+        };
+        let row = match strip {
+            StripId::Master => Row::Master,
+            StripId::Node(uid) => Row::Track(uid),
+        };
+        if let Some((control, level)) = lane {
+            self.record_static_lane(row, control, level);
+        }
     }
 
     pub fn set_solo(&mut self, uid: NodeId, solo: bool) {
@@ -1223,6 +1310,7 @@ impl Model {
         self.remote
             .send(Command::SelectPattern { node: uid, pattern });
         self.edits += 1;
+        self.record_static(Row::Track(uid), |bars, _| bars.patterns.fill(Some(pattern)));
     }
 
     /// Sets the preset's values (an id the module lacks is ignored); not an undo step.
@@ -1461,8 +1549,10 @@ impl Model {
     /// Not an undo step.
     pub fn select_beatrice_pattern(&mut self, pattern: u8) {
         // shortcut: sends nothing until Beatrice's engine part (her module's step) plays it.
-        self.song.beatrice.pattern = pattern.min(PATTERNS - 1);
+        let pattern = pattern.min(PATTERNS - 1);
+        self.song.beatrice.pattern = pattern;
         self.edits += 1;
+        self.record_static(Row::Beatrice, |bars, _| bars.patterns.fill(Some(pattern)));
     }
 
     // shortcut: the song's alone until Beatrice's engine part (her module's step) sends it.
@@ -2462,6 +2552,66 @@ mod tests {
             model.redo_name().map(|name| name.key),
             Some(undo::CLEAR_ALL_PATTERNS)
         );
+    }
+
+    #[test]
+    fn static_mode_writes_values_and_patterns_into_the_target_bars() {
+        let (mut model, uid) = probe_model();
+        let sequence = Sequence::new(0, 8, 4, Vec::new());
+        model.set_sequences(uid, vec![sequence.clone()]);
+        model.set_colour(uid, 3, Some(Colour::Red));
+        model.set_param(uid, 0, 0.5);
+        assert!(model.undo_name().is_none(), "no step outside static mode");
+        model.set_static(Some(Static {
+            rows: vec![Row::Track(uid), Row::Beatrice],
+            bars: 2..=3,
+            colour: Some(Colour::Blue),
+        }));
+        model.set_param(uid, 0, 1.0);
+        model.set_param(uid, 1, 2.0);
+        model.select_pattern(uid, 7);
+        model.select_beatrice_pattern(9);
+        assert_eq!(
+            model.history.undo.len(),
+            3,
+            "the unautomated value is no step"
+        );
+        let track = model.song().track(uid);
+        let (_, lane) = &track.lanes[0];
+        assert_eq!(lane[31], None);
+        assert!(lane[32..64].iter().all(|&entry| entry == Some(127)));
+        assert_eq!(lane[64], None);
+        assert_eq!(track.pattern_score[1..5], [None, Some(7), Some(7), None]);
+        assert_eq!(track.colours[2..4], [Some(Colour::Blue), Some(Colour::Red)]);
+        assert_eq!(
+            track.sequences,
+            [sequence],
+            "a sequence across the bars stays whole"
+        );
+        assert_eq!(model.song().beatrice.score[2..4], [Some(9), Some(9)]);
+        model.undo();
+        model.undo();
+        assert!(model.song().track(uid).pattern_score[2].is_none());
+        model.undo();
+        let track = model.song().track(uid);
+        assert!(track.lanes.is_empty(), "the lane the steps made is gone");
+        assert_eq!(track.colours[2], None);
+        assert_eq!(model.redo_name().map(|name| name.key), Some(undo::STATIC));
+        model.set_strip(StripId::Node(uid), StripControl::Volume(100));
+        model.set_strip(StripId::Master, StripControl::Volume(100));
+        let (control, lane) = &model.song().track(uid).lanes[0];
+        assert_eq!(
+            (*control, lane[40]),
+            (Control::Volume, Some(100)),
+            "a mixer control"
+        );
+        assert!(
+            model.song().master.lanes.is_empty(),
+            "the master is no target row"
+        );
+        model.set_static(None);
+        model.select_pattern(uid, 4);
+        assert_eq!(model.history.undo.len(), 1, "the volume's step alone");
     }
 
     #[test]

@@ -1,5 +1,5 @@
-//! The tool bar under the menu bar: undo and redo, the transport, the position, the tempo, the
-//! recording colour, Beatrice's key, the CPU load and the xruns.
+//! The tool bar under the menu bar: undo and redo, the transport, the position, the tempo,
+//! static recording, the recording colour, Beatrice's key, the CPU load and the xruns.
 
 use crate::dialogs::{self, bar_name};
 use crate::editors::beatrice::BeatriceWindow;
@@ -23,6 +23,8 @@ pub(crate) const LAST: f64 = (BARS - 1) as f64 + 15.0 / 16.0;
 const SIZE: f32 = 24.0;
 /// How long Beatrice's key and the xrun counter stay lit after a change, in seconds.
 const LIT: f64 = 1.0;
+/// Static recording's button flashes on and off this many times a second.
+const FLASHES: f64 = 2.0;
 /// The CPU load's warning share (the budget) and error share.
 const WARNING: f32 = 0.7;
 const ERROR: f32 = 1.0;
@@ -53,6 +55,17 @@ pub fn redo_label(strings: &Strings, model: &Model) -> String {
         keys::REDO_STEP,
         model.redo_name(),
     )
+}
+
+/// The Studio menu's and the context menu's item: "Begin static recording", or "End static
+/// recording" while it records.
+pub fn static_item(strings: &Strings, model: &Model) -> String {
+    let key = if model.static_target().is_some() {
+        keys::BARS_STATIC_END
+    } else {
+        keys::BARS_STATIC
+    };
+    strings.get(key)
 }
 
 fn step_label(strings: &Strings, bare: &str, named: &str, step: Option<StepName>) -> String {
@@ -159,9 +172,10 @@ fn buttons(
         button(ui, Icon::Forward, &label(keys::ACTION_FORWARD), None, true),
     );
     let record = label(keys::ACTION_RECORD);
+    let in_static = model.static_target().is_some();
     add(
         Action::Record,
-        button(ui, Icon::Record, &record, Some(recording), true),
+        button(ui, Icon::Record, &record, Some(recording), !in_static),
     );
     add(
         Action::Loop,
@@ -195,6 +209,10 @@ fn buttons(
         model.set_timeline(timeline);
     }
     ui.separator();
+    add(
+        Action::Static,
+        static_button(ui, &static_item(strings, model), in_static),
+    );
     colour_button(ui, strings, &mut tool_bar.colour);
     ui.separator();
     let step = key_at(model, position);
@@ -251,6 +269,20 @@ fn lit(ui: &Ui, since: Option<f64>, now: f64) -> bool {
         ui.request_repaint_after(Duration::from_secs_f64(left));
     }
     left > 0.0
+}
+
+/// Selected while static mode is on, its icon flashing in the error colour.
+fn static_button(ui: &mut Ui, label: &str, on: bool) -> Response {
+    let response = button(ui, Icon::Static, label, Some(on), true);
+    if on {
+        let phase = ui.input(|input| input.time) * FLASHES;
+        ui.request_repaint_after(Duration::from_secs_f64((1.0 - phase.fract()) / FLASHES));
+        if (phase as u64).is_multiple_of(2) {
+            let error = theme::palette(ui).error;
+            draw(ui.painter(), response.rect, Icon::Static, error);
+        }
+    }
+    response
 }
 
 /// The busiest audio thread's share of the block, every thread's in the tooltip.
@@ -319,6 +351,7 @@ enum Icon {
     Forward,
     Record,
     Loop,
+    Static,
 }
 
 /// A button showing `icon`, named `label` for its tooltip and screen readers; a toggle when
@@ -375,6 +408,10 @@ fn draw(painter: &Painter, rect: Rect, icon: Icon, colour: Color32) {
         )],
         Icon::Forward => vec![triangle(0.0, -1.0), triangle(1.0, 0.0)],
         Icon::Record => vec![Shape::circle_filled(centre, 0.7 * r, colour)],
+        Icon::Static => vec![
+            Shape::circle_stroke(centre, 0.7 * r, stroke),
+            Shape::circle_filled(centre, 0.3 * r, colour),
+        ],
         Icon::Loop => {
             let arc = arc(&at, 0.8, 0.35, 1.85);
             let end = *arc.last().unwrap_or(&centre);

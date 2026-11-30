@@ -8,7 +8,7 @@ use crate::dialogs::{self, Buttons, bar_name};
 use crate::shortcuts::Action;
 use crate::state::UiState;
 use crate::theme::palette;
-use crate::tool_bar::{COLOURS, LAST, colour_key};
+use crate::tool_bar::{COLOURS, LAST, colour_key, static_item};
 use crate::widgets::{self, Axis, METER_RANGE, Param, Size, pattern_name};
 use crate::{Strings, keys, mixer};
 use cleo_engine::{
@@ -21,8 +21,8 @@ use cleo_module::Kind;
 use cleo_modules::PatternNote;
 use egui::{
     Align, Align2, Button, Color32, ComboBox, Context, FontId, Id, Label, Layout, Painter,
-    PointerButton, Pos2, Rect, Response, ScrollArea, Sense, Shape, Stroke, StrokeKind, Ui,
-    UiBuilder, Vec2, WidgetInfo, accesskit::Role, pos2, vec2,
+    PointerButton, Pos2, Rect, Response, RichText, ScrollArea, Sense, Shape, Stroke, StrokeKind,
+    Ui, UiBuilder, Vec2, WidgetInfo, accesskit::Role, pos2, vec2,
 };
 use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
@@ -399,6 +399,8 @@ pub(crate) enum Asked {
     NewSequence {
         convert: bool,
     },
+    /// Begin or end static recording.
+    Static,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -470,7 +472,7 @@ pub(crate) fn show(
                 }
             }
             if let Some(ranges) = selection.and_then(|selection| selection.ranges(&rows)) {
-                outline(ui, painter, rect.min, size, ranges);
+                outline(ui, painter, model, rect.min, size, ranges);
             }
             (released, response)
         })
@@ -520,6 +522,18 @@ pub(crate) fn show(
     }
 }
 
+/// Static mode's strip across the track view's top while it is on; its End asks to end it.
+pub(crate) fn static_strip(ui: &mut Ui, model: &Model, strings: &Strings) -> Option<Asked> {
+    model.static_target()?;
+    ui.horizontal(|ui| {
+        let ended = ui.button(strings.get(keys::STATIC_END)).clicked();
+        let text = RichText::new(strings.get(keys::STATIC_STRIP)).color(palette(ui).error);
+        ui.add(Label::new(text).truncate());
+        ended.then_some(Asked::Static)
+    })
+    .inner
+}
+
 /// The lanes' context menu over the selection; the item the app carries out.
 fn menu(
     ui: &mut Ui,
@@ -543,9 +557,10 @@ fn menu(
     {
         toggle_mute(model, selection);
     }
-    // shortcut: shown disabled until static mode exists.
-    ui.add_enabled(false, Button::new(strings.get(keys::BARS_STATIC)));
     let mut asked = None;
+    if ui.button(static_item(strings, model)).clicked() {
+        asked = Some(Asked::Static);
+    }
     let edited = edit(model.song(), rows, selection);
     if ui
         .add_enabled(edited.is_some(), Button::new(strings.get(keys::BARS_EDIT)))
@@ -783,13 +798,20 @@ fn zoom(
 fn outline(
     ui: &Ui,
     painter: &Painter,
+    model: &Model,
     origin: Pos2,
     size: Vec2,
     (tracks, bars): (RangeInclusive<usize>, RangeInclusive<usize>),
 ) {
     let min = origin + vec2(*bars.start() as f32, *tracks.start() as f32) * size;
     let cells = vec2(bars.count() as f32, tracks.count() as f32) * size;
-    let stroke = Stroke::new(2.0, palette(ui).selection);
+    let palette = palette(ui);
+    let colour = if model.static_target().is_some() {
+        palette.error
+    } else {
+        palette.selection
+    };
+    let stroke = Stroke::new(2.0, colour);
     painter.rect_stroke(
         Rect::from_min_size(min, cells),
         0.0,
