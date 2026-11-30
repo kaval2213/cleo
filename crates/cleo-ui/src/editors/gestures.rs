@@ -5,6 +5,7 @@
 use super::playing_step;
 use cleo_engine::NodeId;
 use cleo_model::Model;
+use cleo_model::undo::StepName;
 use cleo_modules::{Lane, Pattern, PatternNote, PatternNotes};
 use egui::{Pos2, Rect, Response, Ui};
 
@@ -38,6 +39,19 @@ pub(crate) enum Gesture {
     Paint {
         value: u8,
     },
+    /// A drum grid's cells from the pressed one `(step, line)` to the pointer's, along the
+    /// row or the column the pointer first left it by, set to the pressed cell's new level.
+    Hits {
+        from: (u16, usize),
+        level: u8,
+        along: Option<Along>,
+    },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Along {
+    Row,
+    Column,
 }
 
 impl Gesture {
@@ -45,7 +59,11 @@ impl Gesture {
     fn sounding(self) -> Option<(u8, u8)> {
         match self {
             Self::Add { at, velocity } | Self::Pitch { at, velocity } => Some((at.1, velocity)),
-            Self::Erase | Self::Link { .. } | Self::Value { .. } | Self::Paint { .. } => None,
+            Self::Erase
+            | Self::Link { .. }
+            | Self::Value { .. }
+            | Self::Paint { .. }
+            | Self::Hits { .. } => None,
         }
     }
 }
@@ -105,6 +123,25 @@ impl Editing {
         self.sound(model, uid, shown.playing);
         if self.gesture.is_some() {
             self.held = Some((shown.index, shown.pattern));
+        }
+    }
+
+    /// Holds the pattern until the gesture ends, then writes what it changed since the press
+    /// as one undo step.
+    pub(crate) fn end_step(
+        &mut self,
+        model: &mut Model,
+        uid: NodeId,
+        shown: Shown,
+        name: StepName,
+    ) {
+        if self.gesture.is_some() {
+            self.held = Some((shown.index, shown.pattern));
+            return;
+        }
+        let module = &model.song().track(uid).module;
+        if module.pattern(shown.index).as_ref() != Some(&shown.pattern) {
+            model.edit_pattern(uid, shown.index, name, shown.pattern);
         }
     }
 
@@ -214,7 +251,8 @@ pub(crate) fn drag(
         | Gesture::Pitch { .. }
         | Gesture::Link { .. }
         | Gesture::Value { .. }
-        | Gesture::Paint { .. } => {}
+        | Gesture::Paint { .. }
+        | Gesture::Hits { .. } => {}
     }
 }
 

@@ -1,7 +1,7 @@
 //! Two small modules whose output shows what reached them: an instrument sounding a constant
 //! level while a note is held, and an effect passing its input through.
 
-use crate::{PATTERNS, Pattern, PatternNote, PatternNotes, State};
+use crate::{Line, PATTERNS, Pattern, PatternHits, PatternNote, PatternNotes, State};
 use cleo_module::{
     Block, EventKind, FactoryPreset, Kind, Midi, Module, ModuleType, ParamDesc, SampleData,
     Samples, Setup, Steps,
@@ -148,6 +148,51 @@ impl PatternNotes for [Option<u8>; STEPS] {
         if let Some(held) = self.get_mut(usize::from(step))
             && *held == Some(key)
         {
+            *held = None;
+        }
+    }
+}
+
+/// Probe's drum lines, for the drum grid's tests.
+const LINES: &[Line] = &[
+    Line {
+        name: "Kick",
+        key: 36,
+    },
+    Line {
+        name: "Snare",
+        key: 38,
+    },
+    Line {
+        name: "Hat",
+        key: 42,
+    },
+];
+
+/// A step holds one line's key; a hit's level is dropped, so a hit reads as level 4.
+impl PatternHits for [Option<u8>; STEPS] {
+    fn lines(&self) -> &'static [Line] {
+        LINES
+    }
+
+    fn steps(&self) -> u16 {
+        STEPS as u16
+    }
+
+    fn level(&self, step: u16, line: usize) -> u8 {
+        if self[usize::from(step)] == Some(LINES[line].key) {
+            4
+        } else {
+            0
+        }
+    }
+
+    fn set_level(&mut self, step: u16, line: usize, level: u8) {
+        let key = LINES[line].key;
+        let held = &mut self[usize::from(step)];
+        if level > 0 {
+            *held = Some(key);
+        } else if *held == Some(key) {
             *held = None;
         }
     }

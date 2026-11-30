@@ -18,14 +18,17 @@ pub const MOVE_NOTES: &str = "undo-move-notes";
 pub const RESIZE_NOTES: &str = "undo-resize-notes";
 pub const VELOCITY_NOTES: &str = "undo-velocity-notes";
 pub const DELETE_NOTES: &str = "undo-delete-notes";
+/// The drum grid's, named with its `$line`.
+pub const DRAW_HITS: &str = "undo-draw-hits";
 
-/// An undo step's name: its catalogue key, the pattern the key's `$pattern` names and the
-/// items its `$count` counts.
+/// An undo step's name: its catalogue key, the pattern the key's `$pattern` names, the
+/// items its `$count` counts and the drum line its `$line` names (a catalogue key).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct StepName {
     pub key: &'static str,
     pub pattern: Option<u8>,
     pub count: Option<usize>,
+    pub line: Option<&'static str>,
 }
 
 /// A change of the song that undo can apply; applying one gives its inverse.

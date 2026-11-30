@@ -619,6 +619,7 @@ impl Model {
             key: name,
             pattern: None,
             count: None,
+            line: None,
         };
         self.named_step(name, edit);
     }
@@ -686,6 +687,7 @@ impl Model {
             key: undo::CLEAR_PATTERN,
             pattern: Some(index),
             count: None,
+            line: None,
         };
         self.write_patterns(name, uid, index..=index, |module, _| {
             module.cleared_pattern()
@@ -697,6 +699,7 @@ impl Model {
             key: undo::RESET_PATTERN,
             pattern: Some(index),
             count: None,
+            line: None,
         };
         self.write_patterns(name, uid, index..=index, |module, index| {
             module.factory_pattern(index)
@@ -708,6 +711,7 @@ impl Model {
             key: undo::CLEAR_ALL_PATTERNS,
             pattern: None,
             count: None,
+            line: None,
         };
         self.write_patterns(name, uid, 0..PATTERNS, |module, _| module.cleared_pattern());
     }
@@ -756,6 +760,7 @@ impl Model {
                 key: undo::CUT,
                 pattern: None,
                 count: None,
+                line: None,
             };
             self.write_patterns(name, uid, pattern..=pattern, |module, _| {
                 module.cleared_pattern()
@@ -2355,6 +2360,7 @@ mod tests {
                 key: undo::CLEAR_PATTERN,
                 pattern: Some(3),
                 count: None,
+                line: None,
             }),
         );
 

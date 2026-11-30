@@ -55,6 +55,21 @@ impl Pattern {
             Self::Probe(ref mut steps) => steps,
         }
     }
+
+    /// A drum machine's levels a line and step, `None` for a pattern of notes alone.
+    pub fn hits(&self) -> Option<&dyn PatternHits> {
+        match *self {
+            #[cfg(any(test, feature = "test-module"))]
+            Self::Probe(ref steps) => Some(steps),
+        }
+    }
+
+    pub fn hits_mut(&mut self) -> Option<&mut dyn PatternHits> {
+        match *self {
+            #[cfg(any(test, feature = "test-module"))]
+            Self::Probe(ref mut steps) => Some(steps),
+        }
+    }
 }
 
 /// A pattern's note as the editors read it; a step is a sixteenth from the pattern's start.
@@ -166,6 +181,21 @@ pub trait PatternNotes {
     fn resize(&mut self, at: (u16, u8), length: u16);
     fn set_velocity(&mut self, at: (u16, u8), velocity: u8);
     fn delete(&mut self, at: (u16, u8));
+}
+
+/// A drum machine's line: its name's catalogue key and its MIDI key.
+#[derive(Debug)]
+pub struct Line {
+    pub name: &'static str,
+    pub key: u8,
+}
+
+/// What a drum machine's pattern holds: a level 0–4 a line and step, 0 no hit.
+pub trait PatternHits {
+    fn lines(&self) -> &'static [Line];
+    fn steps(&self) -> u16;
+    fn level(&self, step: u16, line: usize) -> u8;
+    fn set_level(&mut self, step: u16, line: usize, level: u8);
 }
 
 /// What every module's state type does; the pattern methods are a pattern module's.

@@ -156,6 +156,10 @@ keys! {
     NOTE_BARS = "note-bars",
     NOTE_VALUES = "note-values",
     NOTE_LENGTH = "note-length",
+    DRUM_GRID = "drum-grid",
+    DRUM_LINES = "drum-lines",
+    DRUM_LINE_TOOLTIP = "drum-line-tooltip",
+    DRUM_HITS = "drum-hits",
     CLOSE = "dialog-close",
     OK = "dialog-ok",
     CANCEL = "dialog-cancel",
@@ -338,4 +342,5 @@ pub const UNDO: &[&str] = &[
     undo::RESIZE_NOTES,
     undo::VELOCITY_NOTES,
     undo::DELETE_NOTES,
+    undo::DRAW_HITS,
 ];

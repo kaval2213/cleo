@@ -60,7 +60,12 @@ fn step_label(strings: &Strings, bare: &str, named: &str, step: Option<StepName>
         |step| {
             let pattern = step.pattern.map_or_else(String::new, widgets::pattern_name);
             let count = step.count.unwrap_or_default();
-            let args = [("pattern", pattern.into()), ("count", count.into())];
+            let line = step.line.map_or_else(String::new, |line| strings.get(line));
+            let args = [
+                ("pattern", pattern.into()),
+                ("count", count.into()),
+                ("line", line.into()),
+            ];
             let step = strings.format(step.key, &args);
             strings.format(named, &[("step", step.into())])
         },

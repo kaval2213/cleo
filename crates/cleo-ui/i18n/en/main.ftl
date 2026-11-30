@@ -67,6 +67,16 @@ note-length = { $bars ->
     [one] 1 bar
    *[other] { $bars } bars
 }
+drum-grid = Drum grid
+drum-lines = Lines
+drum-line-tooltip = { $line } · key { $key }
+drum-hits = { $count ->
+    [one] 1 hit
+   *[other] { $count } hits
+} in { $lines ->
+    [one] 1 line
+   *[other] { $lines } lines
+}
 lane-velocity = Velocity
 lane-velocity-short = Vel
 lane-vibrato = Vibrato
@@ -394,6 +404,7 @@ undo-delete-notes = Delete { $count ->
     [one] 1 note
    *[other] { $count } notes
 }
+undo-draw-hits = Draw hits on { $line }
 
 ## Modules for the tests
 

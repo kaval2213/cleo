@@ -684,6 +684,7 @@ fn step_name(key: &'static str, count: usize) -> StepName {
         key,
         pattern: None,
         count: Some(count),
+        line: None,
     }
 }
 
