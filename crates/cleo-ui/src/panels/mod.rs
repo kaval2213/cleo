@@ -13,7 +13,8 @@ use crate::widgets::{self, Param, Size};
 use cleo_engine::NodeId;
 use cleo_model::Model;
 use egui::{
-    Align, Frame, Label, Layout, Role, ScrollArea, Sense, Shape, Stroke, Ui, UiBuilder, pos2, vec2,
+    Align, Frame, Label, Layout, Role, ScrollArea, Sense, Shape, Stroke, TextWrapMode, Ui,
+    UiBuilder, pos2, vec2,
 };
 use std::collections::HashMap;
 
@@ -50,6 +51,8 @@ pub(crate) fn panel(
     // Its own scope, so that the editors' ids differ between two modules' panels.
     ui.push_id(("panel", uid), |ui| {
         ScrollArea::horizontal().show(ui, |ui| {
+            // Past the view's width nothing is left to wrap into: text keeps its own width.
+            ui.style_mut().wrap_mode = Some(TextWrapMode::Extend);
             ui.horizontal_top(|ui| draw(ui, model, strings, panels, uid))
                 .inner
         })
@@ -150,8 +153,8 @@ mod tests {
         (MODULE_TYPES.iter()).filter(|t| !t.id.starts_with("probe"))
     }
 
-    /// A track of each module type with a panel, the rack wide enough for any panel.
-    fn harness(engine: &mut Option<Engine>) -> Harness<'static, App> {
+    /// A track of each module type with a panel, the rack `rack` points wide.
+    fn harness(engine: &mut Option<Engine>, rack: f32) -> Harness<'static, App> {
         let mut song = Song::new(120);
         for module_type in with_panels() {
             let module = ModuleState::new(module_type.id).unwrap();
@@ -175,9 +178,9 @@ mod tests {
         let mut state = UiState::default();
         state.bottom.shown = false;
         state.browser.shown = false;
-        state.rack.size = 1800.0;
+        state.rack.size = rack;
         let mut harness = Harness::builder()
-            .with_size(vec2(1900.0, 2400.0))
+            .with_size(vec2(rack + 100.0, 2400.0))
             .build_eframe(|cc| App::new(&cc.egui_ctx, model, preferences, state));
         harness.run();
         harness
@@ -186,7 +189,7 @@ mod tests {
     #[test]
     fn every_control_shows_once_under_its_group() {
         let mut engine = None;
-        let harness = harness(&mut engine);
+        let harness = harness(&mut engine, 1800.0);
         for module_type in with_panels() {
             for desc in module_type.params {
                 let control = crate::Strings::english().get(desc.name);
@@ -208,6 +211,26 @@ mod tests {
                     parent = node.parent();
                 }
                 assert!(parent.is_some(), "{label} under the group {group}");
+            }
+        }
+    }
+
+    #[test]
+    fn group_titles_and_knob_names_keep_their_width_in_a_narrow_rack() {
+        let mut engine = None;
+        let harness = harness(&mut engine, 600.0);
+        let strings = crate::Strings::english();
+        let titles = [
+            crate::keys::GROUP_FILTER_ENVELOPE,
+            crate::keys::GROUP_AMPLIFIER,
+        ];
+        let names = ["angelica-mod-attack", "rodomonte-cutoff"];
+        for text in (titles.iter().chain(&names)).map(|key| strings.get(key)) {
+            for node in harness.get_all_by_label(&text) {
+                if node.accesskit_node().role() == Role::Label {
+                    let rect = node.rect();
+                    assert!(rect.width() > 20.0, "{text} is {rect:?}");
+                }
             }
         }
     }
