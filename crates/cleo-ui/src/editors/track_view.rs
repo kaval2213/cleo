@@ -8,7 +8,7 @@ use crate::dialogs::{self, Buttons, bar_name};
 use crate::shortcuts::Action;
 use crate::state::UiState;
 use crate::theme::palette;
-use crate::tool_bar::{COLOURS, LAST, colour_key, static_item};
+use crate::tool_bar::{COLOURS, LAST, colour_key, key_title, static_item};
 use crate::widgets::{self, Axis, METER_RANGE, Param, Size, pattern_name};
 use crate::{Strings, keys, mixer};
 use cleo_engine::{
@@ -16,7 +16,7 @@ use cleo_engine::{
     StripSettings, TEMPO,
 };
 pub(crate) use cleo_model::clipboard::Row;
-use cleo_model::{Colour, Loop, Model, Song};
+use cleo_model::{Colour, ImportedKey, Loop, Model, Song};
 use cleo_module::Kind;
 use cleo_modules::PatternNote;
 use egui::{
@@ -532,6 +532,68 @@ pub(crate) fn static_strip(ui: &mut Ui, model: &Model, strings: &Strings) -> Opt
         ended.then_some(Asked::Static)
     })
     .inner
+}
+
+/// What a MIDI import did to Beatrice, shown until closed, the next edit or the next import.
+pub(crate) struct KeyStrip {
+    key: ImportedKey,
+    /// The model's revision when first shown, which any later edit changes.
+    revision: Option<(u64, Option<u64>)>,
+}
+
+impl KeyStrip {
+    pub(crate) const fn new(key: ImportedKey) -> Self {
+        Self {
+            key,
+            revision: None,
+        }
+    }
+}
+
+/// The key strip across the track view's top; Use takes the runner-up.
+pub(crate) fn key_strip(
+    ui: &mut Ui,
+    model: &mut Model,
+    strings: &Strings,
+    strip: &mut Option<KeyStrip>,
+) {
+    let Some(shown) = strip else { return };
+    if *shown.revision.get_or_insert(model.revision()) != model.revision() {
+        *strip = None;
+        return;
+    }
+    let title = |key| key_title(strings, key);
+    let gone = ui.horizontal(|ui| {
+        let used = match shown.key {
+            ImportedKey::Set {
+                pattern,
+                key,
+                runner_up,
+            } => {
+                ui.label(strings.format(keys::KEY_SET, &[("key", title(key).into())]));
+                let used = ui
+                    .button(strings.format(keys::KEY_USE, &[("key", title(runner_up).into())]))
+                    .clicked();
+                if used {
+                    model.use_runner_up(pattern, runner_up);
+                }
+                used
+            }
+            ImportedKey::NotFound => {
+                ui.label(strings.get(keys::KEY_NOT_FOUND));
+                false
+            }
+            ImportedKey::NoFreePattern { key } => {
+                let text = strings.format(keys::KEY_NO_FREE_PATTERN, &[("key", title(key).into())]);
+                ui.label(text);
+                false
+            }
+        };
+        used || ui.button(strings.get(keys::CLOSE)).clicked()
+    });
+    if gone.inner {
+        *strip = None;
+    }
 }
 
 /// The lanes' context menu over the selection; the item the app carries out.
@@ -1416,6 +1478,54 @@ mod tests {
         let mut song = Song::new(120);
         song.add(ModuleState::new("probe").unwrap(), "Probe");
         song
+    }
+
+    fn step(key: u8, minor: bool) -> cleo_model::Step {
+        cleo_model::Step {
+            key,
+            minor,
+            octave: false,
+        }
+    }
+
+    #[test]
+    fn key_strip_uses_the_runner_up_and_goes() {
+        let mut engine = None;
+        let mut harness = harness(&mut engine, UiState::default());
+        harness.state_mut().key_strip = Some(KeyStrip::new(ImportedKey::Set {
+            pattern: 0,
+            key: step(9, true),
+            runner_up: step(0, false),
+        }));
+        harness.run();
+        harness.get_by_label("Key set to A minor");
+        harness.get_by_label("Use C major instead").click();
+        harness.run();
+        harness.get_by_label("Undo Beatrice: use C major");
+        let app = harness.state_mut();
+        assert!(app.key_strip.is_none(), "the strip goes after Use");
+        let pattern = app.model_mut().song().beatrice.patterns[0];
+        assert_eq!(pattern, [step(0, false); 8]);
+    }
+
+    #[test]
+    fn key_strip_says_what_the_import_did_and_goes_on_close_or_an_edit() {
+        let mut engine = None;
+        let mut harness = harness(&mut engine, UiState::default());
+        harness.state_mut().key_strip = Some(KeyStrip::new(ImportedKey::NotFound));
+        harness.run();
+        harness.get_by_label("No key found, Beatrice unchanged");
+        harness.get_by_label("Close").click();
+        harness.run();
+        assert!(harness.state().key_strip.is_none(), "closed");
+        harness.state_mut().key_strip = Some(KeyStrip::new(ImportedKey::NoFreePattern {
+            key: step(3, false),
+        }));
+        harness.run();
+        harness.get_by_label("Key Eb major found, no free Beatrice pattern");
+        harness.state_mut().model_mut().select_beatrice_pattern(5);
+        harness.run();
+        assert!(harness.state().key_strip.is_none(), "the next edit");
     }
 
     #[test]

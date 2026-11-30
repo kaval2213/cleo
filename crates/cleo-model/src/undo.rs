@@ -12,6 +12,8 @@ pub const PASTE: &str = "undo-paste";
 pub const DELETE_BARS: &str = "undo-delete-bars";
 pub const IMPORT_KEY: &str = "undo-import-key";
 pub const IMPORT_ROMANTEXT: &str = "undo-import-romantext";
+/// Named with its `$key`.
+pub const USE_KEY: &str = "undo-use-key";
 pub const STATIC: &str = "undo-static";
 /// The piano roll's, named with their `$count` of notes.
 pub const DRAW_NOTES: &str = "undo-draw-notes";
@@ -24,13 +26,15 @@ pub const DRAW_HITS: &str = "undo-draw-hits";
 pub const LINE_STATES: &str = "undo-line-states";
 
 /// An undo step's name: its catalogue key, the pattern the key's `$pattern` names, the
-/// items its `$count` counts and the drum line its `$line` names (a catalogue key).
+/// items its `$count` counts, the drum line its `$line` names (a catalogue key) and the key its
+/// `$key` names.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct StepName {
     pub key: &'static str,
     pub pattern: Option<u8>,
     pub count: Option<usize>,
     pub line: Option<&'static str>,
+    pub chord: Option<crate::Step>,
 }
 
 /// A change of the song that undo can apply; applying one gives its inverse.

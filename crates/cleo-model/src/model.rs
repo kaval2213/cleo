@@ -143,6 +143,11 @@ impl Model {
         &self.song
     }
 
+    /// Changes with every edit, undo and redo, so the UI can tell that one happened.
+    pub fn revision(&self) -> (u64, Option<u64>) {
+        (self.edits, self.history.place())
+    }
+
     /// Whether quit, New and Open ask to save first.
     pub fn modified(&self) -> bool {
         (self.edits != self.saved_edits) || (self.history.place() != self.saved_place)
@@ -631,6 +636,7 @@ impl Model {
             pattern: None,
             count: None,
             line: None,
+            chord: None,
         };
         self.named_step(name, edit);
     }
@@ -709,6 +715,7 @@ impl Model {
             pattern: Some(index),
             count: None,
             line: None,
+            chord: None,
         };
         self.write_patterns(name, uid, index..=index, |module, _| {
             module.cleared_pattern()
@@ -721,6 +728,7 @@ impl Model {
             pattern: Some(index),
             count: None,
             line: None,
+            chord: None,
         };
         self.write_patterns(name, uid, index..=index, |module, index| {
             module.factory_pattern(index)
@@ -734,6 +742,7 @@ impl Model {
             pattern: Some(index),
             count: None,
             line: None,
+            chord: None,
         };
         self.write_chords(name, index, CLEARED_CHORDS);
     }
@@ -745,8 +754,25 @@ impl Model {
             pattern: Some(index),
             count: None,
             line: None,
+            chord: None,
         };
         self.write_chords(name, index, [BeatriceStep::default(); 8]);
+    }
+
+    /// A MIDI import's runner-up: `key` on every step of `index`, each step's octave kept.
+    pub fn use_runner_up(&mut self, index: u8, key: BeatriceStep) {
+        let name = StepName {
+            key: undo::USE_KEY,
+            pattern: None,
+            count: None,
+            line: None,
+            chord: Some(key),
+        };
+        let steps = self.song.beatrice.patterns[usize::from(index)].map(|step| BeatriceStep {
+            octave: step.octave,
+            ..key
+        });
+        self.write_chords(name, index, steps);
     }
 
     fn write_chords(&mut self, name: StepName, index: u8, steps: [BeatriceStep; 8]) {
@@ -761,6 +787,7 @@ impl Model {
             pattern: None,
             count: None,
             line: None,
+            chord: None,
         };
         self.write_patterns(name, uid, 0..PATTERNS, |module, _| module.cleared_pattern());
     }
@@ -816,6 +843,7 @@ impl Model {
             pattern: None,
             count: None,
             line: None,
+            chord: None,
         };
         match self.owner {
             Some(Owner::Module(uid)) if copied => {
@@ -859,6 +887,7 @@ impl Model {
                     pattern: None,
                     count: None,
                     line: None,
+                    chord: None,
                 };
                 self.write_chords(name, pattern, steps);
             }
@@ -2532,6 +2561,7 @@ mod tests {
                 pattern: Some(3),
                 count: None,
                 line: None,
+                chord: None,
             }),
         );
 
@@ -2643,6 +2673,7 @@ mod tests {
                 pattern: Some(3),
                 count: None,
                 line: None,
+                chord: None,
             }),
         );
         model.undo();
@@ -2652,6 +2683,38 @@ mod tests {
             model.song().beatrice.patterns[3],
             [BeatriceStep::default(); 8]
         );
+    }
+
+    #[test]
+    fn use_runner_up_rewrites_beatrices_pattern() {
+        let (mut model, _) = probe_model();
+        let a_minor = BeatriceStep {
+            key: 9,
+            minor: true,
+            octave: false,
+        };
+        let mut imported = model.song().beatrice.clone();
+        imported.patterns[2] = [a_minor; 8];
+        imported.patterns[2][5].octave = true;
+        model.step(undo::IMPORT_KEY, Edit::Beatrice(Box::new(imported)));
+        let before = model.song().beatrice.clone();
+        let c_major = BeatriceStep::default();
+        model.use_runner_up(2, c_major);
+        let mut expected = [c_major; 8];
+        expected[5].octave = true;
+        assert_eq!(model.song().beatrice.patterns[2], expected, "octaves kept");
+        assert_eq!(
+            model.undo_name(),
+            Some(StepName {
+                key: undo::USE_KEY,
+                pattern: None,
+                count: None,
+                line: None,
+                chord: Some(c_major),
+            }),
+        );
+        model.undo();
+        assert_eq!(model.song().beatrice, before);
     }
 
     #[test]

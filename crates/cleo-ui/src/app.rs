@@ -3,7 +3,9 @@ use crate::connections;
 use crate::dialogs::{self, Buttons, Kind, Notice};
 use crate::editors::beatrice;
 use crate::editors::piano_roll::{self, PianoRoll, Target};
-use crate::editors::track_view::{self, Asked, BarDialog, Row, TrackSelection, TrackView};
+use crate::editors::track_view::{
+    self, Asked, BarDialog, KeyStrip, Row, TrackSelection, TrackView,
+};
 use crate::export::ExportDialog;
 use crate::file_dialog::{FileDialog, FileKind, Mode};
 use crate::keys;
@@ -69,6 +71,8 @@ pub struct App {
     pub(crate) track_view: TrackView,
     pub(crate) piano_roll: PianoRoll,
     pub(crate) track_selection: Option<TrackSelection>,
+    /// What the last MIDI import did to Beatrice, while its strip shows.
+    pub(crate) key_strip: Option<KeyStrip>,
     bar_dialog: Option<BarDialog>,
     /// The rack's selection; the track headers show and set it too.
     pub(crate) selected: Option<NodeId>,
@@ -129,6 +133,7 @@ impl App {
             track_view: TrackView::default(),
             piano_roll: PianoRoll::default(),
             track_selection: None,
+            key_strip: None,
             bar_dialog: None,
             selected: None,
             removing: None,
@@ -816,6 +821,7 @@ impl App {
                     self.track_view.forget_cells();
                     self.track_selection = None;
                     self.piano_roll = PianoRoll::default();
+                    self.key_strip = None;
                 }
                 Event::Exported(Exported::Stems(_)) => {
                     self.rendering = None;
@@ -824,9 +830,8 @@ impl App {
                 Event::Exported(Exported::File(_)) | Event::ExportCancelled => {
                     self.rendering = None;
                 }
-                Event::MidiImported { .. }
-                | Event::RomanTextImported { .. }
-                | Event::Exported(Exported::MusicXml { .. }) => {}
+                Event::MidiImported { key, .. } => self.key_strip = Some(KeyStrip::new(key)),
+                Event::RomanTextImported { .. } | Event::Exported(Exported::MusicXml { .. }) => {}
             }
         }
     }
@@ -1409,6 +1414,7 @@ impl eframe::App for App {
         let (model, view, state) = (&mut self.model, &mut self.track_view, &mut self.state);
         let (selection, selected) = (&mut self.track_selection, self.selected);
         let tracks = CentralPanel::default().show(ui, |ui| {
+            track_view::key_strip(ui, model, strings, &mut self.key_strip);
             let ended = track_view::static_strip(ui, model, strings);
             let mut shown = track_view::show(ui, model, strings, view, state, selection, selected);
             shown.asked = shown.asked.or(ended);

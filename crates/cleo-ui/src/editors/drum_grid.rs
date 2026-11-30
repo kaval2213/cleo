@@ -102,6 +102,7 @@ pub fn show(ui: &mut Ui, strings: &Strings, grid: &mut DrumGrid, model: &mut Mod
         pattern: None,
         count: None,
         line,
+        chord: None,
     };
     if grid.editing.gesture.is_some() {
         grid.states = Some(states);
@@ -879,6 +880,7 @@ mod tests {
             pattern: None,
             count: None,
             line: None,
+            chord: None,
         };
         model.edit_lines(uid, name, before.to_vec());
         let bench = ShowBench {

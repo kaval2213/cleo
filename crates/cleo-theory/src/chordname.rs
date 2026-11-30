@@ -40,7 +40,8 @@ impl fmt::Display for ChordName {
     }
 }
 
-fn spell(pitch_class: PitchClass, flats: bool) -> &'static str {
+/// A pitch class's name, a black key as a flat or a sharp.
+pub fn spell(pitch_class: PitchClass, flats: bool) -> &'static str {
     const SHARPS: [&str; 12] = [
         "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B",
     ];

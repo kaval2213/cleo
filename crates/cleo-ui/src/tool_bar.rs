@@ -10,7 +10,7 @@ use crate::{theme, widgets};
 use cleo_engine::{BARS, Command, TEMPO, Timeline};
 use cleo_model::undo::StepName;
 use cleo_model::{Colour, Model, Step};
-use cleo_theory::chordname;
+use cleo_theory::{PitchClass, chordname};
 use egui::{
     Button, Color32, Label, Painter, Panel, Pos2, Rect, Response, RichText, Role, Shape, Stroke,
     Ui, Vec2, WidgetInfo, vec2,
@@ -75,10 +75,14 @@ fn step_label(strings: &Strings, bare: &str, named: &str, step: Option<StepName>
             let pattern = step.pattern.map_or_else(String::new, widgets::pattern_name);
             let count = step.count.unwrap_or_default();
             let line = step.line.map_or_else(String::new, |line| strings.get(line));
+            let key = step
+                .chord
+                .map_or_else(String::new, |key| key_title(strings, key));
             let args = [
                 ("pattern", pattern.into()),
                 ("count", count.into()),
                 ("line", line.into()),
+                ("key", key.into()),
             ];
             let step = strings.format(step.key, &args);
             strings.format(named, &[("step", step.into())])
@@ -233,15 +237,32 @@ fn key_at(model: &Model, position: f64) -> Step {
     model.song().beatrice.step_at(bar as usize, half)
 }
 
+/// Whether the key's signature spells black keys as flats.
+fn flats(step: Step) -> bool {
+    if step.minor {
+        [3, 10].contains(&step.key)
+    } else {
+        [1, 3, 8, 10].contains(&step.key)
+    }
+}
+
 /// A step's chord name, "C" or "Am", spelled as the key's signature.
 pub(crate) fn key_name(step: Step) -> String {
-    let (third, flats) = if step.minor {
-        (3, [3, 10].contains(&step.key))
-    } else {
-        (4, [1, 3, 8, 10].contains(&step.key))
-    };
+    let third = if step.minor { 3 } else { 4 };
     let set = [0, third, 7].map(|interval| 1u16 << ((step.key + interval) % 12));
-    chordname::name(set.iter().sum(), None, flats).map_or_else(String::new, |name| name.to_string())
+    chordname::name(set.iter().sum(), None, flats(step))
+        .map_or_else(String::new, |name| name.to_string())
+}
+
+/// A step's key, "A minor", spelled as its signature.
+pub(crate) fn key_title(strings: &Strings, step: Step) -> String {
+    let tonic = chordname::spell(PitchClass::of_midi_key(step.key), flats(step));
+    let mode = if step.minor {
+        keys::KEY_MINOR
+    } else {
+        keys::KEY_MAJOR
+    };
+    strings.format(mode, &[("tonic", tonic.into())])
 }
 
 /// Beatrice's key, lit for a second after it changes.
