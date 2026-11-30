@@ -60,6 +60,12 @@ step-roll = Step roll
 step-edit = Edit
 step-link = Link
 step-rows = Rows
+note-roll = Note roll
+note-bars = Bars
+note-length = { $bars ->
+    [one] 1 bar
+   *[other] { $bars } bars
+}
 lane-velocity = Velocity
 lane-velocity-short = Vel
 lane-vibrato = Vibrato

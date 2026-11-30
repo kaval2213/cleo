@@ -2,7 +2,7 @@
 //! row a key, scrolled by the editors' own scroll bar.
 
 use super::scroll_bar::{self, Scroll};
-use super::{MIN_WIDTH, black, draw_lane_name, playing_step};
+use super::{MIN_WIDTH, black, draw_lane_name, notes_text, playing_step};
 use crate::dialogs::note_name;
 use crate::theme::palette;
 use crate::{Strings, keys};
@@ -278,7 +278,7 @@ pub fn view(
     if let (true, Some(at)) = (response.has_focus(), roll.cursor) {
         draw_cursor(ui, layout, shown, at);
     }
-    let text = notes_text(notes, strings);
+    let text = notes_text(notes, strings, 0..STEPS);
     response.widget_info(|| WidgetInfo {
         current_text_value: text.clone(),
         ..WidgetInfo::labeled(Role::Grid, true, strings.get(keys::STEP_ROLL))
@@ -689,24 +689,6 @@ fn draw_lane(ui: &Ui, notes: &dyn PatternNotes, (index, lane): (usize, &Lane), c
             painter.rect_stroke(cell, 1.0, stroke, egui::StrokeKind::Inside);
         }
     }
-}
-
-/// "3 notes, C3 to G3, bar 1": the notes the roll's 16 steps hold.
-fn notes_text(notes: &dyn PatternNotes, strings: &Strings) -> Option<String> {
-    let shown: Vec<_> = (notes.notes().into_iter())
-        .filter(|note| note.step < STEPS)
-        .collect();
-    let low = shown.iter().map(|note| note.key).min()?;
-    let high = shown.iter().map(|note| note.key).max()?;
-    Some(strings.format(
-        keys::PIANO_SELECTION,
-        &[
-            ("count", shown.len().into()),
-            ("low", note_name(low).into()),
-            ("high", note_name(high).into()),
-            ("bar", 1.into()),
-        ],
-    ))
 }
 
 #[cfg(test)]

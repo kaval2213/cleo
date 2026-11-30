@@ -1,14 +1,17 @@
 //! The views that edit time, each one custom widget drawn through the painter, only what is
 //! visible.
 
+pub mod note_roll;
 pub(crate) mod piano_roll;
 mod scroll_bar;
 pub mod step_roll;
 pub(crate) mod track_view;
 
+use crate::dialogs::note_name;
 use crate::theme::palette;
 use crate::{Strings, keys};
 use cleo_model::Track;
+use cleo_modules::PatternNotes;
 use egui::{Layout, Rangef, Rect, Stroke, Ui, UiBuilder, Vec2};
 use std::ops::Range;
 
@@ -161,6 +164,28 @@ pub(crate) fn draw_lane_name(ui: &Ui, rect: Rect, name: &str) {
     let at = egui::pos2(rect.left() + 2.0, rect.top() + 2.0);
     let font = egui::FontId::proportional(11.0);
     painter.text(at, egui::Align2::LEFT_TOP, name, font, visuals.text_color());
+}
+
+/// "3 notes, C3 to G3, bar 1": the notes starting in `steps`, the bar the first step's.
+pub(crate) fn notes_text(
+    notes: &dyn PatternNotes,
+    strings: &Strings,
+    steps: Range<u16>,
+) -> Option<String> {
+    let shown: Vec<_> = (notes.notes().into_iter())
+        .filter(|note| steps.contains(&note.step))
+        .collect();
+    let low = shown.iter().map(|note| note.key).min()?;
+    let high = shown.iter().map(|note| note.key).max()?;
+    Some(strings.format(
+        keys::PIANO_SELECTION,
+        &[
+            ("count", shown.len().into()),
+            ("low", note_name(low).into()),
+            ("high", note_name(high).into()),
+            ("bar", (steps.start / 16 + 1).into()),
+        ],
+    ))
 }
 
 #[cfg(test)]

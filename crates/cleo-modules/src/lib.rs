@@ -137,6 +137,14 @@ pub trait PatternNotes {
 
     fn set_value(&mut self, _at: (u16, u8), _lane: usize, _value: u8) {}
 
+    /// The lengths in bars the pattern can take, `None` where it has one length.
+    fn bars(&self) -> Option<&'static [u8]> {
+        None
+    }
+
+    /// A note past the new end stays whole: the module caps it when it reads it.
+    fn set_steps(&mut self, _steps: u16) {}
+
     fn add(&mut self, note: PatternNote);
     /// Moves the note at `(step, key)` with what the pattern keeps of it.
     fn move_note(&mut self, from: (u16, u8), to: (u16, u8));

@@ -1,7 +1,7 @@
 //! The editors' own scroll bar: the thumb's place is a linear function of the scroll, so the
 //! shown range follows the thumb without jumps, and a range that fits scrolls nothing.
 
-use egui::{Rangef, Rect, Response, Role, Sense, Ui, WidgetInfo};
+use egui::{Pos2, Rangef, Rect, Response, Role, Sense, Ui, WidgetInfo};
 use std::ops::RangeInclusive;
 
 /// A thumb's least length.
@@ -98,19 +98,46 @@ pub(crate) fn vertical(
     scroll: Scroll,
     views: Option<&RangeInclusive<f32>>,
 ) -> (Response, Scroll) {
+    bar(ui, rect, label, scroll, views, true)
+}
+
+/// A horizontal scroll bar over `rect`, the start of its track the left: as `vertical`, its
+/// thumb not resizable.
+pub(crate) fn horizontal(
+    ui: &mut Ui,
+    rect: Rect,
+    label: &str,
+    scroll: Scroll,
+) -> (Response, Scroll) {
+    bar(ui, rect, label, scroll, None, false)
+}
+
+fn bar(
+    ui: &mut Ui,
+    rect: Rect,
+    label: &str,
+    scroll: Scroll,
+    views: Option<&RangeInclusive<f32>>,
+    vertical: bool,
+) -> (Response, Scroll) {
     let id = ui.scope_id().with(("scroll bar", label));
     let response = ui.interact(rect, id, Sense::drag());
     response.widget_info(|| WidgetInfo::labeled(Role::ScrollBar, true, label));
-    let track = rect.y_range();
+    let along = |pos: Pos2| if vertical { pos.y } else { pos.x };
+    let track = if vertical {
+        rect.y_range()
+    } else {
+        rect.x_range()
+    };
     let scroll = scroll.clamped();
     let pressed = (response.is_pointer_button_down_on())
         .then(|| ui.input(|input| input.pointer.press_origin().zip(input.pointer.latest_pos())))
         .flatten();
     let scroll = if let Some((origin, pointer)) = pressed {
         let held = ui.data(|data| data.get_temp::<(Grab, Scroll)>(id));
-        let (grab, at_press) = held.unwrap_or_else(|| press(scroll, track, origin.y, views));
+        let (grab, at_press) = held.unwrap_or_else(|| press(scroll, track, along(origin), views));
         ui.data_mut(|data| data.insert_temp(id, (grab, at_press)));
-        let by = pointer.y - origin.y;
+        let by = along(pointer) - along(origin);
         match (grab, views) {
             (Grab::Top, Some(views)) => at_press.resized(track, by, true, views),
             (Grab::Bottom, Some(views)) => at_press.resized(track, by, false, views),
@@ -122,7 +149,12 @@ pub(crate) fn vertical(
         scroll
     };
     let visuals = ui.visuals();
-    let thumb = Rect::from_x_y_ranges(rect.x_range(), scroll.thumb(track)).shrink(1.0);
+    let thumb = if vertical {
+        Rect::from_x_y_ranges(rect.x_range(), scroll.thumb(track))
+    } else {
+        Rect::from_x_y_ranges(scroll.thumb(track), rect.y_range())
+    }
+    .shrink(1.0);
     let fill = if response.is_pointer_button_down_on() {
         visuals.widgets.active.bg_fill
     } else if response.hovered() {
@@ -136,11 +168,11 @@ pub(crate) fn vertical(
     (response, scroll)
 }
 
-/// What a press at `y` grabs, and the scroll it starts from: a press off the thumb pages.
+/// What a press at `at` along the track grabs, and the scroll it starts from: a press off the thumb pages.
 fn press(
     scroll: Scroll,
     track: Rangef,
-    y: f32,
+    at: f32,
     views: Option<&RangeInclusive<f32>>,
 ) -> (Grab, Scroll) {
     let thumb = scroll.thumb(track);
@@ -148,11 +180,11 @@ fn press(
         offset: scroll.offset + by,
         ..scroll
     };
-    match y {
-        y if y < thumb.min => (Grab::Page, page(-scroll.view).clamped()),
-        y if y > thumb.max => (Grab::Page, page(scroll.view).clamped()),
-        y if (views.is_some()) && (y < thumb.min + END) => (Grab::Top, scroll),
-        y if (views.is_some()) && (y > thumb.max - END) => (Grab::Bottom, scroll),
+    match at {
+        at if at < thumb.min => (Grab::Page, page(-scroll.view).clamped()),
+        at if at > thumb.max => (Grab::Page, page(scroll.view).clamped()),
+        at if (views.is_some()) && (at < thumb.min + END) => (Grab::Top, scroll),
+        at if (views.is_some()) && (at > thumb.max - END) => (Grab::Bottom, scroll),
         _ => (Grab::Thumb, scroll),
     }
 }
