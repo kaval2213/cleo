@@ -6,7 +6,7 @@ mod probe;
 #[cfg(any(test, feature = "test-module"))]
 pub use probe::{ProbeEffectState, ProbeState};
 
-use cleo_module::{Module, ModuleType, SampleData, Setup};
+use cleo_module::{Module, ModuleType, ParamDesc, SampleData, Setup};
 use serde::{Deserialize, Deserializer, Serialize};
 use std::any::Any;
 use std::ops::RangeInclusive;
@@ -196,6 +196,18 @@ pub trait PatternHits {
     fn steps(&self) -> u16;
     fn level(&self, step: u16, line: usize) -> u8;
     fn set_level(&mut self, step: u16, line: usize, level: u8);
+
+    /// The line's per-step controls, each step's value taken at its hit.
+    fn values(&self, _line: usize) -> &'static [ParamDesc] {
+        &[]
+    }
+
+    /// The step's value 0–127 in `values(line)[index]`, as a lane entry.
+    fn value(&self, _step: u16, _line: usize, _index: usize) -> u8 {
+        0
+    }
+
+    fn set_value(&mut self, _step: u16, _line: usize, _index: usize, _value: u8) {}
 }
 
 /// A drum line's state in its module, which plays the solo lines while any is solo, else

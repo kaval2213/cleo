@@ -51,6 +51,13 @@ pub(crate) enum Gesture {
         from: usize,
         state: LineState,
     },
+    /// A drum grid's step value `index` of the pressed step: its value at the press and the
+    /// press's height.
+    StepValue {
+        step: u16,
+        index: usize,
+        from: (u8, f32),
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -69,7 +76,8 @@ impl Gesture {
             | Self::Value { .. }
             | Self::Paint { .. }
             | Self::Hits { .. }
-            | Self::Lines { .. } => None,
+            | Self::Lines { .. }
+            | Self::StepValue { .. } => None,
         }
     }
 }
@@ -259,7 +267,8 @@ pub(crate) fn drag(
         | Gesture::Value { .. }
         | Gesture::Paint { .. }
         | Gesture::Hits { .. }
-        | Gesture::Lines { .. } => {}
+        | Gesture::Lines { .. }
+        | Gesture::StepValue { .. } => {}
     }
 }
 

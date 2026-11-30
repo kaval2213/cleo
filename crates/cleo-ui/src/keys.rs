@@ -160,6 +160,7 @@ keys! {
     DRUM_LINES = "drum-lines",
     DRUM_LINE_TOOLTIP = "drum-line-tooltip",
     DRUM_HITS = "drum-hits",
+    DRUM_VALUE = "drum-value",
     CLOSE = "dialog-close",
     OK = "dialog-ok",
     CANCEL = "dialog-cancel",

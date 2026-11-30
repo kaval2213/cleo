@@ -1,18 +1,19 @@
 //! The drum grid of a drum machine's panel: a row a line against the pattern's first 16 steps,
 //! each cell its hit's level, each name its line's mute or solo, scrolled by the editors' own
-//! scroll bar.
+//! scroll bar; under it the selected line's per-step values.
 
 use super::gestures::{Along, Editing, Gesture};
 use super::scroll_bar::{self, Scroll};
 use crate::theme::{Palette, palette};
+use crate::widgets::value_text;
 use crate::{Strings, keys};
 use cleo_engine::NodeId;
 use cleo_model::Model;
 use cleo_model::undo::{self, StepName};
 use cleo_modules::{Line, LineState, PatternHits};
 use egui::{
-    Align2, Color32, CursorIcon, FontId, Pos2, Rect, Response, Role, Sense, Stroke, Ui, Visuals,
-    WidgetInfo, pos2, vec2,
+    Align2, Color32, ComboBox, CursorIcon, FontId, Pos2, Rect, Response, Role, Sense, Stroke, Ui,
+    UiBuilder, Visuals, WidgetInfo, pos2, vec2,
 };
 use std::ops::Range;
 
@@ -27,12 +28,16 @@ const EDGE: f32 = 4.0;
 pub const ROWS: f32 = 12.0;
 /// Levels 0 to 4.
 const LEVELS: u8 = 5;
+/// The value lane's height.
+const LANE: f32 = 48.0;
 
 /// What the panel keeps of its drum grid between frames.
 pub struct DrumGrid {
     scroll: Scroll,
     /// The line pressed last.
     selected: usize,
+    /// The value the lane shows, by its index in the selected line's values.
+    value: usize,
     editing: Editing,
     /// The line states the gesture edits, as they are now: taken at the press.
     states: Option<Vec<LineState>>,
@@ -47,6 +52,7 @@ impl Default for DrumGrid {
                 content: 0.0,
             },
             selected: 0,
+            value: 0,
             editing: Editing::default(),
             states: None,
         }
@@ -148,9 +154,6 @@ pub fn view(
     edit(&pointer, &response, grid, hits, |pos| {
         cell(&layout, &shown, steps, pos)
     });
-    if !pointer.down {
-        grid.editing.gesture = None;
-    }
     draw(ui, &layout, shown.clone(), hits, playing);
     draw_names(
         ui,
@@ -165,6 +168,80 @@ pub fn view(
         current_text_value: Some(text.clone()),
         ..WidgetInfo::labeled(Role::Grid, true, strings.get(keys::DRUM_GRID))
     });
+    value_lane(ui, strings, grid, hits, &pointer, steps);
+    if !pointer.down {
+        grid.editing.gesture = None;
+    }
+}
+
+/// The selected line's lane under the grid, a bar a step, and its chooser of the line's values;
+/// nothing where the line has none. A drag moves the pressed step's value 1 a point.
+fn value_lane(
+    ui: &mut Ui,
+    strings: &Strings,
+    grid: &mut DrumGrid,
+    hits: &mut dyn PatternHits,
+    pointer: &Pointer,
+    steps: u16,
+) {
+    let line = grid.selected;
+    let values = hits.values(line);
+    let Some(last) = values.len().checked_sub(1) else {
+        return;
+    };
+    grid.value = grid.value.min(last);
+    let width = NAMES + f32::from(STEPS) * STEP + BAR;
+    let (rect, _) = ui.allocate_exact_size(vec2(width, LANE), Sense::hover());
+    let names = Rect::from_min_size(rect.min, vec2(NAMES, LANE));
+    let bars = Rect::from_min_size(names.right_top(), vec2(f32::from(STEPS) * STEP, LANE));
+    let mut chooser = ui.new_child(UiBuilder::new().max_rect(names.shrink(2.0)));
+    let chosen = ComboBox::from_id_salt("drum value")
+        .width(NAMES - 4.0)
+        .selected_text(strings.get(values[grid.value].name))
+        .show_ui(&mut chooser, |ui| {
+            for (index, desc) in values.iter().enumerate() {
+                ui.selectable_value(&mut grid.value, index, strings.get(desc.name));
+            }
+        });
+    let label = strings.get(keys::DRUM_VALUE);
+    (ui.ctx()).accesskit_node_builder(chosen.response.id, |node| node.set_label(label));
+    let index = grid.value;
+    let response = ui.interact(bars, ui.scope_id().with("drum values"), Sense::drag());
+    let step_at = |pos: Pos2| {
+        let step = ((pos.x - bars.left()) / STEP).clamp(0.0, f32::from(steps - 1));
+        step as u16
+    };
+    if let Some((pos, _)) = pointer.pressed(&response) {
+        let step = step_at(pos);
+        let from = (hits.value(step, line, index), pos.y);
+        grid.editing.gesture = Some(Gesture::StepValue { step, index, from });
+    }
+    if let (Some(Gesture::StepValue { step, index, from }), Some(pos)) =
+        (grid.editing.gesture, pointer.pos)
+    {
+        let moved = (f32::from(from.0) + from.1 - pos.y)
+            .round()
+            .clamp(0.0, 127.0);
+        hits.set_value(step, line, index, moved as u8);
+    }
+    ui.painter()
+        .rect_filled(bars, 0.0, ui.visuals().extreme_bg_color);
+    let fill = palette(ui).accent;
+    for step in 0..steps {
+        let left = bars.left() + f32::from(step) * STEP;
+        let height = LANE * f32::from(hits.value(step, line, index)) / 127.0;
+        let bar = Rect::from_x_y_ranges(
+            left + 1.0..=left + STEP - 1.0,
+            bars.bottom() - height..=bars.bottom(),
+        );
+        ui.painter().rect_filled(bar, 0.0, fill);
+    }
+    let desc = &values[index];
+    response.widget_info(|| WidgetInfo::labeled(Role::Group, true, strings.get(desc.name)));
+    if let Some(pos) = response.hover_pos() {
+        let value = hits.value(step_at(pos), line, index);
+        response.on_hover_text_at_pointer(value_text(strings, desc, desc.from_midi(value)));
+    }
 }
 
 /// This frame's pointer, read once for the names' and the steps' gestures.
@@ -432,6 +509,7 @@ fn hits_text(hits: &dyn PatternHits, strings: &Strings) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cleo_module::{ParamDesc, Steps, Unit};
     use cleo_modules::Pattern;
     use egui::{Event, Modifiers, PointerButton};
     use egui_kittest::Harness;
@@ -462,12 +540,25 @@ mod tests {
         "Clave" = 75,
     ];
 
-    /// A level a line and step.
-    struct Hits(Vec<[u8; STEPS as usize]>);
+    const PITCH: ParamDesc = ParamDesc {
+        id: "pitch",
+        name: "Pitch",
+        min: -12.0,
+        max: 12.0,
+        default: 0.0,
+        steps: Steps::Count(25),
+        unit: Some(Unit::Semitones),
+        smoothing_ms: None,
+        automated: true,
+    };
+
+    /// A level and a pitch a line and step; the first line has no pitch.
+    struct Hits(Vec<[u8; STEPS as usize]>, Vec<[u8; STEPS as usize]>);
 
     impl Default for Hits {
         fn default() -> Self {
-            Self(vec![[0; STEPS as usize]; LINES.len()])
+            let steps = vec![[0; STEPS as usize]; LINES.len()];
+            Self(steps.clone(), steps)
         }
     }
 
@@ -486,6 +577,18 @@ mod tests {
 
         fn set_level(&mut self, step: u16, line: usize, level: u8) {
             self.0[line][usize::from(step)] = level;
+        }
+
+        fn values(&self, line: usize) -> &'static [ParamDesc] {
+            if line == 0 { &[] } else { &[PITCH] }
+        }
+
+        fn value(&self, step: u16, line: usize, _index: usize) -> u8 {
+            self.1[line][usize::from(step)]
+        }
+
+        fn set_value(&mut self, step: u16, line: usize, _index: usize, value: u8) {
+            self.1[line][usize::from(step)] = value;
         }
     }
 
@@ -564,6 +667,59 @@ mod tests {
     /// The middle of the line's name, scrolled to the first line.
     fn name<S>(harness: &Harness<'_, S>, line: usize) -> Pos2 {
         pos2(grid(harness).left() - NAMES / 2.0, at(harness, (0, line)).y)
+    }
+
+    /// The middle of the step's bar in the value lane.
+    fn lane_at<S>(harness: &Harness<'_, S>, step: u16) -> Pos2 {
+        let lane = harness.get_by_role_and_label(Role::Group, "Pitch").rect();
+        pos2(
+            lane.left() + (f32::from(step) + 0.5) * STEP,
+            lane.center().y,
+        )
+    }
+
+    #[test]
+    fn the_lanes_tooltip_shows_pitch_in_semitones() {
+        let mut hits = Hits::default();
+        hits.1[1][3] = 127;
+        let mut harness = harness(hits);
+        assert!(
+            harness
+                .query_by_role_and_label(Role::Group, "Pitch")
+                .is_none(),
+            "the first line has no values"
+        );
+        let snare = name(&harness, 1);
+        drag(&mut harness, &[snare], PointerButton::Primary);
+        let pos = lane_at(&harness, 3);
+        harness.hover_at(pos);
+        // The tooltip's delay asks no repaint, so `run` would stop before it shows.
+        harness.run_steps(60);
+        let tooltip = (harness.get_all_by_role(Role::Label))
+            .find(|node| node.value().as_deref() == Some("+12 st"));
+        assert!(tooltip.is_some(), "the hovered step's pitch");
+    }
+
+    #[test]
+    fn a_lane_drag_moves_the_pressed_steps_value_one_a_point() {
+        let mut hits = Hits::default();
+        hits.1[1][3] = 64;
+        let mut harness = harness(hits);
+        let snare = name(&harness, 1);
+        drag(&mut harness, &[snare], PointerButton::Primary);
+        let from = lane_at(&harness, 3);
+        drag(
+            &mut harness,
+            &[from, from - vec2(0.0, 10.0), from + vec2(STEP, -20.0)],
+            PointerButton::Primary,
+        );
+        assert_eq!(harness.state().hits.1[1][3..5], [84, 0]);
+        drag(
+            &mut harness,
+            &[from, from - vec2(0.0, 200.0)],
+            PointerButton::Primary,
+        );
+        assert_eq!(harness.state().hits.1[1][3], 127, "held to 127");
     }
 
     #[test]

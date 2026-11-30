@@ -77,6 +77,7 @@ drum-hits = { $count ->
     [one] 1 line
    *[other] { $lines } lines
 }
+drum-value = Value
 lane-velocity = Velocity
 lane-velocity-short = Vel
 lane-vibrato = Vibrato
