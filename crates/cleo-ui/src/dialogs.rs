@@ -525,7 +525,7 @@ pub(crate) fn note_name(key: u8) -> String {
 /// A key's pitch class, key 0 and 60 `C`.
 pub(crate) fn pitch_name(key: u8) -> &'static str {
     const NAMES: [&str; 12] = [
-        "C", "C♯", "D", "D♯", "E", "F", "F♯", "G", "G♯", "A", "A♯", "B",
+        "C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B",
     ];
     NAMES[usize::from(key % 12)]
 }

@@ -1,6 +1,7 @@
 use crate::browser::{self, Browser, Listened, SampleAsked};
 use crate::connections;
 use crate::dialogs::{self, Buttons, Kind, Notice, SkippedAnswer};
+use crate::editors::assistant::{self, AssistantWindow};
 use crate::editors::beatrice;
 use crate::editors::piano_roll::{self, PianoRoll, Target};
 use crate::editors::track_view::{
@@ -100,6 +101,7 @@ pub struct App {
     export: Option<ExportDialog>,
     /// The export rendering, its progress shown until it ends.
     rendering: Option<Arc<RenderProgress>>,
+    assistant: Option<AssistantWindow>,
 }
 
 /// A floating scope window.
@@ -138,6 +140,7 @@ impl App {
             piano_roll: PianoRoll::default(),
             track_selection: None,
             key_strip: None,
+            assistant: None,
             bar_dialog: None,
             selected: None,
             removing: None,
@@ -184,6 +187,16 @@ impl App {
             if let Some(scope) = Scope::open(self.model.remote(), point, scope.settings) {
                 self.scopes.push(ScopeWindow { scope, id, rect });
             }
+        }
+    }
+
+    /// The scopes, Beatrice's and the assistant's windows.
+    fn floating_windows(&mut self, ctx: &Context) {
+        self.scope_windows(ctx);
+        let (model, strings) = (&mut self.model, &self.strings);
+        beatrice::window(ctx, model, strings, &mut self.tool_bar.beatrice);
+        if let Some(window) = &mut self.assistant {
+            assistant::window(ctx, strings, window);
         }
     }
 
@@ -540,6 +553,19 @@ impl App {
         (self.state.tab, self.state.bottom.shown) = (Tab::PianoRoll, true);
     }
 
+    /// Studio > Progression assistant: its window, at first in Beatrice's key at the track
+    /// view's first selected bar.
+    pub fn show_assistant(&mut self) {
+        let rows = track_view::rows(self.model.song());
+        let selected = (self.track_selection).and_then(|selection| selection.ranges(&rows));
+        let bar = selected.map_or(0, |(_, bars)| *bars.start());
+        let key = self.model.song().beatrice.step_at(bar, 0);
+        (self
+            .assistant
+            .get_or_insert_with(|| AssistantWindow::new(key)))
+        .open = true;
+    }
+
     /// Static mode's target: the track view's selection, nothing without one, and the
     /// recording colour.
     fn static_target(&self) -> Static {
@@ -826,6 +852,7 @@ impl App {
                     self.track_selection = None;
                     self.piano_roll = PianoRoll::default();
                     self.key_strip = None;
+                    self.assistant = None;
                 }
                 Event::Exported(Exported::Stems(_)) => {
                     self.rendering = None;
@@ -1466,13 +1493,7 @@ impl eframe::App for App {
             (Some(Asked::Static), _) => self.act(&ctx, frame, Action::Static),
             (_, _) => {}
         }
-        self.scope_windows(&ctx);
-        beatrice::window(
-            &ctx,
-            &mut self.model,
-            &self.strings,
-            &mut self.tool_bar.beatrice,
-        );
+        self.floating_windows(&ctx);
         // After every widget, so a focused one takes its keys first.
         if !self.dialogs(&ctx, frame) {
             for action in self.shortcuts.take(&ctx, &self.state.keys) {
@@ -2007,6 +2028,36 @@ pub(crate) mod tests {
             toggled(&harness, "Beatrice's key: G"),
             "the play position's"
         );
+    }
+
+    #[test]
+    fn assistant_opens_in_beatrices_key_and_goes_with_the_song() {
+        let mut engine = None;
+        let mut harness = harness(&mut engine, UiState::default());
+        let a_minor = cleo_model::Step {
+            key: 9,
+            minor: true,
+            octave: true,
+        };
+        harness.state_mut().model.set_beatrice_step(0, 0, a_minor);
+        harness.state_mut().show_assistant();
+        harness.run();
+        assert!(harness.query_by_label("Progression assistant").is_some());
+        let key = harness.state().assistant.as_ref().unwrap().key;
+        assert_eq!((key.key, key.minor), (9, true), "bar 0 without a selection");
+
+        let app = harness.state_mut();
+        app.files.new_song(&app.model);
+        harness.run();
+        harness.get_by_label("Don't save").click();
+        for _ in 0..200 {
+            harness.run_steps(1);
+            if harness.state().assistant.is_none() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(harness.state().assistant.is_none(), "forgotten");
     }
 
     #[test]

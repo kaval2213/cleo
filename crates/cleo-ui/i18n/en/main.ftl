@@ -347,6 +347,15 @@ musicxml-moved = { $moved ->
     [one] 1 note
    *[other] { $moved } notes
 } moved to the nearest sixteenth
+assistant = Progression assistant
+assistant-key = Key
+assistant-major = Major
+assistant-minor = Minor
+assistant-figures = Figures
+assistant-chords-per-bar = Chords per bar
+assistant-unsupported = Not a supported figure: { $figure }
+assistant-no-transition = No voice leading from { $from } to { $to }
+assistant-no-voicing = No voicing for { $figure }
 delete-sample = Delete the sample { $sample }? { $tracks } will no longer play it.
 
 ## File dialogs

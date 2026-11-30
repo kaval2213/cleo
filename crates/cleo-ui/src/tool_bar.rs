@@ -238,7 +238,7 @@ fn key_at(model: &Model, position: f64) -> Step {
 }
 
 /// Whether the key's signature spells black keys as flats.
-fn flats(step: Step) -> bool {
+pub(crate) fn flats(step: Step) -> bool {
     if step.minor {
         [3, 10].contains(&step.key)
     } else {
