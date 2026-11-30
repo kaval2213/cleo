@@ -1,7 +1,7 @@
 //! Rodomonte: a monophonic bass line synthesizer, one band-limited oscillator through an
 //! amplitude envelope and a resonant low-pass whose cutoff a second envelope moves.
 
-use crate::{Lane, PATTERNS, Pattern, PatternNote, PatternNotes, State};
+use crate::{Lane, PATTERNS, Pattern, PatternNote, PatternNotes, State, exp_curve};
 use cleo_dsp::{
     AttackDecay, AttackDecayRates, Blep, BlepTable, END_LEVEL, Glide, Response, Smoother, Svf,
     Wave, time,
@@ -255,10 +255,8 @@ impl State for RodomonteState {
     }
 
     fn set_pattern(&mut self, index: u8, pattern: Pattern) -> Box<dyn Any + Send> {
-        let pattern = match pattern {
-            Pattern::Rodomonte(pattern) => pattern,
-            #[cfg(any(test, feature = "test-module"))]
-            Pattern::Probe(_) => unreachable!("ModuleState::set_pattern checks the type"),
+        let Pattern::Rodomonte(pattern) = pattern else {
+            unreachable!("ModuleState::set_pattern checks the type")
         };
         self.patterns[usize::from(index)] = pattern.clone();
         Box::new((index, pattern))
@@ -291,10 +289,6 @@ const MOD_DECAY: usize = 8;
 
 fn log_curve(t: f64, from: f64, to: f64, k: f64) -> f64 {
     from + (to - from) * (k * t).ln_1p() / k.ln_1p()
-}
-
-fn exp_curve(t: f64, k: f64) -> f64 {
-    (k * t).exp_m1() / k.exp_m1()
 }
 
 /// The time from 0 to the attack's end of a factor `a` a chunk.
@@ -589,10 +583,9 @@ impl Module for Rodomonte {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_events::{BLOCK, note, note_off, process, step};
     use cleo_dsp::test_util::{RATES, alias_db, period_frequency, rms_db, silent_from};
-    use cleo_module::{Chord, Event, Transport};
-
-    const BLOCK: usize = 256;
+    use cleo_module::Chord;
 
     fn state(params: &[(usize, f32)]) -> RodomonteState {
         let mut state = RodomonteState::default();
@@ -600,67 +593,6 @@ mod tests {
             state.params[index] = value;
         }
         state
-    }
-
-    fn note(key: u8, velocity: u8) -> EventKind {
-        EventKind::Midi(Midi::NoteOn {
-            channel: 0,
-            key,
-            velocity,
-        })
-    }
-
-    fn note_off(key: u8) -> EventKind {
-        EventKind::Midi(Midi::NoteOff {
-            channel: 0,
-            key,
-            velocity: 64,
-        })
-    }
-
-    fn step(sixteenth: u8) -> EventKind {
-        EventKind::Step {
-            bar: 0,
-            sixteenth,
-            sequence: false,
-        }
-    }
-
-    /// `len` frames from blocks of `frames`, each event at its frame from the start.
-    fn process(
-        module: &mut Rodomonte,
-        len: usize,
-        frames: usize,
-        events: &[(usize, EventKind)],
-    ) -> Vec<f32> {
-        let transport = Transport {
-            tempo_bpm: 120.0,
-            playing: true,
-            ..Transport::default()
-        };
-        let mut out = Vec::with_capacity(len);
-        for start in (0..len).step_by(frames) {
-            let end = (start + frames).min(len);
-            let mut block_events: Vec<Event> = (events.iter())
-                .filter(|(frame, _)| (start..end).contains(frame))
-                .map(|&(frame, kind)| Event {
-                    frame: frame - start,
-                    kind,
-                })
-                .collect();
-            let (mut left, mut right) = (vec![0.0; end - start], vec![0.0; end - start]);
-            module.process(&mut Block::new(
-                &[],
-                [&mut left, &mut right],
-                transport,
-                &mut block_events,
-                &mut [None; 9],
-                &mut [],
-            ));
-            assert_eq!(left, right, "mono on both channels");
-            out.extend(left);
-        }
-        out
     }
 
     fn render(

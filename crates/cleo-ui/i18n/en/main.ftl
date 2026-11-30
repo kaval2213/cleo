@@ -496,6 +496,11 @@ rodomonte-resonance = Resonance
 rodomonte-amount = Amount
 rodomonte-mod-attack = Filter envelope attack
 rodomonte-mod-decay = Filter envelope decay
+module-ferrau = Ferrau
+module-ferrau-tooltip = A monophonic plucked-string bass: a string tuned to every key, plucked by filtered noise
+ferrau-attack-filter = Attack filter
+ferrau-release-filter = Release filter
+ferrau-vibrato-rate = Vibrato rate
 
 ## Modules for the tests
 
