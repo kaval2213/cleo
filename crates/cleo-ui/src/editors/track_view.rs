@@ -1,7 +1,8 @@
 //! The central panel: the song's tracks against its bars.
 
 use super::{
-    MIN_WIDTH, Zoom, ZoomWheel, edge_scroll, row_height, visible, zoom_buttons, zoomed_offset,
+    MIN_WIDTH, Zoom, ZoomWheel, draw_cursor, edge_scroll, row_height, visible, zoom_buttons,
+    zoomed_offset,
 };
 use crate::dialogs::{self, Buttons, bar_name};
 use crate::shortcuts::Action;
@@ -516,14 +517,6 @@ pub(crate) fn show(
             Row::Beatrice | Row::Master => None,
         }),
         asked,
-    }
-}
-
-/// The play position's line across the ruler and the lanes.
-fn draw_cursor(ui: &Ui, across: Rect, at: f32) {
-    if across.x_range().contains(at) {
-        let stroke = Stroke::new(1.0, palette(ui).accent);
-        ui.painter().vline(at, across.y_range(), stroke);
     }
 }
 

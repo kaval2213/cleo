@@ -3,25 +3,29 @@
 
 mod velocity;
 
-use super::{MIN_WIDTH, Zoom, ZoomWheel, edge_scroll, visible, zoom_buttons, zoomed_offset};
+use super::{
+    MIN_WIDTH, Zoom, ZoomWheel, draw_cursor, edge_scroll, visible, zoom_buttons, zoomed_offset,
+};
 use crate::dialogs::{bar_name, note_name};
 use crate::state::{PianoZoom, UiState};
 use crate::theme::palette;
+use crate::tool_bar::LAST;
 use crate::widgets::pattern_name;
 use crate::{Strings, keys};
-use cleo_engine::{NodeId, SeqEvent, SeqKind, Sequence};
+use cleo_engine::{Command, NodeId, SeqEvent, SeqKind, Sequence, TransportValues};
 use cleo_model::clipboard::Owner;
 use cleo_model::undo::{self, StepName};
 use cleo_model::{Model, Song, Track};
 use cleo_modules::{PATTERNS, PatternNote, PatternNotes};
 use egui::{
-    Align2, ComboBox, FontId, Key, Pos2, Rect, Response, ScrollArea, Sense, Stroke, Ui, UiBuilder,
-    Vec2, WidgetInfo, accesskit::Role, pos2, vec2,
+    Align2, ComboBox, FontId, Id, Key, Pos2, Rect, Response, ScrollArea, Sense, Stroke, Ui,
+    UiBuilder, Vec2, WidgetInfo, accesskit::Role, pos2, vec2,
 };
 use std::borrow::Cow;
 use std::cmp::{Ordering, Reverse};
 use std::collections::HashSet;
 use std::ops::Range;
+use std::sync::Arc;
 
 /// The key column's width, and with a key's or a line's name a row.
 const KEYS: f32 = 32.0;
@@ -938,13 +942,17 @@ impl PianoRoll {
         self.selection = events.iter().filter_map(Note::of).collect();
     }
 
-    /// Forgets what the song no longer holds.
+    /// Forgets what the song no longer holds, and the selection of a target no longer shown.
     fn forget_gone(&mut self, song: &Song) {
         let held = |target: &Target| target.content(song).is_some();
         self.back.retain(held);
         self.forward.retain(held);
         if !self.shown.as_ref().is_some_and(held) {
             self.shown = self.back.pop();
+        }
+        if self.selected_in != self.shown {
+            self.selection.clear();
+            self.selected_in = self.shown;
         }
     }
 }
@@ -957,12 +965,9 @@ pub(crate) fn show(
     view: &mut PianoRoll,
     state: &mut UiState,
 ) -> bool {
+    let transport = Arc::clone(model.remote().transport());
     let song = model.song();
     view.forget_gone(song);
-    if view.selected_in != view.shown {
-        view.selection.clear();
-        view.selected_in = view.shown;
-    }
     let fixed_grid = matches!(view.shown, Some(Target::Pattern { .. }));
     let velocity_shown = &mut state.piano_velocity;
     ui.horizontal(|ui| tool_bar(ui, song, strings, (view, velocity_shown), fixed_grid));
@@ -1042,15 +1047,19 @@ pub(crate) fn show(
     let column = Rect::from_x_y_ranges(full.left()..=notes.left(), notes.y_range());
     let held_key = held_key(ui, column, view.offset.y, zoom.row, keys);
     draw_keys(ui, strings, column, (view.offset.y, zoom.row), keys, names);
-    let ruled = Rect::from_x_y_ranges(notes.x_range(), full.top()..=notes.top());
     let mut velocity_edit = (false, None);
+    let mut located = None;
     if let (Some(target), Some(content), Some(scale)) = (target, &content, scale) {
-        draw_ruler(ui, ruled, view.offset.x, zoom.bar, &content.sequence);
-        let lane_column = Rect::from_x_y_ranges(column.x_range(), lane.y_range());
         let shown = (target, &*content.sequence, scale);
+        let rects = (full.top(), notes, lane);
+        located = timeline(ui, song, shown, rects, view.offset.x, &transport);
+        let lane_column = Rect::from_x_y_ranges(column.x_range(), lane.y_range());
         velocity_edit = velocity::show(ui, strings, view, (lane, lane_column), shown);
     }
     drop(content);
+    if let Some(position) = located {
+        model.remote().send(Command::Locate(position));
+    }
     let (pressed, commit) = output.inner.inner;
     let pressed = (pressed) || (velocity_edit.0);
     for commit in [commit, velocity_edit.1].into_iter().flatten() {
@@ -1656,6 +1665,70 @@ fn draw_lane_name(ui: &Ui, rect: Rect, name: &str) {
     let at = pos2(rect.left() + 2.0, rect.top() + 2.0);
     let font = FontId::proportional(11.0);
     painter.text(at, Align2::LEFT_TOP, name, font, visuals.text_color());
+}
+
+/// The ruler from `top` to the notes and the cursor down through the lane; the song position a
+/// press on the ruler asks.
+fn timeline(
+    ui: &Ui,
+    song: &Song,
+    (target, sequence, scale): (Target, &Sequence, Scale),
+    (top, notes, lane): (f32, Rect, Rect),
+    offset: f32,
+    transport: &TransportValues,
+) -> Option<f64> {
+    let ruled = Rect::from_x_y_ranges(notes.x_range(), top..=notes.top());
+    let across = Rect::from_x_y_ranges(notes.x_range(), top..=lane.bottom());
+    draw_ruler(ui, ruled, offset, scale.zoom.bar, sequence);
+    let now = (transport.position(), transport.playing());
+    if let Some(x) = cursor(song, target, scale, now) {
+        draw_cursor(ui, across, across.left() + x - offset);
+    }
+    locate(ui, ruled, offset, scale.zoom.bar, target)
+}
+
+/// The song position a press or drag on a sequence's ruler asks, unsnapped; a pattern's ruler
+/// asks none.
+fn locate(ui: &Ui, rect: Rect, offset: f32, bar: f32, target: Target) -> Option<f64> {
+    let Target::Sequence { first_bar, .. } = target else {
+        return None;
+    };
+    let response = ui.interact(rect, Id::unique("piano ruler"), Sense::click_and_drag());
+    let primary = ui.input(|input| input.pointer.primary_down());
+    let pos = (response.interact_pointer_pos())
+        .filter(|_| (response.is_pointer_button_down_on()) && (primary))?;
+    let bars = ((pos.x - rect.left() + offset) / bar).max(0.0);
+    Some((f64::from(first_bar) + f64::from(bars)).min(LAST))
+}
+
+/// The cursor's content x: a sequence's at the song position less its first bar, a pattern's
+/// at its playing step while it plays.
+fn cursor(
+    song: &Song,
+    target: Target,
+    scale: Scale,
+    (position, playing): (f64, bool),
+) -> Option<f32> {
+    match target {
+        Target::Sequence { first_bar, .. } => {
+            Some((position - f64::from(first_bar)) as f32 * scale.zoom.bar)
+        }
+        Target::Pattern { uid, index } => (track(song, uid))
+            .and_then(|track| playing_step(track, index, position))
+            .filter(|_| playing)
+            .map(|step| scale.x(step)),
+    }
+}
+
+/// The shown pattern's step at a song position: the pattern playing the position's bar at
+/// that bar's sixteenth, `None` while another one plays there.
+// shortcut: the step comes from the score, not the module: a pattern running in its own time,
+// or the one the engine goes on playing in a bar no score entry precedes, needs
+// `IndicatorDesc`'s playing step, its module's stage.
+fn playing_step(track: &Track, index: u8, position: f64) -> Option<i64> {
+    let (playing, pattern_bar) = track.pattern_at(position as usize)?;
+    let sixteenth = (position.fract() * 16.0) as i64;
+    (playing == index).then_some(i64::from(pattern_bar) * 16 + sixteenth)
 }
 
 /// Each bar's name from the sequence's first bar.
@@ -2509,5 +2582,57 @@ mod tests {
             harness.state_mut().model_mut().undo();
             assert_eq!(&probe_steps(&mut harness), before);
         }
+    }
+
+    /// The ruler's middle above a content x of the shown target.
+    fn ruler_point(harness: &AppHarness, x: f32) -> Pos2 {
+        let grid = harness.get_by_role_and_label(Role::Grid, "Piano roll");
+        let top = grid.rect().min.y + harness.state().piano_roll.offset.y;
+        pos2(grid.rect().min.x + x, top - RULER / 2.0)
+    }
+
+    fn click(harness: &mut AppHarness, pos: Pos2) {
+        harness.event(Event::PointerMoved(pos));
+        harness.event(button(pos, true));
+        harness.run();
+        harness.event(button(pos, false));
+        harness.run();
+    }
+
+    #[test]
+    fn pattern_cursor_runs_in_the_patterns_time() {
+        let mut song = Song::new(125);
+        song.add(cleo_modules::ModuleState::new("probe").unwrap(), "Probe");
+        let track = &mut song.tracks[0];
+        track.pattern_score[2] = Some(3);
+        assert_eq!(
+            playing_step(track, 3, 5.5),
+            Some(8),
+            "a one-bar pattern from bar 2"
+        );
+        assert_eq!(playing_step(track, 0, 5.5), None, "another pattern plays");
+        assert_eq!(playing_step(track, 3, 1.5), None, "before the entry");
+
+        let (mut engine, mut harness, _) = pattern_harness();
+        crate::app::tests::process(&mut engine);
+        let pressed = ruler_point(&harness, 200.0);
+        click(&mut harness, pressed);
+        crate::app::tests::process(&mut engine);
+        let transport = harness.state_mut().model_mut().remote().transport();
+        assert_eq!(transport.position(), 0.0, "a pattern's ruler moves nothing");
+
+        let (mut engine, mut harness, uid) = sequences_harness(&[3]);
+        harness.state_mut().state_mut().tab = Tab::PianoRoll;
+        harness.state_mut().piano_roll.show(sequence(uid, 3), None);
+        harness.run();
+        let bar = harness.state().state().piano_sequence.bar;
+        let pressed = ruler_point(&harness, 1.5 * bar);
+        click(&mut harness, pressed);
+        crate::app::tests::process(&mut engine);
+        let transport = harness.state_mut().model_mut().remote().transport();
+        assert!(
+            (transport.position() - 4.5).abs() < 1e-3,
+            "the first bar added"
+        );
     }
 }

@@ -4,8 +4,9 @@
 pub(crate) mod piano_roll;
 pub(crate) mod track_view;
 
+use crate::theme::palette;
 use crate::{Strings, keys};
-use egui::{Layout, Rangef, Rect, Ui, UiBuilder, Vec2};
+use egui::{Layout, Rangef, Rect, Stroke, Ui, UiBuilder, Vec2};
 use std::ops::Range;
 
 /// A drawn item's least width: a narrower one takes its room from the gap after it.
@@ -53,6 +54,14 @@ impl ZoomWheel {
             (steps, true) => Some(Zoom::Rows(steps)),
             (steps, false) => Some(Zoom::Time(steps)),
         }
+    }
+}
+
+/// The play position's line across an editor's ruler and its lanes.
+pub(crate) fn draw_cursor(ui: &Ui, across: Rect, at: f32) {
+    if across.x_range().contains(at) {
+        let stroke = Stroke::new(1.0, palette(ui).accent);
+        ui.painter().vline(at, across.y_range(), stroke);
     }
 }
 
