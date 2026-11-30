@@ -199,8 +199,7 @@ fn buttons(
     ui.separator();
     let step = key_at(model, position);
     if key_button(ui, strings, tool_bar, step).clicked() {
-        let bar = position.clamp(0.0, LAST) as usize;
-        tool_bar.beatrice.show_at(model, bar);
+        tool_bar.beatrice.open = true;
     }
     ui.separator();
     cpu_load(ui, strings, model);

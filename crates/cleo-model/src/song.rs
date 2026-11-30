@@ -166,6 +166,8 @@ pub enum Colour {
 pub struct Beatrice {
     pub patterns: [[Step; 8]; 64],
     pub score: Box<PatternScore>,
+    /// The pattern her chooser selected.
+    pub pattern: u8,
 }
 
 impl Beatrice {
@@ -228,6 +230,7 @@ impl Song {
             beatrice: Beatrice {
                 patterns: [[Step::default(); 8]; 64],
                 score: Box::new([None; BARS]),
+                pattern: 0,
             },
             master: Master {
                 strip: StripSettings {

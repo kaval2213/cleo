@@ -1,4 +1,4 @@
-use crate::Colour;
+use crate::{Colour, Step};
 use cleo_engine::{BARS, Control, NodeId, SeqEvent, SeqKind, Sequence};
 use cleo_modules::Pattern;
 use std::ops::Range;
@@ -7,6 +7,8 @@ use std::ops::Range;
 #[derive(Clone, Debug, PartialEq)]
 pub enum Item {
     Pattern(Pattern),
+    /// One of Beatrice's patterns.
+    Chords([Step; 8]),
     Bars(Bars),
     /// One track's bars inside one MIDI sequence: the sequence over them, pasted onto the
     /// selected track.
@@ -56,6 +58,8 @@ impl Notes {
 pub enum Owner {
     /// A rack module; its current pattern is passed to each call.
     Module(NodeId),
+    /// Beatrice's window; her selected pattern is passed to each call.
+    Beatrice,
     /// The track view; its selection is passed to each call.
     Bars,
     /// The piano roll's notes.

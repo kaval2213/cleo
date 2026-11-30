@@ -1,9 +1,11 @@
-//! Beatrice's window: the chord wheel in fifths, the step column with its octave LEDs.
+//! Beatrice's window: her pattern chooser, the chord wheel in fifths, the step column with
+//! its octave LEDs.
 
 use crate::keys;
 use crate::strings::Strings;
 use crate::theme::palette;
 use crate::tool_bar::{LAST, key_name};
+use crate::widgets::{Chooser, Layout, pattern_chooser};
 use cleo_model::{Model, Step};
 use egui::{
     Align2, Color32, Context, EventFilter, FontId, Id, Key, Modifiers, Pos2, Rect, Response, Role,
@@ -27,24 +29,12 @@ const ARCS: usize = 6;
 #[derive(Default)]
 pub(crate) struct BeatriceWindow {
     pub(crate) open: bool,
-    /// The pattern shown and edited.
-    pub(crate) pattern: u8,
     selected: usize,
     /// A press set a chord; its release advances the selection.
     set_by_press: bool,
 }
 
-impl BeatriceWindow {
-    /// Opens on the pattern of `bar`.
-    pub(crate) fn show_at(&mut self, model: &Model, bar: usize) {
-        if !self.open {
-            self.pattern = model.song().beatrice.pattern_at(bar);
-        }
-        self.open = true;
-    }
-}
-
-/// The floating window over the shown pattern; edits are not undo steps.
+/// The floating window over her selected pattern; the step edits are not undo steps.
 pub(crate) fn window(
     ctx: &Context,
     model: &mut Model,
@@ -52,26 +42,32 @@ pub(crate) fn window(
     beatrice: &mut BeatriceWindow,
 ) {
     let mut open = beatrice.open;
-    let transport = model.remote().transport();
-    let (playing, position) = (transport.playing(), transport.position().clamp(0.0, LAST));
-    let song = &model.song().beatrice;
-    let bar = position as usize;
-    let half = usize::from(position.fract() >= 0.5);
-    let playing =
-        (playing && (song.pattern_at(bar) == beatrice.pattern)).then(|| 2 * (bar % 4) + half);
-    let pattern = usize::from(beatrice.pattern);
-    let before = song.patterns[pattern];
-    let mut steps = before;
     Window::new(strings.get(keys::BEATRICE))
         .open(&mut open)
         .resizable(false)
-        .show(ctx, |ui| view(ui, strings, beatrice, &mut steps, playing));
+        .show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                pattern_chooser(ui, model, strings, Chooser::Beatrice, Layout::Banks);
+                // Read after the chooser, so a pattern change shows and is edited at once.
+                let transport = model.remote().transport();
+                let (playing, position) =
+                    (transport.playing(), transport.position().clamp(0.0, LAST));
+                let song = &model.song().beatrice;
+                let (bar, half) = (position as usize, usize::from(position.fract() >= 0.5));
+                let playing = (playing && (song.pattern_at(bar) == song.pattern))
+                    .then(|| 2 * (bar % 4) + half);
+                let pattern = usize::from(song.pattern);
+                let before = song.patterns[pattern];
+                let mut steps = before;
+                view(ui, strings, beatrice, &mut steps, playing);
+                for (index, (step, old)) in steps.into_iter().zip(before).enumerate() {
+                    if step != old {
+                        model.set_beatrice_step(pattern, index, step);
+                    }
+                }
+            });
+        });
     beatrice.open = open;
-    for (index, (step, old)) in steps.into_iter().zip(before).enumerate() {
-        if step != old {
-            model.set_beatrice_step(pattern, index, step);
-        }
-    }
 }
 
 /// The wheel and the steps of one pattern, the `playing` step lit.

@@ -28,7 +28,7 @@ pub use led::{Lit, led};
 pub use meter::{METER_RANGE, meter};
 pub use name_field::name_field;
 pub use overview::overview;
-pub use pattern_chooser::{Layout, pattern_chooser, pattern_name};
+pub use pattern_chooser::{Chooser, Layout, pattern_chooser, pattern_name};
 pub use preset_chooser::preset_chooser;
 pub use scope::{Channels, Scope, ScopeSettings, ScopeState, Trigger, View};
 pub use selector::selector;
@@ -1647,11 +1647,23 @@ mod tests {
         let show = match layout {
             Layout::Banks => |ui: &mut Ui, bench: &mut Bench| {
                 let uid = bench.uid();
-                pattern_chooser(ui, &mut bench.model, &bench.strings, uid, Layout::Banks);
+                pattern_chooser(
+                    ui,
+                    &mut bench.model,
+                    &bench.strings,
+                    Chooser::Module(uid),
+                    Layout::Banks,
+                );
             },
             Layout::Row => |ui: &mut Ui, bench: &mut Bench| {
                 let uid = bench.uid();
-                pattern_chooser(ui, &mut bench.model, &bench.strings, uid, Layout::Row);
+                pattern_chooser(
+                    ui,
+                    &mut bench.model,
+                    &bench.strings,
+                    Chooser::Module(uid),
+                    Layout::Row,
+                );
             },
         };
         let mut harness = harness_showing(show);

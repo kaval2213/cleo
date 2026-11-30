@@ -672,16 +672,21 @@ impl App {
     /// Cut, copy and paste on the internal clipboard, with the focused editor; Delete on the
     /// track view.
     fn clipboard(&mut self, ctx: &Context, action: Action) {
-        let uid = match self.model.owner() {
-            Some(Owner::Module(uid)) => uid,
+        let (pattern, owner) = match self.model.owner() {
+            Some(Owner::Module(uid)) => {
+                let values = self.model.values(StripId::Node(uid));
+                let pattern = values.expect("the owner's strip").pattern();
+                (pattern, self.model.song().track(uid).name.clone())
+            }
+            Some(Owner::Beatrice) => (
+                self.model.song().beatrice.pattern,
+                self.strings.get(keys::BEATRICE),
+            ),
             Some(Owner::Bars) => return self.bars_clipboard(ctx, action),
             Some(Owner::Notes) => return self.notes_clipboard(ctx, action),
             Some(Owner::Lane) => return self.lane_clipboard(ctx, action),
             None => return,
         };
-        let pattern = (self.model.values(StripId::Node(uid)))
-            .expect("the owner's strip")
-            .pattern();
         let copied = match action {
             Action::Cut => self.model.cut(pattern),
             Action::Copy => self.model.copy(pattern),
@@ -695,8 +700,7 @@ impl App {
         // Edit > Paste still works. Upgrade to `clipboard_shortcuts` off with the port's own
         // text paste if users meet it.
         if copied {
-            let module = self.model.song().track(uid).name.clone();
-            let name = (self.strings).format(keys::CLIPBOARD_PATTERN, &[("module", module.into())]);
+            let name = (self.strings).format(keys::CLIPBOARD_PATTERN, &[("module", owner.into())]);
             ctx.copy_text(name);
         }
     }
@@ -1905,27 +1909,14 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn key_button_opens_beatrice_on_the_play_positions_pattern() {
+    fn key_button_opens_beatrice_on_her_selected_pattern() {
         let mut engine = None;
         let mut harness = harness(&mut engine, UiState::default());
-        let mut score = harness.state().model.song().beatrice.clone();
-        score.score[2] = Some(5);
-        let edit = cleo_model::undo::Edit::Beatrice(Box::new(score));
-        harness
-            .state_mut()
-            .model
-            .step(cleo_model::undo::IMPORT_KEY, edit);
-        harness
-            .state_mut()
-            .model
-            .remote()
-            .send(Command::Locate(2.5));
-        process(&mut engine);
+        harness.state_mut().model.select_beatrice_pattern(5);
         harness.run();
         assert!(harness.query_by_label("Chord wheel").is_none());
         harness.get_by_label_contains("Beatrice's key").click();
         harness.run();
-        assert_eq!(harness.state().tool_bar.beatrice.pattern, 5);
         let wheel = harness.get_by_label("Chord wheel").rect();
         let g = wheel.center() + vec2(40.0 * 0.5, -40.0 * 0.75_f32.sqrt());
         harness.hover_at(g);
@@ -1946,6 +1937,27 @@ pub(crate) mod tests {
             (7, false),
             "G set on the shown pattern"
         );
+    }
+
+    #[test]
+    fn pattern_change_remarks_the_wheel() {
+        let mut engine = None;
+        let mut harness = harness(&mut engine, UiState::default());
+        let g = cleo_model::Step {
+            key: 7,
+            minor: false,
+            octave: false,
+        };
+        harness.state_mut().model.set_beatrice_step(4, 0, g);
+        harness.get_by_label_contains("Beatrice's key").click();
+        harness.run();
+        let marked = |harness: &Harness<'_, App>| harness.get_by_label("Chord wheel").value();
+        assert_eq!(marked(&harness).as_deref(), Some("Step 1: C"));
+        harness.get_by_label("First digit 2").click();
+        harness.run();
+        assert_eq!(harness.state().model.song().beatrice.pattern, 4);
+        assert_eq!(marked(&harness).as_deref(), Some("Step 1: G"), "A21's");
+        assert_eq!(harness.state().model.owner(), Some(Owner::Beatrice));
     }
 
     #[test]

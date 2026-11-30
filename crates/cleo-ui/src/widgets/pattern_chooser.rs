@@ -20,6 +20,22 @@ const COLUMNS: [(&str, &str, u8); 3] = [
     (keys::PATTERN_SECOND_DIGIT, "digit", 1),
 ];
 
+/// Whose patterns: a module's, or Beatrice's, whose selection shows as playing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Chooser {
+    Module(NodeId),
+    Beatrice,
+}
+
+impl Chooser {
+    fn owner(self) -> Owner {
+        match self {
+            Self::Module(uid) => Owner::Module(uid),
+            Self::Beatrice => Owner::Beatrice,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Layout {
     /// Letters A–D and two digits 1–4 under the name, Clear and Restore below them.
@@ -51,11 +67,11 @@ pub fn pattern_chooser(
     ui: &mut Ui,
     model: &mut Model,
     strings: &Strings,
-    uid: NodeId,
+    chooser: Chooser,
     layout: Layout,
 ) -> Response {
-    let id = ui.make_persistent_id(("pattern chooser", uid));
-    let shown = shown(ui, model, uid, id);
+    let id = ui.make_persistent_id(("pattern chooser", chooser));
+    let shown = shown(ui, model, chooser, id);
     let mut selected = None;
     let mut clear = false;
     let mut restore = false;
@@ -124,28 +140,52 @@ pub fn pattern_chooser(
         .iter()
         .any(|response| response.clicked() || response.has_focus())
     {
-        model.set_owner(Some(Owner::Module(uid)));
+        model.set_owner(Some(chooser.owner()));
     }
     if let Some(pattern) = selected {
-        model.select_pattern(uid, pattern);
-        let now = ui.input(|input| input.time);
-        ui.data_mut(|data| data.insert_temp(id, Some((pattern, now))));
+        select(ui, model, chooser, id, pattern);
     }
-    if clear {
-        model.clear_pattern(uid, shown.playing);
+    match (chooser, clear, restore) {
+        (Chooser::Module(uid), true, _) => model.clear_pattern(uid, shown.playing),
+        (Chooser::Module(uid), _, true) => model.reset_pattern(uid, shown.playing),
+        (Chooser::Beatrice, true, _) => model.clear_beatrice_pattern(shown.playing),
+        (Chooser::Beatrice, _, true) => model.reset_beatrice_pattern(shown.playing),
+        _ => {}
     }
-    if restore {
-        model.reset_pattern(uid, shown.playing);
-    }
-    let track = model.song().track(uid).name.clone();
+    let track = match chooser {
+        Chooser::Module(uid) => model.song().track(uid).name.clone(),
+        Chooser::Beatrice => strings.get(keys::BEATRICE),
+    };
     let label = strings.format(keys::PATTERN_CHOOSER, &[("track", track.into())]);
     let response = inner.response;
     response.widget_info(|| WidgetInfo::labeled(Role::Group, true, &label));
     response
 }
 
+fn select(ui: &Ui, model: &mut Model, chooser: Chooser, id: egui::Id, pattern: u8) {
+    match chooser {
+        Chooser::Module(uid) => {
+            model.select_pattern(uid, pattern);
+            let now = ui.input(|input| input.time);
+            ui.data_mut(|data| data.insert_temp(id, Some((pattern, now))));
+        }
+        Chooser::Beatrice => model.select_beatrice_pattern(pattern),
+    }
+}
+
 /// What the engine published, or the pattern just selected until the engine publishes it.
-fn shown(ui: &Ui, model: &mut Model, uid: NodeId, id: egui::Id) -> Shown {
+fn shown(ui: &Ui, model: &mut Model, chooser: Chooser, id: egui::Id) -> Shown {
+    let uid = match chooser {
+        Chooser::Module(uid) => uid,
+        // shortcut: her selection shows as playing until her engine part publishes what plays.
+        Chooser::Beatrice => {
+            return Shown {
+                playing: model.song().beatrice.pattern,
+                queued: None,
+                blink: false,
+            };
+        }
+    };
     let values = (model.values(StripId::Node(uid))).expect("a track's strip");
     let (mut playing, mut queued) = (values.pattern(), values.queued());
     let now = ui.input(|input| input.time);

@@ -321,6 +321,7 @@ struct BeatriceFile {
     /// The patterns that differ from C major's, eight steps of key, minor and octave.
     patterns: BTreeMap<u8, Vec<(u8, bool, bool)>>,
     score: BTreeMap<u16, u8>,
+    pattern: u8,
 }
 
 #[derive(Default, Serialize, Deserialize)]
@@ -943,6 +944,7 @@ impl From<&Beatrice> for BeatriceFile {
             score: (beatrice.score.iter().enumerate())
                 .filter_map(|(bar, pattern)| Some((bar as u16, (*pattern)?)))
                 .collect(),
+            pattern: beatrice.pattern,
         }
     }
 }
@@ -963,6 +965,7 @@ impl From<&BeatriceFile> for Beatrice {
         for (bar, pattern) in file.score.range(..BARS as u16) {
             beatrice.score[usize::from(*bar)] = Some((*pattern).min(PATTERNS - 1));
         }
+        beatrice.pattern = file.pattern.min(PATTERNS - 1);
         beatrice
     }
 }
@@ -1127,6 +1130,7 @@ pub(crate) mod tests {
             octave: true,
         };
         song.beatrice.score[0] = Some(63);
+        song.beatrice.pattern = 5;
         song.routing.outputs.insert(2, (StripId::Node(effect), 1));
         song.routing.input_gains.insert(1, 0.25);
         song
@@ -1240,7 +1244,7 @@ pub(crate) mod tests {
                 state: (params: { "level": 7.5 }),
             )],
             master: (strip: (pan: 0)),
-            beatrice: (patterns: { 1: [(30, true, false)] }),
+            beatrice: (patterns: { 1: [(30, true, false)] }, pattern: 64),
         )"#;
         let (song, unknown) = read(text);
         assert_eq!(unknown, Vec::<String>::new());
@@ -1265,6 +1269,7 @@ pub(crate) mod tests {
             minor: true,
             octave: false,
         };
+        expected.beatrice.pattern = 63;
         assert_eq!(song, expected);
     }
 

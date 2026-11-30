@@ -651,6 +651,8 @@ impl Model {
             }
             // shortcut: the song's alone until Beatrice's engine part (her module's step) sends it.
             Edit::Beatrice(mut beatrice) => {
+                // Her selection is not an undo step.
+                beatrice.pattern = self.song.beatrice.pattern;
                 std::mem::swap(&mut self.song.beatrice, &mut beatrice);
                 Edit::Beatrice(beatrice)
             }
@@ -675,6 +677,7 @@ impl Model {
                 mut beatrice,
                 mut bar_lengths,
             } => {
+                beatrice.pattern = self.song.beatrice.pattern;
                 std::mem::swap(&mut self.song.beatrice, &mut beatrice);
                 let timeline = &mut self.song.transport.timeline;
                 std::mem::swap(&mut timeline.bar_lengths, &mut *bar_lengths);
@@ -711,6 +714,34 @@ impl Model {
         self.write_patterns(name, uid, index..=index, |module, index| {
             module.factory_pattern(index)
         });
+    }
+
+    /// Every step C minor at octave 0.
+    pub fn clear_beatrice_pattern(&mut self, index: u8) {
+        let name = StepName {
+            key: undo::CLEAR_PATTERN,
+            pattern: Some(index),
+            count: None,
+            line: None,
+        };
+        self.write_chords(name, index, CLEARED_CHORDS);
+    }
+
+    /// Every step C major at octave 0.
+    pub fn reset_beatrice_pattern(&mut self, index: u8) {
+        let name = StepName {
+            key: undo::RESET_PATTERN,
+            pattern: Some(index),
+            count: None,
+            line: None,
+        };
+        self.write_chords(name, index, [BeatriceStep::default(); 8]);
+    }
+
+    fn write_chords(&mut self, name: StepName, index: u8, steps: [BeatriceStep; 8]) {
+        let mut beatrice = self.song.beatrice.clone();
+        beatrice.patterns[usize::from(index)] = steps;
+        self.named_step(name, Edit::Beatrice(Box::new(beatrice)));
     }
 
     pub fn clear_all_patterns(&mut self, uid: NodeId) {
@@ -750,28 +781,39 @@ impl Model {
     /// Copies the owner's current pattern `pattern`; false, copying nothing, for a module without
     /// patterns.
     pub fn copy(&mut self, pattern: u8) -> bool {
-        if let Some(Owner::Module(uid)) = self.owner
-            && let Some(copied) = self.song.track(uid).module.pattern(pattern)
-        {
-            self.clipboard = Some(Item::Pattern(copied));
-            return true;
+        let copied = match self.owner {
+            Some(Owner::Module(uid)) => {
+                (self.song.track(uid).module.pattern(pattern)).map(Item::Pattern)
+            }
+            Some(Owner::Beatrice) => Some(Item::Chords(
+                self.song.beatrice.patterns[usize::from(pattern)],
+            )),
+            _ => None,
+        };
+        let some = copied.is_some();
+        if some {
+            self.clipboard = copied;
         }
-        false
+        some
     }
 
     /// Copies the owner's current pattern and clears it as one step; false as `copy`.
     pub fn cut(&mut self, pattern: u8) -> bool {
         let copied = self.copy(pattern);
-        if copied && let Some(Owner::Module(uid)) = self.owner {
-            let name = StepName {
-                key: undo::CUT,
-                pattern: None,
-                count: None,
-                line: None,
-            };
-            self.write_patterns(name, uid, pattern..=pattern, |module, _| {
-                module.cleared_pattern()
-            });
+        let name = StepName {
+            key: undo::CUT,
+            pattern: None,
+            count: None,
+            line: None,
+        };
+        match self.owner {
+            Some(Owner::Module(uid)) if copied => {
+                self.write_patterns(name, uid, pattern..=pattern, |module, _| {
+                    module.cleared_pattern()
+                });
+            }
+            Some(Owner::Beatrice) => self.write_chords(name, pattern, CLEARED_CHORDS),
+            _ => {}
         }
         copied
     }
@@ -782,7 +824,8 @@ impl Model {
             (Some(Item::Pattern(pasted)), Some(Owner::Module(uid))) => {
                 self.song.track(uid).module.accepts(pasted)
             }
-            (Some(Item::Bars(_) | Item::Sequence(_)), Some(Owner::Bars))
+            (Some(Item::Chords(_)), Some(Owner::Beatrice))
+            | (Some(Item::Bars(_) | Item::Sequence(_)), Some(Owner::Bars))
             | (Some(Item::Notes(_)), Some(Owner::Notes))
             | (Some(Item::Lane { .. }), Some(Owner::Lane)) => true,
             _ => false,
@@ -791,11 +834,24 @@ impl Model {
 
     /// Writes the item into the owner's current pattern as one step that stores the index.
     pub fn paste(&mut self, pattern: u8) {
-        if let (true, Some(Owner::Module(uid))) = (self.can_paste(), self.owner)
-            && let Some(Item::Pattern(pasted)) = self.clipboard.clone()
-        {
-            let patterns = vec![(pattern, pasted)];
-            self.step(undo::PASTE, Edit::Patterns { uid, patterns });
+        if !self.can_paste() {
+            return;
+        }
+        match (self.clipboard.clone(), self.owner) {
+            (Some(Item::Pattern(pasted)), Some(Owner::Module(uid))) => {
+                let patterns = vec![(pattern, pasted)];
+                self.step(undo::PASTE, Edit::Patterns { uid, patterns });
+            }
+            (Some(Item::Chords(steps)), _) => {
+                let name = StepName {
+                    key: undo::PASTE,
+                    pattern: None,
+                    count: None,
+                    line: None,
+                };
+                self.write_chords(name, pattern, steps);
+            }
+            _ => {}
         }
     }
 
@@ -848,7 +904,7 @@ impl Model {
                     .collect();
                 (bars, copied)
             }
-            Item::Pattern(_) | Item::Notes(_) | Item::Lane { .. } => return None,
+            Item::Pattern(_) | Item::Chords(_) | Item::Notes(_) | Item::Lane { .. } => return None,
         };
         let colours = pasted.rows.iter_mut().flat_map(|(_, row)| &mut row.colours);
         for bar in colours.filter(|bar| bar.is_none()) {
@@ -1402,6 +1458,13 @@ impl Model {
         self.edits += 1;
     }
 
+    /// Not an undo step.
+    pub fn select_beatrice_pattern(&mut self, pattern: u8) {
+        // shortcut: sends nothing until Beatrice's engine part (her module's step) plays it.
+        self.song.beatrice.pattern = pattern.min(PATTERNS - 1);
+        self.edits += 1;
+    }
+
     // shortcut: the song's alone until Beatrice's engine part (her module's step) sends it.
     pub fn set_beatrice_step(&mut self, pattern: usize, step: usize, value: BeatriceStep) {
         self.song.beatrice.patterns[pattern][step] = value;
@@ -1417,6 +1480,12 @@ impl Model {
         }
     }
 }
+
+const CLEARED_CHORDS: [BeatriceStep; 8] = [BeatriceStep {
+    key: 0,
+    minor: true,
+    octave: false,
+}; 8];
 
 /// The pattern notes of the bars no sequence plays, a step a tick at 4 ticks a quarter, cut at
 /// the bars' end.
@@ -2392,6 +2461,83 @@ mod tests {
         assert_eq!(
             model.redo_name().map(|name| name.key),
             Some(undo::CLEAR_ALL_PATTERNS)
+        );
+    }
+
+    #[test]
+    fn undo_and_redo_of_beatrices_clear_and_restore() {
+        let (mut model, _) = probe_model();
+        let g = BeatriceStep {
+            key: 7,
+            minor: false,
+            octave: true,
+        };
+        model.set_beatrice_step(3, 0, g);
+        model.clear_beatrice_pattern(3);
+        assert_eq!(model.song().beatrice.patterns[3], CLEARED_CHORDS);
+        model.select_beatrice_pattern(9);
+        model.undo();
+        assert_eq!(model.song().beatrice.patterns[3][0], g);
+        assert_eq!(model.song().beatrice.pattern, 9, "the selection is no step");
+        model.redo();
+        assert_eq!(model.song().beatrice.patterns[3], CLEARED_CHORDS);
+        model.reset_beatrice_pattern(3);
+        assert_eq!(
+            model.song().beatrice.patterns[3],
+            [BeatriceStep::default(); 8]
+        );
+        assert_eq!(
+            model.undo_name(),
+            Some(StepName {
+                key: undo::RESET_PATTERN,
+                pattern: Some(3),
+                count: None,
+                line: None,
+            }),
+        );
+        model.undo();
+        assert_eq!(model.song().beatrice.patterns[3], CLEARED_CHORDS);
+        model.redo();
+        assert_eq!(
+            model.song().beatrice.patterns[3],
+            [BeatriceStep::default(); 8]
+        );
+    }
+
+    #[test]
+    fn beatrices_selection_is_saved_and_loaded() {
+        let (mut model, _) = probe_model();
+        model.select_beatrice_pattern(70);
+        assert!(model.modified());
+        assert_eq!(model.undo_name(), None, "not an undo step");
+        let text = crate::file::song_to_ron(model.song(), &BTreeMap::new());
+        let (loaded, _) =
+            crate::file::song_from_ron(Path::new("song.cleo"), &text, |_| Ok(None)).unwrap();
+        assert_eq!(loaded.beatrice.pattern, 63);
+    }
+
+    #[test]
+    fn beatrices_pattern_cuts_and_pastes_only_into_her() {
+        let (mut model, uid) = probe_model();
+        let em = BeatriceStep {
+            key: 4,
+            minor: true,
+            octave: false,
+        };
+        model.set_beatrice_step(1, 2, em);
+        model.set_owner(Some(Owner::Beatrice));
+        assert!(model.cut(1));
+        assert_eq!(model.song().beatrice.patterns[1], CLEARED_CHORDS);
+        model.set_owner(Some(Owner::Module(uid)));
+        assert!(!model.can_paste(), "a module takes no chords");
+        model.set_owner(Some(Owner::Beatrice));
+        model.paste(6);
+        assert_eq!(model.song().beatrice.patterns[6][2], em);
+        assert_eq!(model.undo_name().map(|name| name.key), Some(undo::PASTE));
+        model.undo();
+        assert_eq!(
+            model.song().beatrice.patterns[6],
+            [BeatriceStep::default(); 8]
         );
     }
 
