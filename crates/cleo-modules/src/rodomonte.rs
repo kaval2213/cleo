@@ -341,7 +341,7 @@ fn heard_hz(omega: f64) -> f64 {
 
 /// The pulse's share of the period at a Width position: at least the original's shortest pulse,
 /// at most half.
-fn width(position: f32, hz: f64) -> f64 {
+pub fn width(position: f32, hz: f64) -> f64 {
     (f64::from(position) / 254.0).max(MIN_PULSE_S * hz).min(0.5)
 }
 

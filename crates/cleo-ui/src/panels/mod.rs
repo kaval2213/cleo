@@ -1,11 +1,155 @@
-//! Each module type's panel, the rack's body below its header.
+//! Each module type's panel, the rack's body below its header: its groups left to right in one
+//! row, scrolled horizontally when wider than the rack.
 
+mod rodomonte;
+
+use crate::editors::step_roll::StepRoll;
 use crate::strings::Strings;
+use crate::widgets::{self, Param, Size};
 use cleo_engine::NodeId;
 use cleo_model::Model;
-use egui::Ui;
+use egui::{Align, Frame, Label, Layout, Role, ScrollArea, Ui, UiBuilder, vec2};
+use std::collections::HashMap;
 
-/// The module's panel by its type's id; a type without one draws nothing.
-pub(crate) fn panel(_ui: &mut Ui, _model: &mut Model, _strings: &Strings, _uid: NodeId) {
-    // shortcut: no module type has a panel yet; the first one adds the match on the type's id.
+/// A knob's column, its label wrapping under it.
+const KNOB_COLUMN: f32 = 56.0;
+
+/// What the panels keep between frames, by module.
+#[derive(Default)]
+pub(crate) struct Panels {
+    step_rolls: HashMap<NodeId, StepRoll>,
+}
+
+/// The module's panel by its type's id, a type without one drawing nothing; whether a
+/// Shift+click asks for the module's current pattern in the piano roll.
+pub(crate) fn panel(
+    ui: &mut Ui,
+    model: &mut Model,
+    strings: &Strings,
+    panels: &mut Panels,
+    uid: NodeId,
+) -> bool {
+    let draw: fn(&mut Ui, &mut Model, &Strings, &mut Panels, NodeId) -> bool =
+        match model.song().track(uid).module.module_type().id {
+            "rodomonte" => rodomonte::panel,
+            _ => return false,
+        };
+    ScrollArea::horizontal()
+        .id_salt(("panel", uid))
+        .show(ui, |ui| {
+            ui.horizontal_top(|ui| draw(ui, model, strings, panels, uid))
+                .inner
+        })
+        .inner
+}
+
+/// A group: its title above a frame holding `content` in a row, one AccessKit group node
+/// named by the title.
+fn group<R>(ui: &mut Ui, title: &str, content: impl FnOnce(&mut Ui) -> R) -> R {
+    let builder = UiBuilder::new()
+        .layout(Layout::top_down(Align::Min))
+        .accessibility_role(Role::Group)
+        .accessibility_label(title);
+    ui.scope_builder(builder, |ui| {
+        ui.label(title);
+        Frame::group(ui.style())
+            .show(ui, |ui| ui.horizontal_top(content).inner)
+            .inner
+    })
+    .inner
+}
+
+/// The index of the module's parameter of that id.
+fn index(model: &Model, uid: NodeId, id: &str) -> usize {
+    let params = model.song().track(uid).module.module_type().params;
+    (params.iter().position(|desc| desc.id == id)).unwrap_or_else(|| panic!("a parameter {id}"))
+}
+
+/// The module parameter of that id, in the group titled `group`.
+fn param<'a>(model: &Model, uid: NodeId, id: &str, group: &'a str) -> Param<'a> {
+    Param::module(uid, index(model, uid, id), Some(group))
+}
+
+/// A 32-point knob with its name under it.
+fn knob(ui: &mut Ui, model: &mut Model, strings: &Strings, param: Param<'_>) {
+    let layout = Layout::top_down(Align::Center);
+    ui.allocate_ui_with_layout(vec2(KNOB_COLUMN, 0.0), layout, |ui| {
+        widgets::knob(ui, model, strings, param, Size::Medium);
+        let desc = widgets::desc_of(model.song(), param.strip, param.control);
+        ui.add(Label::new(strings.get(desc.name)).wrap());
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::App;
+    use crate::state::UiState;
+    use cleo_engine::{Engine, EngineSetup};
+    use cleo_model::{FilePreferences, Model, Song};
+    use cleo_modules::{MODULE_TYPES, ModuleState};
+    use egui::{Role, vec2};
+    use egui_kittest::Harness;
+    use egui_kittest::kittest::{NodeT, Queryable};
+
+    /// A track of each module type but the test modules, the rack wide enough for any panel.
+    fn harness(engine: &mut Option<Engine>) -> Harness<'static, App> {
+        let mut song = Song::new(120);
+        for module_type in MODULE_TYPES.iter().filter(|t| !t.id.starts_with("probe")) {
+            let module = ModuleState::new(module_type.id).unwrap();
+            song.add(module, module_type.id);
+        }
+        let setup = EngineSetup {
+            fs: 48000.0,
+            max_block: 256,
+            driver_inputs: 0,
+            driver_outputs: 2,
+            workers: 0,
+            realtime: false,
+        };
+        let (model, built) = Model::new(song, setup);
+        *engine = Some(built);
+        let preferences = FilePreferences {
+            tempo: 120,
+            autoplay: false,
+            save_mode: None,
+        };
+        let mut state = UiState::default();
+        state.bottom.shown = false;
+        state.browser.shown = false;
+        state.rack.size = 1800.0;
+        let mut harness = Harness::builder()
+            .with_size(vec2(1900.0, 2400.0))
+            .build_eframe(|cc| App::new(&cc.egui_ctx, model, preferences, state));
+        harness.run();
+        harness
+    }
+
+    #[test]
+    fn every_control_shows_once_under_its_group() {
+        let mut engine = None;
+        let harness = harness(&mut engine);
+        for module_type in MODULE_TYPES.iter().filter(|t| !t.id.starts_with("probe")) {
+            for desc in module_type.params {
+                let control = crate::Strings::english().get(desc.name);
+                let named = |label: &str| {
+                    label.starts_with(&format!("{} · ", module_type.id))
+                        && label.ends_with(&format!(" · {control}"))
+                };
+                let found: Vec<_> = (harness.get_all_by_role(Role::Slider))
+                    .filter(|node| node.accesskit_node().label().is_some_and(|l| named(&l)))
+                    .collect();
+                assert_eq!(found.len(), 1, "{} {}", module_type.id, desc.id);
+                let label = found[0].accesskit_node().label().unwrap();
+                let group = label.split(" · ").nth(1).expect("a group");
+                let mut parent = found[0].parent();
+                while let Some(node) = parent.filter(|node| {
+                    (node.accesskit_node().role() != Role::Group)
+                        || (node.accesskit_node().label().as_deref() != Some(group))
+                }) {
+                    parent = node.parent();
+                }
+                assert!(parent.is_some(), "{label} under the group {group}");
+            }
+        }
+    }
 }

@@ -1,9 +1,10 @@
-//! The main window over a new song of Probe tracks, its engine run a block a frame with no
-//! audio device. The song starts modified, so closing the window asks "save first". Open… and
-//! Keys… stand for the menu bar, New scope for View's item over the master; the first track is
-//! the focused editor, so a copy names its pattern on the system clipboard. A knob a parameter and a row of the other controls over
-//! the first track, with a latch keyboard, the two layouts of the pattern chooser and the preset
-//! chooser, stand for the rack's panels.
+//! The main window over a new song of two Probe tracks and a Rodomonte track, its engine run a
+//! block a frame with no audio device. The song starts modified, so closing the window asks
+//! "save first". Open… and Keys… stand for the menu bar, New scope for View's item over the
+//! master; the first track is the focused editor, so a copy names its pattern on the system
+//! clipboard. A knob a parameter and a row of the other controls over the first track, with a
+//! latch keyboard, the two layouts of the pattern chooser and the preset chooser, stand for the
+//! panels Probe has not; Rodomonte's panel is in the rack.
 
 use cleo_engine::{Engine, EngineSetup, StripId, TapPoint};
 use cleo_model::clipboard::Owner;
@@ -100,6 +101,7 @@ fn main() -> eframe::Result {
     for name in ["Probe 1", "Probe 2"] {
         song.add(ModuleState::new("probe").expect("the test module"), name);
     }
+    song.add(ModuleState::new("rodomonte").expect("Rodomonte"), "Bass");
     let setup = EngineSetup {
         fs: 48000.0,
         max_block: BLOCK,

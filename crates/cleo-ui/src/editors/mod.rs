@@ -8,7 +8,7 @@ mod gestures;
 pub mod note_roll;
 pub(crate) mod piano_roll;
 mod scroll_bar;
-pub mod step_roll;
+pub(crate) mod step_roll;
 pub(crate) mod track_view;
 
 use crate::dialogs::note_name;

@@ -1465,6 +1465,11 @@ impl eframe::App for App {
         if let Some((module_type, index)) = asked.dropped {
             self.add_module(module_type, index);
         }
+        if let Some(uid) = asked.piano_roll {
+            let index = self.model.song().track(uid).pattern;
+            self.piano_roll.show(Target::Pattern { uid, index }, None);
+            (self.state.tab, self.state.bottom.shown) = (Tab::PianoRoll, true);
+        }
         if let Some(module_type) = browsed.added {
             self.add_module(module_type, self.model.song().tracks.len());
         }

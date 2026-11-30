@@ -1,7 +1,7 @@
 //! The rack: every track's panel in the song's order, stacked and scrolled vertically.
 
 use crate::file_dialog::Mode;
-use crate::panels;
+use crate::panels::{self, Panels};
 use crate::strings::Strings;
 use crate::theme;
 use crate::widgets::{self, ModuleDrag};
@@ -19,6 +19,7 @@ pub(crate) struct Rack {
     offset: f32,
     /// Scrolled into view when next drawn.
     pub(crate) scroll_to: Option<NodeId>,
+    panels: Panels,
 }
 
 /// What the window does for the rack.
@@ -27,6 +28,8 @@ pub(crate) struct Asked {
     pub(crate) preset_file: Option<(NodeId, Mode)>,
     /// A module type dropped before the track at the index.
     pub(crate) dropped: Option<(&'static ModuleType, usize)>,
+    /// The module whose current pattern a Shift+click asks for in the piano roll.
+    pub(crate) piano_roll: Option<NodeId>,
 }
 
 /// The rack's selection, which is also the clipboard's owner.
@@ -63,7 +66,9 @@ pub(crate) fn show(
                     ui.set_width(ui.available_width());
                     let file = header(ui, model, strings, uid);
                     asked.preset_file = asked.preset_file.or(file.map(|mode| (uid, mode)));
-                    panels::panel(ui, model, strings, uid);
+                    if panels::panel(ui, model, strings, &mut rack.panels, uid) {
+                        asked.piano_roll = Some(uid);
+                    }
                 });
                 let rect = frame.response.rect;
                 // The clip: a panel scrolled out lies under the other panels.

@@ -7,7 +7,7 @@ mod rodomonte;
 
 #[cfg(any(test, feature = "test-module"))]
 pub use probe::{ProbeEffectState, ProbeState};
-pub use rodomonte::{RodomontePattern, RodomonteState};
+pub use rodomonte::{RodomontePattern, RodomonteState, width as rodomonte_width};
 
 use cleo_module::{Module, ModuleType, ParamDesc, SampleData, Setup};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
