@@ -51,9 +51,9 @@ pub(crate) static ANGELICA: ModuleType = ModuleType {
 
 pub const STEPS: usize = 16;
 /// A chord's rows are scale degrees 0–7.
-const ROWS: u8 = 8;
+pub const ROWS: u8 = 8;
 /// The transpose's keys: a chord's keys fold into the transpose and the octave above.
-const TRANSPOSE: RangeInclusive<u8> = 24..=96;
+pub const TRANSPOSE: RangeInclusive<u8> = 24..=96;
 /// A row's semitones above the root; the minor scale only under a minor chord of Beatrice's.
 const MAJOR: [u8; ROWS as usize] = [0, 2, 4, 5, 7, 9, 11, 12];
 const MINOR: [u8; ROWS as usize] = [0, 2, 3, 5, 7, 8, 10, 12];
@@ -70,7 +70,7 @@ pub struct Step {
 impl Step {
     /// The step after the chord's last, the chord at step `index`; no chord passes the pattern's
     /// end.
-    fn end(self, index: usize) -> usize {
+    pub fn end(self, index: usize) -> usize {
         index + usize::from(self.length).clamp(1, STEPS - index)
     }
 }
@@ -247,6 +247,11 @@ impl BankOscillator {
         self.leak = [x, y];
         y
     }
+}
+
+/// The width the bank plays at a Width position, of the pulse or of the saw.
+pub fn width(position: f32, pulse: bool) -> f64 {
+    bank_width(f64::from(position) / 254.0, if pulse { 1.0 } else { 0.0 })
 }
 
 /// The bank's clamps on the width: 0.05 to 0.5 where any pulse sounds, 0 to 0.5 for the saw.

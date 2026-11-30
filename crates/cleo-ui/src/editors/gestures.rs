@@ -58,6 +58,19 @@ pub(crate) enum Gesture {
         index: usize,
         from: (u8, f32),
     },
+    /// Angelica's chord, by its start step: its row `index` dragged.
+    ChordRow {
+        start: u16,
+        index: usize,
+    },
+    /// Angelica's chord, by its start step: its start dragged, its end fixed.
+    ChordStart {
+        start: u16,
+    },
+    /// Angelica's chord, by its start step: its end dragged.
+    ChordEnd {
+        start: u16,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -77,7 +90,10 @@ impl Gesture {
             | Self::Paint { .. }
             | Self::Hits { .. }
             | Self::Lines { .. }
-            | Self::StepValue { .. } => None,
+            | Self::StepValue { .. }
+            | Self::ChordRow { .. }
+            | Self::ChordStart { .. }
+            | Self::ChordEnd { .. } => None,
         }
     }
 }
@@ -268,7 +284,10 @@ pub(crate) fn drag(
         | Gesture::Paint { .. }
         | Gesture::Hits { .. }
         | Gesture::Lines { .. }
-        | Gesture::StepValue { .. } => {}
+        | Gesture::StepValue { .. }
+        | Gesture::ChordRow { .. }
+        | Gesture::ChordStart { .. }
+        | Gesture::ChordEnd { .. } => {}
     }
 }
 

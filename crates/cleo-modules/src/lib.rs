@@ -9,7 +9,10 @@ mod rodomonte;
 #[cfg(test)]
 mod test_events;
 
-pub use angelica::{AngelicaPattern, AngelicaState};
+pub use angelica::{
+    AngelicaPattern, AngelicaState, ROWS as ANGELICA_ROWS, Step as AngelicaStep,
+    TRANSPOSE as ANGELICA_TRANSPOSE, width as angelica_width,
+};
 pub use ferrau::{FerrauPattern, FerrauState};
 #[cfg(any(test, feature = "test-module"))]
 pub use probe::{ProbeEffectState, ProbeState};

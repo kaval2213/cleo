@@ -1,27 +1,34 @@
 //! Each module type's panel, the rack's body below its header: its groups left to right in one
 //! row, scrolled horizontally when wider than the rack.
 
+mod angelica;
 mod ferrau;
 mod rodomonte;
 
+use crate::editors::chord_steps::ChordSteps;
 use crate::editors::step_roll::StepRoll;
 use crate::keys;
 use crate::strings::Strings;
 use crate::widgets::{self, Param, Size};
 use cleo_engine::NodeId;
 use cleo_model::Model;
-use egui::{Align, Frame, Label, Layout, Role, ScrollArea, Ui, UiBuilder, vec2};
+use egui::{
+    Align, Frame, Label, Layout, Role, ScrollArea, Sense, Shape, Stroke, Ui, UiBuilder, pos2, vec2,
+};
 use std::collections::HashMap;
 
 /// A knob's column, its label wrapping under it.
 const KNOB_COLUMN: f32 = 56.0;
 /// The step roll's height with its modes and its value lane.
 const ROLL_HEIGHT: f32 = 300.0;
+/// The wave picture's size.
+const PICTURE: egui::Vec2 = vec2(40.0, 16.0);
 
 /// What the panels keep between frames, by module.
 #[derive(Default)]
 pub(crate) struct Panels {
     step_rolls: HashMap<NodeId, StepRoll>,
+    chord_steps: HashMap<NodeId, ChordSteps>,
 }
 
 /// The module's panel by its type's id, a type without one drawing nothing; whether a
@@ -37,6 +44,7 @@ pub(crate) fn panel(
         match model.song().track(uid).module.module_type().id {
             "rodomonte" => rodomonte::panel,
             "ferrau" => ferrau::panel,
+            "angelica" => angelica::panel,
             _ => return false,
         };
     // Its own scope, so that the editors' ids differ between two modules' panels.
@@ -95,6 +103,36 @@ fn knob(ui: &mut Ui, model: &mut Model, strings: &Strings, param: Param<'_>) {
     });
 }
 
+/// Two periods of the saw or the pulse at the width `w` (0 to 0.5): the saw's two ramps fall alike
+/// and step back up at `w` and at the period's end.
+fn wave_picture(ui: &mut Ui, pulse: bool, w: f32) {
+    let (rect, _) = ui.allocate_exact_size(PICTURE, Sense::hover());
+    // One period from 0 to 1, +1 at its start.
+    let period = if pulse {
+        [(0.0, 1.0), (w, 1.0), (w, -1.0), (1.0, -1.0), (1.0, 1.0)]
+    } else {
+        let fall = 2.0 + 4.0 * w;
+        [
+            (0.0, 1.0),
+            (w, 1.0 - fall * w),
+            (w, 1.0),
+            (1.0, 1.0 - fall * (1.0 - w)),
+            (1.0, 1.0),
+        ]
+    };
+    let low = period.iter().map(|&(_, y)| y).fold(1.0, f32::min);
+    let points = (0..2)
+        .flat_map(|repeat| period.map(|(x, y)| (x + repeat as f32, y)))
+        .map(|(x, y)| {
+            let across = rect.left() + rect.width() * x / 2.0;
+            let up = (y - low) / (1.0 - low);
+            pos2(across, rect.bottom() - rect.height() * up)
+        })
+        .collect();
+    let stroke = Stroke::new(1.0, ui.visuals().text_color());
+    ui.painter().add(Shape::line(points, stroke));
+}
+
 #[cfg(test)]
 mod tests {
     use crate::App;
@@ -108,9 +146,8 @@ mod tests {
     use egui_kittest::kittest::{NodeT, Queryable};
 
     /// The types whose panel is drawn: not the test modules.
-    // shortcut: Angelica's panel is the next step; drop its id here with it.
     fn with_panels() -> impl Iterator<Item = &'static &'static ModuleType> {
-        (MODULE_TYPES.iter()).filter(|t| (!t.id.starts_with("probe")) && (t.id != "angelica"))
+        (MODULE_TYPES.iter()).filter(|t| !t.id.starts_with("probe"))
     }
 
     /// A track of each module type with a panel, the rack wide enough for any panel.

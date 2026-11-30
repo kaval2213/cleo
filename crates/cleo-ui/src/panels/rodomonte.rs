@@ -1,6 +1,6 @@
 //! Rodomonte's panel: Pattern, Notes, Oscillator, Amplifier, Filter, Filter envelope.
 
-use super::{Panels, ROLL_HEIGHT, group, index, knob, param, pattern_group};
+use super::{Panels, ROLL_HEIGHT, group, index, knob, param, pattern_group, wave_picture};
 use crate::dialogs::note_name;
 use crate::editors::step_roll::{self, ROWS, StepRoll};
 use crate::strings::Strings;
@@ -8,10 +8,9 @@ use crate::{keys, widgets};
 use cleo_engine::NodeId;
 use cleo_model::Model;
 use cleo_modules::{Pattern, PatternNotes, rodomonte_width};
-use egui::{Align, Layout, Role, Sense, Shape, Stroke, Ui, UiBuilder, pos2, vec2};
+use egui::{Align, Layout, Role, Ui, UiBuilder};
 
 const OCTAVES: u8 = 4;
-const PICTURE: egui::Vec2 = vec2(40.0, 16.0);
 
 pub(super) fn panel(
     ui: &mut Ui,
@@ -31,7 +30,10 @@ pub(super) fn panel(
     group(ui, &title, |ui| {
         ui.vertical(|ui| {
             widgets::switch(ui, model, strings, param(model, uid, "wave", &title));
-            wave_picture(ui, model, uid);
+            let params = model.song().track(uid).module.params();
+            let pulse = params[index(model, uid, "wave")] >= 0.5;
+            let width = rodomonte_width(params[index(model, uid, "width")], 0.0);
+            wave_picture(ui, pulse, width as f32);
         });
         knob(ui, model, strings, param(model, uid, "width", &title));
     });
@@ -82,38 +84,6 @@ fn octave_switch(ui: &mut Ui, model: &mut Model, strings: &Strings, uid: NodeId)
     if let Some(pattern) = chosen.inner {
         model.set_pattern(uid, index, Pattern::Rodomonte(pattern));
     }
-}
-
-/// Two periods of the chosen wave at the current Width.
-fn wave_picture(ui: &mut Ui, model: &Model, uid: NodeId) {
-    let (rect, _) = ui.allocate_exact_size(PICTURE, Sense::hover());
-    let params = model.song().track(uid).module.params();
-    let pulse = params[index(model, uid, "wave")] >= 0.5;
-    let w = rodomonte_width(params[index(model, uid, "width")], 0.0) as f32;
-    // One period from 0 to 1, +1 at its start.
-    let period = if pulse {
-        [(0.0, 1.0), (w, 1.0), (w, -1.0), (1.0, -1.0), (1.0, 1.0)]
-    } else {
-        let fall = 2.0 + 4.0 * w;
-        [
-            (0.0, 1.0),
-            (w, 1.0 - fall * w),
-            (w, 1.0),
-            (1.0, 1.0 - fall * (1.0 - w)),
-            (1.0, 1.0),
-        ]
-    };
-    let low = period.iter().map(|&(_, y)| y).fold(1.0, f32::min);
-    let points = (0..2)
-        .flat_map(|repeat| period.map(|(x, y)| (x + repeat as f32, y)))
-        .map(|(x, y)| {
-            let across = rect.left() + rect.width() * x / 2.0;
-            let up = (y - low) / (1.0 - low);
-            pos2(across, rect.bottom() - rect.height() * up)
-        })
-        .collect();
-    let stroke = Stroke::new(1.0, ui.visuals().text_color());
-    ui.painter().add(Shape::line(points, stroke));
 }
 
 #[cfg(test)]
