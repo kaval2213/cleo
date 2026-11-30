@@ -51,6 +51,11 @@ piano-lane = { $track } · { $lane }
 piano-lanes = Lane
 piano-lane-none = None
 piano-mixer-automation = Mixer automation
+piano-messages = MIDI messages
+piano-controller = Controller { $number }
+piano-other-controller = Other controller
+piano-bend = Pitch bend
+piano-pressure = Channel pressure
 piano-selection = { $count ->
     [one] 1 note, { $low }
    *[other] { $count } notes, { $low } to { $high }

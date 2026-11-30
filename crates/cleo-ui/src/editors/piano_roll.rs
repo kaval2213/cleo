@@ -21,6 +21,7 @@ use cleo_model::clipboard::Owner;
 use cleo_model::undo::{self, StepName};
 use cleo_model::{Model, Song, Track};
 use cleo_modules::{PATTERNS, PatternNote, PatternNotes};
+use control_lane::{Chosen, Message, Shown};
 use egui::{
     Align2, ComboBox, FontId, Id, Key, Pos2, Rect, Response, ScrollArea, Sense, Stroke, Ui,
     UiBuilder, Vec2, WidgetInfo, accesskit::Role, pos2, vec2,
@@ -153,6 +154,16 @@ fn track(song: &Song, uid: NodeId) -> Option<&Track> {
 
 fn sequence(track: &Track, first_bar: u16) -> Option<&Sequence> {
     (track.sequences.iter()).find(|sequence| sequence.first_bar() == first_bar)
+}
+
+/// The track's sequences with `written` in place of the one at its first bar.
+fn with_sequence(track: &Track, written: Sequence) -> Vec<Sequence> {
+    let mut sequences = track.sequences.clone();
+    let first_bar = written.first_bar();
+    if let Some(sequence) = (sequences.iter_mut()).find(|held| held.first_bar() == first_bar) {
+        *sequence = written;
+    }
+    sequences
 }
 
 /// A target's notes as a sequence the tools edit, and what bounds them.
@@ -700,13 +711,7 @@ impl Commit {
                     .collect();
                 let written =
                     Sequence::new(first_bar, sequence.bars(), sequence.resolution(), events);
-                let mut sequences = track.sequences.clone();
-                if let Some(sequence) =
-                    (sequences.iter_mut()).find(|held| held.first_bar() == first_bar)
-                {
-                    *sequence = written;
-                }
-                model.edit_sequences(uid, self.name, sequences);
+                model.edit_sequences(uid, self.name, with_sequence(track, written));
             }
             Target::Pattern { uid, index } => {
                 let Some(held) = track.module.pattern(index) else {
@@ -1170,7 +1175,7 @@ fn below(
     (song, strings): (&Song, &Strings),
     view: &mut PianoRoll,
     shown: (Target, &Sequence, Scale),
-    control: Option<(StripId, Control)>,
+    control: Option<Shown>,
     (top, [column, notes, lane, control_rect]): (f32, [Rect; 4]),
     transport: &TransportValues,
 ) -> Below {
@@ -1192,11 +1197,11 @@ fn below(
     let (drawn, drawing) = match control {
         Some(control) => {
             let (_, sequence, scale) = shown;
-            let span = control_lane::Span::new(sequence, scale.zoom.bar);
+            let span = control_lane::Span::new(control, sequence, scale, view.grid);
             let gesture = (&mut view.lanes, view.tool);
-            let scroll = (span, view.offset.x);
             let rects = beside(control_rect);
-            control_lane::show(ui, (song, strings), gesture, rects, control, scroll)
+            let lane = (control, span);
+            control_lane::show(ui, (song, strings), gesture, rects, lane, view.offset.x)
         }
         None => (false, None),
     };
@@ -1231,20 +1236,24 @@ fn areas(ui: &Ui, full: Rect, key_width: f32, (velocity, control): (bool, bool))
     [notes, lane, control, buttons]
 }
 
-/// The control lane's strip and control: a lane target's, else the chooser's while the shown
-/// strip has it.
-fn shown_lane(
-    song: &Song,
-    target: Option<Target>,
-    chosen: Option<Control>,
-) -> Option<(StripId, Control)> {
-    match target? {
-        Target::Lane { strip, control } => Some((strip, control)),
-        target => {
+/// What the control lane shows: a lane target's lane, else the chooser's pick while the shown
+/// strip has the control, or the shown sequence its messages.
+fn shown_lane(song: &Song, target: Option<Target>, chosen: Option<Chosen>) -> Option<Shown> {
+    match (target?, chosen) {
+        (Target::Lane { strip, control }, _) => Some(Shown::Lane(strip, control)),
+        (target, Some(Chosen::Strip(control))) => {
             let strip = target.strip();
-            let held = |control: &Control| control_lane::controls(song, strip).contains(control);
-            chosen.filter(held).map(|control| (strip, control))
+            let held = control_lane::controls(song, strip).contains(&control);
+            held.then_some(Shown::Lane(strip, control))
         }
+        (Target::Sequence { uid, first_bar }, Some(Chosen::Message(message))) => {
+            Some(Shown::Messages {
+                uid,
+                first_bar,
+                message,
+            })
+        }
+        (Target::Pattern { .. }, Some(Chosen::Message(_))) | (_, None) => None,
     }
 }
 
@@ -1581,9 +1590,7 @@ fn lane_chooser(ui: &mut Ui, song: &Song, strings: &Strings, view: &mut PianoRol
     let target = view.shown;
     let shown = shown_lane(song, target, view.lanes.chosen);
     let none = strings.get(keys::PIANO_LANE_NONE);
-    let text = shown.map_or(none.clone(), |(strip, control)| {
-        control_lane::name(song, strings, strip, control)
-    });
+    let text = shown.map_or(none.clone(), |shown| shown.name(song, strings));
     let picked = ui.add_enabled_ui(target.is_some(), |ui| {
         ComboBox::from_id_salt("piano lane")
             .selected_text(text)
@@ -1593,7 +1600,7 @@ fn lane_chooser(ui: &mut Ui, song: &Song, strings: &Strings, view: &mut PianoRol
                 let mut module = (target.uid())
                     .map(|uid| module_name(strings, song.track(uid).module.module_type().id));
                 let mut picked = None;
-                let current = shown.map(|(_, control)| control);
+                let current = shown.map(Shown::chosen);
                 if ui.selectable_label(current.is_none(), none).clicked() {
                     picked = Some(None);
                 }
@@ -1603,10 +1610,15 @@ fn lane_chooser(ui: &mut Ui, song: &Song, strings: &Strings, view: &mut PianoRol
                         ui.label(std::mem::take(module));
                     }
                     let name = control_lane::name(song, strings, strip, control);
-                    let item = ui.selectable_label(current == Some(control), format!("    {name}"));
+                    let chosen = Chosen::Strip(control);
+                    let item = ui.selectable_label(current == Some(chosen), format!("    {name}"));
                     if item.clicked() {
-                        picked = Some(Some(control));
+                        picked = Some(Some(chosen));
                     }
+                }
+                if let Target::Sequence { uid, first_bar } = target {
+                    let shown = (uid, first_bar, current);
+                    picked = message_items(ui, song, strings, shown).map(Some).or(picked);
                 }
                 picked
             })
@@ -1617,11 +1629,49 @@ fn lane_chooser(ui: &mut Ui, song: &Song, strings: &Strings, view: &mut PianoRol
         return;
     };
     match (target, picked) {
-        (Some(Target::Lane { strip, .. }), Some(control)) => {
+        (Some(Target::Lane { strip, .. }), Some(Chosen::Strip(control))) => {
             view.show(Target::Lane { strip, control }, None);
         }
         _ => view.lanes.chosen = picked,
     }
+}
+
+/// The lane chooser's items of a sequence's channel messages: the controllers it holds and the
+/// one shown, any other from a submenu, pitch bend, channel pressure; the one picked.
+fn message_items(
+    ui: &mut Ui,
+    song: &Song,
+    strings: &Strings,
+    (uid, first_bar, current): (NodeId, u16, Option<Chosen>),
+) -> Option<Chosen> {
+    let mut picked = None;
+    let mut item = |ui: &mut Ui, message: Message, indent: &str| {
+        let chosen = Chosen::Message(message);
+        let name = message.name(strings);
+        let item = ui.selectable_label(current == Some(chosen), format!("{indent}{name}"));
+        if item.clicked() {
+            picked = Some(chosen);
+        }
+    };
+    ui.label(strings.get(keys::PIANO_MESSAGES));
+    let mut held = control_lane::controllers(song, uid, first_bar);
+    if let Some(Chosen::Message(Message::Controller(number))) = current {
+        held.insert(number);
+    }
+    for number in held {
+        item(ui, Message::Controller(number), "    ");
+    }
+    let other = format!("    {}", strings.get(keys::PIANO_OTHER_CONTROLLER));
+    ui.menu_button(other, |ui| {
+        ScrollArea::vertical().show(ui, |ui| {
+            for number in 0..=control_lane::CONTROLLERS {
+                item(ui, Message::Controller(number), "");
+            }
+        });
+    });
+    item(ui, Message::Bend, "    ");
+    item(ui, Message::Pressure, "    ");
+    picked
 }
 
 /// The track chooser's patterns: those not cleared, and the current one.
@@ -1992,6 +2042,7 @@ mod tests {
     use super::*;
     use crate::Tab;
     use crate::app::tests::{harness, harness_with};
+    use cleo_module::Midi;
     use cleo_modules::Pattern;
     use egui::{Event, Key, Modifiers, PointerButton};
     use egui_kittest::kittest::{NodeT, Queryable};
@@ -2302,6 +2353,107 @@ mod tests {
         let drawn = [Some(127), Some(95), Some(64), Some(32), Some(0), None];
         assert_eq!(lanes[0].1[..6], drawn);
         assert!(model.modified());
+    }
+
+    fn midi(tick: u32, midi: Midi) -> SeqEvent {
+        SeqEvent {
+            tick,
+            kind: SeqKind::Midi(midi),
+        }
+    }
+
+    const VOLUME_CC: Midi = Midi::Control {
+        channel: 0,
+        controller: 7,
+        value: 90,
+    };
+
+    #[test]
+    fn a_note_moved_leaves_the_sequences_cc_7_where_it_was() {
+        let (_engine, mut harness, uid) = editing_harness();
+        let events = vec![HELD.event(), midi(8, VOLUME_CC)];
+        let model = harness.state_mut().model_mut();
+        model.set_sequences(uid, vec![Sequence::new(0, 40, 4, events)]);
+        let held = point(8.25, 60);
+        gesture(&mut harness, Tool::Select, held, held);
+        harness.key_press(Key::ArrowRight);
+        harness.run();
+        assert_eq!(notes(&mut harness), [Note { tick: 9, ..HELD }]);
+        let song = harness.state_mut().model_mut().song();
+        let others = split(&song.tracks[0].sequences[0]).1;
+        assert_eq!(others, [midi(8, VOLUME_CC)]);
+    }
+
+    /// `editing_harness`'s sequence with a CC 7 at tick 8, its control lane shown under the
+    /// notes without the velocity lane.
+    fn messages_harness() -> (Option<cleo_engine::Engine>, AppHarness, NodeId) {
+        let mut engine = None;
+        let mut state = UiState::default();
+        (state.browser.shown, state.rack.shown) = (false, false);
+        (state.tab, state.piano_velocity, state.bottom.size) = (Tab::PianoRoll, false, 320.0);
+        let mut harness = harness_with(&mut engine, state, |song| {
+            let events = vec![HELD.event(), midi(8, VOLUME_CC)];
+            song.tracks[0].sequences = vec![Sequence::new(0, 40, 4, events)];
+        });
+        let uid = harness.state_mut().model_mut().song().tracks[0].uid;
+        harness.state_mut().piano_roll.show(sequence(uid, 0), None);
+        harness.run();
+        (engine, harness, uid)
+    }
+
+    #[test]
+    fn a_drawn_bend_goes_into_the_sequence_without_a_step() {
+        let (_engine, mut harness, _uid) = messages_harness();
+        harness.state_mut().piano_roll.lanes.chosen = Some(Chosen::Message(Message::Bend));
+        harness.run();
+        let lane = harness
+            .get_by_role_and_label(Role::Group, "Pitch bend")
+            .rect();
+        // 128 points a bar on the 1/16 grid: a cell of 8 points, a tick.
+        let from = pos2(lane.left() + 1.0, lane.top() + 0.01);
+        let to = pos2(lane.left() + 2.0 * 8.0 + 1.0, lane.bottom() - 0.01);
+        harness.event(Event::PointerMoved(from));
+        harness.event(button(from, true));
+        harness.run();
+        harness.event(Event::PointerMoved(to));
+        harness.run();
+        harness.event(button(to, false));
+        harness.run();
+        let model = harness.state_mut().model_mut();
+        let others = split(&model.song().tracks[0].sequences[0]).1;
+        let bends: Vec<(u32, u16)> = (others.iter())
+            .filter_map(|event| match event.kind {
+                SeqKind::Midi(Midi::PitchBend { channel: 0, value }) => Some((event.tick, value)),
+                _ => None,
+            })
+            .collect();
+        // The pointer lands within a point's fraction of the lane's edges.
+        let [(0, top), (1, 8192), (2, bottom)] = bends[..] else {
+            panic!("a bend at each cell passed: {bends:?}");
+        };
+        assert!((top > 16300) && (bottom < 80), "{bends:?}");
+        assert_eq!(others[3..], [midi(8, VOLUME_CC)]);
+        assert_eq!(notes(&mut harness), [HELD]);
+        let model = harness.state_mut().model_mut();
+        assert!(model.modified());
+        assert_eq!(model.undo_name(), None, "not an undo step");
+    }
+
+    #[test]
+    fn a_controller_from_the_submenu_shows_its_lane() {
+        let (_engine, mut harness, _uid) = messages_harness();
+        harness.get_by_label("Lane").click();
+        harness.run();
+        assert!(harness.query_by_label("    Controller 7").is_some(), "held");
+        harness.get_by_label("    Other controller").hover();
+        harness.run();
+        harness.get_by_label("Controller 3").click();
+        harness.run();
+        assert!(
+            harness
+                .query_by_role_and_label(Role::Group, "Controller 3")
+                .is_some()
+        );
     }
 
     /// Probe's sequence of 40 bars at bar 1 with a note of channel 4 and velocity 77 at tick

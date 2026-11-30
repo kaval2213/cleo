@@ -1,21 +1,44 @@
 //! The piano roll's control lane: a strip's lane, a value 0–127 at each sixteenth of the song,
-//! drawn, moved and erased; not undoable.
+//! or a MIDI sequence's channel messages of one kind, a value at each grid cell; drawn, moved
+//! and erased; not undoable.
 
-use super::{Tool, draw_lane_name};
-use crate::Strings;
+use super::{Cells, Grid, Scale, Tool, draw_lane_name, sequence, track, with_sequence};
 use crate::theme::palette;
 use crate::widgets::{desc_of, value_text};
-use cleo_engine::{BARS, Band, Control, Lane, Sequence, StripId};
-use cleo_model::{Model, Song};
-use cleo_module::ParamDesc;
+use crate::{Strings, keys};
+use cleo_engine::{BARS, Band, Control, Lane, NodeId, SeqEvent, SeqKind, Sequence, StripId};
+use cleo_model::{Model, Song, Track};
+use cleo_module::{Midi, ParamDesc, Steps, Unit};
 use egui::{Id, Pos2, Rect, Sense, Shape, Stroke, Ui, WidgetInfo, accesskit::Role, pos2};
+use std::collections::BTreeSet;
+use std::ops::RangeInclusive;
 
 pub(super) const HEIGHT: f32 = 136.0;
 /// A press this near a point moves it.
 const NEAR: f32 = 4.0;
 const DOT: f32 = 2.0;
-const MAX: f32 = 127.0;
+/// A lane entry's, a controller's and channel pressure's highest value.
+const MAX: u16 = 127;
+const BEND_MAX: u16 = 16383;
+const BEND_CENTRE: f32 = 8192.0;
 const SIXTEENTHS: usize = 16;
+/// The chooser's highest controller: 120–127 are channel mode messages.
+pub(super) const CONTROLLERS: u8 = 119;
+
+/// Pitch bend's value text over its range.
+const BEND: ParamDesc = ParamDesc {
+    id: "bend",
+    name: keys::PIANO_BEND,
+    // shortcut: pitch bend reads as ±2 semitones, since no module states its bend range yet;
+    // read the module's once one has a bend range control.
+    min: -2.0,
+    max: 2.0,
+    default: 0.0,
+    steps: Steps::Continuous,
+    unit: Some(Unit::Semitones),
+    smoothing_ms: None,
+    automated: true,
+};
 
 /// The strip's controls whose lane plays: a send's while its slot has an effect, the
 /// equaliser's while it is on, then the module's automated parameters.
@@ -76,106 +99,346 @@ fn entry_text(strings: &Strings, desc: &ParamDesc, entry: u8) -> String {
     value_text(strings, desc, desc.from_midi(entry))
 }
 
-/// The lane's sixteenths the view shows: its content's bars, `width` points each.
+/// The channel the lane edits a track's sequence messages on: its MIDI channel, All as 1.
+fn channel(track: &Track) -> u8 {
+    track.channel.unwrap_or(0)
+}
+
+/// The controllers a sequence holds on its track's channel.
+pub(super) fn controllers(song: &Song, uid: NodeId, first_bar: u16) -> BTreeSet<u8> {
+    let Some(track) = track(song, uid) else {
+        return BTreeSet::new();
+    };
+    let channel = channel(track);
+    let events = sequence(track, first_bar).map_or(&[][..], Sequence::events);
+    (events.iter())
+        .filter_map(|event| match event.kind {
+            SeqKind::Midi(Midi::Control {
+                channel: held,
+                controller,
+                ..
+            }) if held == channel => Some(controller),
+            _ => None,
+        })
+        .collect()
+}
+
+/// A kind of channel message of a sequence.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Message {
+    Controller(u8),
+    Bend,
+    Pressure,
+}
+
+impl Message {
+    fn max(self) -> u16 {
+        match self {
+            Self::Bend => BEND_MAX,
+            Self::Controller(_) | Self::Pressure => MAX,
+        }
+    }
+
+    /// Its value when `midi` is of this kind on `channel`.
+    fn value(self, midi: Midi, channel: u8) -> Option<u16> {
+        if midi.channel() != channel {
+            return None;
+        }
+        match (self, midi) {
+            (
+                Self::Controller(number),
+                Midi::Control {
+                    controller, value, ..
+                },
+            ) if controller == number => Some(value.into()),
+            (Self::Bend, Midi::PitchBend { value, .. }) => Some(value),
+            (Self::Pressure, Midi::ChannelPressure { pressure, .. }) => Some(pressure.into()),
+            _ => None,
+        }
+    }
+
+    fn of(self, event: &SeqEvent, channel: u8) -> Option<u16> {
+        match event.kind {
+            SeqKind::Midi(midi) => self.value(midi, channel),
+            SeqKind::Note { .. } => None,
+        }
+    }
+
+    fn midi(self, channel: u8, value: u16) -> Midi {
+        match self {
+            Self::Controller(controller) => Midi::Control {
+                channel,
+                controller,
+                value: value as u8,
+            },
+            Self::Bend => Midi::PitchBend { channel, value },
+            Self::Pressure => Midi::ChannelPressure {
+                channel,
+                pressure: value as u8,
+            },
+        }
+    }
+
+    pub(super) fn name(self, strings: &Strings) -> String {
+        match self {
+            Self::Controller(number) => {
+                strings.format(keys::PIANO_CONTROLLER, &[("number", number.into())])
+            }
+            Self::Bend => strings.get(keys::PIANO_BEND),
+            Self::Pressure => strings.get(keys::PIANO_PRESSURE),
+        }
+    }
+
+    fn text(self, strings: &Strings, value: u16) -> String {
+        match self {
+            Self::Bend => {
+                let share = (f32::from(value) - BEND_CENTRE) / BEND_CENTRE;
+                value_text(strings, &BEND, share * BEND.max)
+            }
+            Self::Controller(_) | Self::Pressure => value.to_string(),
+        }
+    }
+}
+
+/// The chooser's pick, kept while other targets show: a strip's control or a kind of message.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Chosen {
+    Strip(Control),
+    Message(Message),
+}
+
+/// What the lane shows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Shown {
+    /// A strip's lane, a point a sixteenth of the song.
+    Lane(StripId, Control),
+    /// A sequence's messages on its track's channel, a point a grid cell.
+    Messages {
+        uid: NodeId,
+        first_bar: u16,
+        message: Message,
+    },
+}
+
+impl Shown {
+    pub(super) fn chosen(self) -> Chosen {
+        match self {
+            Self::Lane(_, control) => Chosen::Strip(control),
+            Self::Messages { message, .. } => Chosen::Message(message),
+        }
+    }
+
+    pub(super) fn name(self, song: &Song, strings: &Strings) -> String {
+        match self {
+            Self::Lane(strip, control) => name(song, strings, strip, control),
+            Self::Messages { message, .. } => message.name(strings),
+        }
+    }
+
+    fn max(self) -> u16 {
+        match self {
+            Self::Lane(..) => MAX,
+            Self::Messages { message, .. } => message.max(),
+        }
+    }
+
+    /// A value in its control's unit.
+    fn text(self, song: &Song, strings: &Strings, value: u16) -> String {
+        match self {
+            Self::Lane(strip, control) => {
+                entry_text(strings, desc_of(song, strip, control), value as u8)
+            }
+            Self::Messages { message, .. } => message.text(strings, value),
+        }
+    }
+
+    /// The song's values at its points: a lane's every sixteenth, a sequence's every cell of
+    /// `span`, a cell holding its last message.
+    fn points(self, song: &Song, span: Span) -> Vec<Option<u16>> {
+        match self {
+            Self::Lane(strip, control) => match held(song, strip, control) {
+                Some(lane) => lane.iter().map(|entry| entry.map(u16::from)).collect(),
+                None => vec![None; BARS * SIXTEENTHS],
+            },
+            Self::Messages {
+                uid,
+                first_bar,
+                message,
+            } => {
+                let mut points = vec![None; span.count];
+                let Some(track) = track(song, uid) else {
+                    return points;
+                };
+                let channel = channel(track);
+                let events = sequence(track, first_bar).map_or(&[][..], Sequence::events);
+                for event in events {
+                    if let Some(value) = message.of(event, channel) {
+                        points[span.point(event.tick)] = Some(value);
+                    }
+                }
+                points
+            }
+        }
+    }
+}
+
+/// The points the view shows: a lane's sixteenths over its content's bars, or a sequence's
+/// grid cells; `width` points each.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Span {
     first: usize,
     count: usize,
     width: f32,
+    /// A point's ticks in the shown sequence.
+    ticks: f64,
 }
 
 impl Span {
-    pub(super) fn new(sequence: &Sequence, bar: f32) -> Self {
+    pub(super) fn new(shown: Shown, sequence: &Sequence, scale: Scale, grid: Grid) -> Self {
+        match shown {
+            Shown::Lane(..) => Self::sixteenths(sequence, scale.zoom.bar),
+            Shown::Messages { .. } => {
+                let cells = Cells::new(grid, scale);
+                let ticks = f64::from(sequence.bars()) * f64::from(scale.per_bar);
+                Self {
+                    first: 0,
+                    count: (ticks / cells.ticks).round() as usize,
+                    width: cells.width,
+                    ticks: cells.ticks,
+                }
+            }
+        }
+    }
+
+    fn sixteenths(sequence: &Sequence, bar: f32) -> Self {
         let first = SIXTEENTHS * usize::from(sequence.first_bar());
         let count = SIXTEENTHS * usize::from(sequence.bars());
         Self {
             first,
             count: count.min(BARS * SIXTEENTHS - first),
             width: bar / SIXTEENTHS as f32,
+            ticks: f64::from(sequence.resolution()) / 4.0,
         }
     }
 
-    /// The sixteenth at a content x, clamped to the span.
+    /// The point at a content x, clamped to the span.
     fn at(self, x: f32) -> usize {
         self.first + ((x / self.width).max(0.0) as usize).min(self.count - 1)
     }
 
-    /// A sixteenth's point's content x, at its start.
-    fn x(self, sixteenth: usize) -> f32 {
-        (sixteenth - self.first) as f32 * self.width
+    /// A point's content x, at its start.
+    fn x(self, point: usize) -> f32 {
+        (point - self.first) as f32 * self.width
+    }
+
+    /// A point's first tick from the span's start, rounded as the note area's cells.
+    fn tick(self, point: usize) -> u32 {
+        ((point - self.first) as f64 * self.ticks).round() as u32
+    }
+
+    /// The last point starting at or before `tick`, clamped to the span.
+    fn point(self, tick: u32) -> usize {
+        let after = ((f64::from(tick) + 0.5) / self.ticks).ceil() as usize;
+        self.first + after.saturating_sub(1).min(self.count - 1)
     }
 }
 
-/// The value at a lane height `y` of `height`, the top 127.
-fn value(y: f32, height: f32) -> u8 {
-    ((1.0 - y / height) * MAX).round().clamp(0.0, MAX) as u8
+/// The value at a lane height `y` of `height`, the top `max`.
+fn value(y: f32, (height, max): (f32, u16)) -> u16 {
+    let max = f32::from(max);
+    ((1.0 - y / height) * max).round().clamp(0.0, max) as u16
 }
 
-fn y(value: u8, height: f32) -> f32 {
-    height * (1.0 - f32::from(value) / MAX)
+fn y(value: u16, (height, max): (f32, u16)) -> f32 {
+    height * (1.0 - f32::from(value) / f32::from(max))
 }
 
-/// The entries from `from` to `to`, both included, on the line between their values.
-fn line(lane: &mut Lane, from: (usize, u8), to: (usize, u8)) {
+/// The points from `from` to `to`, both included, on the line between their values.
+fn line(points: &mut [Option<u16>], from: (usize, u16), to: (usize, u16)) {
     let ((first, low), (last, high)) = if from.0 <= to.0 {
         (from, to)
     } else {
         (to, from)
     };
     let length = (last - first).max(1) as f32;
-    for (step, entry) in lane[first..=last].iter_mut().enumerate() {
+    for (step, point) in points[first..=last].iter_mut().enumerate() {
         let share = step as f32 / length;
         let value = f32::from(low) + share * (f32::from(high) - f32::from(low));
-        *entry = Some(value.round() as u8);
+        *point = Some(value.round() as u16);
     }
 }
 
-/// The entry whose point is nearest a lane point, within `NEAR` points.
-fn near(lane: &Lane, span: Span, height: f32, at: Pos2) -> Option<usize> {
-    let sixteenths = span.at(at.x - NEAR)..=span.at(at.x + NEAR);
-    (sixteenths.filter_map(|sixteenth| Some((sixteenth, lane[sixteenth]?))))
-        .map(|(sixteenth, value)| {
-            let point = pos2(span.x(sixteenth), y(value, height));
-            (sixteenth, point.distance(at))
+/// The point nearest a lane position, within `NEAR` points.
+fn near(points: &[Option<u16>], span: Span, scale: (f32, u16), at: Pos2) -> Option<usize> {
+    let near = span.at(at.x - NEAR)..=span.at(at.x + NEAR);
+    (near.filter_map(|point| Some((point, points[point]?))))
+        .map(|(point, value)| {
+            let drawn = pos2(span.x(point), y(value, scale));
+            (point, drawn.distance(at))
         })
         .filter(|(_, distance)| *distance <= NEAR)
         .min_by(|(_, a), (_, b)| a.total_cmp(b))
-        .map(|(sixteenth, _)| sixteenth)
+        .map(|(point, _)| point)
+}
+
+/// The events with the message's in the `changed` points' ticks replaced by those points'
+/// values; a tick several points round to takes the last.
+fn rewritten(
+    events: &[SeqEvent],
+    (message, channel): (Message, u8),
+    span: Span,
+    (changed, points): (RangeInclusive<usize>, &[Option<u16>]),
+) -> Vec<SeqEvent> {
+    let ticks = span.tick(*changed.start())..span.tick(changed.end() + 1);
+    let replaced =
+        |event: &SeqEvent| (ticks.contains(&event.tick)) && (message.of(event, channel).is_some());
+    let kept = events.iter().filter(|event| !replaced(event)).copied();
+    let written =
+        (changed.filter(|&point| span.tick(point) < span.tick(point + 1))).filter_map(|point| {
+            let value = points[point]?;
+            let kind = SeqKind::Midi(message.midi(channel, value));
+            let tick = span.tick(point);
+            Some(SeqEvent { tick, kind })
+        });
+    kept.chain(written).collect()
 }
 
 /// A gesture on the lane from its press to its release, on a copy written at the release.
 pub(super) struct Drawing {
-    strip: StripId,
-    control: Control,
-    before: Box<Lane>,
-    /// The lane as the gesture leaves it so far.
-    lane: Box<Lane>,
+    shown: Shown,
+    span: Span,
+    before: Vec<Option<u16>>,
+    /// The points as the gesture leaves them so far.
+    points: Vec<Option<u16>>,
     gesture: Gesture,
 }
 
 enum Gesture {
     /// The last point drawn, the next drawn on the line from it.
-    Draw { from: (usize, u8) },
-    /// The lane without the pressed point, and the point where the drag puts it.
-    Move { base: Box<Lane>, at: (usize, u8) },
-    /// The last sixteenth cleared.
+    Draw { from: (usize, u16) },
+    /// The points without the pressed one, and where the drag puts it.
+    Move {
+        base: Vec<Option<u16>>,
+        at: (usize, u16),
+    },
+    /// The last point cleared.
     Erase { from: usize },
 }
 
 impl Drawing {
-    /// A press at a sixteenth and value: Draw's line from the last point when `from` (a shifted
-    /// press), else moves the point pressed `near`, else draws a point; Erase clears the entry.
+    /// A press at a point and value: Draw's line from the last point when `from` (a shifted
+    /// press), else moves the point pressed `near`, else draws a point; Erase clears the point.
     fn press(
-        (strip, control): (StripId, Control),
-        before: Box<Lane>,
+        (shown, span): (Shown, Span),
+        before: Vec<Option<u16>>,
         tool: Tool,
-        at: (usize, u8),
-        (from, near): (Option<(usize, u8)>, Option<usize>),
+        at: (usize, u16),
+        (from, near): (Option<(usize, u16)>, Option<usize>),
     ) -> Option<Self> {
-        let mut lane = before.clone();
+        let mut points = before.clone();
         let gesture = match (tool, from, near) {
             (Tool::Draw, Some(from), _) => {
-                line(&mut lane, from, at);
+                line(&mut points, from, at);
                 Gesture::Draw { from: at }
             }
             (Tool::Draw, None, Some(pressed)) => {
@@ -184,64 +447,89 @@ impl Drawing {
                 Gesture::Move { base, at }
             }
             (Tool::Draw, None, None) => {
-                lane[at.0] = Some(at.1);
+                points[at.0] = Some(at.1);
                 Gesture::Draw { from: at }
             }
             (Tool::Erase, ..) => {
-                lane[at.0] = None;
+                points[at.0] = None;
                 Gesture::Erase { from: at.0 }
             }
             (Tool::Select, ..) => return None,
         };
         let mut drawing = Self {
-            strip,
-            control,
+            shown,
+            span,
             before,
-            lane,
+            points,
             gesture,
         };
         drawing.drag(at);
         Some(drawing)
     }
 
-    /// The pointer at a sixteenth and value: Draw and Erase act on every sixteenth passed.
-    fn drag(&mut self, to: (usize, u8)) {
+    /// The pointer at a point and value: Draw and Erase act on every point passed.
+    fn drag(&mut self, to: (usize, u16)) {
         match &mut self.gesture {
             Gesture::Draw { from } => {
-                line(&mut self.lane, *from, to);
+                line(&mut self.points, *from, to);
                 *from = to;
             }
             Gesture::Move { base, at } => {
-                self.lane.clone_from(base);
-                self.lane[to.0] = Some(to.1);
+                self.points.clone_from(base);
+                self.points[to.0] = Some(to.1);
                 *at = to;
             }
             Gesture::Erase { from } => {
                 let passed = (*from).min(to.0)..=(*from).max(to.0);
-                self.lane[passed].fill(None);
+                self.points[passed].fill(None);
                 *from = to.0;
             }
         }
     }
 
     /// The point a Shift+press next draws its line from.
-    fn last_point(&self) -> Option<(usize, u8)> {
+    fn last_point(&self) -> Option<(usize, u16)> {
         match self.gesture {
             Gesture::Draw { from } | Gesture::Move { at: from, .. } => Some(from),
             Gesture::Erase { .. } => None,
         }
     }
 
-    /// The entries the gesture changed into the song.
+    /// The points the gesture changed into the song.
     pub(super) fn finish(self, model: &mut Model) {
-        let differs = |(before, after): (&Option<u8>, &Option<u8>)| before != after;
-        let pairs = || self.before.iter().zip(self.lane.iter());
+        let differs = |(before, after): (&Option<u16>, &Option<u16>)| before != after;
+        let pairs = || self.before.iter().zip(self.points.iter());
         let (Some(first), Some(last)) = (pairs().position(differs), pairs().rposition(differs))
         else {
             return;
         };
-        let entries = self.lane[first..=last].to_vec();
-        model.set_lane(self.strip, self.control, first, entries);
+        match self.shown {
+            Shown::Lane(strip, control) => {
+                let entries = self.points[first..=last].iter();
+                let entries = entries
+                    .map(|entry| entry.map(|value| value as u8))
+                    .collect();
+                model.set_lane(strip, control, first, entries);
+            }
+            Shown::Messages {
+                uid,
+                first_bar,
+                message,
+            } => {
+                let Some(track) = track(model.song(), uid) else {
+                    return;
+                };
+                let Some(held) = sequence(track, first_bar) else {
+                    return;
+                };
+                let changed = (first..=last, &self.points[..]);
+                let events =
+                    rewritten(held.events(), (message, channel(track)), self.span, changed);
+                let written = Sequence::new(first_bar, held.bars(), held.resolution(), events);
+                let sequences = with_sequence(track, written);
+                model.set_sequences(uid, sequences);
+            }
+        }
     }
 }
 
@@ -249,35 +537,33 @@ impl Drawing {
 #[derive(Default)]
 pub(super) struct State {
     /// The lane the chooser picked under a sequence or a pattern; `None` hides it.
-    pub(super) chosen: Option<Control>,
+    pub(super) chosen: Option<Chosen>,
     drawing: Option<Drawing>,
-    /// The lane and its point the last gesture left, Shift+press's line's start.
-    last: Option<(StripId, Control, (usize, u8))>,
+    /// What the last gesture drew on and the point it left, Shift+press's line's start.
+    last: Option<(Shown, (usize, u16))>,
 }
 
-/// The lane `shown` at `rect`, its name in the key column's `named`, scrolled with the notes
-/// by `offset`: whether pressed, and the release's gesture to finish.
+/// The lane `shown` at `rect` over `span`, its name in the key column's `named`, scrolled with
+/// the notes by `offset`: whether pressed, and the release's gesture to finish.
 pub(super) fn show(
     ui: &Ui,
     (song, strings): (&Song, &Strings),
     (state, tool): (&mut State, Tool),
     (rect, named): (Rect, Rect),
-    shown: (StripId, Control),
-    (span, offset): (Span, f32),
+    (shown, span): (Shown, Span),
+    offset: f32,
 ) -> (bool, Option<Drawing>) {
     if rect.height() <= 0.0 {
         return (false, None);
     }
-    let (strip, control) = shown;
-    let desc = desc_of(song, strip, control);
-    let name = strings.get(desc.name);
+    let name = shown.name(song, strings);
     let response = ui.interact(rect, Id::unique("piano control lane"), Sense::drag());
     response.widget_info(|| WidgetInfo::labeled(Role::Group, true, &name));
-    let height = rect.height();
+    let scale = (rect.height(), shown.max());
     let local = |pos: Pos2| pos2(pos.x - rect.left() + offset, pos.y - rect.top());
     let point = |pos: Pos2| {
         let at = local(pos);
-        (span.at(at.x), value(at.y, height))
+        (span.at(at.x), value(at.y, scale))
     };
     let (pressed, shifted, down, pointer) = ui.input(|input| {
         let pointer = &input.pointer;
@@ -285,69 +571,68 @@ pub(super) fn show(
         (pressed, input.modifiers.shift, down, pointer.latest_pos())
     });
     let pressed = (pressed) && (response.is_pointer_button_down_on());
+    let points = shown.points(song, span);
     if let (true, Some(pos)) = (pressed, response.interact_pointer_pos()) {
-        let before = Box::new(*held(song, strip, control).unwrap_or(&[None; BARS * SIXTEENTHS]));
         let from = (state.last)
-            .filter(|&(held, lane, _)| (shifted) && ((held, lane) == shown))
-            .map(|(_, _, from)| from);
-        let near = near(&before, span, height, local(pos));
-        state.drawing = Drawing::press(shown, before, tool, point(pos), (from, near));
+            .filter(|&(held, _)| (shifted) && (held == shown))
+            .map(|(_, from)| from);
+        let near = near(&points, span, scale, local(pos));
+        let before = points.clone();
+        state.drawing = Drawing::press((shown, span), before, tool, point(pos), (from, near));
     }
     if let (Some(drawing), Some(pos)) = (state.drawing.as_mut(), pointer) {
         drawing.drag(point(pos));
     }
     let drawn = (state.drawing.as_ref())
-        .filter(|drawing| (drawing.strip, drawing.control) == shown)
-        .map(|drawing| &*drawing.lane);
-    draw(
-        ui,
-        rect,
-        (span, offset),
-        drawn.or(held(song, strip, control)),
-    );
+        .filter(|drawing| drawing.shown == shown)
+        .map(|drawing| &drawing.points[..]);
+    draw(ui, rect, (span, offset, scale.1), drawn.unwrap_or(&points));
     draw_lane_name(ui, named, &name);
     if let Some(pos) = response.hover_pos() {
-        response.on_hover_text_at_pointer(entry_text(strings, desc, point(pos).1));
+        response.on_hover_text_at_pointer(shown.text(song, strings, point(pos).1));
     }
     if down {
         return (pressed, None);
     }
     let finished = state.drawing.take();
     if let Some(at) = finished.as_ref().and_then(Drawing::last_point) {
-        state.last = Some((strip, control, at));
+        state.last = Some((shown, at));
     }
     (pressed, finished)
 }
 
-/// The lane's held value as steps, a dot at each entry in the span shown.
-fn draw(ui: &Ui, rect: Rect, (span, offset): (Span, f32), lane: Option<&Lane>) {
+/// The held value as steps, a dot at each point with a value in the span shown.
+fn draw(ui: &Ui, rect: Rect, (span, offset, max): (Span, f32, u16), points: &[Option<u16>]) {
     let painter = ui.painter().with_clip_rect(rect);
     painter.rect_filled(rect, 0.0, ui.visuals().extreme_bg_color);
-    let Some(lane) = lane else {
-        return;
-    };
     let ink = palette(ui).accent;
-    let height = rect.height();
-    let at = |x: f32, value: u8| pos2(x, rect.top() + y(value, height));
+    let scale = (rect.height(), max);
+    let at = |x: f32, value: u16| pos2(x, rect.top() + y(value, scale));
     let shown = span.at(offset)..=span.at(offset + rect.width());
-    let mut value = lane[..*shown.start()].iter().rev().find_map(|entry| *entry);
-    let mut points: Vec<Pos2> = value
+    let mut value = points[..*shown.start()]
+        .iter()
+        .rev()
+        .find_map(|point| *point);
+    let mut line: Vec<Pos2> = value
         .map(|value| at(rect.left(), value))
         .into_iter()
         .collect();
     let mut dots = Vec::new();
-    for sixteenth in shown {
-        let Some(entry) = lane[sixteenth] else {
+    for point in shown {
+        let Some(held) = points[point] else {
             continue;
         };
-        let x = rect.left() - offset + span.x(sixteenth);
-        points.extend(value.map(|value| at(x, value)));
-        points.push(at(x, entry));
-        dots.push(at(x, entry));
-        value = Some(entry);
+        let x = rect.left() - offset + span.x(point);
+        line.extend(value.map(|value| at(x, value)));
+        line.push(at(x, held));
+        dots.push(at(x, held));
+        value = Some(held);
     }
-    points.extend(value.map(|value| at(rect.right(), value)));
-    painter.add(Shape::line(points, Stroke::new(1.0, ink)));
+    if value.is_none() {
+        return;
+    }
+    line.extend(value.map(|value| at(rect.right(), value)));
+    painter.add(Shape::line(line, Stroke::new(1.0, ink)));
     for dot in dots {
         painter.circle_filled(dot, DOT, ink);
     }
@@ -356,7 +641,7 @@ fn draw(ui: &Ui, rect: Rect, (span, offset): (Span, f32), lane: Option<&Lane>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cleo_module::{Steps, Unit};
+    use crate::state::PianoZoom;
 
     #[test]
     fn a_lanes_value_text_is_in_its_unit() {
@@ -377,8 +662,18 @@ mod tests {
     }
 
     #[test]
-    fn a_line_sets_every_sixteenth_between_its_ends() {
-        let mut lane = [None; BARS * SIXTEENTHS];
+    fn pitch_bends_text_is_in_semitones() {
+        let strings = Strings::english();
+        let text = |value| Message::Bend.text(&strings, value);
+        assert_eq!(text(0), "−2.0 st");
+        assert_eq!(text(12288), "+1.0 st");
+        assert_eq!(text(16383), "+2.0 st");
+        assert_eq!(Message::Controller(7).text(&strings, 100), "100");
+    }
+
+    #[test]
+    fn a_line_sets_every_point_between_its_ends() {
+        let mut lane = vec![None; BARS * SIXTEENTHS];
         line(&mut lane, (20, 0), (16, 127));
         assert_eq!(
             lane[15..22],
@@ -389,21 +684,86 @@ mod tests {
     #[test]
     fn a_press_near_a_point_moves_it() {
         // 64 points a bar: 4 points a sixteenth.
-        let span = Span::new(&Sequence::new(2, 4, 4, Vec::new()), 64.0);
-        let mut before = Box::new([None; BARS * SIXTEENTHS]);
+        let span = Span::sixteenths(&Sequence::new(2, 4, 4, Vec::new()), 64.0);
+        let mut before = vec![None; BARS * SIXTEENTHS];
         before[40] = Some(64);
-        let height = HEIGHT;
-        let pressed = pos2(span.x(40) + 3.0, y(64, height) - 2.0);
-        assert_eq!(near(&before, span, height, pressed), Some(40));
+        let scale = (HEIGHT, MAX);
+        let pressed = pos2(span.x(40) + 3.0, y(64, scale) - 2.0);
+        assert_eq!(near(&before, span, scale, pressed), Some(40));
         assert_eq!(
-            near(&before, span, height, pressed + egui::vec2(3.0, 0.0)),
+            near(&before, span, scale, pressed + egui::vec2(3.0, 0.0)),
             None
         );
-        let shown = (StripId::Master, Control::Volume);
+        let shown = (Shown::Lane(StripId::Master, Control::Volume), span);
         let mut drawing = Drawing::press(shown, before, Tool::Draw, (40, 64), (None, Some(40)))
             .expect("Draw edits");
         drawing.drag((44, 100));
-        assert_eq!((drawing.lane[40], drawing.lane[44]), (None, Some(100)));
+        assert_eq!((drawing.points[40], drawing.points[44]), (None, Some(100)));
         assert_eq!(drawing.last_point(), Some((44, 100)));
+    }
+
+    fn control(tick: u32, channel: u8, controller: u8, value: u8) -> SeqEvent {
+        let midi = Midi::Control {
+            channel,
+            controller,
+            value,
+        };
+        SeqEvent {
+            tick,
+            kind: SeqKind::Midi(midi),
+        }
+    }
+
+    /// A sequence of one bar at 480 ticks a quarter on the 1/16 grid: 120 ticks a cell.
+    fn cells() -> Span {
+        let sequence = Sequence::new(0, 1, 480, Vec::new());
+        let zoom = PianoZoom {
+            bar: 128.0,
+            row: 4.0,
+        };
+        let scale = Scale::new(zoom, 480, (0, 127));
+        let shown = Shown::Messages {
+            uid: NodeId(1),
+            first_bar: 0,
+            message: Message::Controller(7),
+        };
+        Span::new(shown, &sequence, scale, Grid::Sixteenth)
+    }
+
+    #[test]
+    fn a_cell_holds_its_last_message_and_a_rewrite_keeps_the_others() {
+        let span = cells();
+        assert_eq!(span.count, 16);
+        assert_eq!((span.point(0), span.point(119), span.point(120)), (0, 0, 1));
+        let events = [
+            control(130, 0, 7, 10),
+            control(200, 0, 7, 20),
+            control(250, 0, 1, 30),
+            control(250, 1, 7, 40),
+            control(500, 0, 7, 50),
+        ];
+        let message = (Message::Controller(7), 0);
+        let mut points = vec![None; span.count];
+        for event in &events {
+            if let Some(value) = message.0.of(event, 0) {
+                points[span.point(event.tick)] = Some(value);
+            }
+        }
+        assert_eq!(points[1..5], [Some(20), None, None, Some(50)]);
+        points[1] = Some(90);
+        points[2] = Some(91);
+        let mut written = rewritten(&events, message, span, (1..=2, &points));
+        written.sort_by_key(|event| event.tick);
+        let expected = [
+            control(120, 0, 7, 90),
+            control(240, 0, 7, 91),
+            control(250, 0, 1, 30),
+            control(250, 1, 7, 40),
+            control(500, 0, 7, 50),
+        ];
+        assert_eq!(
+            written, expected,
+            "cells 1 and 2 rewritten, the others kept"
+        );
     }
 }
