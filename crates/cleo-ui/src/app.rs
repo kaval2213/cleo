@@ -874,9 +874,9 @@ impl App {
                     self.rendering = None;
                     self.state.browser_tab = BrowserTab::Samples;
                 }
-                Event::Exported(Exported::File(_)) | Event::ExportCancelled => {
-                    self.rendering = None;
-                }
+                Event::Exported(Exported::File(_)) => self.rendering = None,
+                // Closing the progress cleared it, and a later export's progress may show now.
+                Event::ExportCancelled => {}
                 Event::MidiImported { key, .. } => self.key_strip = Some(KeyStrip::new(key)),
                 Event::RomanTextImported { bars, mut skipped } => {
                     skipped.sort_by_key(|part| part.line);
