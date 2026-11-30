@@ -114,10 +114,10 @@ impl Model {
             })
             .collect();
         // Selections that change nothing, so that `with_patterns` takes neither pattern as free:
-        // pattern 0 at bar 0 for the bars before the groups, the pattern playing after them.
+        // the pattern playing before the groups and the one playing after them.
         let mut marked = beatrice.clone();
         let unmarked_start = marked.score[0].is_none();
-        marked.score[0].get_or_insert(0);
+        marked.score[0].get_or_insert(beatrice.pattern_at(0));
         let after = GROUP_BARS * (first + groups.len());
         if after < BARS {
             marked.score[after].get_or_insert(beatrice.pattern_at(after));

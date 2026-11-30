@@ -179,10 +179,10 @@ impl Beatrice {
         self.patterns[usize::from(self.pattern_at(bar))][2 * (bar % 4) + half]
     }
 
-    /// The pattern last selected at or before `bar`, pattern 0 before any.
+    /// The pattern last selected at or before `bar`, her selection before any, as she plays.
     pub fn pattern_at(&self, bar: usize) -> u8 {
         let pattern = self.score[..=bar].iter().rev().find_map(|&pattern| pattern);
-        pattern.unwrap_or(0)
+        pattern.unwrap_or(self.pattern)
     }
 }
 
@@ -514,5 +514,14 @@ mod tests {
         beatrice.score[8] = Some(5);
         let shown: Vec<Option<u8>> = (0..=9).map(|bar| Some(beatrice.pattern_at(bar))).collect();
         assert_eq!(shown, expected, "Beatrice's row");
+    }
+
+    #[test]
+    fn beatrice_plays_her_selection_before_her_first_entry() {
+        let mut beatrice = Song::new(120).beatrice;
+        beatrice.pattern = 9;
+        beatrice.score[4] = Some(3);
+        let shown: Vec<u8> = (0..=5).map(|bar| beatrice.pattern_at(bar)).collect();
+        assert_eq!(shown, [9, 9, 9, 9, 3, 3]);
     }
 }

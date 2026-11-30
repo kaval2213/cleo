@@ -164,29 +164,19 @@ pub fn pattern_chooser(
 
 fn select(ui: &Ui, model: &mut Model, chooser: Chooser, id: egui::Id, pattern: u8) {
     match chooser {
-        Chooser::Module(uid) => {
-            model.select_pattern(uid, pattern);
-            let now = ui.input(|input| input.time);
-            ui.data_mut(|data| data.insert_temp(id, Some((pattern, now))));
-        }
+        Chooser::Module(uid) => model.select_pattern(uid, pattern),
         Chooser::Beatrice => model.select_beatrice_pattern(pattern),
     }
+    let now = ui.input(|input| input.time);
+    ui.data_mut(|data| data.insert_temp(id, Some((pattern, now))));
 }
 
 /// What the engine published, or the pattern just selected until the engine publishes it.
 fn shown(ui: &Ui, model: &mut Model, chooser: Chooser, id: egui::Id) -> Shown {
-    let uid = match chooser {
-        Chooser::Module(uid) => uid,
-        // shortcut: her selection shows as playing until her engine part publishes what plays.
-        Chooser::Beatrice => {
-            return Shown {
-                playing: model.song().beatrice.pattern,
-                queued: None,
-                blink: false,
-            };
-        }
+    let values = match chooser {
+        Chooser::Module(uid) => (model.values(StripId::Node(uid))).expect("a track's strip"),
+        Chooser::Beatrice => model.remote().beatrice(),
     };
-    let values = (model.values(StripId::Node(uid))).expect("a track's strip");
     let (mut playing, mut queued) = (values.pattern(), values.queued());
     let now = ui.input(|input| input.time);
     let sent: Option<(u8, f64)> = ui.data(|data| data.get_temp(id)).flatten();

@@ -109,6 +109,8 @@ keys! {
     TRACK_SELECTION = "track-selection",
     TRACK_ARM = "track-arm",
     TRACK_ARM_LABEL = "track-arm-label",
+    TRACK_FOLLOW = "track-follow",
+    TRACK_FOLLOW_LABEL = "track-follow-label",
     TRACK_CHANNEL = "track-channel",
     TRACK_CHANNEL_ALL = "track-channel-all",
     BARS_MUTE = "bars-mute",

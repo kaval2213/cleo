@@ -130,7 +130,7 @@ pub(crate) fn apply(model: &mut Model, import: &RomanTextImport) -> Result<(), E
 }
 
 /// Bar 0 to the end of the group holding the score's last selection, or the first group with
-/// pattern 0 for an empty score; a step where it changes, in its own key, a bar a measure.
+/// her selection for an empty score; a step where it changes, in its own key, a bar a measure.
 pub(crate) fn export(song: &Song) -> String {
     let beatrice = &song.beatrice;
     let bar_lengths = &song.transport.timeline.bar_lengths;
@@ -248,10 +248,13 @@ mod tests {
     }
 
     #[test]
-    fn an_empty_score_exports_pattern_0_over_one_group() {
-        let text = export(&Song::new(120));
-        assert_eq!(text, "m1 C: I\nm4 I\n");
-        assert_eq!(import(&text).groups, [[Step::default(); 8]]);
+    fn an_empty_score_exports_her_selection_over_one_group() {
+        let mut song = Song::new(120);
+        song.beatrice.pattern = 5;
+        song.beatrice.patterns[5] = [step(7, false); 8];
+        let text = export(&song);
+        assert_eq!(text, "m1 G: I\nm4 I\n");
+        assert_eq!(import(&text).groups, [[step(7, false); 8]]);
     }
 
     #[test]

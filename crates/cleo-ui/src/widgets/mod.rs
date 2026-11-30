@@ -1726,8 +1726,10 @@ mod tests {
         harness.state_mut().process();
         harness.run();
         let uid = harness.state().uid();
-        let values = harness.state().model.values(StripId::Node(uid)).unwrap();
-        assert!(values.queued().is_some(), "{label} queued");
+        let model = &mut harness.state_mut().model;
+        let module = model.values(StripId::Node(uid)).unwrap().queued();
+        let queued = module.or(model.remote().beatrice().queued());
+        assert!(queued.is_some(), "{label} queued");
     }
 
     /// `seen` over half a second of frames, two blink periods and more.
@@ -1776,6 +1778,23 @@ mod tests {
             });
             assert_eq!(queued_lit, BTreeSet::from([false, true]), "{layout:?}");
         }
+    }
+
+    #[test]
+    fn beatrices_queued_pattern_lights_while_playing() {
+        let mut harness = harness_showing(|ui: &mut Ui, bench: &mut Bench| {
+            let (model, strings) = (&mut bench.model, &bench.strings);
+            pattern_chooser(ui, model, strings, Chooser::Beatrice, Layout::Banks);
+        });
+        harness.run();
+        queue(&mut harness, "Letter C");
+        let mut queued_lit = BTreeSet::new();
+        frames(&mut harness, |harness| {
+            assert!(lit(harness, "Letter A"), "her playing pattern");
+            queued_lit.insert(lit(harness, "Letter C"));
+        });
+        assert_eq!(queued_lit, BTreeSet::from([false, true]));
+        assert_eq!(harness.state().model.song().beatrice.pattern, 32);
     }
 
     #[test]

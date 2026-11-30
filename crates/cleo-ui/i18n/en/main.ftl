@@ -18,6 +18,8 @@ track-selection = { $name }, { $bars ->
 }
 track-arm = MIDI
 track-arm-label = Arm MIDI
+track-follow = Follow
+track-follow-label = Follow Beatrice
 track-channel = MIDI channel
 track-channel-all = All
 bars-mute = Mute

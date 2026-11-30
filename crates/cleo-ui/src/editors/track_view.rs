@@ -1152,10 +1152,11 @@ fn headers(
 
 /// The name, mute and solo on the first line.
 const LINE: f32 = ROWS.0;
-/// Below the line, from the header's top left: the arm switch over the channel, pan over
-/// volume, the meter.
+/// Below the line, from the header's top left: the arm switch over the channel over Follow,
+/// pan over volume, the meter.
 const ARM: Rect = Rect::from_min_max(pos2(2.0, 17.0), pos2(56.0, 35.0));
 const CHANNEL: Rect = Rect::from_min_max(pos2(2.0, 37.0), pos2(56.0, 55.0));
+const FOLLOW: Rect = Rect::from_min_max(pos2(2.0, 57.0), pos2(56.0, 75.0));
 const PAN: Rect = Rect::from_min_max(pos2(58.0, 17.0), pos2(82.0, 41.0));
 const VOLUME: Rect = Rect::from_min_max(pos2(58.0, 43.0), pos2(82.0, 67.0));
 const METER: Pos2 = pos2(84.0, 17.0);
@@ -1241,7 +1242,18 @@ fn header(
     let Some(uid) = uid else {
         return picked;
     };
-    if model.song().track(uid).module.module_type().kind != Kind::Instrument {
+    let module_type = model.song().track(uid).module.module_type();
+    if module_type.follows {
+        let follow = model.song().track(uid).follow;
+        let label = format!("{name} · {}", strings.get(keys::TRACK_FOLLOW_LABEL));
+        place(ui, FOLLOW, top_down, |ui| {
+            ui.spacing_mut().button_padding = vec2(4.0, 1.0);
+            if mixer::toggle(ui, follow, &strings.get(keys::TRACK_FOLLOW), label) {
+                model.set_follow(uid, !follow);
+            }
+        });
+    }
+    if module_type.kind != Kind::Instrument {
         return picked;
     }
     let armed = model.armed(uid);
@@ -1468,7 +1480,7 @@ fn draw_ruler(ui: &Ui, rect: Rect, offset: f32, width: f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::app::tests::harness;
+    use crate::app::tests::{harness, harness_with};
     use cleo_model::clipboard::Owner;
     use cleo_modules::ModuleState;
     use egui::{Event, Key, Modifiers, MouseWheelUnit, TouchPhase};
@@ -1832,6 +1844,30 @@ mod tests {
         click(&mut harness, grid + vec2(5.5 * 20.0, 1.5 * 70.0));
         assert_eq!(selected(&mut harness), Some((1..=1, 5..=5)));
         assert!(harness.state_mut().model_mut().armed(uid), "still armed");
+    }
+
+    #[test]
+    fn follow_shows_on_a_type_that_follows_and_toggles_the_tracks_follow() {
+        let mut engine = None;
+        let mut state = UiState::default();
+        (state.browser.shown, state.rack.shown, state.bottom.shown) = (false, false, false);
+        state.row_height = 80.0;
+        let mut harness = harness_with(&mut engine, state, |song| {
+            song.add(ModuleState::new("rodomonte").unwrap(), "Bass");
+        });
+        harness.run();
+        assert!(
+            harness.query_by_label("Probe · Follow Beatrice").is_none(),
+            "Probe cannot follow"
+        );
+        harness.get_by_label("Bass · Follow Beatrice").click();
+        harness.run();
+        let model = harness.state_mut().model_mut();
+        let uid = model.song().tracks[1].uid;
+        assert!(model.song().track(uid).follow);
+        harness.get_by_label("Bass · Follow Beatrice").click();
+        harness.run();
+        assert!(!harness.state_mut().model_mut().song().track(uid).follow);
     }
 
     #[test]
