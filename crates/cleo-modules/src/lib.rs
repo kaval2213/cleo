@@ -3,12 +3,16 @@
 #[cfg(any(test, feature = "test-module"))]
 mod probe;
 
+mod rodomonte;
+
 #[cfg(any(test, feature = "test-module"))]
 pub use probe::{ProbeEffectState, ProbeState};
+pub use rodomonte::{RodomontePattern, RodomonteState};
 
 use cleo_module::{Module, ModuleType, ParamDesc, SampleData, Setup};
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::any::Any;
+use std::collections::BTreeMap;
 use std::ops::RangeInclusive;
 use std::sync::Arc;
 
@@ -17,6 +21,7 @@ pub const PATTERNS: u8 = 64;
 
 /// Every module a song can hold.
 pub static MODULE_TYPES: &[&ModuleType] = &[
+    &rodomonte::RODOMONTE,
     #[cfg(any(test, feature = "test-module"))]
     &probe::PROBE,
     #[cfg(any(test, feature = "test-module"))]
@@ -28,6 +33,7 @@ pub static MODULE_TYPES: &[&ModuleType] = &[
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(untagged)]
 pub enum ModuleState {
+    Rodomonte(rodomonte::RodomonteState),
     #[cfg(any(test, feature = "test-module"))]
     Probe(probe::ProbeState),
     #[cfg(any(test, feature = "test-module"))]
@@ -37,6 +43,7 @@ pub enum ModuleState {
 /// One pattern of a pattern module, of the module's own type: what the clipboard and undo hold.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum Pattern {
+    Rodomonte(rodomonte::RodomontePattern),
     #[cfg(any(test, feature = "test-module"))]
     Probe([Option<u8>; probe::STEPS]),
 }
@@ -46,6 +53,7 @@ impl Pattern {
         match *self {
             #[cfg(any(test, feature = "test-module"))]
             Self::Probe(ref steps) => steps,
+            Self::Rodomonte(ref pattern) => pattern,
         }
     }
 
@@ -53,6 +61,7 @@ impl Pattern {
         match *self {
             #[cfg(any(test, feature = "test-module"))]
             Self::Probe(ref mut steps) => steps,
+            Self::Rodomonte(ref mut pattern) => pattern,
         }
     }
 
@@ -61,6 +70,7 @@ impl Pattern {
         match *self {
             #[cfg(any(test, feature = "test-module"))]
             Self::Probe(ref steps) => Some(steps),
+            Self::Rodomonte(_) => None,
         }
     }
 
@@ -68,6 +78,7 @@ impl Pattern {
         match *self {
             #[cfg(any(test, feature = "test-module"))]
             Self::Probe(ref mut steps) => Some(steps),
+            Self::Rodomonte(_) => None,
         }
     }
 }
@@ -237,6 +248,33 @@ impl From<LineState> for u8 {
     }
 }
 
+/// A pattern module's patterns in a file: every one but the empty ones, by its index.
+mod patterns {
+    use super::{BTreeMap, Deserialize, Deserializer, PATTERNS, Serialize, Serializer};
+
+    pub fn serialize<S: Serializer, P: Serialize + Default + PartialEq>(
+        patterns: &[P],
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        let empty = P::default();
+        serializer
+            .collect_map((patterns.iter().enumerate()).filter(|(_, pattern)| **pattern != empty))
+    }
+
+    /// An index past the module's patterns is ignored.
+    pub fn deserialize<'de, D: Deserializer<'de>, P: Deserialize<'de> + Default + Clone>(
+        deserializer: D,
+    ) -> Result<Vec<P>, D::Error> {
+        let mut patterns = vec![P::default(); usize::from(PATTERNS)];
+        for (index, pattern) in BTreeMap::<usize, P>::deserialize(deserializer)? {
+            if let Some(slot) = patterns.get_mut(index) {
+                *slot = pattern;
+            }
+        }
+        Ok(patterns)
+    }
+}
+
 /// What every module's state type does; the pattern methods are a pattern module's.
 trait State {
     fn module_type(&self) -> &'static ModuleType;
@@ -290,6 +328,7 @@ impl ModuleState {
     /// A new module's state, `None` for an id no module has.
     pub fn new(id: &str) -> Option<Self> {
         match id {
+            "rodomonte" => Some(Self::Rodomonte(rodomonte::RodomonteState::default())),
             #[cfg(any(test, feature = "test-module"))]
             "probe" => Some(Self::Probe(probe::ProbeState::default())),
             #[cfg(any(test, feature = "test-module"))]
@@ -309,6 +348,7 @@ impl ModuleState {
         deserializer: D,
     ) -> Result<Option<Self>, D::Error> {
         Ok(match id {
+            "rodomonte" => Some(Self::Rodomonte(Deserialize::deserialize(deserializer)?)),
             #[cfg(any(test, feature = "test-module"))]
             "probe" => Some(Self::Probe(Deserialize::deserialize(deserializer)?)),
             #[cfg(any(test, feature = "test-module"))]
@@ -368,6 +408,7 @@ impl ModuleState {
     /// The module's pattern that plays nothing, which clear writes.
     pub fn cleared_pattern(&self) -> Option<Pattern> {
         match *self {
+            Self::Rodomonte(_) => Some(Pattern::Rodomonte(rodomonte::RodomontePattern::default())),
             #[cfg(any(test, feature = "test-module"))]
             Self::Probe(_) => Some(Pattern::Probe([None; probe::STEPS])),
             #[cfg(any(test, feature = "test-module"))]
@@ -407,6 +448,7 @@ impl ModuleState {
 
     fn state(&self) -> &dyn State {
         match *self {
+            Self::Rodomonte(ref state) => state,
             #[cfg(any(test, feature = "test-module"))]
             Self::Probe(ref state) => state,
             #[cfg(any(test, feature = "test-module"))]
@@ -416,6 +458,7 @@ impl ModuleState {
 
     fn state_mut(&mut self) -> &mut dyn State {
         match *self {
+            Self::Rodomonte(ref mut state) => state,
             #[cfg(any(test, feature = "test-module"))]
             Self::Probe(ref mut state) => state,
             #[cfg(any(test, feature = "test-module"))]
@@ -444,6 +487,21 @@ mod tests {
             assert_eq!(state.params(), defaults);
         }
         assert_eq!(ModuleState::new("no such module"), None);
+    }
+
+    #[test]
+    fn new_module_patterns_are_empty() {
+        for module_type in MODULE_TYPES {
+            let state = ModuleState::new(module_type.id).unwrap();
+            for index in 0..PATTERNS {
+                assert_eq!(
+                    state.pattern(index),
+                    state.cleared_pattern(),
+                    "{} pattern {index}",
+                    module_type.id,
+                );
+            }
+        }
     }
 
     #[test]

@@ -499,4 +499,19 @@ mod tests {
         // Five bars of four beats at 120 BPM.
         assert!((song.duration_s() - 10.0).abs() < 1e-9);
     }
+
+    #[test]
+    fn bar_shows_the_pattern_that_plays() {
+        let mut song = Song::new(120);
+        let uid = add(&mut song, "rodomonte");
+        let track = song.track_mut(uid);
+        track.pattern_score[0] = Some(3);
+        track.pattern_score[8] = Some(5);
+        let shown: Vec<Option<u8>> = (0..=9)
+            .map(|bar| track.pattern_at(bar).map(|(index, _)| index))
+            .collect();
+        let mut expected = vec![Some(3); 8];
+        expected.extend([Some(5), Some(5)]);
+        assert_eq!(shown, expected);
+    }
 }

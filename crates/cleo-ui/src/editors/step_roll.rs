@@ -523,7 +523,8 @@ fn draw_lane(ui: &Ui, notes: &dyn PatternNotes, (index, lane): (usize, &Lane), c
 mod tests {
     use super::*;
     use cleo_engine::{Command, Engine};
-    use cleo_modules::Pattern;
+    use cleo_model::Song;
+    use cleo_modules::{ModuleState, Pattern};
     use egui::{Event, Modifiers, PointerButton};
     use egui_kittest::Harness;
     use egui_kittest::kittest::Queryable;
@@ -1051,10 +1052,18 @@ mod tests {
     /// Probe's track showing its current pattern 0, which holds `steps`, unmodified, scrolled to
     /// keys 0 to 23; the engine kept, not driven.
     fn show_harness(steps: [Option<u8>; 16]) -> (Engine, Harness<'static, ShowBench>, NodeId) {
-        let (model, engine) = crate::app::tests::model(|song| {
+        show_track(0, |song| {
             song.tracks[0].module.set_pattern(0, Pattern::Probe(steps));
-        });
-        let uid = model.song().tracks[0].uid;
+        })
+    }
+
+    /// The step roll of the track at `track`, showing its current pattern 0.
+    fn show_track(
+        track: usize,
+        song_with: impl FnOnce(&mut Song),
+    ) -> (Engine, Harness<'static, ShowBench>, NodeId) {
+        let (model, engine) = crate::app::tests::model(song_with);
+        let uid = model.song().tracks[track].uid;
         let bench = ShowBench {
             roll: StepRoll::new(ROWS..=ROWS),
             strings: Strings::english(),
@@ -1082,7 +1091,7 @@ mod tests {
     fn probe_steps(harness: &Harness<'_, ShowBench>, index: u8) -> [Option<u8>; 16] {
         match harness.state().model.song().tracks[0].module.pattern(index) {
             Some(Pattern::Probe(steps)) => steps,
-            None => panic!("Probe has patterns"),
+            _ => panic!("Probe has its patterns"),
         }
     }
 
@@ -1164,5 +1173,84 @@ mod tests {
         harness.run();
         assert_eq!(probe_steps(&harness, 0)[2], Some(7));
         assert_eq!(probe_steps(&harness, 1), other);
+    }
+
+    /// A Rodomonte track after Probe's, its patterns 0 and 1 holding these notes, scrolled to
+    /// keys 24 to 47.
+    fn rodomonte_harness(
+        notes: [&[PatternNote]; 2],
+    ) -> (Engine, Harness<'static, ShowBench>, NodeId) {
+        show_track(1, |song| {
+            let uid = song.add(ModuleState::new("rodomonte").unwrap(), "Rodomonte");
+            let module = &mut song.track_mut(uid).module;
+            for (index, notes) in notes.into_iter().enumerate() {
+                let mut pattern = module.cleared_pattern().unwrap();
+                for &note in notes {
+                    pattern.notes_mut().add(note);
+                }
+                module.set_pattern(index as u8, pattern);
+            }
+        })
+    }
+
+    fn rodomonte_notes(harness: &Harness<'_, ShowBench>, index: u8) -> Vec<PatternNote> {
+        let pattern = harness.state().model.song().tracks[1].module.pattern(index);
+        pattern.unwrap().notes().notes()
+    }
+
+    #[test]
+    fn new_step_note_is_level_three_without_slide() {
+        let slid = PatternNote {
+            velocity: 127,
+            flags: PatternNote::SLIDE,
+            ..note(3, 30, 1)
+        };
+        let (_engine, mut harness, uid) = rodomonte_harness([&[], &[slid]]);
+        let pressed = at_shown(&harness, (3, 30));
+        harness.hover_at(pressed);
+        button(&mut harness, pressed, PointerButton::Primary, true);
+        harness.run();
+        harness.state_mut().model.select_pattern(uid, 1);
+        button(&mut harness, pressed, PointerButton::Primary, false);
+        harness.run();
+        let level_three = PatternNote {
+            velocity: 95,
+            ..note(3, 30, 1)
+        };
+        assert_eq!(rodomonte_notes(&harness, 0), [level_three]);
+        assert_eq!(
+            rodomonte_notes(&harness, 1),
+            [slid],
+            "the current pattern untouched"
+        );
+    }
+
+    #[test]
+    fn link_slides_to_the_next_note_only() {
+        let notes = [note(2, 30, 1), note(5, 32, 1), note(8, 33, 1)];
+        let (_engine, mut harness, _) = rodomonte_harness([&notes, &[]]);
+        harness.state_mut().roll.mode = Mode::Link;
+        harness.run();
+        let slid = |harness: &Harness<'_, ShowBench>| -> Vec<(u16, u8)> {
+            (rodomonte_notes(harness, 0).into_iter())
+                .filter(|note| (note.flags & PatternNote::SLIDE) != 0)
+                .map(|note| (note.step, note.key))
+                .collect()
+        };
+        for cells in [[(2, 30), (8, 33)], [(5, 32), (2, 30)]] {
+            let points = cells.map(|cell| at_shown(&harness, cell));
+            drag(&mut harness, &points, PointerButton::Primary);
+        }
+        assert!(
+            slid(&harness).is_empty(),
+            "past a note and backwards refused"
+        );
+        let points = [(5, 32), (8, 33)].map(|cell| at_shown(&harness, cell));
+        drag(&mut harness, &points, PointerButton::Primary);
+        assert_eq!(slid(&harness), [(8, 33)]);
+    }
+
+    fn at_shown(harness: &Harness<'_, ShowBench>, cell: (u16, u8)) -> Pos2 {
+        cell_point(grid(harness), 47, cell)
     }
 }

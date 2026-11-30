@@ -2809,21 +2809,23 @@ mod tests {
     }
 
     #[test]
-    fn undoing_a_paste_after_switching_patterns_restores_the_pattern_pasted_into() {
+    fn pattern_paste_undo_writes_the_edited_pattern() {
         let (mut model, uid) = probe_model();
-        model.reset_pattern(uid, 1);
-        model.reset_pattern(uid, 3);
+        let (a11, a12) = (0, 1);
+        model.reset_pattern(uid, 5);
+        model.reset_pattern(uid, a12);
         model.set_owner(Some(Owner::Module(uid)));
-        model.copy(1);
-        model.paste(2);
-        assert_eq!(pattern(&model, uid, 2), factory(&model, uid, 1));
+        model.copy(5);
+        model.paste(a11);
+        assert_eq!(pattern(&model, uid, a11), factory(&model, uid, 5));
         assert_eq!(model.undo_name().map(|name| name.key), Some(undo::PASTE));
-        // The UI switches to pattern 3; undo still writes pattern 2.
+        model.select_pattern(uid, a12);
         model.undo();
-        assert_eq!(pattern(&model, uid, 2), cleared(&model, uid));
-        assert_eq!(pattern(&model, uid, 3), factory(&model, uid, 3));
+        assert_eq!(pattern(&model, uid, a11), cleared(&model, uid));
+        assert_eq!(pattern(&model, uid, a12), factory(&model, uid, a12));
         model.redo();
-        assert_eq!(pattern(&model, uid, 2), factory(&model, uid, 1));
+        assert_eq!(pattern(&model, uid, a11), factory(&model, uid, 5));
+        assert_eq!(pattern(&model, uid, a12), factory(&model, uid, a12));
     }
 
     #[test]

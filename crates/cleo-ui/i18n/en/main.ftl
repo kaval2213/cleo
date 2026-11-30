@@ -472,6 +472,22 @@ undo-delete-notes = Delete { $count ->
 undo-draw-hits = Draw hits on { $line }
 undo-line-states = Mute or solo { $line }
 
+## Modules
+
+module-rodomonte = Rodomonte
+module-rodomonte-tooltip = A monophonic bass line synthesizer: one oscillator through a resonant low-pass
+rodomonte-wave = Wave
+rodomonte-wave-saw = Saw
+rodomonte-wave-pulse = Pulse
+rodomonte-width = Width
+rodomonte-attack = Attack
+rodomonte-decay = Decay
+rodomonte-cutoff = Cutoff
+rodomonte-resonance = Resonance
+rodomonte-amount = Amount
+rodomonte-mod-attack = Filter envelope attack
+rodomonte-mod-decay = Filter envelope decay
+
 ## Modules for the tests
 
 module-probe = Probe

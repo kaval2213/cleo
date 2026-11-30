@@ -811,7 +811,7 @@ mod tests {
     fn probe_steps(harness: &Harness<'_, ShowBench>) -> [Option<u8>; 16] {
         match harness.state().model.song().tracks[0].module.pattern(0) {
             Some(Pattern::Probe(steps)) => steps,
-            None => panic!("Probe has patterns"),
+            _ => panic!("Probe has its patterns"),
         }
     }
 

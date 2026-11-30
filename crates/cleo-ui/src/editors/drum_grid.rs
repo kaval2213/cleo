@@ -849,7 +849,7 @@ mod tests {
             .pattern(0)
         {
             Some(Pattern::Probe(steps)) => steps,
-            None => panic!("Probe has patterns"),
+            _ => panic!("Probe has its patterns"),
         };
         let before = steps(&harness);
         let points: Vec<_> = [(1, 1), (4, 1)]

@@ -6,9 +6,8 @@ use cleo_module::{
     Block, EventKind, FactoryPreset, Kind, Midi, Module, ModuleType, ParamDesc, SampleData,
     Samples, Setup, Steps,
 };
-use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use serde::{Deserialize, Serialize};
 use std::any::Any;
-use std::collections::BTreeMap;
 use std::ops::RangeInclusive;
 use std::sync::Arc;
 
@@ -80,7 +79,7 @@ pub struct ProbeState {
     #[serde(skip)]
     params: [f32; 2],
     /// A value or none a step, for the clipboard's and undo's tests.
-    #[serde(with = "patterns")]
+    #[serde(with = "crate::patterns")]
     pub patterns: Vec<[Option<u8>; STEPS]>,
     pub sample: Option<u32>,
     lines: [LineState; LINES.len()],
@@ -200,35 +199,6 @@ impl PatternHits for [Option<u8>; STEPS] {
     }
 }
 
-/// A pattern module's patterns in a file: every one but the empty ones, by its index.
-// shortcut: here while the probe is the only pattern module; the first real one moves it to the
-// crate's root, which without the test module has no user of it.
-mod patterns {
-    use super::{BTreeMap, Deserialize, Deserializer, PATTERNS, Serialize, Serializer};
-
-    pub fn serialize<S: Serializer, P: Serialize + Default + PartialEq>(
-        patterns: &[P],
-        serializer: S,
-    ) -> Result<S::Ok, S::Error> {
-        let empty = P::default();
-        serializer
-            .collect_map((patterns.iter().enumerate()).filter(|(_, pattern)| **pattern != empty))
-    }
-
-    /// An index past the module's patterns is ignored.
-    pub fn deserialize<'de, D: Deserializer<'de>, P: Deserialize<'de> + Default + Clone>(
-        deserializer: D,
-    ) -> Result<Vec<P>, D::Error> {
-        let mut patterns = vec![P::default(); usize::from(PATTERNS)];
-        for (index, pattern) in BTreeMap::<usize, P>::deserialize(deserializer)? {
-            if let Some(slot) = patterns.get_mut(index) {
-                *slot = pattern;
-            }
-        }
-        Ok(patterns)
-    }
-}
-
 /// Not empty, so that reset differs from clear: the first step holds the pattern's index.
 fn factory_pattern(index: u8) -> [Option<u8>; STEPS] {
     let mut steps = [None; STEPS];
@@ -294,7 +264,9 @@ impl State for ProbeState {
     }
 
     fn set_pattern(&mut self, index: u8, pattern: Pattern) -> Box<dyn Any + Send> {
-        let Pattern::Probe(steps) = pattern;
+        let Pattern::Probe(steps) = pattern else {
+            unreachable!("ModuleState::set_pattern checks the type")
+        };
         self.patterns[usize::from(index)] = steps;
         Box::new((index, steps))
     }
