@@ -5,7 +5,7 @@ mod app;
 mod browser;
 mod connections;
 pub mod dialogs;
-mod editors;
+pub mod editors;
 mod export;
 pub mod file_dialog;
 pub mod keys;

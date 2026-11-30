@@ -2,6 +2,8 @@
 //! visible.
 
 pub(crate) mod piano_roll;
+mod scroll_bar;
+pub mod step_roll;
 pub(crate) mod track_view;
 
 use crate::theme::palette;
@@ -126,6 +128,10 @@ pub(crate) fn edge_scroll(
     };
     let elapsed = since.replace(now).map_or(0.0, |then| now - then);
     side * EDGE_SPEED * view.span() * elapsed as f32
+}
+
+pub(crate) fn black(key: u8) -> bool {
+    matches!(key % 12, 1 | 3 | 6 | 8 | 10)
 }
 
 /// The items of `size` each that a range of points shows, of `count`.

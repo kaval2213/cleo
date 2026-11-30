@@ -5,7 +5,8 @@ mod control_lane;
 mod velocity;
 
 use super::{
-    MIN_WIDTH, Zoom, ZoomWheel, draw_cursor, edge_scroll, visible, zoom_buttons, zoomed_offset,
+    MIN_WIDTH, Zoom, ZoomWheel, black, draw_cursor, edge_scroll, visible, zoom_buttons,
+    zoomed_offset,
 };
 use crate::browser::module_name;
 use crate::dialogs::{bar_name, note_name};
@@ -1918,10 +1919,6 @@ fn draw_grid(ui: &Ui, rect: Rect, viewport: Rect, bar: f32, step: f32) {
         };
         painter.vline(rect.left() + x, rect.y_range(), stroke);
     }
-}
-
-fn black(key: u8) -> bool {
-    matches!(key % 12, 1 | 3 | 6 | 8 | 10)
 }
 
 /// The keys beside their rows, scrolled with them by `offset`, each `row` points high.

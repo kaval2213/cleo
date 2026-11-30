@@ -56,6 +56,10 @@ piano-controller = Controller { $number }
 piano-other-controller = Other controller
 piano-bend = Pitch bend
 piano-pressure = Channel pressure
+step-roll = Step roll
+step-edit = Edit
+step-link = Link
+step-rows = Rows
 piano-selection = { $count ->
     [one] 1 note, { $low }
    *[other] { $count } notes, { $low } to { $high }
