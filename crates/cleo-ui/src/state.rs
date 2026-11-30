@@ -37,6 +37,8 @@ pub struct UiState {
     pub piano_sequence: PianoZoom,
     pub piano_pattern: PianoZoom,
     pub piano_lines: PianoZoom,
+    /// Its zoom on a lane, whose rows are not used.
+    pub piano_lane: PianoZoom,
     /// The piano roll's velocity lane shown.
     pub piano_velocity: bool,
     /// The browser's sample folders, in the order added.
@@ -113,6 +115,10 @@ impl Default for UiState {
             piano_lines: PianoZoom {
                 bar: 512.0,
                 row: 16.0,
+            },
+            piano_lane: PianoZoom {
+                bar: 64.0,
+                row: 4.0,
             },
             piano_velocity: true,
             favourites: Vec::new(),

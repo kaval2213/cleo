@@ -34,6 +34,7 @@ pub use scope::{Channels, Scope, ScopeSettings, ScopeState, Trigger, View};
 pub use selector::selector;
 pub use slider::slider;
 pub use stepper::stepper;
+pub(crate) use strip::desc_of;
 pub use switch::switch;
 pub use xy_pad::xy_pad;
 
@@ -157,7 +158,7 @@ impl<'m> Rules<'m> {
             group,
         } = param;
         let id = ui.make_persistent_id(salt(param));
-        let desc = strip::desc_of(model, strip, control);
+        let desc = strip::desc_of(model.song(), strip, control);
         let track = match strip {
             StripId::Master => strings.get(keys::MASTER),
             StripId::Node(uid) => model.song().track(uid).name.clone(),

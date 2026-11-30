@@ -503,8 +503,7 @@ impl App {
     }
 
     /// View > Piano roll: what it shows, else the track view's selected bar's sequence or
-    /// pattern, else the rack's module's current pattern.
-    // shortcut: the rack's module's first lane joins with the piano roll's lanes.
+    /// pattern, else the rack's module's current pattern, else its first lane.
     pub fn show_piano_roll(&mut self) {
         let rows = track_view::rows(self.model.song());
         let selected = (self.track_selection).and_then(|selection| selection.ranges(&rows));
@@ -516,8 +515,16 @@ impl App {
         if let (None, Some(uid)) = (self.piano_roll.shown(), self.selected) {
             let track = self.model.song().track(uid);
             let index = track.pattern;
-            if track.module.pattern(index).is_some() {
-                self.piano_roll.show(Target::Pattern { uid, index }, None);
+            let target = if track.module.pattern(index).is_some() {
+                Some(Target::Pattern { uid, index })
+            } else {
+                (track.lanes.first()).map(|&(control, _)| Target::Lane {
+                    strip: StripId::Node(uid),
+                    control,
+                })
+            };
+            if let Some(target) = target {
+                self.piano_roll.show(target, None);
             }
         }
         (self.state.tab, self.state.bottom.shown) = (Tab::PianoRoll, true);

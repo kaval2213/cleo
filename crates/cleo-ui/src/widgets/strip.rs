@@ -3,7 +3,7 @@
 
 use crate::keys;
 use cleo_engine::{Band, Control, SendSettings, StripControl, StripId, StripSettings};
-use cleo_model::Model;
+use cleo_model::{Model, Song};
 use cleo_module::{ParamDesc, Steps};
 
 const fn desc(name: &'static str, default: u8) -> ParamDesc {
@@ -36,10 +36,10 @@ const FREQUENCY: ParamDesc = desc(keys::STRIP_FREQUENCY, 28);
 const MASTER_FREQUENCY: ParamDesc = desc(keys::STRIP_FREQUENCY, 64);
 
 /// The descriptor of a strip's control; a module parameter's is its module type's.
-pub(super) fn desc_of(model: &Model, strip: StripId, control: Control) -> &'static ParamDesc {
+pub(crate) fn desc_of(song: &Song, strip: StripId, control: Control) -> &'static ParamDesc {
     match (strip, control) {
         (StripId::Node(uid), Control::Param(index)) => {
-            &model.song().track(uid).module.module_type().params[usize::from(index)]
+            &song.track(uid).module.module_type().params[usize::from(index)]
         }
         (StripId::Master, Control::Param(_)) => unreachable!("the master has no parameters"),
         (StripId::Master, Control::Volume) => &MASTER_VOLUME,

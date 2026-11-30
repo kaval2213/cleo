@@ -915,7 +915,7 @@ impl Model {
                         &mut self.remote,
                         strip,
                         &mut track.lanes,
-                        &range,
+                        16 * range.start,
                         &written.lanes,
                     );
                     track.pattern_score[range.clone()].copy_from_slice(&written.patterns);
@@ -939,7 +939,7 @@ impl Model {
                         &mut self.remote,
                         StripId::Master,
                         lanes,
-                        &range,
+                        16 * range.start,
                         &written.lanes,
                     );
                 }
@@ -1128,6 +1128,21 @@ impl Model {
         }
         let track = tracks.remove(from);
         tracks.insert(to, track);
+        self.edits += 1;
+    }
+
+    /// Writes a lane's entries from the song's sixteenth `start`; not an undo step.
+    pub fn set_lane(
+        &mut self,
+        strip: StripId,
+        control: Control,
+        start: usize,
+        entries: Vec<Option<u8>>,
+    ) {
+        let Some(lanes) = lanes_mut(&mut self.song, strip) else {
+            return;
+        };
+        write_lanes(&mut self.remote, strip, lanes, start, &[(control, entries)]);
         self.edits += 1;
     }
 
@@ -1449,16 +1464,16 @@ fn one_sequence(track: &Track, bars: Range<usize>) -> Option<Sequence> {
     clipboard::cut(sequence, bars)
 }
 
-/// Writes each lane's entries over the bars, a lane left without entries removed.
+/// Writes each lane's entries from the sixteenth `start`, a lane left without entries removed.
 fn write_lanes(
     remote: &mut Remote,
     strip: StripId,
     lanes: &mut Vec<(Control, Box<Lane>)>,
-    bars: &Range<usize>,
+    start: usize,
     written: &[(Control, Vec<Option<u8>>)],
 ) {
     for (control, entries) in written {
-        lane_mut(lanes, *control)[16 * bars.start..16 * bars.end].copy_from_slice(entries);
+        lane_mut(lanes, *control)[start..start + entries.len()].copy_from_slice(entries);
     }
     lanes.retain(|(_, lane)| lane.iter().any(Option::is_some));
     for (control, _) in written {
@@ -2459,6 +2474,21 @@ mod tests {
         timeline.bar_lengths[3] = 12;
         let (model, _engine) = Model::new(song, setup());
         (model, first, second)
+    }
+
+    #[test]
+    fn a_lane_written_empty_is_removed() {
+        let (mut model, first, _) = bars_model();
+        let strip = StripId::Node(first);
+        model.set_lane(strip, Control::Pan, 20, vec![Some(1), None, Some(3)]);
+        let lanes = &model.song().track(first).lanes;
+        assert_eq!(lanes[1].1[19..24], [None, Some(1), None, Some(3), None]);
+        assert!(model.modified(), "not an undo step, but the song changed");
+        assert_eq!(model.undo_name(), None);
+        model.set_lane(strip, Control::Volume, 0, vec![None; 160]);
+        let lanes = &model.song().track(first).lanes;
+        assert_eq!(lanes.len(), 1, "Volume's entries are gone");
+        assert_eq!(lanes[0].0, Control::Pan);
     }
 
     #[test]

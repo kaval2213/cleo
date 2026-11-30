@@ -47,6 +47,10 @@ piano-draw = Draw
 piano-erase = Erase
 piano-select = Select
 piano-velocity = Velocity
+piano-lane = { $track } · { $lane }
+piano-lanes = Lane
+piano-lane-none = None
+piano-mixer-automation = Mixer automation
 piano-selection = { $count ->
     [one] 1 note, { $low }
    *[other] { $count } notes, { $low } to { $high }

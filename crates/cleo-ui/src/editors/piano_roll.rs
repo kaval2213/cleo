@@ -1,18 +1,22 @@
 //! The bottom panel's Piano roll tab: one MIDI sequence or pattern at a time, its notes against
 //! the keys.
 
+mod control_lane;
 mod velocity;
 
 use super::{
     MIN_WIDTH, Zoom, ZoomWheel, draw_cursor, edge_scroll, visible, zoom_buttons, zoomed_offset,
 };
+use crate::browser::module_name;
 use crate::dialogs::{bar_name, note_name};
 use crate::state::{PianoZoom, UiState};
 use crate::theme::palette;
 use crate::tool_bar::LAST;
 use crate::widgets::pattern_name;
 use crate::{Strings, keys};
-use cleo_engine::{Command, NodeId, SeqEvent, SeqKind, Sequence, TransportValues};
+use cleo_engine::{
+    BARS, Command, Control, NodeId, SeqEvent, SeqKind, Sequence, StripId, TransportValues,
+};
 use cleo_model::clipboard::Owner;
 use cleo_model::undo::{self, StepName};
 use cleo_model::{Model, Song, Track};
@@ -54,55 +58,91 @@ const VELOCITY: u8 = 112;
 const RESIZE: f32 = 6.0;
 const RESIZE_SHARE: f32 = 1.0 / 3.0;
 
-/// What the piano roll shows: a track's sequence by its first bar, or a pattern by its index.
+/// What the piano roll shows: a track's sequence by its first bar, a pattern by its index, or
+/// a strip's lane over the song with no notes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Target {
     Sequence { uid: NodeId, first_bar: u16 },
     Pattern { uid: NodeId, index: u8 },
+    Lane { strip: StripId, control: Control },
 }
 
 impl Target {
-    fn uid(self) -> NodeId {
+    /// Its track's; the master's lane has none.
+    fn uid(self) -> Option<NodeId> {
         match self {
-            Self::Sequence { uid, .. } | Self::Pattern { uid, .. } => uid,
+            Self::Sequence { uid, .. }
+            | Self::Pattern { uid, .. }
+            | Self::Lane {
+                strip: StripId::Node(uid),
+                ..
+            } => Some(uid),
+            Self::Lane {
+                strip: StripId::Master,
+                ..
+            } => None,
+        }
+    }
+
+    /// The strip its control lane draws on.
+    fn strip(self) -> StripId {
+        match self {
+            Self::Lane { strip, .. } => strip,
+            Self::Sequence { uid, .. } | Self::Pattern { uid, .. } => StripId::Node(uid),
         }
     }
 
     /// What the song holds of it; `None` once gone.
     fn content(self, song: &Song) -> Option<Content<'_>> {
-        let track = track(song, self.uid())?;
         match self {
-            Self::Sequence { first_bar, .. } => {
-                Some(Content::sequence(sequence(track, first_bar)?))
+            Self::Sequence { uid, first_bar } => {
+                Some(Content::sequence(sequence(track(song, uid)?, first_bar)?))
             }
-            Self::Pattern { index, .. } => {
-                Some(Content::pattern(track.module.pattern(index)?.notes()))
-            }
+            Self::Pattern { uid, index } => Some(Content::pattern(
+                track(song, uid)?.module.pattern(index)?.notes(),
+            )),
+            Self::Lane { .. } => self
+                .uid()
+                .is_none_or(|uid| track(song, uid).is_some())
+                .then(Content::lane),
         }
     }
 
     fn name(self, song: &Song, strings: &Strings) -> String {
-        let track = song.track(self.uid()).name.clone();
+        let strip = match self.uid() {
+            Some(uid) => song.track(uid).name.clone(),
+            None => strings.get(keys::MASTER),
+        };
         match self {
             Self::Sequence { first_bar, .. } => strings.format(
                 keys::PIANO_SEQUENCE,
-                &[("track", track.into()), ("bar", bar_name(first_bar).into())],
+                &[("track", strip.into()), ("bar", bar_name(first_bar).into())],
             ),
             Self::Pattern { index, .. } => strings.format(
                 keys::PIANO_PATTERN,
                 &[
-                    ("track", track.into()),
+                    ("track", strip.into()),
                     ("pattern", pattern_name(index).into()),
+                ],
+            ),
+            Self::Lane { strip: id, control } => strings.format(
+                keys::PIANO_LANE,
+                &[
+                    ("track", strip.into()),
+                    (
+                        "lane",
+                        control_lane::name(song, strings, id, control).into(),
+                    ),
                 ],
             ),
         }
     }
 
-    /// The bar it shows first: a sequence's first bar, a pattern's 0.
+    /// The bar it shows first: a sequence's first bar, a pattern's and a lane's 0.
     fn first_bar(self) -> u16 {
         match self {
             Self::Sequence { first_bar, .. } => first_bar,
-            Self::Pattern { .. } => 0,
+            Self::Pattern { .. } | Self::Lane { .. } => 0,
         }
     }
 }
@@ -125,7 +165,15 @@ struct Content<'a> {
     keys: (u8, u8),
     /// A drum machine's line names' catalogue keys, from the lowest key up.
     names: Option<&'static [&'static str]>,
-    pattern: bool,
+    kind: Kind,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Kind {
+    Sequence,
+    Pattern,
+    /// No notes and no rows: the song's bars over which the control lane shows the lane.
+    Lane,
 }
 
 impl<'a> Content<'a> {
@@ -135,7 +183,18 @@ impl<'a> Content<'a> {
             ticks: ticks(sequence),
             keys: ALL_KEYS,
             names: None,
-            pattern: false,
+            kind: Kind::Sequence,
+        }
+    }
+
+    fn lane() -> Self {
+        let bars = BARS as u16;
+        Self {
+            sequence: Cow::Owned(Sequence::new(0, bars, STEP_RESOLUTION, Vec::new())),
+            ticks: u32::from(bars) * 16,
+            keys: ALL_KEYS,
+            names: None,
+            kind: Kind::Lane,
         }
     }
 
@@ -159,13 +218,13 @@ impl<'a> Content<'a> {
             ticks: steps.into(),
             keys: (*notes.keys().start(), *notes.keys().end()),
             names: notes.names(),
-            pattern: true,
+            kind: Kind::Pattern,
         }
     }
 
     /// A pattern's grid is its steps.
     fn grid(&self, chosen: Grid) -> Grid {
-        if self.pattern {
+        if self.kind == Kind::Pattern {
             Grid::Sixteenth
         } else {
             chosen
@@ -174,10 +233,11 @@ impl<'a> Content<'a> {
 
     /// Its kind's zoom.
     fn zoom<'s>(&self, state: &'s mut UiState) -> &'s mut PianoZoom {
-        match (self.pattern, self.names) {
-            (false, _) => &mut state.piano_sequence,
-            (true, None) => &mut state.piano_pattern,
-            (true, Some(_)) => &mut state.piano_lines,
+        match (self.kind, self.names) {
+            (Kind::Sequence, _) => &mut state.piano_sequence,
+            (Kind::Pattern, None) => &mut state.piano_pattern,
+            (Kind::Pattern, Some(_)) => &mut state.piano_lines,
+            (Kind::Lane, _) => &mut state.piano_lane,
         }
     }
 
@@ -189,7 +249,9 @@ impl<'a> Content<'a> {
     fn names(&self, channel: Option<u8>) -> Names {
         match self.names {
             Some(lines) => Names::Lines(lines, self.keys.0),
-            None if (!self.pattern) && (channel == Some(PERCUSSION)) => Names::Percussion,
+            None if (self.kind == Kind::Sequence) && (channel == Some(PERCUSSION)) => {
+                Names::Percussion
+            }
             None => Names::Keys,
         }
     }
@@ -625,7 +687,7 @@ struct Commit {
 
 impl Commit {
     fn apply(self, model: &mut Model) {
-        let Some(track) = track(model.song(), self.target.uid()) else {
+        let Some(track) = (self.target.uid()).and_then(|uid| track(model.song(), uid)) else {
             return;
         };
         match self.target {
@@ -656,6 +718,7 @@ impl Commit {
                     model.edit_pattern(uid, index, self.name, pattern);
                 }
             }
+            Target::Lane { .. } => unreachable!("a lane shows no notes to edit"),
         }
     }
 }
@@ -844,6 +907,7 @@ pub(crate) struct PianoRoll {
     selected_in: Option<Target>,
     editing: Option<Editing>,
     velocity: Option<velocity::Dragging>,
+    lanes: control_lane::State,
     /// The key the piano roll sounds through a track.
     sounding: Option<(NodeId, u8)>,
     /// The frame time of the last edge scroll, while a gesture is past the view's edge.
@@ -973,9 +1037,13 @@ pub(crate) fn show(
     ui.horizontal(|ui| tool_bar(ui, song, strings, (view, velocity_shown), fixed_grid));
     let lane_shown = state.piano_velocity;
     let target = view.shown;
+    let control = shown_lane(song, target, view.lanes.chosen);
     let content = target.and_then(|target| target.content(song));
+    let empty = content
+        .as_ref()
+        .is_some_and(|content| content.kind == Kind::Lane);
     let full = ui.available_rect_before_wrap();
-    let channel = target.and_then(|target| song.track(target.uid()).channel);
+    let channel = (target.and_then(Target::uid)).and_then(|uid| song.track(uid).channel);
     // shortcut: a drawn note takes the track's MIDI input channel, else channel 1, until a
     // sequence knows its own channel.
     let drawn_channel = channel.unwrap_or(0);
@@ -986,7 +1054,8 @@ pub(crate) fn show(
     };
     let labelled = (!matches!(names, Names::Keys)) && (zoom.row >= NAMES);
     let key_width = if labelled { NAMED_KEYS } else { KEYS };
-    let [notes, lane, buttons] = areas(ui, full, key_width, lane_shown);
+    let [notes, lane, control_rect, buttons] =
+        areas(ui, full, key_width, (lane_shown, control.is_some()));
     let text =
         (content.as_ref()).and_then(|content| view.selection_text(&content.sequence, strings));
     let enter = (model.owner() == Some(Owner::Notes))
@@ -1019,68 +1088,164 @@ pub(crate) fn show(
             let (Some(target), Some(content), Some(scale)) = (target, &content, scale) else {
                 return (false, None);
             };
-            let cells = Cells::new(content.grid(view.grid), scale);
-            let hovered = response.hover_pos().filter(|_| view.editing.is_none());
-            let edited = if let (true, Some(pos)) = (enter, hovered) {
-                let at = (pos - rect.min).to_pos2();
-                let measures = (scale, cells);
-                let entered = entered(view, (target, content), measures, at, drawn_channel);
-                (false, entered)
-            } else {
-                edit(
-                    ui,
-                    &response,
-                    rect,
-                    view,
-                    (target, content),
-                    (scale, cells),
-                    drawn_channel,
-                )
-            };
-            draw_rows(ui, rect, viewport, zoom.row, keys);
-            draw_grid(ui, rect, viewport, zoom.bar, cells.width);
-            draw_notes(ui, rect, viewport, scale, &content.sequence, view);
-            edited
+            let shown = (target, content, scale);
+            note_area(
+                ui,
+                (&response, rect, viewport),
+                view,
+                shown,
+                (enter, drawn_channel),
+            )
         })
     });
     view.offset = output.inner.state.clamped_offset();
     let column = Rect::from_x_y_ranges(full.left()..=notes.left(), notes.y_range());
-    let held_key = held_key(ui, column, view.offset.y, zoom.row, keys);
-    draw_keys(ui, strings, column, (view.offset.y, zoom.row), keys, names);
-    let mut velocity_edit = (false, None);
-    let mut located = None;
-    if let (Some(target), Some(content), Some(scale)) = (target, &content, scale) {
-        let shown = (target, &*content.sequence, scale);
-        let rects = (full.top(), notes, lane);
-        located = timeline(ui, song, shown, rects, view.offset.x, &transport);
-        let lane_column = Rect::from_x_y_ranges(column.x_range(), lane.y_range());
-        velocity_edit = velocity::show(ui, strings, view, (lane, lane_column), shown);
+    let held_key = held_key(ui, column, view.offset.y, zoom.row, keys).filter(|_| !empty);
+    if !empty {
+        draw_keys(ui, strings, column, (view.offset.y, zoom.row), keys, names);
     }
+    let below = match (target, &content, scale) {
+        (Some(target), Some(content), Some(scale)) => {
+            let shown = (target, &*content.sequence, scale);
+            let rects = (full.top(), [column, notes, lane, control_rect]);
+            below(ui, (song, strings), view, shown, control, rects, &transport)
+        }
+        _ => Below::default(),
+    };
     drop(content);
-    if let Some(position) = located {
+    if let Some(position) = below.located {
         model.remote().send(Command::Locate(position));
     }
     let (pressed, commit) = output.inner.inner;
-    let pressed = (pressed) || (velocity_edit.0);
-    for commit in [commit, velocity_edit.1].into_iter().flatten() {
+    for commit in [commit, below.commit].into_iter().flatten() {
         commit.apply(model);
     }
+    if let Some(drawing) = below.drawing {
+        drawing.finish(model);
+    }
     sound(model, view, target, held_key);
-    pressed
+    (pressed) || (below.pressed)
 }
 
-/// The note area right of the key column and under the ruler, the velocity lane under it
-/// (no height when hidden), the zoom buttons' row at the bottom.
-fn areas(ui: &Ui, full: Rect, key_width: f32, lane_shown: bool) -> [Rect; 3] {
-    let lane = if lane_shown { velocity::HEIGHT } else { 0.0 };
-    let bottom = ui.spacing().interact_size.y;
-    let notes = Rect::from_min_max(
-        pos2(full.left() + key_width, full.top() + RULER),
-        pos2(full.right(), full.bottom() - bottom - lane),
+/// The tools on the shown notes, Enter's note on the hovered cell, and the notes drawn over
+/// their rows and grid: whether pressed, and the release's step.
+fn note_area(
+    ui: &Ui,
+    (response, rect, viewport): (&Response, Rect, Rect),
+    view: &mut PianoRoll,
+    (target, content, scale): (Target, &Content<'_>, Scale),
+    (enter, channel): (bool, u8),
+) -> (bool, Option<Commit>) {
+    let cells = Cells::new(content.grid(view.grid), scale);
+    let hovered = response.hover_pos().filter(|_| view.editing.is_none());
+    let edited = if let (true, Some(pos)) = (enter, hovered) {
+        let at = (pos - rect.min).to_pos2();
+        let entered = entered(view, (target, content), (scale, cells), at, channel);
+        (false, entered)
+    } else {
+        let shown = (target, content);
+        edit(ui, response, rect, view, shown, (scale, cells), channel)
+    };
+    if content.kind != Kind::Lane {
+        draw_rows(ui, rect, viewport, scale.zoom.row, content.keys);
+    }
+    draw_grid(ui, rect, viewport, scale.zoom.bar, cells.width);
+    draw_notes(ui, rect, viewport, scale, &content.sequence, view);
+    edited
+}
+
+/// What the ruler and the lanes ask once the song is no longer borrowed.
+#[derive(Default)]
+struct Below {
+    located: Option<f64>,
+    pressed: bool,
+    commit: Option<Commit>,
+    drawing: Option<control_lane::Drawing>,
+}
+
+/// The ruler from `top` with the cursor, the velocity lane and the control lane, each lane's
+/// name in the key `column`.
+fn below(
+    ui: &Ui,
+    (song, strings): (&Song, &Strings),
+    view: &mut PianoRoll,
+    shown: (Target, &Sequence, Scale),
+    control: Option<(StripId, Control)>,
+    (top, [column, notes, lane, control_rect]): (f32, [Rect; 4]),
+    transport: &TransportValues,
+) -> Below {
+    let located = timeline(
+        ui,
+        song,
+        shown,
+        (top, notes, control_rect),
+        view.offset.x,
+        transport,
     );
-    let lane = Rect::from_x_y_ranges(notes.x_range(), notes.bottom()..=notes.bottom() + lane);
-    let buttons = Rect::from_min_max(pos2(notes.left(), lane.bottom()), full.max);
-    [notes, lane, buttons]
+    let beside = |lane: Rect| {
+        (
+            lane,
+            Rect::from_x_y_ranges(column.x_range(), lane.y_range()),
+        )
+    };
+    let (pressed, commit) = velocity::show(ui, strings, view, beside(lane), shown);
+    let (drawn, drawing) = match control {
+        Some(control) => {
+            let (_, sequence, scale) = shown;
+            let span = control_lane::Span::new(sequence, scale.zoom.bar);
+            let gesture = (&mut view.lanes, view.tool);
+            let scroll = (span, view.offset.x);
+            let rects = beside(control_rect);
+            control_lane::show(ui, (song, strings), gesture, rects, control, scroll)
+        }
+        None => (false, None),
+    };
+    Below {
+        located,
+        pressed: (pressed) || (drawn),
+        commit,
+        drawing,
+    }
+}
+
+/// The note area right of the key column and under the ruler, the velocity lane and the
+/// control lane under it (no height when hidden), the zoom buttons' row at the bottom.
+fn areas(ui: &Ui, full: Rect, key_width: f32, (velocity, control): (bool, bool)) -> [Rect; 4] {
+    let velocity = if velocity { velocity::HEIGHT } else { 0.0 };
+    let control = if control { control_lane::HEIGHT } else { 0.0 };
+    let bottom = ui.spacing().interact_size.y;
+    let top = full.top() + RULER;
+    let notes = Rect::from_min_max(
+        pos2(full.left() + key_width, top),
+        pos2(
+            full.right(),
+            (full.bottom() - bottom - velocity - control).max(top),
+        ),
+    );
+    let below = |rect: Rect, height: f32| {
+        Rect::from_x_y_ranges(rect.x_range(), rect.bottom()..=rect.bottom() + height)
+    };
+    let lane = below(notes, velocity);
+    let control = below(lane, control);
+    let buttons = Rect::from_min_max(pos2(notes.left(), control.bottom()), full.max);
+    [notes, lane, control, buttons]
+}
+
+/// The control lane's strip and control: a lane target's, else the chooser's while the shown
+/// strip has it.
+fn shown_lane(
+    song: &Song,
+    target: Option<Target>,
+    chosen: Option<Control>,
+) -> Option<(StripId, Control)> {
+    match target? {
+        Target::Lane { strip, control } => Some((strip, control)),
+        target => {
+            let strip = target.strip();
+            let held = |control: &Control| control_lane::controls(song, strip).contains(control);
+            chosen.filter(held).map(|control| (strip, control))
+        }
+    }
 }
 
 /// The scale of what is shown and the note area's size.
@@ -1091,7 +1256,9 @@ fn measured(
 ) -> (Option<Scale>, Vec2) {
     let scale = content.map(|content| Scale::new(zoom, content.sequence.resolution(), keys));
     let width = (scale.zip(content)).map_or(0.0, |(scale, content)| scale.x(content.ticks.into()));
-    (scale, vec2(width, rows(keys) as f32 * zoom.row))
+    let empty = content.is_some_and(|content| content.kind == Kind::Lane);
+    let rows = if empty { 0 } else { rows(keys) };
+    (scale, vec2(width, rows as f32 * zoom.row))
 }
 
 /// The number of keys from `low` to `high`.
@@ -1119,8 +1286,8 @@ fn sound(model: &mut Model, view: &mut PianoRoll, target: Option<Target>, held_k
         .filter(|_| !playing)
         .and_then(Editing::sounding)
         .map(|note| (note.key, note.velocity));
-    let wanted = target.zip(held_key.map(|key| (key, VELOCITY)).or(placed));
-    let wanted = wanted.map(|(target, (key, velocity))| (target.uid(), key, velocity));
+    let wanted = (target.and_then(Target::uid)).zip(held_key.map(|key| (key, VELOCITY)).or(placed));
+    let wanted = wanted.map(|(uid, (key, velocity))| (uid, key, velocity));
     if wanted.map(|(uid, key, _)| (uid, key)) == view.sounding {
         return;
     }
@@ -1357,29 +1524,36 @@ fn tool_bar(
         .selected_text(name(shown).unwrap_or_default())
         .show_ui(ui, |ui| {
             let mut picked = None;
+            let mut choose = |ui: &mut Ui, target: Target, text: String| {
+                if ui.selectable_label(shown == Some(target), text).clicked() {
+                    picked = Some(target);
+                }
+            };
             for track in &song.tracks {
                 ui.label(&track.name);
-                let mut choose = |target: Target, text: String| {
-                    if ui.selectable_label(shown == Some(target), text).clicked() {
-                        picked = Some(target);
-                    }
-                };
                 for index in listed_patterns(track) {
                     let target = Target::Pattern {
                         uid: track.uid,
                         index,
                     };
-                    choose(target, format!("    {}", pattern_name(index)));
+                    choose(ui, target, format!("    {}", pattern_name(index)));
                 }
                 for sequence in &track.sequences {
                     let target = Target::Sequence {
                         uid: track.uid,
                         first_bar: sequence.first_bar(),
                     };
-                    choose(
-                        target,
-                        format!("    MIDI {}", bar_name(sequence.first_bar())),
-                    );
+                    let text = format!("    MIDI {}", bar_name(sequence.first_bar()));
+                    choose(ui, target, text);
+                }
+                for (target, text) in lane_targets(song, strings, StripId::Node(track.uid)) {
+                    choose(ui, target, text);
+                }
+            }
+            if !song.master.lanes.is_empty() {
+                ui.label(strings.get(keys::MASTER));
+                for (target, text) in lane_targets(song, strings, StripId::Master) {
+                    choose(ui, target, text);
                 }
             }
             picked
@@ -1387,6 +1561,66 @@ fn tool_bar(
     label(ui, &picked.response, &strings.get(keys::PIANO_TRACK));
     if let Some(Some(target)) = picked.inner {
         view.show(target, None);
+    }
+    lane_chooser(ui, song, strings, view);
+}
+
+/// The track chooser's lanes of a strip: those with entries.
+fn lane_targets(song: &Song, strings: &Strings, strip: StripId) -> Vec<(Target, String)> {
+    (control_lane::lanes(song, strip).iter())
+        .map(|&(control, _)| {
+            let name = control_lane::name(song, strings, strip, control);
+            (Target::Lane { strip, control }, format!("    {name}"))
+        })
+        .collect()
+}
+
+/// The lane chooser: None, the shown strip's mixer controls, then its module's; on a lane target
+/// another lane of its strip shows that lane.
+fn lane_chooser(ui: &mut Ui, song: &Song, strings: &Strings, view: &mut PianoRoll) {
+    let target = view.shown;
+    let shown = shown_lane(song, target, view.lanes.chosen);
+    let none = strings.get(keys::PIANO_LANE_NONE);
+    let text = shown.map_or(none.clone(), |(strip, control)| {
+        control_lane::name(song, strings, strip, control)
+    });
+    let picked = ui.add_enabled_ui(target.is_some(), |ui| {
+        ComboBox::from_id_salt("piano lane")
+            .selected_text(text)
+            .show_ui(ui, |ui| {
+                let target = target?;
+                let strip = target.strip();
+                let mut module = (target.uid())
+                    .map(|uid| module_name(strings, song.track(uid).module.module_type().id));
+                let mut picked = None;
+                let current = shown.map(|(_, control)| control);
+                if ui.selectable_label(current.is_none(), none).clicked() {
+                    picked = Some(None);
+                }
+                ui.label(strings.get(keys::PIANO_MIXER_AUTOMATION));
+                for control in control_lane::controls(song, strip) {
+                    if let (Control::Param(_), Some(module)) = (control, &mut module) {
+                        ui.label(std::mem::take(module));
+                    }
+                    let name = control_lane::name(song, strings, strip, control);
+                    let item = ui.selectable_label(current == Some(control), format!("    {name}"));
+                    if item.clicked() {
+                        picked = Some(Some(control));
+                    }
+                }
+                picked
+            })
+    });
+    let picked = picked.inner;
+    label(ui, &picked.response, &strings.get(keys::PIANO_LANES));
+    let Some(Some(picked)) = picked.inner else {
+        return;
+    };
+    match (target, picked) {
+        (Some(Target::Lane { strip, .. }), Some(control)) => {
+            view.show(Target::Lane { strip, control }, None);
+        }
+        _ => view.lanes.chosen = picked,
     }
 }
 
@@ -1667,8 +1901,8 @@ fn draw_lane_name(ui: &Ui, rect: Rect, name: &str) {
     painter.text(at, Align2::LEFT_TOP, name, font, visuals.text_color());
 }
 
-/// The ruler from `top` to the notes and the cursor down through the lane; the song position a
-/// press on the ruler asks.
+/// The ruler from `top` to the notes and the cursor down through the lowest lane; the song
+/// position a press on the ruler asks.
 fn timeline(
     ui: &Ui,
     song: &Song,
@@ -1687,12 +1921,13 @@ fn timeline(
     locate(ui, ruled, offset, scale.zoom.bar, target)
 }
 
-/// The song position a press or drag on a sequence's ruler asks, unsnapped; a pattern's ruler
-/// asks none.
+/// The song position a press or drag on a sequence's or a lane's ruler asks, unsnapped; a
+/// pattern's ruler asks none.
 fn locate(ui: &Ui, rect: Rect, offset: f32, bar: f32, target: Target) -> Option<f64> {
-    let Target::Sequence { first_bar, .. } = target else {
+    if let Target::Pattern { .. } = target {
         return None;
-    };
+    }
+    let first_bar = target.first_bar();
     let response = ui.interact(rect, Id::unique("piano ruler"), Sense::click_and_drag());
     let primary = ui.input(|input| input.pointer.primary_down());
     let pos = (response.interact_pointer_pos())
@@ -1701,8 +1936,8 @@ fn locate(ui: &Ui, rect: Rect, offset: f32, bar: f32, target: Target) -> Option<
     Some((f64::from(first_bar) + f64::from(bars)).min(LAST))
 }
 
-/// The cursor's content x: a sequence's at the song position less its first bar, a pattern's
-/// at its playing step while it plays.
+/// The cursor's content x: a sequence's and a lane's at the song position less the first bar,
+/// a pattern's at its playing step while it plays.
 fn cursor(
     song: &Song,
     target: Target,
@@ -1710,8 +1945,8 @@ fn cursor(
     (position, playing): (f64, bool),
 ) -> Option<f32> {
     match target {
-        Target::Sequence { first_bar, .. } => {
-            Some((position - f64::from(first_bar)) as f32 * scale.zoom.bar)
+        Target::Sequence { .. } | Target::Lane { .. } => {
+            Some((position - f64::from(target.first_bar())) as f32 * scale.zoom.bar)
         }
         Target::Pattern { uid, index } => (track(song, uid))
             .and_then(|track| playing_step(track, index, position))
@@ -2035,6 +2270,39 @@ mod tests {
     }
 
     type AppHarness = egui_kittest::Harness<'static, crate::App>;
+
+    #[test]
+    fn a_drawn_curve_sets_the_lane_at_each_sixteenth_passed() {
+        let mut engine = None;
+        let mut state = UiState::default();
+        (state.browser.shown, state.rack.shown) = (false, false);
+        (state.tab, state.piano_velocity, state.bottom.size) = (Tab::PianoRoll, false, 320.0);
+        let mut harness = harness(&mut engine, state);
+        let uid = harness.state_mut().model_mut().song().tracks[0].uid;
+        let control = Control::Volume;
+        let strip = StripId::Node(uid);
+        let roll = &mut harness.state_mut().piano_roll;
+        roll.show(Target::Lane { strip, control }, None);
+        harness.run();
+        assert_eq!(chooser(&harness), "Probe · Volume");
+        let lane = harness.get_by_role_and_label(Role::Group, "Volume").rect();
+        // 64 points a bar: 4 a sixteenth.
+        let from = pos2(lane.left() + 1.0, lane.top() + 0.5);
+        let to = pos2(lane.left() + 4.0 * 4.0 + 1.0, lane.bottom() - 0.5);
+        harness.event(Event::PointerMoved(from));
+        harness.event(button(from, true));
+        harness.run();
+        harness.event(Event::PointerMoved(to));
+        harness.run();
+        harness.event(button(to, false));
+        harness.run();
+        let model = harness.state_mut().model_mut();
+        let lanes = &model.song().track(uid).lanes;
+        assert_eq!(lanes[0].0, control);
+        let drawn = [Some(127), Some(95), Some(64), Some(32), Some(0), None];
+        assert_eq!(lanes[0].1[..6], drawn);
+        assert!(model.modified());
+    }
 
     /// Probe's sequence of 40 bars at bar 1 with a note of channel 4 and velocity 77 at tick
     /// 8, key 60, 2 ticks long, shown in the piano roll; the song unmodified.
