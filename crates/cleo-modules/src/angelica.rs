@@ -570,7 +570,7 @@ impl Module for Angelica {
                     sequence: false,
                     ..
                 } => self.play_step(usize::from(sixteenth) % STEPS),
-                EventKind::Pattern(index) => self.playing = index,
+                EventKind::Pattern { index, .. } => self.playing = index,
                 EventKind::Chord(chord) => {
                     self.root = chord.key.min(11) + if chord.octave { 12 } else { 0 };
                     self.minor = chord.minor;
@@ -854,7 +854,10 @@ mod tests {
             play(&[(0, note_off(45)), (0, note_off(52)), (0, note(57, 127))]),
             "a key after every key's release",
         );
-        assert!(play(&[(0, EventKind::Pattern(0)), (0, step(0))]), "a chord");
+        assert!(
+            play(&[(0, EventKind::Pattern { index: 0, since: 0 }), (0, step(0))]),
+            "a chord"
+        );
     }
 
     #[test]
@@ -872,7 +875,7 @@ mod tests {
                 );
             }
             let mut module = Angelica::new(&state, fs);
-            let events = [(0, EventKind::Pattern(0)), (0, step(0))];
+            let events = [(0, EventKind::Pattern { index: 0, since: 0 }), (0, step(0))];
             process(&mut module, BLOCK, BLOCK, &events);
             for voice in &module.voices {
                 assert_eq!(voice.velocity.value(), 1.0, "a chord plays at full level");
@@ -898,7 +901,7 @@ mod tests {
         for (beatrice, keys) in cases {
             let mut module = Angelica::new(&triad_state(&[], 1), 48000.0);
             let events: Vec<_> = (beatrice.into_iter())
-                .chain([EventKind::Pattern(0), step(0)])
+                .chain([EventKind::Pattern { index: 0, since: 0 }, step(0)])
                 .map(|kind| (0, kind))
                 .collect();
             process(&mut module, BLOCK, BLOCK, &events);
@@ -1046,7 +1049,7 @@ mod tests {
                 let state = triad_state(params, 1);
                 let released = cleo_dsp::time::samples(0.125, fs) as usize;
                 let events = [
-                    (0, EventKind::Pattern(0)),
+                    (0, EventKind::Pattern { index: 0, since: 0 }),
                     (0, step(0)),
                     (released, step(1)),
                 ];
@@ -1112,7 +1115,7 @@ mod tests {
             &mut module,
             BLOCK,
             BLOCK,
-            &[(0, EventKind::Pattern(5)), (0, step(0))],
+            &[(0, EventKind::Pattern { index: 5, since: 0 }), (0, step(0))],
         );
         assert!(module.voices.iter().all(|voice| voice.gate));
         process(&mut module, BLOCK, BLOCK, &[(0, step(1))]);

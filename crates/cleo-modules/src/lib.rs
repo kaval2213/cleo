@@ -8,6 +8,7 @@ mod astolfo;
 #[rustfmt::skip]
 mod astolfo_waves;
 mod ferrau;
+mod note_block;
 mod rodomonte;
 #[cfg(test)]
 mod test_events;
@@ -16,8 +17,9 @@ pub use angelica::{
     AngelicaPattern, AngelicaState, ROWS as ANGELICA_ROWS, Step as AngelicaStep,
     TRANSPOSE as ANGELICA_TRANSPOSE, width as angelica_width,
 };
-pub use astolfo::Wavetable;
+pub use astolfo::{AstolfoState, Wavetable};
 pub use ferrau::{FerrauPattern, FerrauState};
+pub use note_block::{Note, NotePattern};
 #[cfg(any(test, feature = "test-module"))]
 pub use probe::{ProbeEffectState, ProbeState};
 pub use rodomonte::{RodomontePattern, RodomonteState, width as rodomonte_width};
@@ -37,6 +39,7 @@ pub static MODULE_TYPES: &[&ModuleType] = &[
     &rodomonte::RODOMONTE,
     &ferrau::FERRAU,
     &angelica::ANGELICA,
+    &astolfo::ASTOLFO,
     #[cfg(any(test, feature = "test-module"))]
     &probe::PROBE,
     #[cfg(any(test, feature = "test-module"))]
@@ -51,6 +54,7 @@ pub enum ModuleState {
     Rodomonte(rodomonte::RodomonteState),
     Ferrau(ferrau::FerrauState),
     Angelica(angelica::AngelicaState),
+    Astolfo(astolfo::AstolfoState),
     #[cfg(any(test, feature = "test-module"))]
     Probe(probe::ProbeState),
     #[cfg(any(test, feature = "test-module"))]
@@ -63,6 +67,7 @@ pub enum Pattern {
     Rodomonte(rodomonte::RodomontePattern),
     Ferrau(ferrau::FerrauPattern),
     Angelica(angelica::AngelicaPattern),
+    Astolfo(note_block::NotePattern),
     #[cfg(any(test, feature = "test-module"))]
     Probe([Option<u8>; probe::STEPS]),
 }
@@ -75,6 +80,7 @@ impl Pattern {
             Self::Rodomonte(ref pattern) => pattern,
             Self::Ferrau(ref pattern) => pattern,
             Self::Angelica(ref pattern) => pattern,
+            Self::Astolfo(ref pattern) => pattern,
         }
     }
 
@@ -85,6 +91,7 @@ impl Pattern {
             Self::Rodomonte(ref mut pattern) => pattern,
             Self::Ferrau(ref mut pattern) => pattern,
             Self::Angelica(ref mut pattern) => pattern,
+            Self::Astolfo(ref mut pattern) => pattern,
         }
     }
 
@@ -93,7 +100,7 @@ impl Pattern {
         match *self {
             #[cfg(any(test, feature = "test-module"))]
             Self::Probe(ref steps) => Some(steps),
-            Self::Rodomonte(_) | Self::Ferrau(_) | Self::Angelica(_) => None,
+            Self::Rodomonte(_) | Self::Ferrau(_) | Self::Angelica(_) | Self::Astolfo(_) => None,
         }
     }
 
@@ -101,7 +108,7 @@ impl Pattern {
         match *self {
             #[cfg(any(test, feature = "test-module"))]
             Self::Probe(ref mut steps) => Some(steps),
-            Self::Rodomonte(_) | Self::Ferrau(_) | Self::Angelica(_) => None,
+            Self::Rodomonte(_) | Self::Ferrau(_) | Self::Angelica(_) | Self::Astolfo(_) => None,
         }
     }
 }
@@ -359,6 +366,7 @@ impl ModuleState {
             "rodomonte" => Some(Self::Rodomonte(rodomonte::RodomonteState::default())),
             "ferrau" => Some(Self::Ferrau(ferrau::FerrauState::default())),
             "angelica" => Some(Self::Angelica(angelica::AngelicaState::default())),
+            "astolfo" => Some(Self::Astolfo(astolfo::AstolfoState::default())),
             #[cfg(any(test, feature = "test-module"))]
             "probe" => Some(Self::Probe(probe::ProbeState::default())),
             #[cfg(any(test, feature = "test-module"))]
@@ -381,6 +389,7 @@ impl ModuleState {
             "rodomonte" => Some(Self::Rodomonte(Deserialize::deserialize(deserializer)?)),
             "ferrau" => Some(Self::Ferrau(Deserialize::deserialize(deserializer)?)),
             "angelica" => Some(Self::Angelica(Deserialize::deserialize(deserializer)?)),
+            "astolfo" => Some(Self::Astolfo(Deserialize::deserialize(deserializer)?)),
             #[cfg(any(test, feature = "test-module"))]
             "probe" => Some(Self::Probe(Deserialize::deserialize(deserializer)?)),
             #[cfg(any(test, feature = "test-module"))]
@@ -443,6 +452,7 @@ impl ModuleState {
             Self::Rodomonte(_) => Some(Pattern::Rodomonte(rodomonte::RodomontePattern::default())),
             Self::Ferrau(_) => Some(Pattern::Ferrau(ferrau::FerrauPattern::default())),
             Self::Angelica(_) => Some(Pattern::Angelica(angelica::AngelicaPattern::default())),
+            Self::Astolfo(_) => Some(Pattern::Astolfo(note_block::NotePattern::default())),
             #[cfg(any(test, feature = "test-module"))]
             Self::Probe(_) => Some(Pattern::Probe([None; probe::STEPS])),
             #[cfg(any(test, feature = "test-module"))]
@@ -485,6 +495,7 @@ impl ModuleState {
             Self::Rodomonte(ref state) => state,
             Self::Ferrau(ref state) => state,
             Self::Angelica(ref state) => state,
+            Self::Astolfo(ref state) => state,
             #[cfg(any(test, feature = "test-module"))]
             Self::Probe(ref state) => state,
             #[cfg(any(test, feature = "test-module"))]
@@ -497,6 +508,7 @@ impl ModuleState {
             Self::Rodomonte(ref mut state) => state,
             Self::Ferrau(ref mut state) => state,
             Self::Angelica(ref mut state) => state,
+            Self::Astolfo(ref mut state) => state,
             #[cfg(any(test, feature = "test-module"))]
             Self::Probe(ref mut state) => state,
             #[cfg(any(test, feature = "test-module"))]

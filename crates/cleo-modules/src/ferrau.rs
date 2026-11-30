@@ -708,7 +708,7 @@ impl Module for Ferrau {
                     sequence: false,
                     ..
                 } => self.play_step(usize::from(sixteenth) % STEPS),
-                EventKind::Pattern(index) => self.playing = index,
+                EventKind::Pattern { index, .. } => self.playing = index,
                 EventKind::Chord(chord) => {
                     self.transpose = chord.key.min(11) + if chord.octave { 12 } else { 0 };
                 }
@@ -1038,7 +1038,11 @@ mod tests {
         for (note, sounds) in [(NOTES, true), (104, false), (255, false)] {
             let mut state = FerrauState::default();
             state.patterns[0].steps[0] = Some(step_note(note, 1, 0, false));
-            let events = [(0, EventKind::Pattern(0)), (0, chord), (0, step(0))];
+            let events = [
+                (0, EventKind::Pattern { index: 0, since: 0 }),
+                (0, chord),
+                (0, step(0)),
+            ];
             let y = render(&state, fs, 1000, &events);
             assert_eq!(y.iter().any(|&x| x != 0.0), sounds, "note {note}");
         }
@@ -1130,7 +1134,7 @@ mod tests {
                         &mut module,
                         1,
                         1,
-                        &[(0, EventKind::Pattern(0)), (0, step(0))],
+                        &[(0, EventKind::Pattern { index: 0, since: 0 }), (0, step(0))],
                     );
                     let hz = key_hz(40.0);
                     let bends: Vec<f64> = (pitches(&mut module, (1.5 * fs) as usize).into_iter())
@@ -1174,7 +1178,11 @@ mod tests {
             &mut module,
             sixteenth,
             BLOCK,
-            &[(0, EventKind::Pattern(3)), (0, chord), (0, step(0))],
+            &[
+                (0, EventKind::Pattern { index: 3, since: 0 }),
+                (0, chord),
+                (0, step(0)),
+            ],
         );
         assert_eq!(module.glide.tick(), 38.0, "key 24 moved by Beatrice's 14");
         process(&mut module, sixteenth, BLOCK, &[(0, step(1))]);

@@ -2,11 +2,407 @@
 //! wave a list of harmonics played band-limited at any pitch.
 
 use crate::astolfo_waves::{FAMILIES, MODELLED};
+use crate::note_block::{NotePattern, NotePlayer, Play};
+use crate::rodomonte::{CHUNK_S, attack_s, decay_tau_s, log_curve};
+use crate::{PATTERNS, Pattern, State, exp_curve};
 use cleo_dsp::{BAND_EDGE, Kernel, fixed_point};
+use cleo_module::{Block, EventKind, Kind, Module, ModuleType, ParamDesc, Setup, Steps, Unit};
 use realfft::RealFftPlanner;
 use realfft::num_complex::Complex;
-use std::f64::consts::{FRAC_PI_2, TAU};
+use serde::{Deserialize, Serialize};
+use std::any::Any;
+use std::f64::consts::{FRAC_PI_2, PI, TAU};
 use std::sync::OnceLock;
+
+/// A control of positions 0–127 the module maps by a curve.
+const fn curve(id: &'static str, name: &'static str, default: f32) -> ParamDesc {
+    ParamDesc {
+        id,
+        name,
+        min: 0.0,
+        max: 127.0,
+        default,
+        steps: Steps::Count(128),
+        unit: None,
+        smoothing_ms: None,
+        shown: None,
+        automated: true,
+    }
+}
+
+/// A `curve` showing its value in `unit`.
+const fn shown(
+    id: &'static str,
+    name: &'static str,
+    default: f32,
+    shown: fn(f32) -> f32,
+    unit: Unit,
+) -> ParamDesc {
+    ParamDesc {
+        unit: Some(unit),
+        shown: Some(shown),
+        ..curve(id, name, default)
+    }
+}
+
+/// A switch the preset sets, without a lane.
+const fn switch(
+    id: &'static str,
+    name: &'static str,
+    labels: &'static [&'static str],
+) -> ParamDesc {
+    ParamDesc {
+        id,
+        name,
+        min: 0.0,
+        max: (labels.len() - 1) as f32,
+        default: 0.0,
+        steps: Steps::Labels(labels),
+        unit: None,
+        smoothing_ms: None,
+        shown: None,
+        automated: false,
+    }
+}
+
+/// A place on the wave pad, 0 to 1.
+const fn pad(id: &'static str, name: &'static str) -> ParamDesc {
+    ParamDesc {
+        id,
+        name,
+        min: 0.0,
+        max: 1.0,
+        default: 0.0,
+        steps: Steps::Continuous,
+        unit: None,
+        smoothing_ms: None,
+        shown: None,
+        automated: true,
+    }
+}
+
+/// `FAMILIES`' names in the catalogue.
+const FAMILY_LABELS: [&str; FAMILIES.len()] = [
+    "astolfo-family-noise",
+    "astolfo-family-sines",
+    "astolfo-family-saws",
+    "astolfo-family-saw-octaves",
+    "astolfo-family-pulses",
+    "astolfo-family-organ",
+    "astolfo-family-bells",
+    "astolfo-family-registrations",
+    "astolfo-family-strings-1",
+    "astolfo-family-strings-2",
+    "astolfo-family-strings-3",
+    "astolfo-family-voices-1",
+    "astolfo-family-voices-2",
+    "astolfo-family-fm-1",
+    "astolfo-family-fm-2",
+    "astolfo-family-fm-3",
+    "astolfo-family-fm-4",
+    "astolfo-family-bass-1",
+    "astolfo-family-bass-2",
+];
+const OFF_ON: [&str; 2] = ["astolfo-off", "astolfo-on"];
+const MODES: [&str; 4] = [
+    "astolfo-mode-low-pass",
+    "astolfo-mode-band-pass",
+    "astolfo-mode-high-pass",
+    "astolfo-mode-notch",
+];
+const LFO_WAVES: [&str; 5] = [
+    "astolfo-lfo-sine",
+    "astolfo-lfo-square",
+    "astolfo-lfo-falling",
+    "astolfo-lfo-rising",
+    "astolfo-lfo-random",
+];
+const LFO1_DESTINATIONS: [&str; 5] = [
+    "astolfo-destination-cutoff",
+    "astolfo-destination-volume",
+    "astolfo-destination-osc2-pitch",
+    "astolfo-destination-wave-x",
+    "astolfo-destination-fm",
+];
+const LFO2_DESTINATIONS: [&str; 5] = [
+    "astolfo-destination-both-pitches",
+    "astolfo-destination-balance",
+    "astolfo-destination-osc1-pitch",
+    "astolfo-destination-wave-y",
+    "astolfo-destination-lfo1-rate",
+];
+
+const fn family(id: &'static str, name: &'static str) -> ParamDesc {
+    ParamDesc {
+        default: 2.0,
+        ..switch(id, name, &FAMILY_LABELS)
+    }
+}
+
+pub(crate) static ASTOLFO: ModuleType = ModuleType {
+    id: "astolfo",
+    kind: Kind::Instrument,
+    inputs: 0,
+    params: &[
+        family("osc1-family", "astolfo-osc1-family"),
+        shown(
+            "osc1-coarse",
+            "astolfo-osc1-coarse",
+            64.0,
+            coarse_semitones,
+            Unit::Semitones,
+        ),
+        shown(
+            "osc1-fine",
+            "astolfo-osc1-fine",
+            64.0,
+            fine_cents,
+            Unit::Cents,
+        ),
+        switch("osc1-sync", "astolfo-osc1-sync", &OFF_ON),
+        family("osc2-family", "astolfo-osc2-family"),
+        curve("osc2-fm", "astolfo-osc2-fm", 0.0),
+        pad("pad-x", "astolfo-pad-x"),
+        pad("pad-y", "astolfo-pad-y"),
+        curve("balance", "astolfo-balance", 0.0),
+        shown("cutoff", "astolfo-cutoff", 80.0, cutoff_hz, Unit::Hz),
+        curve("resonance", "astolfo-resonance", 20.0),
+        curve("envelope-amount", "astolfo-envelope-amount", 40.0),
+        switch("keyboard", "astolfo-keyboard", &OFF_ON),
+        switch("mode", "astolfo-mode", &MODES),
+        shown("amp-attack", "astolfo-amp-attack", 0.0, attack_ms, Unit::Ms),
+        shown("amp-decay", "astolfo-amp-decay", 64.0, decay_ms, Unit::Ms),
+        shown(
+            "amp-sustain",
+            "astolfo-amp-sustain",
+            100.0,
+            sustain_percent,
+            Unit::Percent,
+        ),
+        shown(
+            "amp-release",
+            "astolfo-amp-release",
+            40.0,
+            release_ms,
+            Unit::Ms,
+        ),
+        shown(
+            "filter-attack",
+            "astolfo-filter-attack",
+            0.0,
+            attack_ms,
+            Unit::Ms,
+        ),
+        shown(
+            "filter-decay",
+            "astolfo-filter-decay",
+            50.0,
+            decay_ms,
+            Unit::Ms,
+        ),
+        shown(
+            "filter-sustain",
+            "astolfo-filter-sustain",
+            30.0,
+            sustain_percent,
+            Unit::Percent,
+        ),
+        shown(
+            "filter-release",
+            "astolfo-filter-release",
+            40.0,
+            release_ms,
+            Unit::Ms,
+        ),
+        shown("lfo1-rate", "astolfo-lfo1-rate", 64.0, lfo1_hz, Unit::Hz),
+        curve("lfo1-amount", "astolfo-lfo1-amount", 0.0),
+        switch("lfo1-wave", "astolfo-lfo1-wave", &LFO_WAVES),
+        switch(
+            "lfo1-destination",
+            "astolfo-lfo1-destination",
+            &LFO1_DESTINATIONS,
+        ),
+        shown("lfo2-rate", "astolfo-lfo2-rate", 64.0, lfo2_hz, Unit::Hz),
+        curve("lfo2-amount", "astolfo-lfo2-amount", 0.0),
+        switch("lfo2-wave", "astolfo-lfo2-wave", &LFO_WAVES),
+        switch(
+            "lfo2-destination",
+            "astolfo-lfo2-destination",
+            &LFO2_DESTINATIONS,
+        ),
+    ],
+    indicators: &[],
+    uses_patterns: true,
+    follows: true,
+    sequences: true,
+    presets: &[],
+};
+
+const PARAMS: usize = 30;
+
+fn t(position: f32) -> f64 {
+    f64::from(position) / 127.0
+}
+
+/// Oscillator 1's semitones at a coarse position, 0 at 64.
+fn coarse_semitones(position: f32) -> f32 {
+    (-24.0 + 48.0 * t(position)).floor() as f32
+}
+
+/// Oscillator 1's frequency factor `0.98 + 0.04 t` in cents.
+fn fine_cents(position: f32) -> f32 {
+    (1200.0 * (0.98 + 0.04 * t(position)).log2()) as f32
+}
+
+/// The heard cutoff without modulation: the analog `ω` warped as the original's filter at
+/// 44100 Hz heard it.
+fn cutoff_hz(position: f32) -> f32 {
+    let omega = 628.0 + 554_176.94 * exp_curve(t(position), 4.26893);
+    (44100.0 / PI * (omega / 88200.0).atan()) as f32
+}
+
+/// The rise a chunk at an attack position, 1 at positions 0 and 1.
+fn attack_rise(position: f32) -> f64 {
+    if position <= 1.0 {
+        1.0
+    } else {
+        (-f64::from(position) / 8.0).exp2()
+    }
+}
+
+/// From 0 to 0.9, at least the chunk the original's rise of 1 took.
+fn attack_ms(position: f32) -> f32 {
+    (1000.0 * attack_s(attack_rise(position)).max(CHUNK_S)) as f32
+}
+
+fn decay_tau(position: f32) -> f64 {
+    decay_tau_s(log_curve(t(position), 0.9, 0.9999, 1.6778e7))
+}
+
+fn release_tau(position: f32) -> f64 {
+    decay_tau_s(log_curve(t(position), 0.9, 0.9999, 1.0330e7))
+}
+
+fn decay_ms(position: f32) -> f32 {
+    (1000.0 * decay_tau(position)) as f32
+}
+
+fn release_ms(position: f32) -> f32 {
+    (1000.0 * release_tau(position)) as f32
+}
+
+fn sustain_percent(position: f32) -> f32 {
+    (100.0 * exp_curve(t(position), 1.64941)) as f32
+}
+
+/// At rest: without LFO 2 on its rate, its factor is 4.0625.
+fn lfo1_hz(position: f32) -> f32 {
+    ((0.0125 + 4.9875 * exp_curve(t(position), 6.30725)) * 4.0625) as f32
+}
+
+fn lfo2_hz(position: f32) -> f32 {
+    (0.05 + 19.95 * exp_curve(t(position), 7.02762)) as f32
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AstolfoState {
+    #[serde(skip)]
+    params: [f32; PARAMS],
+    #[serde(with = "crate::patterns")]
+    patterns: Vec<NotePattern>,
+}
+
+impl Default for AstolfoState {
+    fn default() -> Self {
+        Self {
+            params: std::array::from_fn(|i| ASTOLFO.params[i].default),
+            patterns: vec![NotePattern::default(); usize::from(PATTERNS)],
+        }
+    }
+}
+
+impl State for AstolfoState {
+    fn module_type(&self) -> &'static ModuleType {
+        &ASTOLFO
+    }
+
+    fn params(&self) -> &[f32] {
+        &self.params
+    }
+
+    fn params_mut(&mut self) -> &mut [f32] {
+        &mut self.params
+    }
+
+    fn build(&self, _setup: &Setup) -> Box<dyn Module> {
+        Box::new(Astolfo {
+            patterns: self.patterns.clone(),
+            player: NotePlayer::new(),
+        })
+    }
+
+    fn pattern(&self, index: u8) -> Option<Pattern> {
+        Some(Pattern::Astolfo(self.patterns[usize::from(index)].clone()))
+    }
+
+    fn factory_pattern(&self, _index: u8) -> Option<Pattern> {
+        Some(Pattern::Astolfo(NotePattern::default()))
+    }
+
+    fn set_pattern(&mut self, index: u8, pattern: Pattern) -> Box<dyn Any + Send> {
+        let Pattern::Astolfo(pattern) = pattern else {
+            unreachable!("ModuleState::set_pattern checks the type")
+        };
+        self.patterns[usize::from(index)] = pattern.clone();
+        Box::new((index, pattern))
+    }
+}
+
+// shortcut: it plays its patterns to no voice and sounds nothing, until its voices are written.
+struct Astolfo {
+    patterns: Vec<NotePattern>,
+    player: NotePlayer,
+}
+
+impl Module for Astolfo {
+    fn process(&mut self, block: &mut Block<'_>) {
+        let mut silent = |_: Play| {};
+        for i in 0..block.events().len() {
+            match block.events()[i].kind {
+                EventKind::Step {
+                    sixteenth,
+                    sequence: false,
+                    ..
+                } => {
+                    let pattern = &self.patterns[usize::from(self.player.playing())];
+                    self.player.step(pattern, sixteenth, &mut silent);
+                }
+                EventKind::Pattern { index, since } => {
+                    self.player.pattern(index, since, &mut silent);
+                }
+                EventKind::Chord(chord) => self.player.chord(chord),
+                EventKind::Play | EventKind::Stop => self.player.end_all(&mut silent),
+                EventKind::Midi(_) | EventKind::Param { .. } | EventKind::Step { .. } => {}
+            }
+        }
+        for output in &mut block.outputs {
+            output.fill(0.0);
+        }
+    }
+
+    /// The edit is the state's `(index, pattern)`; it goes back holding the pattern it replaced.
+    fn edit(&mut self, mut edit: Box<dyn Any + Send>) -> Option<Box<dyn Any + Send>> {
+        if let Some((index, pattern)) = edit.downcast_mut::<(u8, NotePattern)>() {
+            std::mem::swap(pattern, &mut self.patterns[usize::from(*index)]);
+        }
+        Some(edit)
+    }
+
+    fn stop(&mut self) {
+        self.player.end_all(&mut |_| {});
+    }
+}
 
 const WAVES: usize = 60;
 const HARMONICS: usize = 255;
@@ -237,6 +633,128 @@ impl Wavetable {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn param(id: &str) -> (usize, &'static ParamDesc) {
+        (ASTOLFO.params.iter().enumerate())
+            .find(|(_, desc)| desc.id == id)
+            .unwrap_or_else(|| panic!("no parameter {id}"))
+    }
+
+    #[test]
+    fn lfo2_lanes_are_rate_then_amount() {
+        let ((rate, rate_desc), (amount, amount_desc)) = (param("lfo2-rate"), param("lfo2-amount"));
+        assert!(rate < amount, "rate, then amount");
+        assert_eq!(rate_desc.name, "astolfo-lfo2-rate");
+        assert_eq!(amount_desc.name, "astolfo-lfo2-amount");
+        assert!(
+            rate_desc.automated && amount_desc.automated,
+            "each has its lane"
+        );
+        assert_eq!(
+            rate_desc.shown.map(|hz| hz(127.0)),
+            Some(20.0),
+            "the rate in Hz"
+        );
+        assert_eq!(amount_desc.unit, None, "the amount is a share");
+    }
+
+    #[test]
+    fn filter_release_lane_is_named() {
+        let (_, desc) = param("filter-release");
+        assert_eq!(desc.name, "astolfo-filter-release");
+        assert!(desc.automated);
+    }
+
+    #[test]
+    fn upper_envelope_row_drives_the_amplitude() {
+        let upper = ["amp-attack", "amp-decay", "amp-sustain", "amp-release"];
+        let lower = upper.map(|id| id.replace("amp", "filter"));
+        let indexes = upper.map(|id| param(id).0);
+        assert!(
+            indexes.windows(2).all(|pair| pair[1] == pair[0] + 1),
+            "one row"
+        );
+        assert!(
+            indexes[3] < param(&lower[0]).0,
+            "above the filter envelope's row"
+        );
+        for id in upper {
+            assert!(param(id).1.name.starts_with("astolfo-amp-"), "{id}");
+        }
+    }
+
+    #[test]
+    fn oscillator_controls_name_the_oscillator_they_move() {
+        for id in ["osc1-family", "osc1-coarse", "osc1-fine", "osc1-sync"] {
+            assert_eq!(param(id).1.name, format!("astolfo-{id}"));
+        }
+        for id in ["osc2-family", "osc2-fm"] {
+            assert_eq!(param(id).1.name, format!("astolfo-{id}"));
+        }
+        // LFO 1 moves oscillator B, LFO 2 oscillator A, by the DSP.
+        assert_eq!(LFO1_DESTINATIONS[2], "astolfo-destination-osc2-pitch");
+        assert_eq!(LFO2_DESTINATIONS[2], "astolfo-destination-osc1-pitch");
+    }
+
+    #[test]
+    fn shown_values_follow_the_curves() {
+        assert_eq!(coarse_semitones(0.0), -24.0);
+        assert_eq!(coarse_semitones(64.0), 0.0);
+        assert_eq!(coarse_semitones(127.0), 24.0);
+        assert!((fine_cents(0.0) + 35.0).abs() < 0.05);
+        assert!((fine_cents(127.0) - 34.3).abs() < 0.05);
+        for (position, hz) in [(0.0, 99.9), (64.0, 8427.0), (127.0, 19836.9)] {
+            assert!(
+                (cutoff_hz(position) - hz).abs() < 0.1 * hz / 100.0,
+                "{position}: {hz}"
+            );
+        }
+        for (position, ms) in [
+            (0.0, 1.00),
+            (1.0, 1.00),
+            (2.0, 1.25),
+            (32.0, 35.6),
+            (64.0, 587.0),
+        ] {
+            assert!(
+                (attack_ms(position) - ms).abs() < 0.005 * ms,
+                "attack {position}"
+            );
+        }
+        for (position, decay, sustain, release) in [
+            (0.0, 9.470, 0.0, 9.470),
+            (2.0, 39.364, 0.63, 38.206),
+            (32.0, 118.592, 12.26, 115.160),
+            (64.0, 236.189, 30.83, 229.447),
+        ] {
+            assert!(
+                (decay_ms(position) - decay).abs() < 0.001 * decay,
+                "decay {position}"
+            );
+            assert!(
+                (sustain_percent(position) - sustain).abs() < 0.01,
+                "sustain {position}"
+            );
+            assert!(
+                (release_ms(position) - release).abs() < 0.001 * release,
+                "release {position}"
+            );
+        }
+        for (position, lfo2, lfo1) in [
+            (0.0, 0.05, 0.0508),
+            (64.0, 0.6437, 0.9023),
+            (127.0, 20.0, 20.3125),
+        ] {
+            assert!(
+                (lfo2_hz(position) - lfo2).abs() < 0.0005 * lfo2.max(1.0),
+                "LFO 2 {position}"
+            );
+            assert!(
+                (lfo1_hz(position) - lfo1).abs() < 0.0005 * lfo1.max(1.0),
+                "LFO 1 {position}"
+            );
+        }
+    }
     use cleo_dsp::test_util::{RATES, alias_db, rms_db};
 
     fn key_hz(key: f64) -> f64 {

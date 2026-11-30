@@ -1554,12 +1554,12 @@ pub(crate) mod tests {
         heard
     }
 
-    fn patterns_heard(heard: &Heard) -> Vec<(usize, u8)> {
+    fn patterns_heard(heard: &Heard) -> Vec<(usize, u8, u16)> {
         let heard = heard.lock().expect("the engine holds no lock");
         heard
             .iter()
             .filter_map(|&(frame, kind)| match kind {
-                EventKind::Pattern(pattern) => Some((frame, pattern)),
+                EventKind::Pattern { index, since } => Some((frame, index, since)),
                 _ => None,
             })
             .collect()
@@ -2018,7 +2018,7 @@ pub(crate) mod tests {
         run(&mut engine, 0.0, BLOCK);
         assert_eq!((values.pattern(), values.queued()), (0, Some(5)), "queued");
         run(&mut engine, 0.0, BAR - BLOCK);
-        assert_eq!(patterns_heard(&heard), [(0, 0), (BAR, 5)]);
+        assert_eq!(patterns_heard(&heard), [(0, 0, 0), (BAR, 5, 0)]);
         assert_eq!((values.pattern(), values.queued()), (5, None), "playing");
         let at_bar: Vec<_> = heard
             .lock()
@@ -2034,7 +2034,7 @@ pub(crate) mod tests {
         };
         assert_eq!(
             at_bar,
-            [EventKind::Pattern(5), step],
+            [EventKind::Pattern { index: 5, since: 0 }, step],
             "the pattern, then the step"
         );
         remote.send(Command::Stop);
@@ -2046,13 +2046,13 @@ pub(crate) mod tests {
         let stopped_at = BAR / 2 + BAR;
         assert_eq!(
             patterns_heard(&heard).last(),
-            Some(&(stopped_at, 7)),
+            Some(&(stopped_at, 7, 0)),
             "at once while stopped"
         );
     }
 
     #[test]
-    fn empty_entry_keeps_the_pattern_and_locate_takes_the_last_entry() {
+    fn empty_entry_keeps_the_pattern_and_locate_counts_from_the_last_entry() {
         let (mut engine, mut remote) = engine(0, 2);
         let heard = recorder(&mut remote, 0, &PATTERNS);
         let effect = recorder(&mut remote, 1, &EFFECT);
@@ -2066,14 +2066,17 @@ pub(crate) mod tests {
         });
         remote.send(Command::Play);
         run(&mut engine, 0.0, 3 * BAR - BLOCK);
-        assert_eq!(patterns_heard(&heard), [(0, 2), (BAR, 2), (2 * BAR, 3)]);
+        assert_eq!(
+            patterns_heard(&heard),
+            [(0, 2, 0), (BAR, 2, 1), (2 * BAR, 3, 0)],
+        );
         remote.send(Command::Locate(1.5));
         run(&mut engine, 0.0, BLOCK);
         remote.send(Command::Locate(3.0));
         run(&mut engine, 0.0, BLOCK);
         assert_eq!(
             patterns_heard(&heard)[3..],
-            [(3 * BAR - BLOCK, 2), (3 * BAR, 3)],
+            [(3 * BAR - BLOCK, 2, 1), (3 * BAR, 3, 1)],
         );
         assert!(patterns_heard(&effect).is_empty(), "only pattern modules");
         assert_eq!(steps_heard(&effect)[..2], [(0, 0, 0), (SIXTEENTH, 0, 1)]);

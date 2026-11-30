@@ -28,6 +28,8 @@ pub(crate) struct Cues {
 pub(crate) struct Patterns {
     pub(crate) score: Box<PatternScore>,
     pattern: u8,
+    /// The bar the playing pattern started at: its score entry or its selection's bar start.
+    entry: u16,
     /// Chosen while playing, plays from the next bar start.
     selection: Option<u8>,
     /// Chosen while stopped, or a start: announced in the next block.
@@ -39,6 +41,7 @@ impl Patterns {
         Self {
             score: Box::new([None; BARS]),
             pattern: 0,
+            entry: 0,
             selection: None,
             announce: false,
         }
@@ -46,6 +49,14 @@ impl Patterns {
 
     pub(crate) fn playing(&self) -> u8 {
         self.pattern
+    }
+
+    /// The playing pattern's event at `bar`.
+    pub(crate) fn event(&self, bar: u16) -> EventKind {
+        EventKind::Pattern {
+            index: self.pattern,
+            since: bar.saturating_sub(self.entry),
+        }
     }
 
     /// The playing pattern and the selection waiting for its bar start.
@@ -73,10 +84,9 @@ impl Patterns {
 
     /// Play or a locate at `bar`: the score's last entry at or before it plays.
     pub(crate) fn start(&mut self, bar: u16) {
-        let bar = usize::from(bar);
-        if let Some(pattern) = self.score[..=bar].iter().rev().find_map(|&p| p) {
-            self.pattern = pattern;
-        }
+        let last_entry = (self.score[..=usize::from(bar)].iter().enumerate().rev())
+            .find_map(|(entry, &pattern)| Some((pattern?, entry as u16)));
+        (self.pattern, self.entry) = last_entry.unwrap_or((self.pattern, bar));
         self.announce = true;
     }
 
@@ -85,6 +95,7 @@ impl Patterns {
         let selection = self.selection.take();
         if let Some(pattern) = selection.or(self.score[usize::from(bar)]) {
             self.pattern = pattern;
+            self.entry = bar;
         }
         selection.is_some()
     }
@@ -276,8 +287,7 @@ impl Track {
             }
         }
         if self.patterns.take_announce() && self.uses_patterns {
-            let pattern = self.patterns.playing();
-            push(&mut self.events, 0, EventKind::Pattern(pattern));
+            push(&mut self.events, 0, self.patterns.event(transport.bar));
         }
         let mut next_chord = 0;
         if transport.playing && cues.start {
@@ -322,8 +332,7 @@ impl Track {
     fn bar_start(&mut self, frame: usize, bar: u16, recording: bool) {
         let selected = self.patterns.bar_start(bar);
         if self.uses_patterns {
-            let pattern = self.patterns.playing();
-            push(&mut self.events, frame, EventKind::Pattern(pattern));
+            push(&mut self.events, frame, self.patterns.event(bar));
         }
         if recording {
             self.record_pattern(bar, selected);

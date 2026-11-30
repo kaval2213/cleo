@@ -95,8 +95,12 @@ pub enum EventKind {
         /// The bar plays a MIDI sequence, not the pattern.
         sequence: bool,
     },
-    /// The pattern that plays from this bar.
-    Pattern(u8),
+    /// The pattern that plays from this bar, and the bars since its entry: a pattern of several
+    /// bars plays its bar `since` modulo its length.
+    Pattern {
+        index: u8,
+        since: u16,
+    },
     Chord(Chord),
     Play,
     Stop,
