@@ -1,6 +1,6 @@
 use crate::browser::{self, Browser, Listened, SampleAsked};
 use crate::connections;
-use crate::dialogs::{self, Buttons, Kind, Notice};
+use crate::dialogs::{self, Buttons, Kind, Notice, SkippedAnswer};
 use crate::editors::beatrice;
 use crate::editors::piano_roll::{self, PianoRoll, Target};
 use crate::editors::track_view::{
@@ -28,6 +28,7 @@ use cleo_model::{
 };
 use cleo_module::ModuleType;
 use cleo_modules::ModuleState;
+use cleo_theory::romantext::Skipped;
 use egui::{
     CentralPanel, Checkbox, Context, Id, Panel, Rect, Response, Role, Ui, ViewportCommand,
     WidgetInfo, Window, pos2, vec2,
@@ -54,6 +55,8 @@ pub struct App {
     strings: Strings,
     /// Shown one at a time, the oldest first.
     notices: Vec<Notice>,
+    /// A `RomanText` import's bars and what it left out, sorted by line, while its dialog shows.
+    skipped: Option<(u16, Vec<Skipped>)>,
     file_dialog: Option<FileDialog>,
     /// The track a preset file dialog is for.
     preset_track: Option<NodeId>,
@@ -120,6 +123,7 @@ impl App {
             state,
             strings: Strings::english(),
             notices: Vec::new(),
+            skipped: None,
             file_dialog: None,
             preset_track: None,
             key_map_editor: None,
@@ -831,7 +835,20 @@ impl App {
                     self.rendering = None;
                 }
                 Event::MidiImported { key, .. } => self.key_strip = Some(KeyStrip::new(key)),
-                Event::RomanTextImported { .. } | Event::Exported(Exported::MusicXml { .. }) => {}
+                Event::RomanTextImported { bars, mut skipped } => {
+                    skipped.sort_by_key(|part| part.line);
+                    self.skipped = (!skipped.is_empty()).then_some((bars, skipped));
+                }
+                Event::Exported(Exported::MusicXml { moved, .. }) => {
+                    if moved > 0 {
+                        self.notices.push(Notice {
+                            kind: Kind::Information,
+                            text: (self.strings)
+                                .format(keys::MUSICXML_MOVED, &[("moved", moved.into())]),
+                            reason: None,
+                        });
+                    }
+                }
             }
         }
     }
@@ -905,8 +922,8 @@ impl App {
         }
     }
 
-    /// Remove module's question first (it waits on nothing else), then a notice, an open file
-    /// dialog, the key map editor, then the question a file action waits for; true while one
+    /// Remove module's question first (it waits on nothing else), then a notice, the Skipped
+    /// list, an open file dialog, the key map editor, then the question a file action waits for; true while one
     /// shows.
     fn dialogs(&mut self, ctx: &Context, frame: &eframe::Frame) -> bool {
         if self.remove_question(ctx) || self.delete_question(ctx) {
@@ -916,6 +933,14 @@ impl App {
         if let Some(notice) = self.notices.first() {
             if notice.show(ctx, strings).is_some() {
                 self.notices.remove(0);
+            }
+            return true;
+        }
+        if let Some((bars, skipped)) = &self.skipped {
+            match dialogs::skipped(ctx, strings, *bars, skipped) {
+                Some(SkippedAnswer::Copy) => ctx.copy_text(dialogs::skipped_text(strings, skipped)),
+                Some(SkippedAnswer::Close) => self.skipped = None,
+                None => {}
             }
             return true;
         }
@@ -2428,5 +2453,88 @@ pub(crate) mod tests {
         names.sort_unstable();
         assert_eq!(names, ["Master", "Probe"]);
         assert_eq!(harness.state().state.browser_tab, BrowserTab::Samples);
+    }
+    /// Runs frames until `done` holds, the file worker's events among them.
+    fn run_until(harness: &mut Harness<App>, done: impl Fn(&App) -> bool) {
+        for _ in 0..200 {
+            harness.run();
+            if done(harness.state()) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        panic!("not done after a second");
+    }
+
+    #[test]
+    fn skipped_list_is_sorted_by_line() {
+        let dir = crate::browser::tests::TempDir::new();
+        let file = dir.0.join("pivot.rntxt");
+        std::fs::write(&file, "m1 C: I\nm2 vi G: ii\nm3 V :||\n").unwrap();
+        let mut engine = None;
+        let mut harness = harness(&mut engine, UiState::default());
+        let app = harness.state_mut();
+        app.files.import_romantext(file);
+        run_until(&mut harness, |app| app.skipped.is_some());
+        let label = "Imported 3 bars, 2 parts skipped";
+        assert!(harness.query_by_label(label).is_some());
+        harness.get_by_label("Copy").click();
+        harness.step();
+        let copied =
+            (harness.output().platform_output.commands.iter()).find_map(|command| match command {
+                egui::OutputCommand::CopyText(text) => Some(text.as_str()),
+                _ => None,
+            });
+        let lines = "line 2: `ii`: pivot chord\nline 3: `:||`: repeat mark";
+        assert_eq!(copied, Some(lines));
+        harness.run();
+        assert!(
+            harness.query_by_label(label).is_some(),
+            "Copy keeps it open"
+        );
+        harness.get_by_label("OK").click();
+        harness.run();
+        assert!(harness.state().skipped.is_none());
+    }
+
+    #[test]
+    fn nothing_skipped_shows_no_dialog() {
+        let dir = crate::browser::tests::TempDir::new();
+        let file = dir.0.join("clean.rntxt");
+        std::fs::write(&file, "m1 C: I\nm2 V\n").unwrap();
+        let mut engine = None;
+        let mut harness = harness(&mut engine, UiState::default());
+        let app = harness.state_mut();
+        let before = app.model.revision();
+        app.files.import_romantext(file);
+        run_until(&mut harness, |app| app.model.revision() != before);
+        assert!(harness.state().skipped.is_none());
+        assert!(harness.query_by_label("OK").is_none());
+    }
+
+    #[test]
+    fn musicxml_message_counts_the_moved_notes() {
+        let dir = crate::browser::tests::TempDir::new();
+        let mut engine = None;
+        let mut harness = harness_with(&mut engine, UiState::default(), |song| {
+            let note = |tick, key| cleo_engine::SeqEvent {
+                tick,
+                kind: cleo_engine::SeqKind::Note {
+                    channel: 0,
+                    key,
+                    velocity: 100,
+                    length: 24,
+                },
+            };
+            // 96 ticks a quarter: 25 and 49 are off the sixteenth grid, 72 on it.
+            let events = vec![note(25, 60), note(49, 62), note(72, 64)];
+            song.tracks[0].sequences = vec![cleo_engine::Sequence::new(0, 1, 96, events)];
+        });
+        let app = harness.state_mut();
+        app.files.export_musicxml(&app.model, dir.0.join("moved"));
+        run_until(&mut harness, |app| !app.notices.is_empty());
+        let notice = &harness.state().notices[0];
+        assert_eq!(notice.kind, Kind::Information);
+        assert_eq!(notice.text, "2 notes moved to the nearest sixteenth");
     }
 }

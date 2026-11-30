@@ -13,6 +13,7 @@ cpal = { version = "=0.18.2", features = ["realtime", "realtime-dbus"] }
 dirs = "=7.0.0"
 eframe = "=0.37.0"
 egui = "=0.37.0"
+egui_extras = "=0.37.0"
 egui_kittest = "=0.37.0"
 flacenc = { version = "=0.5.1", default-features = false }
 fluent-bundle = "=0.16.0"

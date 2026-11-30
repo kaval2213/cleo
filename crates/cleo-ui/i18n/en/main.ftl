@@ -318,6 +318,35 @@ unknown-modules = The song holds modules this version of Cleo does not know: { $
 unknown-modules-open = Open without them
 remove-module = Remove { $module }? Removing a module clears the undo history.
 remove-module-remove = Remove
+skipped = Imported { $bars ->
+    [one] 1 bar
+   *[other] { $bars } bars
+}, { $skipped ->
+    [one] 1 part
+   *[other] { $skipped } parts
+} skipped
+skipped-copy = Copy
+skipped-line = Line
+skipped-token = Token
+skipped-reason = Reason
+skipped-copied = line { $line }: `{ $token }`: { $reason }
+skip-tag = tag not read
+skip-time-signature = time signature
+skip-variant = variant reading
+skip-repeat-ending = repeat ending
+skip-measure-number = measure number
+skip-copy = copy
+skip-mark = repeat mark
+skip-optional-key = optional key
+skip-key-signature = key signature
+skip-key = key
+skip-beat = beat
+skip-pivot = pivot chord
+skip-figure = figure outside the subset
+musicxml-moved = { $moved ->
+    [one] 1 note
+   *[other] { $moved } notes
+} moved to the nearest sixteenth
 delete-sample = Delete the sample { $sample }? { $tracks } will no longer play it.
 
 ## File dialogs

@@ -6,11 +6,13 @@ use crate::strings::Strings;
 use crate::theme;
 use crate::widgets;
 use cleo_model::Error;
+use cleo_theory::romantext::{SkipReason, Skipped};
 use egui::os::OperatingSystem;
 use egui::{
     Align, Align2, Button, Context, FontId, Id, Key, Label, Layout, Modal, Modifiers, ProgressBar,
     Response, Role, Sense, Shape, Stroke, TextEdit, Ui, WidgetInfo, pos2, vec2,
 };
+use egui_extras::{Column, TableBuilder};
 use fluent_bundle::FluentValue;
 use std::ops::RangeInclusive;
 use std::path::Path;
@@ -415,6 +417,99 @@ fn format_failure(strings: &Strings, error: &cleo_formats::Error) -> (String, Op
             Some(reason.clone()),
         ),
     }
+}
+
+/// What the Skipped dialog asks of the window.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SkippedAnswer {
+    Close,
+    Copy,
+}
+
+/// The information message after a `RomanText` import of `bars` bars that left out
+/// `skipped`, listed in a table in its order.
+pub(crate) fn skipped(
+    ctx: &Context,
+    strings: &Strings,
+    bars: u16,
+    skipped: &[Skipped],
+) -> Option<SkippedAnswer> {
+    let buttons = Buttons {
+        affirmative: (strings.get(keys::OK), SkippedAnswer::Close),
+        others: vec![(strings.get(keys::SKIPPED_COPY), SkippedAnswer::Copy)],
+        cancel: SkippedAnswer::Close,
+    };
+    let args = [("bars", bars.into()), ("skipped", skipped.len().into())];
+    let text = strings.format(keys::SKIPPED, &args);
+    modal(ctx, strings, Id::unique("skipped"), true, &buttons, |ui| {
+        ui.horizontal_top(|ui| {
+            icon(ui, strings, Kind::Information);
+            ui.add(Label::new(text).wrap());
+        });
+        TableBuilder::new(ui)
+            .striped(true)
+            .max_scroll_height(240.0)
+            .column(Column::auto())
+            .column(Column::remainder().clip(true))
+            .column(Column::auto())
+            .header(20.0, |mut row| {
+                for key in [
+                    keys::SKIPPED_LINE,
+                    keys::SKIPPED_TOKEN,
+                    keys::SKIPPED_REASON,
+                ] {
+                    row.col(|ui| {
+                        ui.strong(strings.get(key));
+                    });
+                }
+            })
+            .body(|mut body| {
+                for part in skipped {
+                    body.row(18.0, |mut row| {
+                        row.col(|ui| {
+                            ui.label(part.line.to_string());
+                        });
+                        row.col(|ui| {
+                            ui.add(Label::new(&part.token).truncate());
+                        });
+                        row.col(|ui| {
+                            ui.label(skip_reason(strings, part.reason));
+                        });
+                    });
+                }
+            });
+    })
+}
+
+/// Copy's text: a line each, "line 12: `||:`: repeat mark".
+pub(crate) fn skipped_text(strings: &Strings, skipped: &[Skipped]) -> String {
+    let line = |part: &Skipped| {
+        let args = [
+            ("line", part.line.into()),
+            ("token", part.token.as_str().into()),
+            ("reason", skip_reason(strings, part.reason).into()),
+        ];
+        strings.format(keys::SKIPPED_COPIED, &args)
+    };
+    skipped.iter().map(line).collect::<Vec<_>>().join("\n")
+}
+
+fn skip_reason(strings: &Strings, reason: SkipReason) -> String {
+    strings.get(match reason {
+        SkipReason::Tag => keys::SKIP_TAG,
+        SkipReason::TimeSignature => keys::SKIP_TIME_SIGNATURE,
+        SkipReason::Variant => keys::SKIP_VARIANT,
+        SkipReason::RepeatEnding => keys::SKIP_REPEAT_ENDING,
+        SkipReason::MeasureNumber => keys::SKIP_MEASURE_NUMBER,
+        SkipReason::Copy => keys::SKIP_COPY,
+        SkipReason::Mark => keys::SKIP_MARK,
+        SkipReason::OptionalKey => keys::SKIP_OPTIONAL_KEY,
+        SkipReason::KeySignature => keys::SKIP_KEY_SIGNATURE,
+        SkipReason::Key => keys::SKIP_KEY,
+        SkipReason::Beat => keys::SKIP_BEAT,
+        SkipReason::Pivot => keys::SKIP_PIVOT,
+        SkipReason::Figure => keys::SKIP_FIGURE,
+    })
 }
 
 /// A bar counted from 0 as the sequencer shows it, `group:bar` from `1:1`.
