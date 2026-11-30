@@ -1,0 +1,196 @@
+//! Renders one module offline from a case file into a 32-bit float stereo WAV, so a module can
+//! be heard against another rendering of the same notes and control moves.
+//!
+//! `cleo-render <case.toml> <out.wav>`. A case, its times in seconds from the start:
+//!
+//! ```toml
+//! module = "rodomonte"
+//! rate = 44100
+//! seconds = 2.0
+//! tempo = 120.0  # the default
+//! param = [{ at = 0.0, id = "cutoff", value = 64.0 }]
+//! note = [{ at = 0.0, key = 36, velocity = 100, length = 0.2 }]
+//! ```
+//!
+//! A parameter at time 0 is the module's value from its start; a later one moves it as the
+//! panel would.
+
+use cleo_module::{Block, Event, EventKind, Midi, Setup, Transport};
+use cleo_modules::ModuleState;
+use serde::Deserialize;
+use std::error::Error;
+use std::path::Path;
+
+const BLOCK: usize = 1024;
+
+#[derive(Debug, Deserialize)]
+struct Case {
+    module: String,
+    rate: u32,
+    seconds: f64,
+    #[serde(default = "default_tempo")]
+    tempo: f64,
+    #[serde(default)]
+    param: Vec<ParamChange>,
+    #[serde(default)]
+    note: Vec<Note>,
+}
+
+fn default_tempo() -> f64 {
+    120.0
+}
+
+#[derive(Debug, Deserialize)]
+struct ParamChange {
+    at: f64,
+    id: String,
+    value: f32,
+}
+
+#[derive(Debug, Deserialize)]
+struct Note {
+    at: f64,
+    key: u8,
+    velocity: u8,
+    length: f64,
+}
+
+fn main() -> Result<(), Box<dyn Error>> {
+    let args: Vec<String> = std::env::args().collect();
+    let [_, case, out] = &args[..] else {
+        return Err("usage: cleo-render <case.toml> <out.wav>".into());
+    };
+    let case: Case = toml::from_str(&std::fs::read_to_string(case)?)?;
+    write(Path::new(out), case.rate, &render(&case)?)?;
+    Ok(())
+}
+
+/// The case's frames, left and right interleaved.
+fn render(case: &Case) -> Result<Vec<f32>, String> {
+    let mut state =
+        ModuleState::new(&case.module).ok_or_else(|| format!("no module {}", case.module))?;
+    let module_type = state.module_type();
+    let fs = f64::from(case.rate);
+    let frame = |seconds: f64| (seconds * fs).round().max(0.0) as usize;
+
+    // By frame, a note off before a note on of the same frame, so a repeated key restarts.
+    let mut events: Vec<(usize, bool, EventKind)> = Vec::new();
+    for change in &case.param {
+        let index = (module_type.params.iter())
+            .position(|desc| desc.id == change.id)
+            .ok_or_else(|| format!("{} has no parameter {}", module_type.id, change.id))?;
+        if frame(change.at) == 0 {
+            state.set_param(index, change.value);
+        } else {
+            let kind = EventKind::Param {
+                index: index as u16,
+                value: change.value,
+            };
+            events.push((frame(change.at), true, kind));
+        }
+    }
+    for note in &case.note {
+        let (channel, key) = (0, note.key);
+        let on = Midi::NoteOn {
+            channel,
+            key,
+            velocity: note.velocity,
+        };
+        let off = Midi::NoteOff {
+            channel,
+            key,
+            velocity: 64,
+        };
+        events.push((frame(note.at), true, EventKind::Midi(on)));
+        events.push((frame(note.at + note.length), false, EventKind::Midi(off)));
+    }
+    events.sort_by_key(|&(frame, later, _)| (frame, later));
+
+    let mut module = state.build(&Setup {
+        fs,
+        max_block: BLOCK,
+        samples: Vec::new(),
+    });
+    let transport = Transport {
+        tempo_bpm: case.tempo,
+        ..Transport::default()
+    };
+    let frames = frame(case.seconds);
+    let mut out = Vec::with_capacity(2 * frames);
+    let mut changed_params = vec![None; module_type.params.len()];
+    let mut indicators = vec![0.0; module_type.indicators.len()];
+    let mut next = 0;
+    for start in (0..frames).step_by(BLOCK) {
+        let end = (start + BLOCK).min(frames);
+        let due = events[next..].partition_point(|&(frame, ..)| frame < end);
+        let mut block_events: Vec<Event> = (events[next..next + due].iter())
+            .map(|&(frame, _, kind)| Event {
+                frame: frame - start,
+                kind,
+            })
+            .collect();
+        next += due;
+        let (mut left, mut right) = (vec![0.0; end - start], vec![0.0; end - start]);
+        module.process(&mut Block::new(
+            &[],
+            [&mut left, &mut right],
+            transport,
+            &mut block_events,
+            &mut changed_params,
+            &mut indicators,
+        ));
+        out.extend(left.iter().zip(&right).flat_map(|(&l, &r)| [l, r]));
+    }
+    Ok(out)
+}
+
+fn write(path: &Path, rate: u32, samples: &[f32]) -> Result<(), hound::Error> {
+    let spec = hound::WavSpec {
+        channels: 2,
+        sample_rate: rate,
+        bits_per_sample: 32,
+        sample_format: hound::SampleFormat::Float,
+    };
+    let mut writer = hound::WavWriter::create(path, spec)?;
+    for &sample in samples {
+        writer.write_sample(sample)?;
+    }
+    writer.finalize()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn silent_case_writes_one_second_of_zeros() {
+        let case: Case =
+            toml::from_str("module = \"rodomonte\"\nrate = 44100\nseconds = 1.0").expect("a case");
+        let path = std::env::temp_dir().join(format!("cleo-render-{}.wav", std::process::id()));
+        write(&path, case.rate, &render(&case).expect("rendered")).expect("written");
+        let mut reader = hound::WavReader::open(&path).expect("readable");
+        let spec = reader.spec();
+        let samples: Vec<f32> = (reader.samples::<f32>())
+            .map(|sample| sample.expect("a sample"))
+            .collect();
+        std::fs::remove_file(&path).expect("removed");
+        assert_eq!((spec.channels, spec.sample_rate), (2, 44100));
+        assert_eq!(reader.duration(), 44100, "one second");
+        assert!(samples.iter().all(|&x| x == 0.0), "silent");
+    }
+
+    #[test]
+    fn notes_and_moves_land_on_their_frames() {
+        let case: Case = toml::from_str(
+            "module = \"rodomonte\"\nrate = 48000\nseconds = 0.5\n\
+             param = [{ at = 0.0, id = \"cutoff\", value = 127.0 }, \
+                      { at = 0.3, id = \"cutoff\", value = 0.0 }]\n\
+             note = [{ at = 0.1, key = 36, velocity = 127, length = 0.1 }]",
+        )
+        .expect("a case");
+        let out = render(&case).expect("rendered");
+        assert_eq!(out.len(), 2 * 24000);
+        let first = out.iter().position(|&x| x != 0.0).expect("the note sounds");
+        assert_eq!(first / 2, 4800, "from its frame");
+    }
+}
