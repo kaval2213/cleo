@@ -90,6 +90,13 @@ chord-tooltip = { $name } · { $mode } · octave { $octave }, inversion { $inver
     [1] bass 1 octave below
    *[other] bass { $bass } octaves below
 }
+chord-octave = Octave { $octave }
+chord-inversion = Inversion { $inversion }
+chord-bass-down = { $bass ->
+    [0] None
+    [1] 1 octave down
+   *[other] { $bass } octaves down
+}
 group-pattern = Pattern
 group-notes = Notes
 group-chords = Chords

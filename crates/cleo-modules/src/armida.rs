@@ -217,6 +217,18 @@ pub enum ChordMode {
     Custom,
 }
 
+impl ChordMode {
+    /// The rows Major, Dominant 7th and Major 7th set on row 0; the others set none.
+    pub fn rows(self) -> Option<u16> {
+        match self {
+            Self::Major => Some(0b1001_0001),
+            Self::DominantSeventh => Some(0b100_1001_0001),
+            Self::MajorSeventh => Some(0b1000_1001_0001),
+            Self::Auto | Self::Custom => None,
+        }
+    }
+}
+
 /// The 12 rows' bits, row `r` the semitone `r` above the key.
 const ROWS: u16 = 0xfff;
 

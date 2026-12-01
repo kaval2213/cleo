@@ -10,11 +10,12 @@ use crate::{Strings, keys};
 use cleo_engine::NodeId;
 use cleo_model::{Model, Song};
 use cleo_modules::{ArmidaChord, ArmidaPattern, ChordMode, Pattern, PatternNotes};
-use cleo_theory::chordname;
+use cleo_theory::chordname::{self, CHORD_TYPES};
 use egui::{
-    Align2, CursorIcon, FontId, Pos2, Rangef, Rect, Role, Sense, Stroke, StrokeKind, Ui,
-    WidgetInfo, pos2, vec2,
+    Align, Align2, CursorIcon, FontId, Popup, PopupKind, Pos2, Rangef, Rect, Role, Sense, Stroke,
+    StrokeKind, Ui, WidgetInfo, pos2, vec2,
 };
+use std::cmp::Reverse;
 
 const ROWS: u8 = 12;
 const ROW: f32 = 5.0;
@@ -40,6 +41,15 @@ pub struct ChordView {
     /// The pattern shown last: another one scrolls back to the start.
     shown: Option<u8>,
     editing: Editing,
+    menu: Option<Menu>,
+}
+
+/// A header menu: the chord by its start, the header line clicked, where.
+#[derive(Clone, Copy)]
+struct Menu {
+    start: u16,
+    line: u8,
+    at: Pos2,
 }
 
 impl Default for ChordView {
@@ -55,6 +65,7 @@ impl Default for ChordView {
             edge: None,
             shown: None,
             editing: Editing::default(),
+            menu: None,
         }
     }
 }
@@ -93,12 +104,12 @@ fn spelled_with_flats(song: &Song, uid: NodeId, index: u8) -> bool {
 }
 
 /// A point of the view: its step from the pattern's start (unheld, fractional), its row from
-/// the bottom, and whether it is in the headers' band.
+/// the bottom, and its header line in the headers' band.
 #[derive(Clone, Copy)]
 struct Point {
     step: f32,
     row: u8,
-    header: bool,
+    line: Option<u8>,
 }
 
 /// The view's parts.
@@ -171,7 +182,8 @@ fn chords(
     let at = |pos: Pos2| Point {
         step: offset + (pos.x - grid.left()) / step,
         row: ((grid.bottom() - pos.y) / ROW).clamp(0.0, f32::from(ROWS - 1)) as u8,
-        header: pos.y < grid.top(),
+        line: (pos.y < grid.top())
+            .then(|| ((pos.y - (grid.top() - HEADER)) / LINE).clamp(0.0, 2.0) as u8),
     };
     let gesture = &mut view.editing.gesture;
     match pressed(ui, &response) {
@@ -180,6 +192,20 @@ fn chords(
             *gesture = press(pattern, at(pos), secondary, EDGE / step);
         }
         None => {}
+    }
+    let clicked = (response.clicked())
+        .then(|| response.interact_pointer_pos())
+        .flatten();
+    if let Some(pos) = clicked {
+        let point = at(pos);
+        if let (Some(line), Some(index)) = (point.line, chord_at(pattern, point.step)) {
+            let start = pattern.chords[index].start;
+            view.menu = Some(Menu {
+                start,
+                line,
+                at: pos,
+            });
+        }
     }
     if let (Some(dragged), Some(pos)) = (gesture.as_mut(), pointer) {
         drag(dragged, pattern, at(pos));
@@ -193,12 +219,18 @@ fn chords(
         .and_then(|point| chord_at(pattern, point.step).map(|index| (index, point)));
     if let Some((index, point)) = hovered {
         let chord = pattern.chords[index];
-        if !point.header {
+        if point.line.is_none() {
             match grab(&chord, steps, point, EDGE / step) {
                 Grab::Start | Grab::End => ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal),
                 Grab::Row(true) => ui.ctx().set_cursor_icon(CursorIcon::ResizeVertical),
                 Grab::Row(false) => {}
             }
+        }
+    }
+    if let Some(menu) = view.menu {
+        let open = header_menu_popup(ui, strings, pattern, menu, id.with("header menu"));
+        if !open {
+            view.menu = None;
         }
     }
     draw(ui, layout, view, pattern, (playing, flats), strings);
@@ -211,6 +243,26 @@ fn chords(
         response.on_hover_text_at_pointer(tooltip(strings, &pattern.chords[index], flats));
     }
     false
+}
+
+/// The header menu over its chord; whether it stays open. A chord gone or moved closes it.
+fn header_menu_popup(
+    ui: &Ui,
+    strings: &Strings,
+    pattern: &mut ArmidaPattern,
+    menu: Menu,
+    id: egui::Id,
+) -> bool {
+    let Some(chord) = (pattern.chords.iter_mut()).find(|chord| chord.start == menu.start) else {
+        return false;
+    };
+    let mut open = true;
+    Popup::new(id, ui.ctx().clone(), menu.at, ui.layer_id())
+        .kind(PopupKind::Menu)
+        .layout(egui::Layout::top_down_justified(Align::Min))
+        .open_bool(&mut open)
+        .show(|ui| header_menu(ui, strings, chord, menu.line));
+    open
 }
 
 /// Alt+wheel over the steps zooms them about the pointer.
@@ -263,7 +315,7 @@ fn grab(chord: &ArmidaChord, steps: u16, point: Point, edge: f32) -> Grab {
 /// the row and takes it. A right press removes a set row, on an unset row the chord.
 fn press(pattern: &mut ArmidaPattern, point: Point, secondary: bool, edge: f32) -> Option<Gesture> {
     let steps = pattern.steps();
-    if (point.header) || (point.step < 0.0) || (point.step >= f32::from(steps)) {
+    if (point.line.is_some()) || (point.step < 0.0) || (point.step >= f32::from(steps)) {
         return None;
     }
     let Some(index) = chord_at(pattern, point.step) else {
@@ -284,7 +336,7 @@ fn press(pattern: &mut ArmidaPattern, point: Point, secondary: bool, edge: f32) 
     match grab(chord, steps, point, edge) {
         _ if secondary => {
             if (chord.rows & row) != 0 {
-                edit_rows(chord, chord.rows & !row);
+                edit_rows(chord, 0, row);
             } else {
                 pattern.chords.remove(index);
             }
@@ -294,7 +346,7 @@ fn press(pattern: &mut ArmidaPattern, point: Point, secondary: bool, edge: f32) 
         Grab::End => Some(Gesture::ChordEnd { start }),
         Grab::Row(set) => {
             if !set {
-                edit_rows(chord, chord.rows | row);
+                edit_rows(chord, row, 0);
             }
             Some(Gesture::ChordRow {
                 start,
@@ -325,7 +377,7 @@ fn drag(gesture: &mut Gesture, pattern: &mut ArmidaPattern, point: Point) {
             let chord = &mut chords[index];
             let (from, to) = (1 << *row, 1 << point.row);
             if (chord.rows & to) == 0 {
-                edit_rows(chord, (chord.rows & !from) | to);
+                edit_rows(chord, to, from);
                 *row = usize::from(point.row);
             }
         }
@@ -358,14 +410,88 @@ fn drag(gesture: &mut Gesture, pattern: &mut ArmidaPattern, point: Point) {
     }
 }
 
-/// A row edit; Major, Dominant 7th and Major 7th turn to Auto, whose snap is the header's.
-fn edit_rows(chord: &mut ArmidaChord, rows: u16) {
-    chord.set_rows(rows);
-    if matches!(
-        chord.mode,
-        ChordMode::Major | ChordMode::DominantSeventh | ChordMode::MajorSeventh
-    ) {
+/// A row edit adding the rows `add` and removing `remove`; Major, Dominant 7th and Major 7th
+/// turn to Auto, which snaps the edit.
+fn edit_rows(chord: &mut ArmidaChord, add: u16, remove: u16) {
+    if chord.mode.rows().is_some() {
         chord.mode = ChordMode::Auto;
+    }
+    let edited = (chord.rows & !remove) | add;
+    if chord.mode == ChordMode::Auto {
+        chord.set_rows(snapped(edited, add, remove));
+    } else {
+        chord.set_rows(edited);
+    }
+}
+
+/// The chord type on row 0 holding `held` and not `removed` that shares the most rows with
+/// `rows`, then has the fewest others, then comes first in the table; `rows` when none shares
+/// any.
+fn snapped(rows: u16, held: u16, removed: u16) -> u16 {
+    (CHORD_TYPES.iter())
+        .map(|chord_type| chord_type.intervals)
+        .filter(|&type_rows| {
+            ((type_rows & held) == held)
+                && ((type_rows & removed) == 0)
+                && ((type_rows & rows) != 0)
+        })
+        .min_by_key(|&type_rows| {
+            (
+                Reverse((type_rows & rows).count_ones()),
+                (type_rows & !rows).count_ones(),
+            )
+        })
+        .unwrap_or(rows)
+}
+
+const MODES: [ChordMode; 5] = [
+    ChordMode::Major,
+    ChordMode::DominantSeventh,
+    ChordMode::MajorSeventh,
+    ChordMode::Auto,
+    ChordMode::Custom,
+];
+
+/// The header's menus, a click applying its item: on line 0 the modes, on line 1 the octaves
+/// each with the inversions of the chord's rows, on line 2 the bass.
+fn header_menu(ui: &mut Ui, strings: &Strings, chord: &mut ArmidaChord, line: u8) {
+    match line {
+        0 => {
+            for mode in MODES {
+                let name = strings.get(mode_key(mode));
+                if ui.selectable_label(chord.mode == mode, name).clicked() {
+                    if let Some(rows) = mode.rows() {
+                        chord.set_rows(rows);
+                    }
+                    chord.mode = mode;
+                }
+            }
+        }
+        1 => {
+            let inversions = (chord.rows.count_ones() as u8).max(1);
+            let place = (chord.octave, inversion(chord));
+            for octave in 0..=4 {
+                let name = strings.format(keys::CHORD_OCTAVE, &[("octave", octave.into())]);
+                ui.menu_button(name, |ui| {
+                    for inversion in 0..inversions {
+                        let current = place == (octave, inversion);
+                        let name = strings
+                            .format(keys::CHORD_INVERSION, &[("inversion", inversion.into())]);
+                        if ui.selectable_label(current, name).clicked() {
+                            (chord.octave, chord.inversion) = (octave, inversion);
+                        }
+                    }
+                });
+            }
+        }
+        _ => {
+            for bass in 0..=2 {
+                let name = strings.format(keys::CHORD_BASS_DOWN, &[("bass", bass.into())]);
+                if ui.selectable_label(chord.bass == bass, name).clicked() {
+                    chord.bass = bass;
+                }
+            }
+        }
     }
 }
 
@@ -525,7 +651,7 @@ fn draw(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use egui::{Event, Modifiers, PointerButton};
+    use egui::{Event, Key, Modifiers, PointerButton};
     use egui_kittest::Harness;
     use egui_kittest::kittest::Queryable;
 
@@ -711,6 +837,126 @@ mod tests {
             ..ArmidaChord::default()
         };
         assert_eq!(header(&strings, &none, false)[0], "Custom");
+    }
+
+    /// A primary click at `pos`, pressed and released in one frame.
+    fn click(harness: &mut Harness<'_, Bench>, pos: Pos2) {
+        harness.hover_at(pos);
+        harness.run();
+        for pressed in [true, false] {
+            harness.event(Event::PointerButton {
+                pos,
+                button: PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            });
+        }
+        harness.run();
+    }
+
+    /// The point on the header's `line` over `step`.
+    fn header_line(harness: &Harness<'_, Bench>, step: u16, line: u8) -> Pos2 {
+        let body = harness
+            .get_by_role_and_label(Role::Grid, "Chord view")
+            .rect();
+        pos2(
+            body.left() + f32::from(step) * STEP_WIDTHS.0 + 2.0,
+            body.top() + (f32::from(line) + 0.5) * LINE,
+        )
+    }
+
+    #[test]
+    fn escape_on_the_mode_menu_leaves_the_chord_whole() {
+        let whole = chord(0, 8);
+        let mut harness = harness(pattern(1, &[whole]));
+        let menu = header_line(&harness, 2, 0);
+        click(&mut harness, menu);
+        harness.get_by_label("Dominant 7th").hover();
+        harness.run();
+        harness.key_press(Key::Escape);
+        harness.run();
+        assert!(harness.query_by_label("Dominant 7th").is_none(), "closed");
+        assert_eq!(harness.state().pattern.chords, [whole]);
+        click(&mut harness, menu);
+        click(&mut harness, pos2(WIDTH + 100.0, 10.0));
+        assert!(harness.query_by_label("Dominant 7th").is_none(), "closed");
+        assert_eq!(harness.state().pattern.chords, [whole]);
+        click(&mut harness, menu);
+        harness.get_by_label("Dominant 7th").click();
+        harness.run();
+        let applied = harness.state().pattern.chords[0];
+        assert_eq!(applied.mode, ChordMode::DominantSeventh);
+        assert_eq!(applied.rows, 0b100_1001_0001);
+        assert!(harness.query_by_label("Dominant 7th").is_none(), "closed");
+    }
+
+    #[test]
+    fn auto_snaps_each_edit_holding_the_added_row_without_the_removed_one() {
+        let auto = ArmidaChord {
+            mode: ChordMode::Auto,
+            ..chord(0, 8)
+        };
+        let mut harness = harness(pattern(1, &[auto]));
+        let added = point(&harness, 4, 10, 2.0);
+        click(&mut harness, added);
+        assert_eq!(
+            harness.state().pattern.chords[0].rows,
+            0b100_1001_0001,
+            "C7"
+        );
+        harness.state_mut().pattern.chords[0] = auto;
+        let removed = [point(&harness, 4, 4, 2.0)];
+        drag(&mut harness, &removed, PointerButton::Secondary);
+        assert_eq!(harness.state().pattern.chords[0].rows, 0b1000_0001, "power");
+        harness.state_mut().pattern.chords[0] = auto;
+        let moved = [point(&harness, 4, 4, 2.0), point(&harness, 4, 5, 2.0)];
+        drag(&mut harness, &moved, PointerButton::Primary);
+        assert_eq!(harness.state().pattern.chords[0].rows, 0b1010_0001, "sus4");
+        harness.state_mut().pattern.chords[0] = auto;
+        let added = point(&harness, 4, 1, 2.0);
+        click(&mut harness, added);
+        let rows = harness.state().pattern.chords[0].rows;
+        assert_ne!(rows & 0b10, 0, "the added row held: {rows:#b}");
+        // Major 9th comes before Dominant 9th in the table; both share {0, 2, 4, 7}.
+        harness.state_mut().pattern.chords[0] = ArmidaChord {
+            rows: 0b1000_1001_0101,
+            ..auto
+        };
+        let removed = [point(&harness, 4, 11, 2.0)];
+        drag(&mut harness, &removed, PointerButton::Secondary);
+        let rows = harness.state().pattern.chords[0].rows;
+        assert_eq!(rows, 0b100_1001_0101, "the 9th, not the major 9th back");
+    }
+
+    #[test]
+    fn the_octave_menu_offers_the_inversions_of_the_chords_rows() {
+        let seventh = ArmidaChord {
+            rows: 0b100_1001_0001,
+            mode: ChordMode::Custom,
+            ..chord(0, 8)
+        };
+        let mut harness = harness(pattern(1, &[seventh]));
+        let octave = header_line(&harness, 2, 1);
+        click(&mut harness, octave);
+        harness.get_by_label("Octave 3").hover();
+        harness.run();
+        for inversion in 0..4 {
+            assert!(
+                harness
+                    .query_by_label(&format!("Inversion {inversion}"))
+                    .is_some()
+            );
+        }
+        assert!(harness.query_by_label("Inversion 4").is_none());
+        harness.get_by_label("Inversion 2").click();
+        harness.run();
+        let placed = harness.state().pattern.chords[0];
+        assert_eq!((placed.octave, placed.inversion), (3, 2));
+        let bass = header_line(&harness, 2, 2);
+        click(&mut harness, bass);
+        harness.get_by_label("2 octaves down").click();
+        harness.run();
+        assert_eq!(harness.state().pattern.chords[0].bass, 2);
     }
 
     #[test]
