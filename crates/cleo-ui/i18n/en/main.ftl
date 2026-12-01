@@ -74,6 +74,22 @@ step-rows = Rows
 pattern-octave = Octave
 pattern-transpose = Transpose
 chord-steps = Chord steps
+chord-view = Chord view
+chord-major = Major
+chord-dominant-7th = Dominant 7th
+chord-major-7th = Major 7th
+chord-auto = Auto
+chord-custom = Custom
+chord-place = oct { $octave } · inv { $inversion }
+chord-bass = { $bass ->
+    [0] no bass
+   *[other] bass { $bass }
+}
+chord-tooltip = { $name } · { $mode } · octave { $octave }, inversion { $inversion }, { $bass ->
+    [0] no bass
+    [1] bass 1 octave below
+   *[other] bass { $bass } octaves below
+}
 group-pattern = Pattern
 group-notes = Notes
 group-chords = Chords

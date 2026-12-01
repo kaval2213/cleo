@@ -58,16 +58,17 @@ pub(crate) enum Gesture {
         index: usize,
         from: (u8, f32),
     },
-    /// Angelica's chord, by its start step: its row `index` dragged.
+    /// A chord, by its start step: its row `index` dragged (Angelica's place in its rows,
+    /// Armida's row itself).
     ChordRow {
         start: u16,
         index: usize,
     },
-    /// Angelica's chord, by its start step: its start dragged, its end fixed.
+    /// A chord, by its start step: its start dragged, its end fixed.
     ChordStart {
         start: u16,
     },
-    /// Angelica's chord, by its start step: its end dragged.
+    /// A chord, by its start step: its end dragged.
     ChordEnd {
         start: u16,
     },
@@ -116,7 +117,7 @@ pub(crate) struct Editing {
 
 /// The pattern a frame shows and edits, and the step playing in it.
 pub(crate) struct Shown {
-    index: u8,
+    pub(crate) index: u8,
     before: Pattern,
     pub(crate) pattern: Pattern,
     pub(crate) step: Option<u16>,
