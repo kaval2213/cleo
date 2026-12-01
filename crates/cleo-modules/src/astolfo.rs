@@ -6,8 +6,8 @@ use crate::note_block::{NotePattern, NotePlayer, Play, Slot, Turn, VoicePolicy};
 use crate::rodomonte::{CHUNK_S, SlewedFilter, attack_s, decay_tau_s, key_hz, log_curve};
 use crate::{PATTERNS, Pattern, State, exp_curve};
 use cleo_dsp::{
-    AttackDecay, AttackDecayRates, BAND_EDGE, BlepEdges, BlepTable, Kernel, Noise, Response,
-    Smoother, fixed_point,
+    AttackDecay, AttackDecayRates, BAND_EDGE, BlepEdges, BlepTable, Kernel, Lfo, LfoWave, Noise,
+    Response, Smoother, fixed_point,
 };
 use cleo_module::{
     Block, EventKind, Kind, Midi, Module, ModuleType, ParamDesc, Setup, Steps, Unit,
@@ -304,14 +304,52 @@ fn sustain_percent(position: f32) -> f32 {
     (100.0 * exp_curve(t(position), 1.64941)) as f32
 }
 
-/// At rest: without LFO 2 on its rate, its factor is 4.0625.
+/// At rest: without LFO 2 on its rate.
 fn lfo1_hz(position: f32) -> f32 {
-    ((0.0125 + 4.9875 * exp_curve(t(position), 6.30725)) * 4.0625) as f32
+    (LFO_CURVES[0].rate_hz(position) * lfo1_factor(0.0)) as f32
 }
 
 fn lfo2_hz(position: f32) -> f32 {
-    (0.05 + 19.95 * exp_curve(t(position), 7.02762)) as f32
+    LFO_CURVES[1].rate_hz(position) as f32
 }
+
+/// LFO 1's rate factor under LFO 2's output `l` on it, 4.0625 at rest.
+fn lfo1_factor(l: f64) -> f64 {
+    0.125 + 3.9375 * (1.0 + l)
+}
+
+/// An LFO's rate and amount curves.
+struct LfoCurves {
+    lowest_hz: f64,
+    span_hz: f64,
+    rate_k: f64,
+    amount_k: f64,
+}
+
+impl LfoCurves {
+    fn rate_hz(&self, position: f32) -> f64 {
+        self.lowest_hz + self.span_hz * exp_curve(t(position), self.rate_k)
+    }
+
+    fn amount(&self, position: f32) -> f64 {
+        exp_curve(t(position), self.amount_k)
+    }
+}
+
+const LFO_CURVES: [LfoCurves; 2] = [
+    LfoCurves {
+        lowest_hz: 0.0125,
+        span_hz: 4.9875,
+        rate_k: 6.30725,
+        amount_k: 2.76271,
+    },
+    LfoCurves {
+        lowest_hz: 0.05,
+        span_hz: 19.95,
+        rate_k: 7.02762,
+        amount_k: 3.25387,
+    },
+];
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -382,6 +420,23 @@ const MODE: usize = 13;
 /// Each envelope's attack, decay, sustain and release, the amplitude's first.
 const ENVELOPES: [usize; 2] = [14, 18];
 const SUSTAIN: usize = 2;
+/// Each LFO's rate, amount, wave and destination.
+const LFOS: [usize; 2] = [22, 26];
+const AMOUNT_OFFSET: usize = 1;
+const WAVE_OFFSET: usize = 2;
+const DESTINATION_OFFSET: usize = 3;
+/// LFO 1's destinations, by its switch.
+const TO_CUTOFF: usize = 0;
+const TO_VOLUME: usize = 1;
+const TO_B_PITCH: usize = 2;
+const TO_PAD_X: usize = 3;
+const TO_FM: usize = 4;
+/// LFO 2's.
+const TO_BOTH_PITCHES: usize = 0;
+const TO_BALANCE: usize = 1;
+const TO_A_PITCH: usize = 2;
+const TO_PAD_Y: usize = 3;
+const TO_LFO1_RATE: usize = 4;
 
 const VOICES: usize = 16;
 /// The family whose B adds noise above pad y 0.75.
@@ -412,9 +467,9 @@ fn fine(position: f32) -> f64 {
     0.98 + 0.04 * t(position)
 }
 
-/// The FM depth `D` at rest: the knob's times 1.05, without LFO 1 on FM.
-fn fm_depth(position: f32) -> f64 {
-    16.0 * exp_curve(t(position), 2.95917) * (0.1 + 0.95)
+/// The FM depth `D` under LFO 1's output `l` on FM: at rest the knob's times 1.05.
+fn fm_depth(position: f32, l: f64) -> f64 {
+    16.0 * exp_curve(t(position), 2.95917) * (0.1 + 0.95 * (1.0 + l))
 }
 
 fn sustain_level(position: f32) -> f32 {
@@ -476,7 +531,8 @@ struct Controls {
     family: [usize; 2],
     pad: [f32; 2],
     sync: bool,
-    fine: f64,
+    /// A's and B's frequency factors: fine and the LFOs.
+    pitch: [f64; 2],
     depth: f64,
     noise: f32,
     balance: f64,
@@ -487,6 +543,7 @@ struct Controls {
     q: f64,
     q_moved: bool,
     response: Response,
+    volume: f32,
 }
 
 struct Voice {
@@ -535,7 +592,10 @@ impl Voice {
     /// master's fraction times A's increment over B's; its jump in value and slope there take
     /// `Blep`'s residuals, so A lags its phase by `LATENCY`. B's frequency follows A's output.
     fn oscillators(&mut self, table: &Wavetable, blep: &BlepTable, c: &Controls) -> (f32, f32) {
-        let increments = [self.hz[0] * c.fine / c.fs, self.hz[1] / c.fs];
+        let increments = [
+            self.hz[0] * c.pitch[0] / c.fs,
+            self.hz[1] * c.pitch[1] / c.fs,
+        ];
         let before = self.phases[0];
         self.phases[0] += increments[0];
         self.phases[2] += increments[1];
@@ -590,7 +650,7 @@ impl Voice {
         let filter =
             (self.filter).get_or_insert_with(|| SlewedFilter::new(c.response, target, c.q, c.fs));
         let y = filter.tick(x, target, c.q, c.q_moved, c.fs);
-        y as f32 * self.amp.tick(&rates[0], gate) * note.velocity
+        y as f32 * self.amp.tick(&rates[0], gate) * note.velocity * c.volume
     }
 }
 
@@ -610,6 +670,9 @@ struct Astolfo {
     sustains: [Smoother; 2],
     rates: [AttackDecayRates; 2],
     pad: [f64; 2],
+    lfo_rates: [Smoother; 2],
+    lfo_amounts: [Smoother; 2],
+    lfos: [Lfo; 2],
     policy: VoicePolicy,
     slots: [Slot<VoiceNote>; VOICES],
     voices: [Voice; VOICES],
@@ -636,6 +699,10 @@ impl Astolfo {
             sustains: ENVELOPES.map(|first| smoother(first + SUSTAIN)),
             rates: ENVELOPES.map(|first| envelope_rates(&params, first, fs)),
             pad: [PAD_X, PAD_Y].map(|index| f64::from(params[index])),
+            lfo_rates: LFOS.map(smoother),
+            lfo_amounts: LFOS.map(|first| smoother(first + AMOUNT_OFFSET)),
+            // the voices' seeds go on: odd multiples 33 and 35
+            lfos: [33, 35].map(|odd| Lfo::new(0x9E37_79B9_u32.wrapping_mul(odd))),
             policy: VoicePolicy::new(fs),
             slots: std::array::from_fn(|_| Slot::new(VoiceNote::new(0, 0, 64, 64))),
             // the golden ratio's odd multiples: a different nonzero seed a voice
@@ -678,6 +745,13 @@ impl Astolfo {
                         self.rates[envelope] = envelope_rates(&self.params, first, self.fs);
                     }
                 }
+                for (lfo, &first) in LFOS.iter().enumerate() {
+                    if index == first {
+                        self.lfo_rates[lfo].set_target(value);
+                    } else if index == first + AMOUNT_OFFSET {
+                        self.lfo_amounts[lfo].set_target(value);
+                    }
+                }
             }
         }
     }
@@ -686,39 +760,64 @@ impl Astolfo {
         RESPONSES[(self.params[MODE] as usize).min(RESPONSES.len() - 1)]
     }
 
-    fn render(&mut self, outputs: &mut [&mut [f32]; 2], frames: std::ops::Range<usize>) {
+    /// LFO `lfo`'s output this sample, its rate times `factor`, by a destination's index.
+    fn lfo(&mut self, lfo: usize, factor: f64) -> [f64; 5] {
+        let first = LFOS[lfo];
+        let wave = LfoWave::ALL[(self.params[first + WAVE_OFFSET] as usize).min(4)];
+        let curves = &LFO_CURVES[lfo];
+        let cycles = curves.rate_hz(self.lfo_rates[lfo].tick()) * factor / self.fs;
+        let l = self.lfos[lfo].tick(wave, cycles) * curves.amount(self.lfo_amounts[lfo].tick());
+        let mut by_destination = [0.0; 5];
+        by_destination[(self.params[first + DESTINATION_OFFSET] as usize).min(4)] = l;
+        by_destination
+    }
+
+    /// What every voice reads this sample; the knobs, the pad and the LFOs move on by one.
+    fn controls(&mut self) -> Controls {
+        let slew = PAD_SLEW / self.fs;
+        for (pad, index) in self.pad.iter_mut().zip([PAD_X, PAD_Y]) {
+            *pad += (f64::from(self.params[index]) - *pad).clamp(-slew, slew);
+        }
+        for (rates, sustain) in self.rates.iter_mut().zip(&mut self.sustains) {
+            rates.sustain = sustain_level(sustain.tick());
+        }
+        let lfo2 = self.lfo(1, 1.0);
+        let lfo1 = self.lfo(0, lfo1_factor(lfo2[TO_LFO1_RATE]));
         let family = [OSC1_FAMILY, OSC2_FAMILY]
             .map(|index| (self.params[index] as usize).min(FAMILIES.len() - 1));
-        let keyboard = if self.params[KEYBOARD] >= 0.5 {
-            1.0 / 44100.0
-        } else {
-            0.0
-        };
-        let slew = PAD_SLEW / self.fs;
+        let pad = [self.pad[0] + lfo1[TO_PAD_X], self.pad[1] + lfo2[TO_PAD_Y]]
+            .map(|place| place.clamp(0.0, 1.0));
+        let both = 1.0 + lfo2[TO_BOTH_PITCHES] / 2.0;
+        let q_moved = self.resonance.is_moving();
+        Controls {
+            fs: self.fs,
+            family,
+            pad: pad.map(|place| place as f32),
+            sync: self.params[SYNC] >= 0.5,
+            pitch: [
+                fine(self.fine.tick()) * lfo2[TO_A_PITCH].exp2() * both,
+                1.0 + f64::midpoint(lfo1[TO_B_PITCH], lfo2[TO_BOTH_PITCHES]),
+            ],
+            depth: fm_depth(self.fm.tick(), lfo1[TO_FM]),
+            noise: noise_level(family[1], pad[1]),
+            balance: t(self.balance.tick()) + lfo2[TO_BALANCE],
+            cutoff: cutoff(self.cutoff.tick()) + lfo1[TO_CUTOFF],
+            amount: amount(self.amount.tick()),
+            keyboard: if self.params[KEYBOARD] >= 0.5 {
+                1.0 / 44100.0
+            } else {
+                0.0
+            },
+            q: q(self.resonance.tick()),
+            q_moved,
+            response: self.response(),
+            volume: (1.0 + lfo1[TO_VOLUME]) as f32,
+        }
+    }
+
+    fn render(&mut self, outputs: &mut [&mut [f32]; 2], frames: std::ops::Range<usize>) {
         for i in frames {
-            for (pad, index) in self.pad.iter_mut().zip([PAD_X, PAD_Y]) {
-                *pad += (f64::from(self.params[index]) - *pad).clamp(-slew, slew);
-            }
-            for (rates, sustain) in self.rates.iter_mut().zip(&mut self.sustains) {
-                rates.sustain = sustain_level(sustain.tick());
-            }
-            let q_moved = self.resonance.is_moving();
-            let c = Controls {
-                fs: self.fs,
-                family,
-                pad: self.pad.map(|place| place as f32),
-                sync: self.params[SYNC] >= 0.5,
-                fine: fine(self.fine.tick()),
-                depth: fm_depth(self.fm.tick()),
-                noise: noise_level(family[1], self.pad[1]),
-                balance: t(self.balance.tick()),
-                cutoff: cutoff(self.cutoff.tick()),
-                amount: amount(self.amount.tick()),
-                keyboard,
-                q: q(self.resonance.tick()),
-                q_moved,
-                response: self.response(),
-            };
+            let c = self.controls();
             let mut sum = 0.0;
             for (slot, voice) in self.slots.iter_mut().zip(&mut self.voices) {
                 let share = match self.policy.tick(slot) {
@@ -1444,7 +1543,10 @@ mod tests {
     #[test]
     fn fm_moves_b_by_as_output() {
         for (position, stated) in [(0.0, 0.0), (64.0, 3.1635), (127.0, 16.8)] {
-            assert!((fm_depth(position) - stated).abs() < 1e-4, "{position}");
+            assert!(
+                (fm_depth(position, 0.0) - stated).abs() < 1e-4,
+                "{position}"
+            );
         }
         let (table, blep) = (Wavetable::shared(), BlepTable::new());
         for fs in RATES {
@@ -1454,8 +1556,8 @@ mod tests {
                     family: [1, 2],
                     pad: [0.0, 0.0],
                     sync: false,
-                    fine: 1.0,
-                    depth: fm_depth(position),
+                    pitch: [1.0; 2],
+                    depth: fm_depth(position, 0.0),
                     noise: 0.0,
                     balance: 0.0,
                     cutoff: 1.0,
@@ -1464,6 +1566,7 @@ mod tests {
                     q: 0.7,
                     q_moved: false,
                     response: Response::LowPass,
+                    volume: 1.0,
                 };
                 let mut voice = Voice::new(1);
                 voice.start(57, -12.0);
@@ -1798,6 +1901,230 @@ mod tests {
                 let silent = silent_from(&y).expect("the chord ends");
                 assert!(silent <= bound, "{params:?} at {fs} Hz: {silent}");
                 assert!(y[..silent].iter().any(|&x| x != 0.0), "the chord sounds");
+            }
+        }
+    }
+
+    /// A destination's law on `modulated`'s values, given the LFO's output.
+    type Law = fn(&mut [f64; 8], f64);
+    // `modulated`'s order
+    const CUT: usize = 0;
+    const VOL: usize = 1;
+    const A: usize = 2;
+    const B: usize = 3;
+    const X: usize = 4;
+    const Y: usize = 5;
+    const DEPTH: usize = 6;
+    const BAL: usize = 7;
+
+    /// The controls' values the LFOs move.
+    fn modulated(c: &Controls) -> [f64; 8] {
+        [
+            c.cutoff,
+            f64::from(c.volume),
+            c.pitch[0],
+            c.pitch[1],
+            f64::from(c.pad[0]),
+            f64::from(c.pad[1]),
+            c.depth,
+            c.balance,
+        ]
+    }
+
+    fn lfo_state(lfo: usize, wave: f32, amount: f32, destination: f32) -> Vec<(usize, f32)> {
+        let first = LFOS[lfo];
+        vec![
+            (first + WAVE_OFFSET, wave),
+            (first + AMOUNT_OFFSET, amount),
+            (first + DESTINATION_OFFSET, destination),
+        ]
+    }
+
+    const SQUARE: f32 = 1.0;
+    const FALLING: f32 = 2.0;
+    const RISING: f32 = 3.0;
+    const SINE: f32 = 0.0;
+
+    #[test]
+    fn lfo2_pitch_is_continuous() {
+        let mut params = lfo_state(1, SINE, 127.0, TO_A_PITCH as f32);
+        params.push((LFOS[1], 127.0));
+        let state = sine_state(&params);
+        let amount = LFO_CURVES[1].amount(127.0);
+        for fs in RATES {
+            let mut module = Astolfo::new(&state, fs);
+            process(&mut module, 1, 1, &[(0, note(57, 127))]);
+            let lfo_cycles = LFO_CURVES[1].rate_hz(127.0) / fs;
+            let mut worst: f64 = 0.0;
+            for n in 1..(0.1 * fs) as usize {
+                let before = module.voices[0].phases[0];
+                one_sample(&mut module);
+                let moved = (module.voices[0].phases[0] - before).rem_euclid(1.0);
+                let l = amount * (TAU * n as f64 * lfo_cycles).sin();
+                let stated = key_hz(57.0) * fine(64.0) * l.exp2() / fs;
+                worst = worst.max((1200.0 * (moved / stated).log2()).abs());
+            }
+            assert!(worst < 1.0, "{fs} Hz: {worst} cents");
+        }
+    }
+
+    #[test]
+    fn both_lfos_run_at_their_rates_and_lfo1_under_lfo2() {
+        let curve = |t: f64, k: f64| (k * t).exp_m1() / k.exp_m1();
+        // a rising ramp at amount 1 moves by twice its cycles a sample
+        let measure = |params: &[(usize, f32)], lfo: usize, fs: f64| {
+            let mut module = Astolfo::new(&state(params), fs);
+            let read = |c: &Controls| if lfo == 0 { c.cutoff } else { c.balance };
+            let first = read(&module.controls());
+            let amount = LFO_CURVES[lfo].amount(127.0);
+            (read(&module.controls()) - first) / (2.0 * amount) * fs
+        };
+        for fs in RATES {
+            for position in [0.0, 32.0, 64.0, 96.0, 127.0] {
+                let t = f64::from(position) / 127.0;
+                let lfo2_hz = 0.05 + 19.95 * curve(t, 7.02762);
+                let lfo1_hz = 0.0125 + 4.9875 * curve(t, 6.30725);
+                let mut lfo2 = lfo_state(1, RISING, 127.0, TO_BALANCE as f32);
+                lfo2.extend([(LFOS[1], position), (BALANCE, 0.0)]);
+                let measured = measure(&lfo2, 1, fs);
+                assert!(
+                    (measured / lfo2_hz - 1.0).abs() < 0.01,
+                    "LFO 2 at {position}, {fs} Hz"
+                );
+                let mut lfo1 = lfo_state(0, RISING, 127.0, TO_CUTOFF as f32);
+                lfo1.extend([(LFOS[0], position), (CUTOFF, 0.0)]);
+                let measured = measure(&lfo1, 0, fs);
+                assert!(
+                    (measured / (lfo1_hz * 4.0625) - 1.0).abs() < 0.01,
+                    "LFO 1 at {position}, {fs} Hz"
+                );
+                // LFO 2 at phase 0: the square at −amount, the falling ramp at +amount
+                for (wave, amount, sign) in [(SQUARE, 127.0, -1.0), (FALLING, 64.0, 1.0)] {
+                    let mut under = lfo1.clone();
+                    under.extend(lfo_state(1, wave, amount, TO_LFO1_RATE as f32));
+                    let l = sign * curve(f64::from(amount) / 127.0, 3.25387);
+                    let stated = lfo1_hz * (0.125 + 3.9375 * (1.0 + l));
+                    let measured = measure(&under, 0, fs);
+                    assert!(
+                        (measured / stated - 1.0).abs() < 0.01,
+                        "LFO 1 at {position} under LFO 2 at {l}, {fs} Hz: {measured}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn each_lfo_destination_follows_its_law() {
+        let knobs = [
+            (BALANCE, 64.0),
+            (CUTOFF, 64.0),
+            (FM, 64.0),
+            (PAD_X, 0.5),
+            (PAD_Y, 0.25),
+        ];
+        let at_rest = modulated(&Astolfo::new(&state(&knobs), 48000.0).controls());
+        let laws: [[(usize, Law); 4]; 2] = [
+            [
+                (TO_CUTOFF, |v, l| v[CUT] += l),
+                (TO_VOLUME, |v, l| v[VOL] *= 1.0 + l),
+                (TO_B_PITCH, |v, l| v[B] *= 1.0 + l / 2.0),
+                (TO_PAD_X, |v, l| v[X] = (v[X] + l).clamp(0.0, 1.0)),
+            ],
+            [
+                (TO_BOTH_PITCHES, |v, l| {
+                    v[A] *= 1.0 + l / 2.0;
+                    v[B] *= 1.0 + l / 2.0;
+                }),
+                (TO_BALANCE, |v, l| v[BAL] += l),
+                (TO_A_PITCH, |v, l| v[A] *= l.exp2()),
+                (TO_PAD_Y, |v, l| v[Y] = (v[Y] + l).clamp(0.0, 1.0)),
+            ],
+        ];
+        let fm: Law = |v, l| v[DEPTH] *= (0.1 + 0.95 * (1.0 + l)) / 1.05;
+        let mut cases: Vec<(usize, usize, Law)> = (0..2)
+            .flat_map(|lfo| laws[lfo].map(|(destination, law)| (lfo, destination, law)))
+            .collect();
+        cases.push((0, TO_FM, fm));
+        for (lfo, destination, law) in cases {
+            for (wave, sign) in [(SQUARE, -1.0), (FALLING, 1.0)] {
+                for amount in [32.0, 127.0] {
+                    let mut params = knobs.to_vec();
+                    params.extend(lfo_state(lfo, wave, amount, destination as f32));
+                    let measured = modulated(&Astolfo::new(&state(&params), 48000.0).controls());
+                    let mut stated = at_rest;
+                    law(&mut stated, sign * LFO_CURVES[lfo].amount(amount));
+                    for (i, (measured, stated)) in measured.iter().zip(stated).enumerate() {
+                        assert!(
+                            (measured - stated).abs() < 1e-6,
+                            "LFO {} to {destination} at {amount}, sign {sign}: value {i} is \
+                             {measured}, not {stated}",
+                            lfo + 1
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn control_extremes_stay_finite_and_under_48_dbfs_a_voice_and_72_the_sum() {
+        // Q 100 lifts a wave of peak 1 by 40 dB at the cutoff, the volume LFO doubles it, 2 dB
+        // for the balance and the noise; 16 voices in phase 24 dB more
+        let (voice_ceiling, sum_ceiling) = (10.0_f32.powf(48.0 / 20.0), 10.0_f32.powf(72.0 / 20.0));
+        let extremes = |desc: &ParamDesc| match desc.steps {
+            Steps::Labels(labels) if labels.len() <= 5 => {
+                (0..labels.len()).map(|i| i as f32).collect()
+            }
+            _ => vec![desc.min, desc.max],
+        };
+        let loud = [
+            (RESONANCE, 127.0),
+            (CUTOFF, 16.0),
+            (AMOUNT, 127.0),
+            (FM, 127.0),
+            (LFOS[0], 127.0),
+            (LFOS[0] + AMOUNT_OFFSET, 127.0),
+            (LFOS[1], 127.0),
+            (LFOS[1] + AMOUNT_OFFSET, 127.0),
+        ];
+        let chord: Vec<_> = (0..16)
+            .map(|i| (0, note((8 * i + 7).min(127), 127)))
+            .collect();
+        for fs in RATES {
+            let len = (0.1 * fs) as usize;
+            let released = len / 2;
+            let render = |state: &AstolfoState, keys: &[(usize, EventKind)]| {
+                let mut events = keys.to_vec();
+                events.extend(keys.iter().map(|&(_, kind)| {
+                    let EventKind::Midi(Midi::NoteOn { key, .. }) = kind else {
+                        unreachable!()
+                    };
+                    (released, note_off(key))
+                }));
+                let y = play_notes(state, fs, len, &events);
+                assert!(y.iter().all(|x| x.is_finite()), "NaN or infinity");
+                y.iter().fold(0.0_f32, |peak, &x| peak.max(x.abs()))
+            };
+            for base in [&[][..], &loud] {
+                // the voices sum linearly: the chord on each base, each control's ends a voice
+                let peak = render(&state(base), &chord);
+                assert!(peak < sum_ceiling, "16 voices on {base:?}, {fs} Hz: {peak}");
+                for (index, desc) in ASTOLFO.params.iter().enumerate() {
+                    for value in extremes(desc) {
+                        let mut params = base.to_vec();
+                        params.push((index, value));
+                        let state = state(&params);
+                        for key in [0, 64, 127] {
+                            let peak = render(&state, &[(0, note(key, 127))]);
+                            assert!(
+                                peak < voice_ceiling,
+                                "{} at {value} on {base:?}, key {key}, {fs} Hz: {peak}",
+                                desc.id
+                            );
+                        }
+                    }
+                }
             }
         }
     }
