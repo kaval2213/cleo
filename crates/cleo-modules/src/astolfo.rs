@@ -71,13 +71,13 @@ const fn switch(
 }
 
 /// A place on the wave pad, 0 to 1.
-const fn pad(id: &'static str, name: &'static str) -> ParamDesc {
+const fn pad(id: &'static str, name: &'static str, default: f32) -> ParamDesc {
     ParamDesc {
         id,
         name,
         min: 0.0,
         max: 1.0,
-        default: 0.0,
+        default,
         steps: Steps::Continuous,
         unit: None,
         smoothing_ms: None,
@@ -153,41 +153,44 @@ pub(crate) static ASTOLFO: ModuleType = ModuleType {
         shown(
             "osc1-coarse",
             "astolfo-osc1-coarse",
-            64.0,
+            34.0,
             coarse_semitones,
             Unit::Semitones,
         ),
         shown(
             "osc1-fine",
             "astolfo-osc1-fine",
-            64.0,
+            76.0,
             fine_cents,
             Unit::Cents,
         ),
         switch("osc1-sync", "astolfo-osc1-sync", &OFF_ON),
         family("osc2-family", "astolfo-osc2-family"),
-        curve("osc2-fm", "astolfo-osc2-fm", 0.0),
-        pad("pad-x", "astolfo-pad-x"),
-        pad("pad-y", "astolfo-pad-y"),
-        curve("balance", "astolfo-balance", 0.0),
-        shown("cutoff", "astolfo-cutoff", 80.0, cutoff_hz, Unit::Hz),
-        curve("resonance", "astolfo-resonance", 20.0),
-        curve("envelope-amount", "astolfo-envelope-amount", 40.0),
+        curve("osc2-fm", "astolfo-osc2-fm", 21.0),
+        pad("pad-x", "astolfo-pad-x", 0.21),
+        pad("pad-y", "astolfo-pad-y", 0.28),
+        curve("balance", "astolfo-balance", 70.0),
+        shown("cutoff", "astolfo-cutoff", 22.0, cutoff_hz, Unit::Hz),
+        curve("resonance", "astolfo-resonance", 48.0),
+        curve("envelope-amount", "astolfo-envelope-amount", 0.0),
         switch("keyboard", "astolfo-keyboard", &OFF_ON),
-        switch("mode", "astolfo-mode", &MODES),
+        ParamDesc {
+            default: 2.0,
+            ..switch("mode", "astolfo-mode", &MODES)
+        },
         shown("amp-attack", "astolfo-amp-attack", 0.0, attack_ms, Unit::Ms),
-        shown("amp-decay", "astolfo-amp-decay", 64.0, decay_ms, Unit::Ms),
+        shown("amp-decay", "astolfo-amp-decay", 120.0, decay_ms, Unit::Ms),
         shown(
             "amp-sustain",
             "astolfo-amp-sustain",
-            100.0,
+            127.0,
             sustain_percent,
             Unit::Percent,
         ),
         shown(
             "amp-release",
             "astolfo-amp-release",
-            40.0,
+            0.0,
             release_ms,
             Unit::Ms,
         ),
@@ -201,40 +204,43 @@ pub(crate) static ASTOLFO: ModuleType = ModuleType {
         shown(
             "filter-decay",
             "astolfo-filter-decay",
-            50.0,
+            2.0,
             decay_ms,
             Unit::Ms,
         ),
         shown(
             "filter-sustain",
             "astolfo-filter-sustain",
-            30.0,
+            127.0,
             sustain_percent,
             Unit::Percent,
         ),
         shown(
             "filter-release",
             "astolfo-filter-release",
-            40.0,
+            0.0,
             release_ms,
             Unit::Ms,
         ),
-        shown("lfo1-rate", "astolfo-lfo1-rate", 64.0, lfo1_hz, Unit::Hz),
-        curve("lfo1-amount", "astolfo-lfo1-amount", 0.0),
+        shown("lfo1-rate", "astolfo-lfo1-rate", 16.0, lfo1_hz, Unit::Hz),
+        curve("lfo1-amount", "astolfo-lfo1-amount", 9.0),
         switch("lfo1-wave", "astolfo-lfo1-wave", &LFO_WAVES),
         switch(
             "lfo1-destination",
             "astolfo-lfo1-destination",
             &LFO1_DESTINATIONS,
         ),
-        shown("lfo2-rate", "astolfo-lfo2-rate", 64.0, lfo2_hz, Unit::Hz),
-        curve("lfo2-amount", "astolfo-lfo2-amount", 0.0),
+        shown("lfo2-rate", "astolfo-lfo2-rate", 82.0, lfo2_hz, Unit::Hz),
+        curve("lfo2-amount", "astolfo-lfo2-amount", 54.0),
         switch("lfo2-wave", "astolfo-lfo2-wave", &LFO_WAVES),
-        switch(
-            "lfo2-destination",
-            "astolfo-lfo2-destination",
-            &LFO2_DESTINATIONS,
-        ),
+        ParamDesc {
+            default: 3.0,
+            ..switch(
+                "lfo2-destination",
+                "astolfo-lfo2-destination",
+                &LFO2_DESTINATIONS,
+            )
+        },
     ],
     // the pad's slewed position, in `Astolfo::pad`'s order
     indicators: &[IndicatorDesc { id: "pad-x" }, IndicatorDesc { id: "pad-y" }],
@@ -1397,9 +1403,22 @@ mod tests {
     use cleo_dsp::test_util::{period_frequency, silent_from};
     use cleo_module::{Event, Transport};
 
+    /// The defaults made plain: oscillator 1 untransposed, no FM, balance or LFOs, the pad at
+    /// 0, low pass; then `params`.
     fn state(params: &[(usize, f32)]) -> AstolfoState {
+        let plain = [
+            (COARSE, 64.0),
+            (FINE, 64.0),
+            (FM, 0.0),
+            (PAD_X, 0.0),
+            (PAD_Y, 0.0),
+            (BALANCE, 0.0),
+            (MODE, 0.0),
+            (LFOS[0] + AMOUNT_OFFSET, 0.0),
+            (LFOS[1] + AMOUNT_OFFSET, 0.0),
+        ];
         let mut state = AstolfoState::default();
-        for &(index, value) in params {
+        for &(index, value) in plain.iter().chain(params) {
             state.params[index] = value;
         }
         state
