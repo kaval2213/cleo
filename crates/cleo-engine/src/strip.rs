@@ -213,15 +213,18 @@ pub struct StripValues {
     queued: AtomicU8,
     /// `f32` bits by index: the value the module last got from the UI, a lane or a learned CC.
     params: Box<[AtomicU32]>,
+    /// `f32` bits by index: the module's indicators at its last block's end.
+    indicators: Box<[AtomicU32]>,
 }
 
 impl StripValues {
-    /// The master's has no parameters.
-    pub(crate) fn new(params: &[ParamDesc]) -> Self {
+    /// The master's has no parameters and no indicators.
+    pub(crate) fn new(params: &[ParamDesc], indicators: usize) -> Self {
         Self {
             params: (params.iter())
                 .map(|param| AtomicU32::new(param.default.to_bits()))
                 .collect(),
+            indicators: (0..indicators).map(|_| AtomicU32::new(0)).collect(),
             queued: AtomicU8::new(NO_PATTERN),
             ..Self::default()
         }
@@ -238,6 +241,17 @@ impl StripValues {
             if let EventKind::Param { index, value } = event.kind {
                 self.params[usize::from(index)].store(value.to_bits(), Relaxed);
             }
+        }
+    }
+
+    /// An indicator's value; 0 before the engine's first block.
+    pub fn indicator(&self, index: usize) -> f32 {
+        f32::from_bits(self.indicators[index].load(Relaxed))
+    }
+
+    pub(crate) fn publish_indicators(&self, values: &[f32]) {
+        for (indicator, value) in self.indicators.iter().zip(values) {
+            indicator.store(value.to_bits(), Relaxed);
         }
     }
 

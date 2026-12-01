@@ -10,7 +10,7 @@ use cleo_dsp::{
     Response, Smoother, fixed_point,
 };
 use cleo_module::{
-    Block, EventKind, Kind, Midi, Module, ModuleType, ParamDesc, Setup, Steps, Unit,
+    Block, EventKind, IndicatorDesc, Kind, Midi, Module, ModuleType, ParamDesc, Setup, Steps, Unit,
 };
 use realfft::RealFftPlanner;
 use realfft::num_complex::Complex;
@@ -236,7 +236,8 @@ pub(crate) static ASTOLFO: ModuleType = ModuleType {
             &LFO2_DESTINATIONS,
         ),
     ],
-    indicators: &[],
+    // the pad's slewed position, in `Astolfo::pad`'s order
+    indicators: &[IndicatorDesc { id: "pad-x" }, IndicatorDesc { id: "pad-y" }],
     uses_patterns: true,
     follows: true,
     sequences: true,
@@ -905,6 +906,9 @@ impl Module for Astolfo {
         }
         let frames = block.frames();
         self.render(&mut block.outputs, start..frames);
+        for (indicator, place) in block.indicators.iter_mut().zip(self.pad) {
+            *indicator = place as f32;
+        }
     }
 
     /// The edit is the state's `(index, pattern)`; it goes back holding the pattern it replaced.
@@ -1391,6 +1395,7 @@ mod tests {
     use crate::rodomonte::heard_hz;
     use crate::test_events::{BLOCK, attack_ms as rise_ms, note, note_off, process, step, tau_ms};
     use cleo_dsp::test_util::{period_frequency, silent_from};
+    use cleo_module::{Event, Transport};
 
     fn state(params: &[(usize, f32)]) -> AstolfoState {
         let mut state = AstolfoState::default();
@@ -1737,6 +1742,43 @@ mod tests {
             }
             let error_percent = 100.0 * (steepest / 5.5544e6 - 1.0);
             assert!(error_percent.abs() < 1.0, "{fs} Hz: {steepest} rad/s²");
+        }
+    }
+
+    #[test]
+    fn the_pad_indicator_trails_a_jump_of_x_by_at_most_0_005_a_chunk() {
+        let state = state(&[(PAD_X, 0.0), (PAD_Y, 0.25)]);
+        for fs in RATES {
+            let mut module = Astolfo::new(&state, fs);
+            let mut events = vec![Event {
+                frame: 0,
+                kind: EventKind::Param {
+                    index: PAD_X as u16,
+                    value: 1.0,
+                },
+            }];
+            let (mut left, mut right) = (vec![0.0; BLOCK], vec![0.0; BLOCK]);
+            let mut indicators = [0.0; 2];
+            for blocks in 1..=(0.25 * fs) as usize / BLOCK {
+                module.process(&mut Block::new(
+                    &[],
+                    [&mut left, &mut right],
+                    Transport::default(),
+                    &mut events,
+                    &mut [],
+                    &mut indicators,
+                ));
+                events.clear();
+                let chunks = (blocks * BLOCK) as f64 / fs / CHUNK_S;
+                let expected = (0.005 * chunks).min(1.0) as f32;
+                assert!(
+                    (indicators[0] - expected).abs() < 1e-5,
+                    "{fs} Hz, {chunks} chunks: x {} against {expected}",
+                    indicators[0],
+                );
+                assert_eq!(indicators[1], 0.25, "{fs} Hz: y stays");
+            }
+            assert_eq!(indicators[0], 1.0, "{fs} Hz: x arrives");
         }
     }
 

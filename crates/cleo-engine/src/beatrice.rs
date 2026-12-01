@@ -24,7 +24,7 @@ impl Beatrice {
             patterns: Box::new([[Chord::default(); 8]; 64]),
             player: Patterns::new(),
             chords: Vec::with_capacity(max_ticks + 1),
-            values: Arc::new(StripValues::new(&[])),
+            values: Arc::new(StripValues::new(&[], 0)),
         }
     }
 

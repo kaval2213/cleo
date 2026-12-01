@@ -12,7 +12,7 @@ use crate::editors::step_roll::StepRoll;
 use crate::keys;
 use crate::strings::Strings;
 use crate::widgets::{self, Param, Size};
-use cleo_engine::NodeId;
+use cleo_engine::{NodeId, StripId};
 use cleo_model::Model;
 use egui::{
     Align, Frame, Label, Layout, Role, ScrollArea, Sense, Shape, Stroke, TextWrapMode, Ui,
@@ -95,6 +95,15 @@ fn pattern_group(ui: &mut Ui, model: &mut Model, strings: &Strings, uid: NodeId)
 fn index(model: &Model, uid: NodeId, id: &str) -> usize {
     let params = model.song().track(uid).module.module_type().params;
     (params.iter().position(|desc| desc.id == id)).unwrap_or_else(|| panic!("a parameter {id}"))
+}
+
+/// The module's indicator of that id, as the engine last published it.
+fn indicator(model: &Model, uid: NodeId, id: &str) -> f32 {
+    let indicators = model.song().track(uid).module.module_type().indicators;
+    let index = (indicators.iter().position(|desc| desc.id == id))
+        .unwrap_or_else(|| panic!("an indicator {id}"));
+    let values = model.values(StripId::Node(uid)).expect("a live strip");
+    values.indicator(index)
 }
 
 /// The module parameter of that id, in the group titled `group`.

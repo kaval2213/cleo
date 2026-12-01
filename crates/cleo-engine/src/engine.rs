@@ -217,7 +217,10 @@ impl Node {
     ) -> Self {
         let jobs = 1 + module.groups().len();
         let strip = Strip::new(setup.fs);
-        let values = Arc::new(StripValues::new(module_type.params));
+        let values = Arc::new(StripValues::new(
+            module_type.params,
+            module_type.indicators.len(),
+        ));
         values.publish(&strip, [0; 3]);
         Self {
             id,
@@ -259,6 +262,7 @@ impl Node {
     fn publish(&self) {
         self.values.publish(&self.strip, self.send_levels());
         self.values.publish_params(&self.track.events);
+        self.values.publish_indicators(&self.indicators);
         let (pattern, queued) = self.track.patterns.state();
         self.values.publish_pattern(pattern, queued);
     }
@@ -1413,7 +1417,7 @@ pub(crate) mod tests {
     use crate::remote::Remote;
     use crate::tap::{Chunk, TapRings};
     use crate::{Band, MidiInput, Recorded, SeqEvent, SeqKind, Sequence};
-    use cleo_module::{Chord, Depth, EventKind, Kind, Midi, SampleData, Samples};
+    use cleo_module::{Chord, Depth, EventKind, IndicatorDesc, Kind, Midi, SampleData, Samples};
     use std::f32::consts::FRAC_1_SQRT_2;
 
     const FS: f64 = 48000.0;
@@ -3448,6 +3452,50 @@ pub(crate) mod tests {
             ],
             "only the unmatched CCs reach the track",
         );
+    }
+
+    static INDICATING: ModuleType = ModuleType {
+        id: "frames",
+        kind: Kind::Instrument,
+        inputs: 0,
+        params: &[],
+        indicators: &[IndicatorDesc { id: "frames" }],
+        uses_patterns: false,
+        follows: false,
+        sequences: false,
+        presets: &[],
+    };
+
+    /// Shows the frames it has rendered as its indicator.
+    struct Frames(f32);
+
+    impl Module for Frames {
+        fn process(&mut self, block: &mut Block<'_>) {
+            self.0 += block.frames() as f32;
+            block.indicators[0] = self.0;
+        }
+
+        fn edit(&mut self, _: Box<dyn Any + Send>) -> Option<Box<dyn Any + Send>> {
+            None
+        }
+
+        fn stop(&mut self) {}
+    }
+
+    #[test]
+    fn an_indicator_written_in_a_block_is_read_through_the_remote() {
+        let (mut engine, mut remote) = engine(0, 2);
+        let node = NodeId(0);
+        remote.add_node(node, &INDICATING, Box::new(Frames(0.0)));
+        let indicator = |remote: &Remote| {
+            let values = remote.values(StripId::Node(node)).expect("an added node");
+            values.indicator(0)
+        };
+        assert_eq!(indicator(&remote), 0.0, "0 before the first block");
+        run(&mut engine, 0.0, BLOCK);
+        assert_eq!(indicator(&remote), BLOCK as f32);
+        run(&mut engine, 0.0, BLOCK);
+        assert_eq!(indicator(&remote), (2 * BLOCK) as f32, "the last block's");
     }
 
     #[test]

@@ -1,7 +1,7 @@
 //! Astolfo's panel in two rows: Pattern and Notes on top; Wave, Osc 1, Osc 2, Mix, Filter, the
 //! envelopes, LFO 1 and LFO 2 below, the bottom row folding by a button at its left.
 
-use super::{KNOB_COLUMN, Panels, ROLL_HEIGHT, group, knob, param, pattern_group};
+use super::{KNOB_COLUMN, Panels, ROLL_HEIGHT, group, indicator, knob, param, pattern_group};
 use crate::editors::note_roll;
 use crate::keys;
 use crate::strings::Strings;
@@ -58,8 +58,10 @@ pub(super) fn panel(
 fn bottom_row(ui: &mut Ui, model: &mut Model, strings: &Strings, uid: NodeId) {
     let title = strings.get(keys::GROUP_WAVE);
     group(ui, &title, |ui| {
-        let [x, y] = ["pad-x", "pad-y"].map(|id| param(model, uid, id, &title));
-        widgets::xy_pad(ui, model, strings, [x, y], PAD, None);
+        let ids = ["pad-x", "pad-y"];
+        let [x, y] = ids.map(|id| param(model, uid, id, &title));
+        let engine = ids.map(|id| indicator(model, uid, id));
+        widgets::xy_pad(ui, model, strings, [x, y], PAD, Some(engine));
     });
     let title = strings.get(keys::GROUP_OSC_1);
     group(ui, &title, |ui| {

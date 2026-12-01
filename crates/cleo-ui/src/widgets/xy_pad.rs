@@ -48,10 +48,14 @@ pub fn xy_pad(
     context_menu(model, &mut [&mut x, &mut y], &response);
     x.typed(ui, model, &response);
     y.typed(ui, model, &response);
+    let at = |[x_value, y_value]: [f32; 2]| position(field, [x.desc, y.desc], [x_value, y_value]);
+    let (cursor, engine) = (at([x.value, y.value]), engine.map(at));
     if ui.is_rect_visible(rect) {
-        let at =
-            |[x_value, y_value]: [f32; 2]| position(field, [x.desc, y.desc], [x_value, y_value]);
-        draw(ui, &response, field, at([x.value, y.value]), engine.map(at));
+        draw(ui, &response, field, cursor, engine);
+    }
+    // nothing else wakes the UI while the dot moves towards the cursor
+    if engine.is_some_and(|engine| engine.distance(cursor) > 0.5) {
+        ui.ctx().request_repaint_after(super::FRAME);
     }
     y.keep(ui, &y_node);
     x.keep(ui, &response);
