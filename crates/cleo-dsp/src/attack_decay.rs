@@ -91,6 +91,10 @@ impl AttackDecay {
         self.stage == Stage::Idle
     }
 
+    pub fn is_attacking(&self) -> bool {
+        self.stage == Stage::Attack
+    }
+
     pub fn tick(&mut self, rates: &AttackDecayRates, gate: bool) -> f32 {
         let sustain = f64::from(rates.sustain);
         match self.stage {

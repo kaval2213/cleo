@@ -381,6 +381,11 @@ impl Oscillator {
             -(1.0 + 2.0 * width as f32) * (saw + width as f32 * high),
         )
     }
+
+    /// When its period restarted within the last sample, as [`Blep::wrap`].
+    pub(crate) fn wrap(&self) -> Option<f64> {
+        self.saw.wrap()
+    }
 }
 
 /// Low-pass Filter's resonant filter: an `Svf` in a response at the Hz heard of an analog ω that

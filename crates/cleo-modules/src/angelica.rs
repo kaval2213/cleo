@@ -249,6 +249,20 @@ impl BankOscillator {
         self.leak = [x, y];
         y
     }
+
+    pub(crate) fn wrap(&self) -> Option<f64> {
+        self.waves.wrap()
+    }
+}
+
+/// Oscillators at the original's phases: `−x / 2` on its ramp from +0.5 down to −0.5, one step of
+/// the logistic map an oscillator in order.
+pub(crate) fn bank_oscillators<const N: usize>() -> [BankOscillator; N] {
+    let mut x = 0.5;
+    std::array::from_fn(|_| {
+        x = CHAOS * x * (1.0 - x);
+        BankOscillator::at_phase(0.5 + 0.5 * x)
+    })
 }
 
 /// The width the bank plays at a Width position, of the pulse or of the saw.
@@ -383,13 +397,8 @@ impl Angelica {
         let params = state.params;
         let smoother =
             |index: usize| Smoother::new(params[index], ANGELICA.params[index].smoothing_s(), fs);
-        // The original's phase `−x / 2` on its ramp from +0.5 down to −0.5, one map step an
-        // oscillator in order.
-        let mut x = 0.5;
-        let mut oscillator = || {
-            x = CHAOS * x * (1.0 - x);
-            BankOscillator::at_phase(0.5 + 0.5 * x)
-        };
+        let mut oscillators = bank_oscillators::<6>().into_iter();
+        let mut oscillator = || oscillators.next().expect("two a voice");
         let voices = DETUNES.map(|detunes| Voice {
             oscillators: [oscillator(), oscillator()],
             detunes,

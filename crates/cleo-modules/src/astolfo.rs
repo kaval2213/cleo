@@ -905,7 +905,7 @@ impl Module for Astolfo {
                     player.step(pattern, sixteenth, &mut on_voices);
                 }
                 EventKind::Pattern { index, since } => player.pattern(index, since, &mut on_voices),
-                EventKind::Chord(chord) => player.chord(chord.unwrap_or_default()),
+                EventKind::Chord(chord) => player.chord(chord),
                 EventKind::Play | EventKind::Stop => self.end_all(),
                 EventKind::Midi(_) | EventKind::Step { .. } => {}
             }

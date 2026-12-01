@@ -202,17 +202,32 @@ pub(crate) struct NotePlayer {
     playing: u8,
     /// The playing pattern's bars since its entry.
     since: u16,
-    /// Beatrice's root, in keys above C.
-    shift: u8,
+    /// Beatrice's chord, `None` when not following.
+    chord: Option<Chord>,
+    /// A pattern's key under her chord, `None` for one not played.
+    key_map: fn(u8, Option<Chord>) -> Option<u8>,
+}
+
+/// A pattern's key moved by Beatrice's root; one moved past 127 is not played.
+pub(crate) fn shifted(key: u8, chord: Option<Chord>) -> Option<u8> {
+    let shift = chord.map_or(0, |chord| {
+        chord.key.min(11) + if chord.octave { 12 } else { 0 }
+    });
+    key.checked_add(shift).filter(|&key| key <= 127)
 }
 
 impl NotePlayer {
     pub(crate) const fn new() -> Self {
+        Self::with_key_map(shifted)
+    }
+
+    pub(crate) const fn with_key_map(key_map: fn(u8, Option<Chord>) -> Option<u8>) -> Self {
         Self {
             left: [0; 128],
             playing: 0,
             since: 0,
-            shift: 0,
+            chord: None,
+            key_map,
         }
     }
 
@@ -229,11 +244,11 @@ impl NotePlayer {
         self.since = since;
     }
 
-    pub(crate) fn chord(&mut self, chord: Chord) {
-        self.shift = chord.key.min(11) + if chord.octave { 12 } else { 0 };
+    pub(crate) const fn chord(&mut self, chord: Option<Chord>) {
+        self.chord = chord;
     }
 
-    /// The sixteenth of the playing pattern's bar; a key Beatrice moves past 127 is not played.
+    /// The sixteenth of the playing pattern's bar.
     pub(crate) fn step(
         &mut self,
         pattern: &NotePattern,
@@ -253,7 +268,7 @@ impl NotePlayer {
             let Some(length) = pattern.length(note) else {
                 continue;
             };
-            let Some(key) = (note.key.checked_add(self.shift)).filter(|&key| key <= 127) else {
+            let Some(key) = (self.key_map)(note.key, self.chord) else {
                 continue;
             };
             let left = &mut self.left[usize::from(key)];
@@ -279,11 +294,11 @@ impl NotePlayer {
     }
 }
 
-/// A note waiting for its voice: the samples left of the sounding note's fade, and whether its
-/// key is still held.
+/// A note waiting for its voice, or silence for a freed voice: the samples left of the sounding
+/// note's fade, and whether its key is still held.
 #[derive(Clone, Copy, Debug)]
 struct Next<N> {
-    note: N,
+    note: Option<N>,
     wait: u32,
     gate: bool,
 }
@@ -322,8 +337,8 @@ pub(crate) enum Turn {
     Start,
 }
 
-/// The voice policy: a note takes a free voice, else the oldest released, else the oldest held,
-/// whose note fades out over 1 ms before the new one starts. The notes of one instant start
+/// The voice policy: a note takes a free voice, else one fading to silence, else the oldest
+/// released, else the oldest held, whose note fades out over 1 ms before the new one starts. The notes of one instant start
 /// together: when one of them waits for a fade, they all do, so none waits for another.
 pub(crate) struct VoicePolicy {
     taken: u64,
@@ -340,13 +355,23 @@ impl VoicePolicy {
 
     pub(crate) fn note_on<N>(&mut self, slots: &mut [Slot<N>], note: N) {
         let open = |slot: &&Slot<N>| slot.next.is_none();
+        let free = (slots.iter()).position(|slot| open(&slot) && !slot.sounding);
+        let freed = (slots.iter())
+            .position(|slot| slot.next.as_ref().is_some_and(|next| next.note.is_none()));
+        if let (None, Some(index)) = (free, freed) {
+            self.taken += 1;
+            let slot = &mut slots[index];
+            slot.taken = self.taken;
+            let next = slot.next.as_mut().expect("found by its next");
+            (next.note, next.gate) = (Some(note), true);
+            return;
+        }
         let oldest = |held: bool| {
             (slots.iter().enumerate())
                 .filter(|(_, slot)| open(slot) && slot.sounding && (slot.gate == held))
                 .min_by_key(|(_, slot)| slot.taken)
                 .map(|(index, _)| index)
         };
-        let free = (slots.iter()).position(|slot| open(&slot) && !slot.sounding);
         // Every voice is already taken at this instant: more notes at once than voices.
         let Some(index) = free.or_else(|| oldest(false)).or_else(|| oldest(true)) else {
             return;
@@ -369,7 +394,7 @@ impl VoicePolicy {
         let slot = &mut slots[index];
         slot.taken = self.taken;
         slot.next = Some(Next {
-            note,
+            note: Some(note),
             wait: if stolen || fading_now { self.fade } else { 0 },
             gate: true,
         });
@@ -381,7 +406,8 @@ impl VoicePolicy {
             if is_key(&slot.note) {
                 slot.gate = false;
             }
-            if let Some(next) = slot.next.as_mut().filter(|next| is_key(&next.note)) {
+            let waiting = |next: &&mut Next<N>| next.note.as_ref().is_some_and(&is_key);
+            if let Some(next) = slot.next.as_mut().filter(waiting) {
                 next.gate = false;
             }
         }
@@ -391,14 +417,37 @@ impl VoicePolicy {
         Self::release(slots, |_| true);
     }
 
+    /// Fades every sounding and waiting note out over 1 ms to silence, its voice free after it.
+    pub(crate) fn free_all<N>(&self, slots: &mut [Slot<N>]) {
+        for slot in slots
+            .iter_mut()
+            .filter(|slot| slot.sounding || slot.next.is_some())
+        {
+            let wait = slot.next.as_ref().map_or(self.fade, |next| next.wait);
+            slot.gate = false;
+            slot.next = Some(Next {
+                note: None,
+                wait,
+                gate: false,
+            });
+        }
+    }
+
     pub(crate) fn tick<N: Copy>(&self, slot: &mut Slot<N>) -> Turn {
         let Some(next) = slot.next.as_mut() else {
             return Turn::Sound(1.0);
         };
         if next.wait == 0 {
-            (slot.note, slot.gate, slot.sounding) = (next.note, next.gate, true);
+            let started = next
+                .note
+                .map(|note| (slot.note, slot.gate) = (note, next.gate));
+            slot.sounding = started.is_some();
             slot.next = None;
-            return Turn::Start;
+            return if slot.sounding {
+                Turn::Start
+            } else {
+                Turn::Sound(0.0)
+            };
         }
         let share = next.wait as f32 / self.fade as f32;
         next.wait -= 1;
@@ -522,11 +571,11 @@ mod tests {
     fn beatrice_shifts_each_key_and_one_past_127_does_not_play() {
         let pattern = pattern(1, &[note(0, 100, 1), note(0, 120, 1)]);
         let mut player = NotePlayer::new();
-        player.chord(Chord {
+        player.chord(Some(Chord {
             key: 7,
             minor: false,
             octave: true,
-        });
+        }));
         let mut heard = Vec::new();
         player.step(&pattern, 0, &mut |play| heard.push(play));
         player.step(&pattern, 1, &mut |play| heard.push(play));
