@@ -18,7 +18,7 @@ pub use angelica::{
     AngelicaPattern, AngelicaState, ROWS as ANGELICA_ROWS, Step as AngelicaStep,
     TRANSPOSE as ANGELICA_TRANSPOSE, width as angelica_width,
 };
-pub use armida::ArmidaState;
+pub use armida::{ArmidaChord, ArmidaPattern, ArmidaState, ChordMode};
 pub use astolfo::AstolfoState;
 pub use ferrau::{FerrauPattern, FerrauState};
 pub use note_block::{Note, NotePattern};
@@ -72,7 +72,7 @@ pub enum Pattern {
     Ferrau(ferrau::FerrauPattern),
     Angelica(angelica::AngelicaPattern),
     Astolfo(note_block::NotePattern),
-    Armida(note_block::NotePattern),
+    Armida(armida::ArmidaPattern),
     #[cfg(any(test, feature = "test-module"))]
     Probe([Option<u8>; probe::STEPS]),
 }
@@ -85,7 +85,8 @@ impl Pattern {
             Self::Rodomonte(ref pattern) => pattern,
             Self::Ferrau(ref pattern) => pattern,
             Self::Angelica(ref pattern) => pattern,
-            Self::Astolfo(ref pattern) | Self::Armida(ref pattern) => pattern,
+            Self::Astolfo(ref pattern) => pattern,
+            Self::Armida(ref pattern) => pattern,
         }
     }
 
@@ -96,7 +97,8 @@ impl Pattern {
             Self::Rodomonte(ref mut pattern) => pattern,
             Self::Ferrau(ref mut pattern) => pattern,
             Self::Angelica(ref mut pattern) => pattern,
-            Self::Astolfo(ref mut pattern) | Self::Armida(ref mut pattern) => pattern,
+            Self::Astolfo(ref mut pattern) => pattern,
+            Self::Armida(ref mut pattern) => pattern,
         }
     }
 
@@ -468,7 +470,7 @@ impl ModuleState {
             Self::Ferrau(_) => Some(Pattern::Ferrau(ferrau::FerrauPattern::default())),
             Self::Angelica(_) => Some(Pattern::Angelica(angelica::AngelicaPattern::default())),
             Self::Astolfo(_) => Some(Pattern::Astolfo(note_block::NotePattern::default())),
-            Self::Armida(_) => Some(Pattern::Armida(note_block::NotePattern::default())),
+            Self::Armida(_) => Some(Pattern::Armida(armida::ArmidaPattern::default())),
             #[cfg(any(test, feature = "test-module"))]
             Self::Probe(_) => Some(Pattern::Probe([None; probe::STEPS])),
             #[cfg(any(test, feature = "test-module"))]

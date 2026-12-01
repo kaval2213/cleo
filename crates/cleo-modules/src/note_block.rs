@@ -7,13 +7,13 @@ use serde::{Deserialize, Serialize};
 use std::ops::RangeInclusive;
 
 /// The lengths a pattern can take, in bars.
-const BARS: [u8; 4] = [1, 2, 4, 8];
-const STEPS_A_BAR: u16 = 16;
+pub(crate) const BARS: [u8; 4] = [1, 2, 4, 8];
+pub(crate) const STEPS_A_BAR: u16 = 16;
 const MOST_STEPS: u16 = 8 * STEPS_A_BAR;
 /// The keys the note roll edits; a file's notes outside them still play.
-const KEYS: RangeInclusive<u8> = 12..=108;
+pub(crate) const KEYS: RangeInclusive<u8> = 12..=108;
 /// A new note's cutoff and balance bytes: no offset.
-const MIDDLE: u8 = 64;
+pub(crate) const MIDDLE: u8 = 64;
 const LANES: [Lane; 3] = [Lane::VOLUME, Lane::CUTOFF, Lane::BALANCE];
 
 /// A note from its step, `length` steps long; the cutoff and balance bytes offset the voice's
@@ -202,6 +202,8 @@ pub(crate) struct NotePlayer {
     playing: u8,
     /// The playing pattern's bars since its entry.
     since: u16,
+    /// The pattern's step played last, `None` since `end_all`.
+    at: Option<u16>,
     /// Beatrice's chord, `None` when not following.
     chord: Option<Chord>,
     /// A pattern's key under her chord, `None` for one not played.
@@ -226,6 +228,7 @@ impl NotePlayer {
             left: [0; 128],
             playing: 0,
             since: 0,
+            at: None,
             chord: None,
             key_map,
         }
@@ -263,8 +266,9 @@ impl NotePlayer {
                 }
             }
         }
-        let bar = self.since % pattern.bar_count();
-        for note in pattern.starting(bar * STEPS_A_BAR + u16::from(sixteenth)) {
+        let at = (self.since % pattern.bar_count()) * STEPS_A_BAR + u16::from(sixteenth);
+        self.at = Some(at);
+        for note in pattern.starting(at) {
             let Some(length) = pattern.length(note) else {
                 continue;
             };
@@ -284,7 +288,42 @@ impl NotePlayer {
         }
     }
 
+    /// The playing pattern edited to `pattern`: each key sounds on for what the new notes
+    /// covering the last step leave of them, a key they no longer cover ends and one they newly
+    /// cover starts; nothing starts while stopped.
+    pub(crate) fn replace(&mut self, pattern: &NotePattern, play: &mut impl FnMut(Play)) {
+        let Some(at) = self.at else {
+            return;
+        };
+        let mut covering: [Option<(u16, &Note)>; 128] = [None; 128];
+        for note in &pattern.notes {
+            let (Some(length), Some(key)) =
+                (pattern.length(note), (self.key_map)(note.key, self.chord))
+            else {
+                continue;
+            };
+            let end = note.step + length;
+            if (note.step <= at) && (at < end) {
+                covering[usize::from(key)] = Some((end - at, note));
+            }
+        }
+        for ((key, left), covering) in (0..=127).zip(&mut self.left).zip(covering) {
+            match (*left > 0, covering) {
+                (true, None) => play(Play::Off { key }),
+                (false, Some((_, note))) => play(Play::On {
+                    key,
+                    velocity: note.velocity.min(127),
+                    cutoff: note.cutoff.min(127),
+                    balance: note.balance.min(127),
+                }),
+                _ => {}
+            }
+            *left = covering.map_or(0, |(rest, _)| rest);
+        }
+    }
+
     pub(crate) fn end_all(&mut self, play: &mut impl FnMut(Play)) {
+        self.at = None;
         for (key, left) in (0..=127).zip(&mut self.left) {
             if *left > 0 {
                 *left = 0;

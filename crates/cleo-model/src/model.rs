@@ -2566,6 +2566,29 @@ mod tests {
     }
 
     #[test]
+    fn pattern_change_keeps_each_chord_as_set() {
+        let mut song = Song::new(120);
+        let uid = song.add(ModuleState::new("armida").unwrap(), "Chords");
+        let (mut model, _engine) = Model::new(song, setup());
+        let chord = cleo_modules::ArmidaChord {
+            rows: 0b1000_1001,
+            mode: cleo_modules::ChordMode::Custom,
+            octave: 3,
+            inversion: 1,
+            bass: 2,
+            ..cleo_modules::ArmidaChord::default()
+        };
+        let pattern = Pattern::Armida(cleo_modules::ArmidaPattern {
+            bars: 1,
+            chords: vec![chord],
+        });
+        model.set_pattern(uid, 0, pattern.clone());
+        model.select_pattern(uid, 1);
+        model.select_pattern(uid, 0);
+        assert_eq!(model.song().track(uid).module.pattern(0), Some(pattern));
+    }
+
+    #[test]
     fn a_linked_pattern_recalls_its_preset_as_it_starts() {
         let (mut song, uid) = song(100);
         let track = song.track_mut(uid);

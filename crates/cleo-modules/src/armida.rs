@@ -3,9 +3,12 @@
 //! the sound is a preset, played through six pad pages and the cutoff and resonance knobs.
 
 use crate::angelica::{BankOscillator, RollOff, bank_oscillators};
-use crate::note_block::{NotePattern, NotePlayer, Play, Slot, Turn, VoicePolicy, shifted};
+use crate::note_block::{
+    BARS, KEYS, MIDDLE, Note, NotePattern, NotePlayer, Play, STEPS_A_BAR, Slot, Turn, VoicePolicy,
+    shifted,
+};
 use crate::rodomonte::key_hz;
-use crate::{PATTERNS, Pattern, State};
+use crate::{PATTERNS, Pattern, PatternNote, PatternNotes, State};
 use cleo_dsp::{
     AttackDecay, AttackDecayRates, BAND_EDGE, BlepTable, Noise, Response, Smoother, Svf, time,
 };
@@ -15,7 +18,7 @@ use cleo_module::{
 use serde::{Deserialize, Serialize};
 use std::any::Any;
 use std::f64::consts::{LN_10, PI, TAU};
-use std::ops::Range;
+use std::ops::{Range, RangeInclusive};
 
 /// A position 0 to 1 the preset sets, without a control or a lane.
 const fn position(id: &'static str, name: &'static str, default: f32) -> ParamDesc {
@@ -202,6 +205,228 @@ fn cutoff_hz(position: f32) -> f32 {
     knob_hz(f64::from(position)) as f32
 }
 
+/// A chord's mode: the first three set its rows, Auto snaps an edit to the nearest chord type,
+/// Custom keeps it.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ChordMode {
+    #[default]
+    Major,
+    DominantSeventh,
+    MajorSeventh,
+    Auto,
+    Custom,
+}
+
+/// The 12 rows' bits, row `r` the semitone `r` above the key.
+const ROWS: u16 = 0xfff;
+
+/// A chord of the pattern; the edge rule clamps a file's values where they are read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(into = "ChordFile", from = "ChordFile")]
+pub struct ArmidaChord {
+    /// In sixteenths from the pattern's start.
+    pub start: u16,
+    pub length: u16,
+    /// Bit `r` for row `r`.
+    pub rows: u16,
+    pub mode: ChordMode,
+    /// 0–4: octave 2 puts row 0 at key 60.
+    pub octave: u8,
+    pub inversion: u8,
+    /// The octaves below the chord that row 0's bass sounds, 0 for none (0–2).
+    pub bass: u8,
+}
+
+/// The chord a press on an empty step adds.
+impl Default for ArmidaChord {
+    fn default() -> Self {
+        Self {
+            start: 0,
+            length: 1,
+            rows: 0b1001_0001,
+            mode: ChordMode::Major,
+            octave: 2,
+            inversion: 0,
+            bass: 0,
+        }
+    }
+}
+
+impl ArmidaChord {
+    /// Over C, ascending: the set rows from `12 (octave + 3)`, those below the inversion an
+    /// octave up; a bass adds row 0's pitch class `bass` octaves under them and, in a chord of
+    /// more than three rows, leaves row 0's own key out.
+    pub fn keys(&self) -> Vec<u8> {
+        let rows: Vec<u8> = (0..12).filter(|row| self.rows & (1 << row) != 0).collect();
+        if rows.is_empty() {
+            return Vec::new();
+        }
+        let root = 12 * (self.octave.min(4) + 3);
+        let bass = self.bass.min(2);
+        let inversion = usize::from(self.inversion).min(rows.len() - 1);
+        let row_0_left_out = (bass > 0) && (rows.len() > 3);
+        let mut keys: Vec<u8> = (rows.iter().enumerate())
+            .filter(|&(_, &row)| !(row_0_left_out && (row == 0)))
+            .map(|(i, &row)| root + row + if i < inversion { 12 } else { 0 })
+            .collect();
+        if bass > 0 {
+            keys.push(root - 12 * bass);
+        }
+        keys.sort_unstable();
+        keys
+    }
+
+    /// The inversion follows the rows down to the highest one they have.
+    pub fn set_rows(&mut self, rows: u16) {
+        self.rows = rows & ROWS;
+        let highest = (self.rows.count_ones() as u8).saturating_sub(1);
+        self.inversion = self.inversion.min(highest);
+    }
+}
+
+/// The mode by its name, since `ron::Value` keeps no variant's name.
+const MODE_NAMES: [(ChordMode, &str); 5] = [
+    (ChordMode::Major, "major"),
+    (ChordMode::DominantSeventh, "dominant-7th"),
+    (ChordMode::MajorSeventh, "major-7th"),
+    (ChordMode::Auto, "auto"),
+    (ChordMode::Custom, "custom"),
+];
+
+/// A chord in a file: its rows as a list and its mode by name.
+#[derive(Serialize, Deserialize)]
+#[serde(default)]
+struct ChordFile {
+    start: u16,
+    length: u16,
+    rows: Vec<u8>,
+    mode: String,
+    octave: u8,
+    inversion: u8,
+    bass: u8,
+}
+
+impl Default for ChordFile {
+    fn default() -> Self {
+        ArmidaChord::default().into()
+    }
+}
+
+impl From<ArmidaChord> for ChordFile {
+    fn from(chord: ArmidaChord) -> Self {
+        let (_, mode) = (MODE_NAMES.iter())
+            .find(|&&(mode, _)| mode == chord.mode)
+            .expect("every mode named");
+        Self {
+            start: chord.start,
+            length: chord.length,
+            rows: (0..12).filter(|row| chord.rows & (1 << row) != 0).collect(),
+            mode: (*mode).to_owned(),
+            octave: chord.octave,
+            inversion: chord.inversion,
+            bass: chord.bass,
+        }
+    }
+}
+
+/// A row past 11 is dropped; an unknown mode is Custom, which keeps the rows as saved.
+impl From<ChordFile> for ArmidaChord {
+    fn from(file: ChordFile) -> Self {
+        Self {
+            start: file.start,
+            length: file.length,
+            rows: (file.rows.into_iter())
+                .filter(|&row| row < 12)
+                .fold(0, |set, row| set | (1 << row)),
+            mode: (MODE_NAMES.iter())
+                .find(|&&(_, name)| name == file.mode)
+                .map_or(ChordMode::Custom, |&(mode, _)| mode),
+            octave: file.octave,
+            inversion: file.inversion,
+            bass: file.bass,
+        }
+    }
+}
+
+/// Chords that do not overlap, their keys derived as they play; a chord past the pattern's end
+/// is kept and hidden.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ArmidaPattern {
+    /// 1, 2, 4 or 8.
+    pub bars: u8,
+    pub chords: Vec<ArmidaChord>,
+}
+
+impl Default for ArmidaPattern {
+    fn default() -> Self {
+        Self {
+            bars: 1,
+            chords: Vec::new(),
+        }
+    }
+}
+
+impl ArmidaPattern {
+    /// What the module plays: each chord's keys over its span at velocity 127, as the original
+    /// wrote them.
+    fn played(&self) -> NotePattern {
+        let notes = (self.chords.iter())
+            .flat_map(|chord| {
+                chord.keys().into_iter().map(|key| Note {
+                    step: chord.start,
+                    key,
+                    length: chord.length,
+                    velocity: 127,
+                    cutoff: MIDDLE,
+                    balance: MIDDLE,
+                })
+            })
+            .collect();
+        NotePattern {
+            bars: self.bars,
+            notes,
+        }
+    }
+}
+
+/// The chords' keys over C, read-only: the chord view edits the chords.
+impl PatternNotes for ArmidaPattern {
+    fn notes(&self) -> Vec<PatternNote> {
+        self.played().notes()
+    }
+
+    fn steps(&self) -> u16 {
+        u16::from(self.bars.clamp(1, 8)) * STEPS_A_BAR
+    }
+
+    fn keys(&self) -> RangeInclusive<u8> {
+        KEYS
+    }
+
+    fn lengths(&self) -> bool {
+        true
+    }
+
+    fn bars(&self) -> Option<&'static [u8]> {
+        Some(&BARS)
+    }
+
+    fn set_steps(&mut self, steps: u16) {
+        self.bars = (steps / STEPS_A_BAR).clamp(1, 8) as u8;
+    }
+
+    fn add(&mut self, _note: PatternNote) {}
+
+    fn move_note(&mut self, _from: (u16, u8), _to: (u16, u8)) {}
+
+    fn resize(&mut self, _at: (u16, u8), _length: u16) {}
+
+    fn set_velocity(&mut self, _at: (u16, u8), _velocity: u8) {}
+
+    fn delete(&mut self, _at: (u16, u8)) {}
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ArmidaState {
@@ -209,14 +434,14 @@ pub struct ArmidaState {
     // boxed: 81 parameters would make it the largest `ModuleState` by far
     params: Box<[f32; PARAMS]>,
     #[serde(with = "crate::patterns")]
-    patterns: Vec<NotePattern>,
+    patterns: Vec<ArmidaPattern>,
 }
 
 impl Default for ArmidaState {
     fn default() -> Self {
         Self {
             params: Box::new(std::array::from_fn(|i| ARMIDA.params[i].default)),
-            patterns: vec![NotePattern::default(); usize::from(PATTERNS)],
+            patterns: vec![ArmidaPattern::default(); usize::from(PATTERNS)],
         }
     }
 }
@@ -243,15 +468,16 @@ impl State for ArmidaState {
     }
 
     fn factory_pattern(&self, _index: u8) -> Option<Pattern> {
-        Some(Pattern::Armida(NotePattern::default()))
+        Some(Pattern::Armida(ArmidaPattern::default()))
     }
 
     fn set_pattern(&mut self, index: u8, pattern: Pattern) -> Box<dyn Any + Send> {
         let Pattern::Armida(pattern) = pattern else {
             unreachable!("ModuleState::set_pattern checks the type")
         };
-        self.patterns[usize::from(index)] = pattern.clone();
-        Box::new((index, pattern))
+        let played = pattern.played();
+        self.patterns[usize::from(index)] = pattern;
+        Box::new((index, played))
     }
 }
 
@@ -975,7 +1201,7 @@ impl Armida {
         Self {
             fs,
             table: BlepTable::new(),
-            patterns: state.patterns.clone(),
+            patterns: state.patterns.iter().map(ArmidaPattern::played).collect(),
             player: NotePlayer::with_key_map(through_chord),
             smoothers: Box::new(std::array::from_fn(|i| {
                 Smoother::new(params[i], ARMIDA.params[i].smoothing_s(), fs)
@@ -1129,6 +1355,13 @@ impl Armida {
     }
 }
 
+fn play_on_voices(policy: &mut VoicePolicy, slots: &mut [Slot<VoiceNote>; VOICES], play: Play) {
+    match play {
+        Play::On { key, velocity, .. } => policy.note_on(slots, VoiceNote::new(key, velocity)),
+        Play::Off { key } => VoicePolicy::release(slots, |note| note.key == key),
+    }
+}
+
 impl Module for Armida {
     fn process(&mut self, block: &mut Block<'_>) {
         self.tempo_bpm = block.transport.tempo_bpm;
@@ -1144,12 +1377,7 @@ impl Module for Armida {
                 slots,
                 ..
             } = self;
-            let mut on_voices = |play: Play| match play {
-                Play::On { key, velocity, .. } => {
-                    policy.note_on(slots, VoiceNote::new(key, velocity));
-                }
-                Play::Off { key } => VoicePolicy::release(slots, |note| note.key == key),
-            };
+            let mut on_voices = |play| play_on_voices(policy, slots, play);
             match event.kind {
                 EventKind::Midi(Midi::NoteOn { key, velocity, .. }) => {
                     policy.note_on(slots, VoiceNote::new(key, velocity));
@@ -1176,10 +1404,22 @@ impl Module for Armida {
         self.render(&mut block.outputs, start..frames);
     }
 
-    /// The edit is the state's `(index, pattern)`; it goes back holding the pattern it replaced.
+    /// The edit is the state's `(index, played notes)`; it goes back holding the notes it
+    /// replaced. An edit of the playing pattern sounds at once.
     fn edit(&mut self, mut edit: Box<dyn Any + Send>) -> Option<Box<dyn Any + Send>> {
-        if let Some((index, pattern)) = edit.downcast_mut::<(u8, NotePattern)>() {
-            std::mem::swap(pattern, &mut self.patterns[usize::from(*index)]);
+        if let Some(&mut (index, ref mut pattern)) = edit.downcast_mut::<(u8, NotePattern)>() {
+            std::mem::swap(pattern, &mut self.patterns[usize::from(index)]);
+            let Self {
+                player,
+                patterns,
+                policy,
+                slots,
+                ..
+            } = self;
+            if index == player.playing() {
+                let pattern = &patterns[usize::from(index)];
+                player.replace(pattern, &mut |play| play_on_voices(policy, slots, play));
+            }
         }
         Some(edit)
     }
@@ -1192,7 +1432,6 @@ impl Module for Armida {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::note_block::Note;
     use crate::test_events::{BLOCK, note, note_off, process, step};
     use cleo_dsp::test_util::{
         AMPLITUDE, LEFT_SEED, RATES, alias_db, log_sweep, noise, period_frequency, rms_db,
@@ -1433,31 +1672,151 @@ mod tests {
         );
     }
 
+    fn chord(rows: &[u8], octave: u8, inversion: u8, bass: u8) -> ArmidaChord {
+        let mut chord = ArmidaChord {
+            octave,
+            inversion,
+            bass,
+            mode: ChordMode::Custom,
+            ..ArmidaChord::default()
+        };
+        chord.rows = rows.iter().fold(0, |set, row| set | (1 << row));
+        chord
+    }
+
+    fn one_chord(chord: ArmidaChord) -> Pattern {
+        Pattern::Armida(ArmidaPattern {
+            bars: 1,
+            chords: vec![chord],
+        })
+    }
+
     #[test]
     fn transposed_past_127_is_silent() {
         let mut state = state(&[]);
-        state.patterns[0].notes.push(Note {
-            step: 0,
-            key: 120,
+        let high = ArmidaChord {
             length: 4,
-            velocity: 100,
-            cutoff: 64,
-            balance: 64,
-        });
+            ..chord(&[10, 11], 4, 1, 0)
+        };
+        let _ = state.set_pattern(0, one_chord(high));
         let b_an_octave_up = Some(Chord {
             key: 11,
             minor: false,
             octave: true,
         });
-        for (chord, sounds) in [(b_an_octave_up, false), (None, true)] {
+        for (chord, keys) in [(b_an_octave_up, vec![95 + 23]), (None, vec![95, 106])] {
+            let mut module = Armida::new(&state, 44100.0);
             let events = [
                 (0, EventKind::Chord(chord)),
                 (0, EventKind::Pattern { index: 0, since: 0 }),
                 (0, step(0)),
             ];
-            let y = render(&state, 44100.0, 4410, &events);
-            assert_eq!(y.iter().any(|&x| x != 0.0), sounds, "{chord:?}");
+            process(&mut module, 1000, BLOCK, &events);
+            assert_eq!(sounding(&module), keys, "106 + 23 is past 127: {chord:?}");
         }
+    }
+
+    #[test]
+    fn chord_keys_follow_the_voicing() {
+        for (chord, keys, why) in [
+            (
+                chord(&[0, 4, 7], 2, 0, 1),
+                vec![48, 60, 64, 67],
+                "the bass an octave under",
+            ),
+            (
+                chord(&[0, 4, 7], 2, 1, 1),
+                vec![48, 64, 67, 72],
+                "inversion 1 lifts row 0",
+            ),
+            (
+                chord(&[0, 4, 7, 10], 2, 0, 1),
+                vec![48, 64, 67, 70],
+                "row 0 only as the bass",
+            ),
+            (
+                chord(&[4, 7], 2, 0, 2),
+                vec![36, 64, 67],
+                "an unset row 0 still the bass",
+            ),
+            (
+                chord(&[0, 4, 7], 9, 9, 9),
+                vec![60, 91, 96, 100],
+                "a file's values clamped",
+            ),
+            (chord(&[], 2, 0, 1), vec![], "no rows sound nothing"),
+        ] {
+            assert_eq!(chord.keys(), keys, "{why}");
+        }
+    }
+
+    #[test]
+    fn inversion_clamps_when_rows_change() {
+        let mut seventh = chord(&[0, 4, 7, 10], 2, 3, 0);
+        seventh.set_rows(seventh.rows & !(1 << 10));
+        assert_eq!(seventh.inversion, 2);
+        assert_eq!(seventh.keys(), [67, 72, 76], "inversion 2 of the triad");
+    }
+
+    #[test]
+    fn a_files_rows_and_mode_are_read_leniently() {
+        let file = ChordFile {
+            rows: vec![0, 4, 7, 12, 200],
+            mode: "sus4".to_owned(),
+            ..ChordFile::default()
+        };
+        let chord = ArmidaChord::from(file);
+        assert_eq!((chord.rows, chord.mode), (0b1001_0001, ChordMode::Custom));
+        for (mode, _) in MODE_NAMES {
+            let chord = ArmidaChord { mode, ..chord };
+            assert_eq!(ArmidaChord::from(ChordFile::from(chord)), chord);
+        }
+    }
+
+    #[test]
+    fn new_armida_sounds_from_its_first_sample() {
+        let y = render(&state(&[]), 44100.0, 64, &[(0, note(60, 100))]);
+        assert_ne!(y[1], 0.0, "{:?}", &y[..4]);
+    }
+
+    #[test]
+    fn editing_the_playing_chord_replaces_only_its_notes() {
+        let mut state = state(&[(AMP_ATTACK, 0.0)]);
+        let triad = ArmidaChord {
+            length: 8,
+            ..chord(&[0, 4, 7], 2, 0, 0)
+        };
+        let _ = state.set_pattern(0, one_chord(triad));
+        let minor = one_chord(ArmidaChord {
+            rows: 0b1000_1001,
+            ..triad
+        });
+        let mut module = Armida::new(&state, 44100.0);
+        let start = [
+            (0, EventKind::Pattern { index: 0, since: 0 }),
+            (0, step(0)),
+            (0, note(84, 100)),
+            (500, step(1)),
+        ];
+        process(&mut module, 1000, BLOCK, &start);
+        let edit = state.set_pattern(0, minor.clone());
+        let _ = module.edit(edit);
+        process(&mut module, 1, BLOCK, &[]);
+        let mut held: Vec<(u8, bool)> = (module.slots.iter().zip(&module.voices))
+            .filter(|(slot, _)| slot.gate)
+            .map(|(slot, voice)| (slot.note.key, voice.amp.envelope.is_attacking()))
+            .collect();
+        held.sort_unstable();
+        let only_63_starts = [(60, false), (63, true), (67, false), (84, false)];
+        assert_eq!(held, only_63_starts, "64 released, the rest unretriggered");
+
+        process(&mut module, 1, BLOCK, &[(0, EventKind::Stop)]);
+        let _ = module.edit(state.set_pattern(0, one_chord(triad)));
+        process(&mut module, 1, BLOCK, &[]);
+        assert!(
+            module.slots.iter().all(|slot| !slot.gate),
+            "stopped, silent"
+        );
     }
 
     #[test]

@@ -1008,7 +1008,7 @@ impl From<&Routing> for RoutingFile {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
-    use cleo_modules::{LineState, Pattern, ProbeState};
+    use cleo_modules::{ArmidaChord, ArmidaPattern, ChordMode, LineState, Pattern, ProbeState};
 
     fn path() -> &'static Path {
         Path::new("test.cleo")
@@ -1168,6 +1168,41 @@ pub(crate) mod tests {
         assert_eq!(read, song);
         assert!(!text.contains('\r'));
         assert!(text.ends_with(")\n"));
+    }
+
+    #[test]
+    fn song_recalls_the_selected_preset_unlinked() {
+        let mut song = Song::new(120);
+        let uid = song.add(ModuleState::new("armida").unwrap(), "Chords");
+        let track = song.track_mut(uid);
+        let chords = ArmidaPattern {
+            bars: 2,
+            chords: vec![ArmidaChord {
+                start: 17,
+                length: 3,
+                rows: 0b100_1001_0001,
+                mode: ChordMode::Custom,
+                octave: 3,
+                inversion: 1,
+                bass: 2,
+            }],
+        };
+        let _ = track.module.set_pattern(0, Pattern::Armida(chords));
+        track.module.set_param(0, 0.75);
+        let values = BTreeMap::from([(track.module.module_type().params[0].id.to_owned(), 0.75)]);
+        track.presets.push(Preset {
+            name: "Low".to_owned(),
+            values,
+        });
+        track.preset = Some(PresetId::User(0));
+        assert!(!track.linked());
+        let text = song_to_ron(&song, &BTreeMap::new());
+        let read = read(&text).0;
+        assert_eq!(read, song, "{text}");
+        let track = read.track(uid);
+        assert_eq!(track.module.params()[0], 0.75);
+        assert_eq!(track.preset, Some(PresetId::User(0)));
+        assert!(text.contains("rows: [0, 4, 7, 10]"), "{text}");
     }
 
     #[test]
