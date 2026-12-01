@@ -1,7 +1,7 @@
 use std::f64::consts::PI;
 
-/// The Audio EQ Cookbook's responses (Bristow-Johnson, W3C note 2021); `BandPass` has a 0 dB
-/// peak.
+/// The Audio EQ Cookbook's responses (Bristow-Johnson, W3C note 2021), `BandPass` with a 0 dB
+/// peak, and Zölzer's peak filter.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Response {
     LowPass,
@@ -9,9 +9,20 @@ pub enum Response {
     BandPass,
     Notch,
     AllPass,
-    Bell { gain_db: f64 },
-    LowShelf { gain_db: f64 },
-    HighShelf { gain_db: f64 },
+    Bell {
+        gain_db: f64,
+    },
+    LowShelf {
+        gain_db: f64,
+    },
+    HighShelf {
+        gain_db: f64,
+    },
+    /// Zölzer 2008, "Digital Audio Signal Processing", 2nd ed., the second-order peak filter: a
+    /// boost keeps the band's Q, a cut mirrors the boost.
+    Peak {
+        gain_db: f64,
+    },
 }
 
 /// The trapezoidal state-variable filter (Simper 2013, "Linear Trapezoidal Integrated SVF"),
@@ -68,6 +79,11 @@ impl Svf {
                 let a = shelf_a(gain_db);
                 (g * a.sqrt(), k, a * a, k * (1.0 - a) * a, 1.0 - a * a)
             }
+            Response::Peak { gain_db } => {
+                let gain = 10.0_f64.powf(gain_db / 20.0);
+                let k = k / gain.min(1.0);
+                (g, k, 1.0, (gain - 1.0) * k, 0.0)
+            }
         };
         self.a1 = 1.0 / (1.0 + g * (g + k));
         self.a2 = g * self.a1;
@@ -100,7 +116,7 @@ mod tests {
     use super::*;
     use crate::test_util::{AMPLITUDE, LEFT_SEED, RATES, noise, response, rms_db, sine, thd_n_db};
 
-    const RESPONSES: [Response; 11] = [
+    const RESPONSES: [Response; 13] = [
         Response::LowPass,
         Response::HighPass,
         Response::BandPass,
@@ -112,6 +128,8 @@ mod tests {
         Response::LowShelf { gain_db: -12.0 },
         Response::HighShelf { gain_db: 12.0 },
         Response::HighShelf { gain_db: -12.0 },
+        Response::Peak { gain_db: 12.0 },
+        Response::Peak { gain_db: -12.0 },
     ];
 
     // The magnitude of the cookbook's analog prototype at the normalised frequency `w`.
@@ -137,24 +155,32 @@ mod tests {
                 let a = a(gain_db);
                 a * poly(a, a.sqrt() / q, 1.0) / poly(1.0, a.sqrt() / q, a)
             }
+            Response::Peak { gain_db } => {
+                let gain = 10.0_f64.powf(gain_db / 20.0);
+                let damping = 1.0 / (q * gain.min(1.0));
+                poly(1.0, gain * damping, 1.0) / poly(1.0, damping, 1.0)
+            }
         }
     }
 
-    fn impulse_response(svf: &mut Svf, len: usize) -> Vec<f32> {
-        (0..len)
-            .map(|i| svf.tick(if i == 0 { 1.0 } else { 0.0 }) as f32)
-            .collect()
+    /// Until both states settle under 1e-13.
+    fn impulse_response(svf: &mut Svf) -> Vec<f32> {
+        let mut h = vec![svf.tick(1.0) as f32];
+        while !svf.settle(1e-13) {
+            h.push(svf.tick(0.0) as f32);
+        }
+        h
     }
 
     #[test]
     fn each_response_is_the_cookbooks_prewarped() {
         for fs in RATES {
-            for cutoff_hz in [100.0, 1000.0, 10000.0] {
-                for q in [0.707, 5.0] {
+            for cutoff_hz in [30.0, 100.0, 1000.0, 10000.0] {
+                for q in [0.707, 5.0, 20.0] {
                     for response_kind in RESPONSES {
                         let mut svf = Svf::new(response_kind, cutoff_hz, q, fs);
-                        let h = impulse_response(&mut svf, fs as usize);
-                        for frequency_hz in [50.0, 0.5 * cutoff_hz, cutoff_hz, 15000.0] {
+                        let h = impulse_response(&mut svf);
+                        for frequency_hz in [20.0, 0.5 * cutoff_hz, cutoff_hz, 15000.0, 0.45 * fs] {
                             let w = (PI * frequency_hz / fs).tan() / (PI * cutoff_hz / fs).tan();
                             let expected_db = 20.0 * prototype(response_kind, q, w).log10();
                             let measured_db = 20.0 * response(&h, frequency_hz, fs).0.log10();

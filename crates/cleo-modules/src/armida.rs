@@ -6,13 +6,15 @@ use crate::angelica::{BankOscillator, RollOff, bank_oscillators};
 use crate::note_block::{NotePattern, NotePlayer, Play, Slot, Turn, VoicePolicy, shifted};
 use crate::rodomonte::key_hz;
 use crate::{PATTERNS, Pattern, State};
-use cleo_dsp::{AttackDecay, AttackDecayRates, BAND_EDGE, BlepTable, Noise, Smoother, time};
+use cleo_dsp::{
+    AttackDecay, AttackDecayRates, BAND_EDGE, BlepTable, Noise, Response, Smoother, Svf, time,
+};
 use cleo_module::{
     Block, Chord, EventKind, Kind, Midi, Module, ModuleType, ParamDesc, Setup, Steps, Unit,
 };
 use serde::{Deserialize, Serialize};
 use std::any::Any;
-use std::f64::consts::{LN_10, TAU};
+use std::f64::consts::{LN_10, PI, TAU};
 use std::ops::Range;
 
 /// A position 0 to 1 the preset sets, without a control or a lane.
@@ -192,8 +194,12 @@ pub(crate) static ARMIDA: ModuleType = ModuleType {
 const PARAMS: usize = 81;
 
 /// The cutoff knob's Hz, even in pitch from 30 Hz to 20 kHz.
+fn knob_hz(position: f64) -> f64 {
+    30.0 * (2000.0_f64 / 3.0).powf(position)
+}
+
 fn cutoff_hz(position: f32) -> f32 {
-    30.0 * (2000.0_f32 / 3.0).powf(position)
+    knob_hz(f64::from(position)) as f32
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -249,6 +255,7 @@ impl State for ArmidaState {
     }
 }
 
+const BELL_GAIN: usize = 0;
 const OSC1_FINE: usize = 1;
 const OSC1_COARSE: usize = 2;
 const AMP_DECAY: usize = 3;
@@ -267,22 +274,28 @@ const LFO_WIDTHS: [usize; 2] = [15, 14];
 /// shape, then oscillator 2's.
 const AMP_ENV_ROUTES: usize = 16;
 const VELOCITY_LEVELS: usize = 26;
+const VELOCITY_CUTOFF: usize = 27;
 /// ADSR 2's routes, as ADSR 1's.
 const MOD_ENV_ROUTES: usize = 28;
 /// LFO 1's routes to oscillator 1's width, level and shape, then oscillator 2's.
 const LFO1_OSC_ROUTES: usize = 38;
 /// LFO 2's routes, as ADSR 1's.
 const LFO2_OSC_ROUTES: usize = 47;
+/// A source's routes into the cutoff and the resonance, after its oscillators' eight.
+const FILTER_ROUTES: usize = 8;
+const LFO1_RESONANCE: usize = 44;
 /// The other LFO's routes into LFO 1's and LFO 2's rate, and into their widths.
 const LFO_RATE_ROUTES: [usize; 2] = [57, 45];
 const LFO_WIDTH_ROUTES: [usize; 2] = [58, 46];
 /// Only a preset sets them: a change frees every voice.
 const SWITCHES: Range<usize> = 59..67;
+const FILTER_MODE: usize = 59;
 const SYNC: usize = 60;
 const AMP_MODE: usize = 61;
 const MOD_MODE: usize = 62;
 /// LFO 1's and LFO 2's.
 const LFO_SHAPE_SWITCHES: [usize; 2] = [64, 63];
+const KEY_TRACKING: usize = 65;
 const TEMPO_SYNC: usize = 66;
 const MIX_BALANCE: usize = 67;
 const MIX_NOISE: usize = 68;
@@ -290,12 +303,16 @@ const OSC2_FINE: usize = 69;
 const OSC2_COARSE: usize = 70;
 const AMP_RELEASE: usize = 71;
 const AMP_ATTACK: usize = 72;
+/// Page 4's `x`: LFO 1 into the cutoff.
+const LFO1_CUTOFF: usize = 73;
 /// Page 4's `y`: LFO 1 into both oscillators' pitch.
 const LFO1_PITCH: usize = 74;
 const OSC1_SHAPE: usize = 75;
 const OSC1_WIDTH: usize = 76;
 const OSC2_SHAPE: usize = 77;
 const OSC2_WIDTH: usize = 78;
+const CUTOFF: usize = 79;
+const RESONANCE: usize = 80;
 
 const AMP_TIMES: [usize; 3] = [AMP_ATTACK, AMP_DECAY, AMP_RELEASE];
 const MOD_TIMES: [usize; 3] = [MOD_ATTACK, MOD_DECAY, MOD_RELEASE];
@@ -313,6 +330,15 @@ const SINE: usize = 0;
 const FALLING: usize = 1;
 const RISING: usize = 2;
 const SQUARE: usize = 3;
+
+const LOW_PASS: usize = 0;
+const HIGH_PASS: usize = 1;
+const BAND_PASS: usize = 2;
+const BELL: usize = 3;
+const NOTCH: usize = 4;
+const LADDER: usize = 5;
+/// A voice's fade once ADSR 1 has ended.
+const FADE_S: f64 = 0.001;
 /// The logistic map's step, in periods.
 const LOGISTIC_STEP: f64 = 0.4;
 
@@ -699,6 +725,99 @@ struct Controls {
     envelopes: [Linear; 2],
     /// Each oscillator's pitch, width, level and shape routes' amounts from each source.
     amounts: [[[f64; SOURCES]; 4]; 2],
+    filter: FilterControls,
+}
+
+/// What every voice's filter reads this sample.
+struct FilterControls {
+    mode: usize,
+    /// The cutoff knob's.
+    knob_hz: f64,
+    /// The resonance knob's position.
+    resonance: f64,
+    bell_db: f64,
+    tracking: bool,
+    /// The cutoff's and the resonance's amounts from each source.
+    amounts: [[f64; SOURCES]; 2],
+}
+
+/// The cutoff in Hz at `key` under the cutoff's modulation `m`, ±6 octaves at most; key
+/// tracking follows the key from C2 up.
+fn cutoff(c: &FilterControls, key: u8, m: f64) -> f64 {
+    let tracking = if c.tracking {
+        ((f64::from(key) - 36.0).max(0.0) / 12.0).exp2()
+    } else {
+        1.0
+    };
+    (c.knob_hz * tracking * (4.0 * m.clamp(-1.5, 1.5)).exp2()).clamp(30.0, 20000.0)
+}
+
+/// Q, or the ladder's feedback, under the resonance's modulation `m`.
+fn resonance(c: &FilterControls, m: f64) -> f64 {
+    let q = (20.0 * c.resonance + 10.0 * m).max(0.0);
+    match c.mode {
+        BAND_PASS => (q + 0.01).min(20.0),
+        LADDER => 3.98 * (c.resonance + m / 2.0).clamp(0.0, 1.0),
+        _ => (q + 0.707).min(20.0),
+    }
+}
+
+/// The linear four-pole ladder solved within the sample (Zavalishin 2012, "The Art of VA Filter
+/// Design", ch. 5): four trapezoidal one-poles under the feedback `k`, the output twice the
+/// last stage's.
+#[derive(Clone, Default)]
+struct Ladder {
+    states: [f64; 4],
+}
+
+impl Ladder {
+    fn tick(&mut self, x: f64, cutoff_hz: f64, k: f64, fs: f64) -> f64 {
+        // the `Svf`'s edge rule
+        let g = (PI * cutoff_hz.min(0.49 * fs) / fs).tan();
+        let gain = g / (1.0 + g);
+        let held = (self.states.iter()).fold(0.0, |sum, state| sum * gain + state / (1.0 + g));
+        let last = (gain.powi(4) * x + held) / (1.0 + k * gain.powi(4));
+        let mut input = x - k * last;
+        for state in &mut self.states {
+            let v = gain * (input - *state);
+            input = v + *state;
+            *state = input + v;
+        }
+        2.0 * input
+    }
+}
+
+/// A voice's filter in one of the six modes; a new voice starts it from 0.
+#[derive(Clone)]
+struct Filter {
+    svf: Svf,
+    ladder: Ladder,
+}
+
+impl Default for Filter {
+    fn default() -> Self {
+        Self {
+            // its coefficients are set every sample
+            svf: Svf::new(Response::LowPass, 1000.0, 1.0, 48000.0),
+            ladder: Ladder::default(),
+        }
+    }
+}
+
+impl Filter {
+    /// `resonance` is Q, or the ladder's feedback.
+    fn tick(&mut self, c: &FilterControls, cutoff_hz: f64, resonance: f64, x: f64, fs: f64) -> f64 {
+        let response = match c.mode {
+            LOW_PASS => Response::LowPass,
+            HIGH_PASS => Response::HighPass,
+            BAND_PASS => Response::BandPass,
+            BELL => Response::Peak { gain_db: c.bell_db },
+            NOTCH => Response::Notch,
+            _ => return self.ladder.tick(x, cutoff_hz, resonance, fs),
+        };
+        self.svf.set(response, cutoff_hz, resonance, fs);
+        self.svf.tick(x)
+    }
 }
 
 /// Each oscillator's frequency over the rate at a key, unmodulated.
@@ -706,10 +825,14 @@ fn increments(c: &Controls, key: u8, fs: f64) -> [f64; 2] {
     c.pitch.map(|factor| key_hz(f64::from(key)) * factor / fs)
 }
 
-/// Each oscillator's pitch, width, level and shape modulation: its sources times their amounts.
+/// A destination's modulation: its sources times their amounts.
+fn modulate(amounts: &[f64; SOURCES], sources: [f64; SOURCES]) -> f64 {
+    (amounts.iter().zip(sources)).map(|(a, s)| a * s).sum()
+}
+
+/// Each oscillator's pitch, width, level and shape modulation.
 fn modulation(amounts: &[[[f64; SOURCES]; 4]; 2], sources: [f64; SOURCES]) -> [[f64; 4]; 2] {
-    amounts
-        .map(|routes| routes.map(|amounts| (amounts.iter().zip(sources)).map(|(a, s)| a * s).sum()))
+    amounts.map(|routes| routes.map(|amounts| modulate(&amounts, sources)))
 }
 
 /// An oscillator's wave this sample.
@@ -754,6 +877,10 @@ struct Voice {
     roll_off: RollOff,
     amp: Amp,
     modulator: Modulator,
+    filter: Filter,
+    fade_samples: u32,
+    /// Samples since ADSR 1 ended.
+    faded: u32,
 }
 
 impl Voice {
@@ -761,10 +888,18 @@ impl Voice {
     fn start(&mut self, envelopes: &[Linear; 2]) {
         self.amp = Amp::started(&envelopes[0]);
         self.modulator = Modulator::started(&envelopes[1]);
+        self.filter = Filter::default();
+        self.faded = 0;
+    }
+
+    /// Its fade has ended.
+    fn is_done(&self) -> bool {
+        self.faded >= self.fade_samples
     }
 
     /// An oscillator above the band edge is silent; oscillator 2 restarts at each of 1's wraps
-    /// when synced.
+    /// when synced. Once ADSR 1 has ended, the filter's ring fades out by a raised cosine; a
+    /// held loop goes on through an envelope that reached 0.
     fn tick(
         &mut self,
         table: &BlepTable,
@@ -793,7 +928,21 @@ impl Voice {
                 wrap = oscillator.wrap().filter(|_| c.sync);
             }
         }
-        amp * (self.roll_off.tick(sum) + c.noise)
+        let x = amp * (self.roll_off.tick(sum) + c.noise);
+        let [cutoff_m, resonance_m] = c.filter.amounts.map(|amounts| modulate(&amounts, sources));
+        let cutoff_hz = cutoff(&c.filter, note.key, cutoff_m);
+        let resonance = resonance(&c.filter, resonance_m);
+        let y = self
+            .filter
+            .tick(&c.filter, cutoff_hz, resonance, f64::from(x), fs);
+        let ended = self.amp.envelope.is_idle() && !((c.modes[0] == LOOP) && gate);
+        if !ended {
+            self.faded = 0;
+            return y as f32;
+        }
+        let fade = 0.5 + 0.5 * (PI * f64::from(self.faded) / f64::from(self.fade_samples)).cos();
+        self.faded += 1;
+        (fade * y) as f32
     }
 }
 
@@ -846,6 +995,9 @@ impl Armida {
                 roll_off: RollOff::new(fs),
                 amp: Amp::default(),
                 modulator: Modulator::default(),
+                filter: Filter::default(),
+                fade_samples: time::samples(FADE_S, fs) as u32,
+                faded: 0,
             }),
         }
     }
@@ -878,6 +1030,10 @@ impl Armida {
         }
         let sync = self.params[SYNC] >= 0.5;
         let balance = now[MIX_BALANCE];
+        let at = |index: usize| amount(now[index]);
+        // `destination` 0 the cutoff, 1 the resonance
+        let filter_route =
+            |routes: usize, destination: usize| at(routes + FILTER_ROUTES + destination);
         Controls {
             pitch: [
                 coarse(now[OSC1_COARSE]) * fine(now[OSC1_FINE]),
@@ -897,7 +1053,6 @@ impl Armida {
             amounts: std::array::from_fn(|osc| {
                 std::array::from_fn(|destination| {
                     let route = 4 * osc + destination;
-                    let at = |index: usize| amount(now[index]);
                     let lfo1 = match destination {
                         // synced, LFO 1 keeps off the oscillator the other follows
                         PITCH if sync && (osc == 0) => 0.0,
@@ -918,6 +1073,29 @@ impl Armida {
                     ]
                 })
             }),
+            filter: FilterControls {
+                mode: self.params[FILTER_MODE] as usize,
+                knob_hz: knob_hz(f64::from(now[CUTOFF])),
+                resonance: f64::from(now[RESONANCE]),
+                bell_db: 60.0 * f64::from(now[BELL_GAIN]) - 30.0,
+                tracking: self.params[KEY_TRACKING] >= 0.5,
+                amounts: [
+                    [
+                        filter_route(AMP_ENV_ROUTES, 0),
+                        filter_route(MOD_ENV_ROUTES, 0),
+                        broken_line(&AMOUNT_POINTS, f64::from(now[LFO1_CUTOFF])),
+                        filter_route(LFO2_OSC_ROUTES, 0),
+                        at(VELOCITY_CUTOFF),
+                    ],
+                    [
+                        filter_route(AMP_ENV_ROUTES, 1),
+                        filter_route(MOD_ENV_ROUTES, 1),
+                        at(LFO1_RESONANCE),
+                        filter_route(LFO2_OSC_ROUTES, 1),
+                        0.0,
+                    ],
+                ],
+            },
         }
     }
 
@@ -938,9 +1116,7 @@ impl Armida {
                 }
                 let (rates, fs) = (&self.amp_rates, self.fs);
                 sum += share * voice.tick(&self.table, &c, rates, slot.note, slot.gate, fs);
-                // a held loop goes on through an envelope that reached 0
-                slot.sounding =
-                    !voice.amp.envelope.is_idle() || ((c.modes[0] == LOOP) && slot.gate);
+                slot.sounding = !voice.is_done();
             }
             outputs[0][i] = sum;
             outputs[1][i] = sum;
@@ -1018,7 +1194,10 @@ mod tests {
     use super::*;
     use crate::note_block::Note;
     use crate::test_events::{BLOCK, note, note_off, process, step};
-    use cleo_dsp::test_util::{RATES, alias_db, period_frequency, rms_db, silent_from};
+    use cleo_dsp::test_util::{
+        AMPLITUDE, LEFT_SEED, RATES, alias_db, log_sweep, noise, period_frequency, rms_db,
+        silent_from, sine, thd_n_db,
+    };
 
     const POSITIONS: [f32; 5] = [0.0, 0.25, 0.5, 0.75, 1.0];
     /// The envelope times at `POSITIONS`, `2 + 10^(4u)` ms.
@@ -1181,8 +1360,32 @@ mod tests {
             (OSC1_WIDTH, "osc1-width"),
             (OSC2_SHAPE, "osc2-shape"),
             (OSC2_WIDTH, "osc2-width"),
+            (BELL_GAIN, "bell-gain"),
+            (VELOCITY_CUTOFF, "velocity-cutoff"),
+            (AMP_ENV_ROUTES + FILTER_ROUTES, "amp-env-cutoff"),
+            (AMP_ENV_ROUTES + FILTER_ROUTES + 1, "amp-env-resonance"),
+            (MOD_ENV_ROUTES + FILTER_ROUTES, "mod-env-cutoff"),
+            (MOD_ENV_ROUTES + FILTER_ROUTES + 1, "mod-env-resonance"),
+            (LFO1_RESONANCE, "lfo1-resonance"),
+            (LFO2_OSC_ROUTES + FILTER_ROUTES, "lfo2-cutoff"),
+            (LFO2_OSC_ROUTES + FILTER_ROUTES + 1, "lfo2-resonance"),
+            (FILTER_MODE, "filter-mode"),
+            (KEY_TRACKING, "key-tracking"),
+            (LFO1_CUTOFF, "lfo1-cutoff"),
+            (CUTOFF, "cutoff"),
+            (RESONANCE, "resonance"),
         ] {
             assert_eq!(ARMIDA.params[index].id, id, "{index}");
+        }
+        for (mode, label) in [
+            (LOW_PASS, "armida-filter-low-pass"),
+            (HIGH_PASS, "armida-filter-high-pass"),
+            (BAND_PASS, "armida-filter-band-pass"),
+            (BELL, "armida-filter-bell"),
+            (NOTCH, "armida-filter-notch"),
+            (LADDER, "armida-filter-ladder"),
+        ] {
+            assert_eq!(FILTER_MODES[mode], label);
         }
         assert_eq!(ENVELOPE_MODES[LOOP], "armida-envelope-loop");
         assert_eq!(ENVELOPE_MODES[ONE_SHOT], "armida-envelope-one-shot");
@@ -1663,12 +1866,14 @@ mod tests {
             let skip = (0.01 * fs) as usize;
             let source: Vec<f32> = Noise::new(NOISE_SEED).take(len).collect();
             for y in POSITIONS {
-                // both oscillators two octaves over key 127 pass the band edge: the noise alone
+                // both oscillators two octaves over key 127 pass the band edge: the noise alone,
+                // through the bell at 0 dB
                 let state = state(&[
                     (OSC1_COARSE, 1.0),
                     (OSC2_COARSE, 1.0),
                     (AMP_ATTACK, 0.0),
                     (MIX_NOISE, y),
+                    (FILTER_MODE, BELL as f32),
                 ]);
                 let out = render(&state, fs, len, &[(0, note(127, 100))]);
                 let db = rms_db(&out[skip..]) - rms_db(&source[skip..]);
@@ -2071,6 +2276,375 @@ mod tests {
                 .params;
                 let (_, width) = lfo_motion(&now, lfo, 1.0, None);
                 assert_eq!(width, stated, "LFO {} at {position}", lfo + 1);
+            }
+        }
+    }
+
+    fn filter_controls(params: &[(usize, f32)]) -> FilterControls {
+        Armida::new(&state(params), 44100.0).controls().filter
+    }
+
+    fn mode(mode: usize, bell_db: f64) -> FilterControls {
+        FilterControls {
+            bell_db,
+            ..filter_controls(&[(FILTER_MODE, mode as f32)])
+        }
+    }
+
+    /// The ladder's response in dB: its states and output are linear in the last states and the
+    /// input, `s' = A s + B x`, `y = C s + D x`, so `H(z) = D + C (zI − A)⁻¹ B`, solved as eight
+    /// real equations.
+    fn ladder_db(cutoff_hz: f64, k: f64, frequency_hz: f64, fs: f64) -> f64 {
+        let probe = |states: [f64; 4], x: f64| {
+            let mut ladder = Ladder { states };
+            let y = ladder.tick(x, cutoff_hz, k, fs);
+            (ladder.states, y)
+        };
+        let (b, d) = probe([0.0; 4], 1.0);
+        let columns: [([f64; 4], f64); 4] = std::array::from_fn(|i| {
+            let mut unit = [0.0; 4];
+            unit[i] = 1.0;
+            probe(unit, 0.0)
+        });
+        let (sin, cos) = (TAU * frequency_hz / fs).sin_cos();
+        // [[cos I − A, −sin I], [sin I, cos I − A]] [re; im] = [B; 0]
+        let mut m = [[0.0; 9]; 8];
+        for (i, (column, _)) in columns.iter().enumerate() {
+            for (j, a) in column.iter().enumerate() {
+                m[j][i] = -a;
+                m[j + 4][i + 4] = -a;
+            }
+            m[i][i] += cos;
+            m[i + 4][i + 4] += cos;
+            m[i][i + 4] = -sin;
+            m[i + 4][i] = sin;
+            m[i][8] = b[i];
+        }
+        let v = solve(m);
+        let re = d
+            + (columns.iter().zip(&v[..4]))
+                .map(|((_, c), v)| c * v)
+                .sum::<f64>();
+        let im = (columns.iter().zip(&v[4..]))
+            .map(|((_, c), v)| c * v)
+            .sum::<f64>();
+        20.0 * re.hypot(im).log10()
+    }
+
+    /// Gaussian elimination with partial pivoting on an augmented matrix.
+    fn solve(mut m: [[f64; 9]; 8]) -> [f64; 8] {
+        for col in 0..8 {
+            let pivot = (col..8)
+                .max_by(|&a, &b| m[a][col].abs().total_cmp(&m[b][col].abs()))
+                .expect("rows left");
+            m.swap(col, pivot);
+            let top = m[col];
+            for row in &mut m[col + 1..] {
+                let factor = row[col] / top[col];
+                for (x, t) in row.iter_mut().zip(top).skip(col) {
+                    *x -= factor * t;
+                }
+            }
+        }
+        let mut v = [0.0; 8];
+        for row in (0..8).rev() {
+            let known: f64 = (row + 1..8).map(|col| m[row][col] * v[col]).sum();
+            v[row] = (m[row][8] - known) / m[row][row];
+        }
+        v
+    }
+
+    #[test]
+    fn ladder_is_its_prototype_prewarped_at_the_cutoff() {
+        for fs in RATES {
+            for cutoff_hz in [30.0, 100.0, 1000.0, 10000.0] {
+                for k in [0.0, 2.0, 3.98] {
+                    for i in 0..=24 {
+                        let frequency_hz = 20.0 * (0.45 * fs / 20.0).powf(f64::from(i) / 24.0);
+                        let w = (PI * frequency_hz / fs).tan() / (PI * cutoff_hz / fs).tan();
+                        // 2 / ((1 + jw)⁴ + k)
+                        let (re, im) = (1.0 - w * w, 2.0 * w);
+                        let (re, im) = (re * re - im * im + k, 2.0 * re * im);
+                        let stated_db = 20.0 * (2.0 / re.hypot(im)).log10();
+                        let db = ladder_db(cutoff_hz, k, frequency_hz, fs);
+                        assert!(
+                            ((db - stated_db).abs() < 0.01) || (stated_db < -100.0),
+                            "{cutoff_hz} Hz, k {k}, at {frequency_hz:.0} Hz at {fs} Hz: \
+                             {db:.4} dB, stated {stated_db:.4}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn modes_0_to_4_are_the_svfs_responses() {
+        let fs = 48000.0;
+        for (mode, response) in [
+            (LOW_PASS, Response::LowPass),
+            (HIGH_PASS, Response::HighPass),
+            (BAND_PASS, Response::BandPass),
+            (BELL, Response::Peak { gain_db: 12.0 }),
+            (NOTCH, Response::Notch),
+        ] {
+            let c = self::mode(mode, 12.0);
+            let mut filter = Filter::default();
+            let mut svf = Svf::new(response, 700.0, 5.0, fs);
+            for x in noise(LEFT_SEED, 1000, 1.0) {
+                let x = f64::from(x);
+                assert_eq!(filter.tick(&c, 700.0, 5.0, x, fs), svf.tick(x), "{mode}");
+            }
+        }
+    }
+
+    #[test]
+    fn bell_gain_spans_30_db_each_way() {
+        for (position, db) in [(0.0, -30.0), (0.25, -15.0), (0.5, 0.0), (1.0, 30.0)] {
+            let c = filter_controls(&[(BELL_GAIN, position)]);
+            assert!((c.bell_db - db).abs() < 1e-6, "{position}: {}", c.bell_db);
+        }
+    }
+
+    #[test]
+    fn cutoff_knob_is_one_exponential() {
+        for u in POSITIONS {
+            let c = filter_controls(&[(CUTOFF, u)]);
+            let stated = 30.0 * (2000.0_f64 / 3.0).powf(f64::from(u));
+            let hz = cutoff(&c, 60, 0.0);
+            assert!((hz / stated - 1.0).abs() < 0.01, "{u}: {hz} Hz");
+        }
+    }
+
+    #[test]
+    fn key_tracking_is_one_up_to_c2() {
+        for (tracking, factors) in [
+            (
+                1.0,
+                [
+                    1.0,
+                    1.0,
+                    2_f64.powf(1.0 / 12.0),
+                    4.0,
+                    2_f64.powf(91.0 / 12.0),
+                ],
+            ),
+            (0.0, [1.0; 5]),
+        ] {
+            let c = filter_controls(&[(CUTOFF, 0.0), (KEY_TRACKING, tracking)]);
+            for (key, factor) in [0, 36, 37, 60, 127].into_iter().zip(factors) {
+                let hz = cutoff(&c, key, 0.0);
+                assert!(
+                    (hz / (30.0 * factor) - 1.0).abs() < 0.01,
+                    "tracking {tracking}, key {key}: {hz} Hz"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn cutoff_modulation_spans_six_octaves_within_30_hz_and_20_khz() {
+        let bottom = filter_controls(&[(CUTOFF, 0.0)]);
+        let top = filter_controls(&[(CUTOFF, 1.0)]);
+        let tracked = filter_controls(&[(CUTOFF, 1.0), (KEY_TRACKING, 1.0)]);
+        for (c, key, m, stated) in [
+            (&bottom, 60, 1.5, 30.0 * 64.0),
+            (&bottom, 60, 2.0, 30.0 * 64.0),
+            (&top, 60, -1.5, 20000.0 / 64.0),
+            (&top, 60, -2.0, 20000.0 / 64.0),
+            (&bottom, 60, -1.0, 30.0),
+            (&top, 60, 1.0, 20000.0),
+            (&tracked, 127, 0.0, 20000.0),
+        ] {
+            let hz = cutoff(c, key, m);
+            assert!((hz / stated - 1.0).abs() < 0.01, "m {m}: {hz} Hz");
+        }
+    }
+
+    #[test]
+    fn q_follows_the_resonance_knob_and_its_modulation() {
+        for u in POSITIONS {
+            for m in [-0.5, 0.0, 0.3] {
+                let q = (20.0 * f64::from(u) + 10.0 * m).max(0.0);
+                for (mode, stated) in [
+                    (LOW_PASS, q + 0.707),
+                    (HIGH_PASS, q + 0.707),
+                    (BELL, q + 0.707),
+                    (NOTCH, q + 0.707),
+                    (BAND_PASS, q + 0.01),
+                ] {
+                    let c = filter_controls(&[(FILTER_MODE, mode as f32), (RESONANCE, u)]);
+                    let got = resonance(&c, m);
+                    assert!(
+                        (got - stated.min(20.0)).abs() < 1e-6,
+                        "mode {mode}, {u}, m {m}: {got}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn ladder_feedback_spans_the_knob() {
+        for u in POSITIONS {
+            for m in [-0.5, 0.0, 0.3, 2.0] {
+                let c = filter_controls(&[(FILTER_MODE, LADDER as f32), (RESONANCE, u)]);
+                let stated = 3.98 * (f64::from(u) + m / 2.0).clamp(0.0, 1.0);
+                let k = resonance(&c, m);
+                assert!((k - stated).abs() < 1e-6, "{u}, m {m}: {k}");
+            }
+        }
+    }
+
+    #[test]
+    fn cutoff_reaches_its_target() {
+        for fs in RATES {
+            let mut module = Armida::new(&state(&[(CUTOFF, 0.25)]), fs);
+            module.set_param(CUTOFF, 0.75);
+            for _ in 0..(0.03 * fs) as usize {
+                module.controls();
+            }
+            let hz = cutoff(&module.controls().filter, 60, 0.0);
+            let stated = knob_hz(0.75);
+            assert!((hz / stated - 1.0).abs() < 1e-6, "{fs} Hz: {hz} Hz");
+        }
+    }
+
+    #[test]
+    fn each_filter_route_follows_its_law() {
+        let sources = [0.6, -0.7, 0.5, -0.4, 0.8];
+        let odd = [(0.0, -1.0), (0.5, 0.0), (1.0, 1.0)];
+        // page 4's `x` at `f(x)`
+        let page_4 = [(0.0, 0.0), (0.5, 0.1875), (1.0, 1.0)];
+        for (id, destination, source, depths) in [
+            ("amp-env-cutoff", 0, 0, odd),
+            ("amp-env-resonance", 1, 0, odd),
+            ("velocity-cutoff", 0, 4, odd),
+            ("mod-env-cutoff", 0, 1, odd),
+            ("mod-env-resonance", 1, 1, odd),
+            ("lfo1-cutoff", 0, 2, page_4),
+            ("lfo1-resonance", 1, 2, odd),
+            ("lfo2-cutoff", 0, 3, odd),
+            ("lfo2-resonance", 1, 3, odd),
+        ] {
+            for (position, depth) in depths {
+                let params = [(index_of(id), position), (CUTOFF, 0.5), (RESONANCE, 0.25)];
+                let c = filter_controls(&params);
+                let [cutoff_m, resonance_m] = c.amounts.map(|amounts| modulate(&amounts, sources));
+                let m = depth * sources[source];
+                let (stated_cutoff_m, stated_resonance_m) =
+                    if destination == 0 { (m, 0.0) } else { (0.0, m) };
+                let hz = cutoff(&c, 60, cutoff_m);
+                let stated_hz = knob_hz(0.5) * (4.0 * stated_cutoff_m).exp2();
+                let q = resonance(&c, resonance_m);
+                let stated_q = ((5.0 + 10.0 * stated_resonance_m).max(0.0) + 0.707).min(20.0);
+                let what = format!("{id} at {position}");
+                assert!((hz / stated_hz - 1.0).abs() < 1e-6, "{what}: {hz} Hz");
+                assert!((q - stated_q).abs() < 1e-6, "{what}: Q {q}");
+            }
+        }
+    }
+
+    #[test]
+    fn ended_voice_fades_over_1_ms_by_a_raised_cosine() {
+        for fs in RATES {
+            // a ringing low pass: 300 Hz at Q 20
+            let params = [
+                (AMP_ATTACK, 0.0),
+                (AMP_RELEASE, 0.0),
+                (CUTOFF, 0.3),
+                (RESONANCE, 1.0),
+            ];
+            let state = state(&params);
+            let c = Armida::new(&state, fs).controls().filter;
+            let (cutoff_hz, q) = (cutoff(&c, 60, 0.0), resonance(&c, 0.0));
+            let mut module = Armida::new(&state, fs);
+            process(
+                &mut module,
+                (0.05 * fs) as usize,
+                BLOCK,
+                &[(0, note(60, 100))],
+            );
+            process(&mut module, 1, BLOCK, &[(0, note_off(60))]);
+            let mut fade = None;
+            let fade_samples = time::samples(FADE_S, fs) as u32;
+            let mut heard = 0.0_f64;
+            for _ in 0..(0.1 * fs) as usize {
+                let voice = &module.voices[0];
+                if fade.is_none() && voice.amp.envelope.is_idle() {
+                    fade = Some((voice.filter.clone(), voice.faded));
+                }
+                let (mut left, mut right) = ([0.0], [0.0]);
+                module.render(&mut [&mut left[..], &mut right[..]], 0..1);
+                let Some((filter, faded)) = &mut fade else {
+                    continue;
+                };
+                if *faded == fade_samples {
+                    assert!(!module.slots[0].sounding, "freed after 1 ms at {fs} Hz");
+                    assert_eq!(left[0], 0.0);
+                    break;
+                }
+                let gain = 0.5 + 0.5 * (PI * f64::from(*faded) / f64::from(fade_samples)).cos();
+                let stated = gain * filter.tick(&c, cutoff_hz, q, 0.0, fs);
+                assert!(
+                    (f64::from(left[0]) - stated).abs() < 1e-6,
+                    "{faded} at {fs} Hz: {}, stated {stated}",
+                    left[0]
+                );
+                heard = heard.max(stated.abs());
+                *faded += 1;
+            }
+            assert!(fade.is_some(), "ADSR 1 ended at {fs} Hz");
+            assert!(heard > 1e-4, "the fade hears the ring at {fs} Hz: {heard}");
+        }
+    }
+
+    #[test]
+    fn low_pass_and_ladder_add_no_distortion_and_their_tails_fall_under_the_floor() {
+        for fs in RATES {
+            for (mode, resonance) in [(LOW_PASS, 0.707), (LADDER, 0.0)] {
+                let c = self::mode(mode, 0.0);
+                let mut filter = Filter::default();
+                let n = fs as usize;
+                let output: Vec<f32> = sine(997.0, fs, n, AMPLITUDE)
+                    .into_iter()
+                    .map(|x| filter.tick(&c, 1000.0, resonance, f64::from(x), fs) as f32)
+                    .collect();
+                let thd_n = thd_n_db(&output[n / 2..], 997.0, fs);
+                assert!(thd_n < -110.0, "mode {mode} at {fs} Hz: {thd_n} dB");
+                let tail: Vec<f32> = (0..n)
+                    .map(|_| filter.tick(&c, 1000.0, resonance, 0.0, fs) as f32)
+                    .collect();
+                let floor_db = rms_db(&tail[n / 2..]);
+                assert!(floor_db < -110.0, "mode {mode} at {fs} Hz: {floor_db} dB");
+            }
+        }
+    }
+
+    #[test]
+    fn a_full_scale_sweep_stays_under_60_dbfs() {
+        for fs in RATES {
+            let sweep = log_sweep(fs, 1.0, 1.0);
+            for (mode, resonance, bell_db) in [
+                (LOW_PASS, 20.0, 0.0),
+                (BELL, 20.0, 30.0),
+                (LADDER, 3.98, 0.0),
+            ] {
+                let c = self::mode(mode, bell_db);
+                for cutoff_hz in [30.0, 1000.0, 10000.0] {
+                    let mut filter = Filter::default();
+                    let peak = (sweep.iter())
+                        .map(|&x| {
+                            filter
+                                .tick(&c, cutoff_hz, resonance, f64::from(x), fs)
+                                .abs()
+                        })
+                        .fold(0.0, f64::max);
+                    assert!(
+                        peak < 1000.0,
+                        "mode {mode} at {cutoff_hz} Hz at {fs} Hz: {peak}"
+                    );
+                }
             }
         }
     }
