@@ -12,6 +12,7 @@ use cleo_module::{
 };
 use serde::{Deserialize, Serialize};
 use std::any::Any;
+use std::f64::consts::LN_10;
 use std::ops::Range;
 
 /// A position 0 to 1 the preset sets, without a control or a lane.
@@ -252,10 +253,24 @@ const OSC1_FINE: usize = 1;
 const OSC1_COARSE: usize = 2;
 const AMP_DECAY: usize = 3;
 const AMP_SUSTAIN: usize = 4;
+const MOD_ATTACK: usize = 5;
+const MOD_DECAY: usize = 6;
+const MOD_SUSTAIN: usize = 7;
+const MOD_RELEASE: usize = 8;
+const MOD_START: usize = 9;
+const MOD_PEAK: usize = 10;
+const MOD_END: usize = 11;
+/// The first of the oscillators' routes from ADSR 1: oscillator 1's pitch, width, level and
+/// shape, then oscillator 2's.
+const AMP_ENV_ROUTES: usize = 16;
+const VELOCITY_LEVELS: usize = 26;
+/// ADSR 2's routes, as ADSR 1's.
+const MOD_ENV_ROUTES: usize = 28;
 /// Only a preset sets them: a change frees every voice.
 const SWITCHES: Range<usize> = 59..67;
 const SYNC: usize = 60;
 const AMP_MODE: usize = 61;
+const MOD_MODE: usize = 62;
 const MIX_BALANCE: usize = 67;
 const MIX_NOISE: usize = 68;
 const OSC2_FINE: usize = 69;
@@ -266,6 +281,14 @@ const OSC1_SHAPE: usize = 75;
 const OSC1_WIDTH: usize = 76;
 const OSC2_SHAPE: usize = 77;
 const OSC2_WIDTH: usize = 78;
+
+const AMP_TIMES: [usize; 3] = [AMP_ATTACK, AMP_DECAY, AMP_RELEASE];
+const MOD_TIMES: [usize; 3] = [MOD_ATTACK, MOD_DECAY, MOD_RELEASE];
+const MOD_LEVELS: [usize; 4] = [MOD_START, MOD_PEAK, MOD_SUSTAIN, MOD_END];
+/// The matrix's sources: ADSR 1's linear level, ADSR 2's and the velocity.
+const SOURCES: usize = 3;
+/// An oscillator's level among its destinations: pitch, width, level, shape.
+const LEVEL: usize = 2;
 
 const LOOP: usize = 1;
 const ONE_SHOT: usize = 2;
@@ -283,6 +306,13 @@ const FINE_POINTS: [(f64, f64); 8] = [
     (0.7, 1.02),
     (0.8, 1.04),
     (1.0, 1.122),
+];
+const AMOUNT_POINTS: [(f64, f64); 5] = [
+    (0.0, 0.0),
+    (0.2, 0.01),
+    (0.4, 0.125),
+    (0.6, 0.25),
+    (1.0, 1.0),
 ];
 
 /// The broken line through `points` at `x`, clamped to its ends.
@@ -310,6 +340,12 @@ fn time_s(position: f32) -> f64 {
     (2.0 + 10_f64.powf(4.0 * f64::from(position))) / 1000.0
 }
 
+/// A route's amount at its position: odd about the centre, 0 there.
+fn amount(position: f32) -> f64 {
+    let x = 2.0 * f64::from(position) - 1.0;
+    x.signum() * broken_line(&AMOUNT_POINTS, x.abs())
+}
+
 /// The noise's gain at page 1's `y`, −100 to 0 dB.
 fn noise_gain(y: f32) -> f32 {
     10_f32.powf(5.0 * (y - 1.0))
@@ -326,51 +362,233 @@ fn through_chord(key: u8, chord: Option<Chord>) -> Option<u8> {
     shifted(third, chord)
 }
 
-/// ADSR 1's rates, and its decay's and release's samples for its loop and one shot.
-fn amp_envelope(params: &[f32; PARAMS], sustain: f32, fs: f64) -> (AttackDecayRates, [u32; 2]) {
-    let [attack, decay, release] =
-        [AMP_ATTACK, AMP_DECAY, AMP_RELEASE].map(|index| time_s(params[index]));
-    let rates = AttackDecayRates::cut(attack, decay, release, sustain, fs);
-    (rates, [decay, release].map(|s| time::samples(s, fs) as u32))
+/// An envelope's attack, decay and release in samples.
+fn segments(params: &[f32; PARAMS], times: [usize; 3], fs: f64) -> [u32; 3] {
+    times.map(|index| time::samples(time_s(params[index]), fs) as u32)
 }
 
-/// ADSR 1 in its mode: held while the key is, looping attack, decay and release while it is,
+/// ADSR 1's rates and segments.
+fn amp_envelope(params: &[f32; PARAMS], sustain: f32, fs: f64) -> (AttackDecayRates, [u32; 3]) {
+    let [attack, decay, release] = AMP_TIMES.map(|index| time_s(params[index]));
+    let rates = AttackDecayRates::cut(attack, decay, release, sustain, fs);
+    (rates, segments(params, AMP_TIMES, fs))
+}
+
+/// A linear envelope's levels and segments.
+#[derive(Clone, Copy, Debug)]
+struct Linear {
+    start: f64,
+    peak: f64,
+    sustain: f64,
+    end: f64,
+    samples: [u32; 3],
+}
+
+impl Linear {
+    /// Each level `2u − 1` of its position; the sustain 0.01 under it, as the original's.
+    fn new([start, peak, sustain, end]: [f32; 4], samples: [u32; 3]) -> Self {
+        let level = |position: f32| 2.0 * f64::from(position) - 1.0;
+        Self {
+            start: level(start),
+            peak: level(peak),
+            sustain: level(sustain) - 0.01,
+            end: level(end),
+            samples,
+        }
+    }
+
+    /// ADSR 1 before its curve: from −1 to 1, to its sustain and back to −1.
+    fn amp(sustain: f32, samples: [u32; 3]) -> Self {
+        Self::new([0.0, 1.0, sustain, 0.0], samples)
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum Segment {
+    Attack,
+    Decay,
+    Sustain,
+    Release,
+    #[default]
+    Ended,
+}
+
+/// Linear segments of a [`Linear`]; it holds the end's level once released.
+#[derive(Clone, Debug, Default)]
+struct Ramp {
+    level: f64,
+    segment: Segment,
+    step: f64,
+    left: u32,
+    target: f64,
+}
+
+impl Ramp {
+    fn at(level: f64) -> Self {
+        Self {
+            level,
+            ..Self::default()
+        }
+    }
+
+    fn is_attacking(&self) -> bool {
+        self.segment == Segment::Attack
+    }
+
+    /// The attack from the level it has at the attack's slope; over the attack's whole time when
+    /// it has no slope or the level lies farther from the peak than the start.
+    fn trigger(&mut self, linear: &Linear) {
+        let span = (linear.peak - linear.start).abs();
+        let share = if span > 0.0 {
+            ((linear.peak - self.level).abs() / span).min(1.0)
+        } else {
+            1.0
+        };
+        let samples = (share * f64::from(linear.samples[0])).round() as u32;
+        self.begin(Segment::Attack, linear.peak, samples);
+    }
+
+    fn begin(&mut self, segment: Segment, target: f64, samples: u32) {
+        self.segment = segment;
+        self.target = target;
+        self.left = samples.max(1);
+        self.step = (target - self.level) / f64::from(self.left);
+    }
+
+    /// A release falls from the level the gate's end finds.
+    fn tick(&mut self, linear: &Linear, gate: bool) -> f64 {
+        if !gate
+            && matches!(
+                self.segment,
+                Segment::Attack | Segment::Decay | Segment::Sustain
+            )
+        {
+            self.begin(Segment::Release, linear.end, linear.samples[2]);
+        }
+        match self.segment {
+            Segment::Sustain => self.level = linear.sustain,
+            Segment::Ended => {}
+            Segment::Attack | Segment::Decay | Segment::Release => {
+                self.left -= 1;
+                if self.left > 0 {
+                    self.level += self.step;
+                } else {
+                    self.level = self.target;
+                    match self.segment {
+                        Segment::Attack => {
+                            self.begin(Segment::Decay, linear.sustain, linear.samples[1]);
+                        }
+                        Segment::Decay => self.segment = Segment::Sustain,
+                        _ => self.segment = Segment::Ended,
+                    }
+                }
+            }
+        }
+        self.level
+    }
+}
+
+/// An envelope's mode: held while the key is, looping attack, decay and release while it is,
 /// or released when the decay ends.
-#[derive(Default)]
-struct Amp {
-    envelope: AttackDecay,
+#[derive(Clone, Debug, Default)]
+struct Cycle {
     /// Samples since the attack ended.
     since: u32,
 }
 
-impl Amp {
-    /// `segments` are the decay's and the release's samples.
-    fn tick(
+impl Cycle {
+    /// The gate the envelope sees, and whether its attack restarts.
+    fn gate(
         &mut self,
-        rates: &AttackDecayRates,
-        segments: [u32; 2],
+        attacking: bool,
+        samples: [u32; 3],
         mode: usize,
         gate: bool,
-    ) -> f32 {
-        self.since = if self.envelope.is_attacking() {
+    ) -> (bool, bool) {
+        self.since = if attacking {
             0
         } else {
             self.since.saturating_add(1)
         };
-        let [decay, release] = segments;
-        let gate = match mode {
+        let [_, decay, release] = samples;
+        match mode {
             LOOP => {
-                if gate && (self.since >= decay.saturating_add(release)) {
-                    // from the level it has, on the attack's curve
-                    self.envelope.trigger();
+                let again = gate && (self.since >= decay.saturating_add(release));
+                if again {
                     self.since = 0;
                 }
-                gate && (self.since < decay)
+                (gate && (self.since < decay), again)
             }
-            ONE_SHOT => gate && (self.since < decay),
-            _ => gate,
+            ONE_SHOT => (gate && (self.since < decay), false),
+            _ => (gate, false),
+        }
+    }
+}
+
+/// ADSR 1 on its curve, and its linear level for the matrix.
+#[derive(Default)]
+struct Amp {
+    envelope: AttackDecay,
+    linear: Ramp,
+    cycle: Cycle,
+}
+
+impl Amp {
+    fn started(linear: &Linear) -> Self {
+        let mut amp = Self {
+            linear: Ramp::at(linear.start),
+            ..Self::default()
         };
-        self.envelope.tick(rates, gate)
+        amp.envelope.trigger();
+        amp.linear.trigger(linear);
+        amp
+    }
+
+    /// From the level it has, on the attack's curve, when it loops.
+    fn tick(
+        &mut self,
+        rates: &AttackDecayRates,
+        linear: &Linear,
+        mode: usize,
+        gate: bool,
+    ) -> (f32, f64) {
+        let attacking = self.envelope.is_attacking();
+        let (gate, again) = self.cycle.gate(attacking, linear.samples, mode, gate);
+        if again {
+            self.envelope.trigger();
+            self.linear.trigger(linear);
+        }
+        (
+            self.envelope.tick(rates, gate),
+            self.linear.tick(linear, gate),
+        )
+    }
+}
+
+/// ADSR 2: a matrix source only; its end frees nothing.
+#[derive(Default)]
+struct Modulator {
+    ramp: Ramp,
+    cycle: Cycle,
+}
+
+impl Modulator {
+    fn started(linear: &Linear) -> Self {
+        let mut ramp = Ramp::at(linear.start);
+        ramp.trigger(linear);
+        Self {
+            ramp,
+            cycle: Cycle::default(),
+        }
+    }
+
+    fn tick(&mut self, linear: &Linear, mode: usize, gate: bool) -> f64 {
+        let attacking = self.ramp.is_attacking();
+        let (gate, again) = self.cycle.gate(attacking, linear.samples, mode, gate);
+        if again {
+            self.ramp.trigger(linear);
+        }
+        self.ramp.tick(linear, gate)
     }
 }
 
@@ -384,25 +602,73 @@ struct Controls {
     /// The shared noise at its gain.
     noise: f32,
     sync: bool,
-    mode: usize,
+    /// ADSR 1's and ADSR 2's.
+    modes: [usize; 2],
+    envelopes: [Linear; 2],
+    /// Each oscillator's pitch, width, level and shape routes' amounts from each source.
+    amounts: [[[f64; SOURCES]; 4]; 2],
 }
 
-/// Each oscillator's frequency over the rate at a key.
+/// Each oscillator's frequency over the rate at a key, unmodulated.
 fn increments(c: &Controls, key: u8, fs: f64) -> [f64; 2] {
     c.pitch.map(|factor| key_hz(f64::from(key)) * factor / fs)
+}
+
+/// Each oscillator's pitch, width, level and shape modulation: its sources times their amounts.
+fn modulation(amounts: &[[[f64; SOURCES]; 4]; 2], sources: [f64; SOURCES]) -> [[f64; 4]; 2] {
+    amounts
+        .map(|routes| routes.map(|amounts| (amounts.iter().zip(sources)).map(|(a, s)| a * s).sum()))
+}
+
+/// An oscillator's wave this sample.
+#[derive(Debug, PartialEq)]
+struct Wave {
+    increment: f64,
+    width: f64,
+    level: f32,
+    shape: f32,
+}
+
+/// Oscillator `osc` at its unmodulated `increment` under its modulation; the pitch's and the
+/// level's clamped to ±1, two octaves and 20 dB.
+fn modulated(c: &Controls, osc: usize, increment: f64, modulation: [f64; 4]) -> Wave {
+    let [pitch, width, level, shape] = modulation;
+    Wave {
+        increment: increment * (2.0 * pitch.clamp(-1.0, 1.0)).exp2(),
+        width: c.width[osc] + width / 4.0,
+        level: c.level[osc] * (level.clamp(-1.0, 1.0) * LN_10).exp() as f32,
+        shape: (c.shape[osc] + shape as f32 / 2.0).clamp(0.0, 1.0),
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct VoiceNote {
+    key: u8,
+    /// `v / 127`, a matrix source.
+    velocity: f64,
+}
+
+impl VoiceNote {
+    fn new(key: u8, velocity: u8) -> Self {
+        Self {
+            key,
+            velocity: f64::from(velocity.min(127)) / 127.0,
+        }
+    }
 }
 
 struct Voice {
     oscillators: [BankOscillator; 2],
     roll_off: RollOff,
     amp: Amp,
+    modulator: Modulator,
 }
 
 impl Voice {
-    /// The oscillators run on from their phases; the envelope starts from 0.
-    fn start(&mut self) {
-        self.amp = Amp::default();
-        self.amp.envelope.trigger();
+    /// The oscillators run on from their phases; the envelopes start from their starts.
+    fn start(&mut self, envelopes: &[Linear; 2]) {
+        self.amp = Amp::started(&envelopes[0]);
+        self.modulator = Modulator::started(&envelopes[1]);
     }
 
     /// An oscillator above the band edge is silent; oscillator 2 restarts at each of 1's wraps
@@ -411,22 +677,29 @@ impl Voice {
         &mut self,
         table: &BlepTable,
         c: &Controls,
-        increments: [f64; 2],
-        envelope: (&AttackDecayRates, [u32; 2]),
+        rates: &AttackDecayRates,
+        note: VoiceNote,
         gate: bool,
+        fs: f64,
     ) -> f32 {
-        let [one, two] = &mut self.oscillators;
+        let (amp, amp_level) = self.amp.tick(rates, &c.envelopes[0], c.modes[0], gate);
+        let mod_level = self.modulator.tick(&c.envelopes[1], c.modes[1], gate);
+        let modulation = modulation(&c.amounts, [amp_level, mod_level, note.velocity]);
+        let increments = increments(c, note.key, fs);
         let mut sum = 0.0;
         let mut wrap = None;
-        if increments[0] < EDGE {
-            sum += c.level[0] * one.tick(table, increments[0], c.width[0], c.shape[0], None);
-            wrap = one.wrap().filter(|_| c.sync);
+        for (osc, oscillator) in self.oscillators.iter_mut().enumerate() {
+            let wave = modulated(c, osc, increments[osc], modulation[osc]);
+            if wave.increment >= EDGE {
+                continue;
+            }
+            let sync = if osc == 0 { None } else { wrap };
+            sum +=
+                wave.level * oscillator.tick(table, wave.increment, wave.width, wave.shape, sync);
+            if osc == 0 {
+                wrap = oscillator.wrap().filter(|_| c.sync);
+            }
         }
-        if increments[1] < EDGE {
-            sum += c.level[1] * two.tick(table, increments[1], c.width[1], c.shape[1], wrap);
-        }
-        let (rates, segments) = envelope;
-        let amp = self.amp.tick(rates, segments, c.mode, gate);
         amp * (self.roll_off.tick(sum) + c.noise)
     }
 }
@@ -439,12 +712,11 @@ struct Armida {
     params: Box<[f32; PARAMS]>,
     smoothers: Box<[Smoother; PARAMS]>,
     amp_rates: AttackDecayRates,
-    /// ADSR 1's decay and release in samples, for its loop and one shot.
-    amp_segments: [u32; 2],
+    amp_segments: [u32; 3],
+    mod_segments: [u32; 3],
     noise: Noise,
     policy: VoicePolicy,
-    /// Each voice's key.
-    slots: [Slot<u8>; VOICES],
+    slots: [Slot<VoiceNote>; VOICES],
     voices: [Voice; VOICES],
 }
 
@@ -453,6 +725,7 @@ impl Armida {
         let params = state.params.clone();
         let mut oscillators = bank_oscillators::<{ 2 * VOICES }>().into_iter();
         let (amp_rates, amp_segments) = amp_envelope(&params, params[AMP_SUSTAIN], fs);
+        let mod_segments = segments(&params, MOD_TIMES, fs);
         Self {
             fs,
             table: BlepTable::new(),
@@ -464,13 +737,15 @@ impl Armida {
             params,
             amp_rates,
             amp_segments,
+            mod_segments,
             noise: Noise::new(NOISE_SEED),
             policy: VoicePolicy::new(fs),
-            slots: std::array::from_fn(|_| Slot::new(0)),
+            slots: std::array::from_fn(|_| Slot::new(VoiceNote::new(0, 0))),
             voices: std::array::from_fn(|_| Voice {
                 oscillators: std::array::from_fn(|_| oscillators.next().expect("two a voice")),
                 roll_off: RollOff::new(fs),
                 amp: Amp::default(),
+                modulator: Modulator::default(),
             }),
         }
     }
@@ -481,29 +756,51 @@ impl Armida {
         if SWITCHES.contains(&index) && ((before as usize) != (value as usize)) {
             self.policy.free_all(&mut self.slots);
         }
-        if [AMP_ATTACK, AMP_DECAY, AMP_RELEASE].contains(&index) {
+        if AMP_TIMES.contains(&index) {
             let sustain = self.smoothers[AMP_SUSTAIN].value();
             (self.amp_rates, self.amp_segments) = amp_envelope(&self.params, sustain, self.fs);
+        }
+        if MOD_TIMES.contains(&index) {
+            self.mod_segments = segments(&self.params, MOD_TIMES, self.fs);
         }
     }
 
     /// What every voice reads this sample; the smoothed values move on by one.
     fn controls(&mut self) -> Controls {
-        let mut value = |index: usize| self.smoothers[index].tick();
-        self.amp_rates.sustain = value(AMP_SUSTAIN);
-        let balance = value(MIX_BALANCE);
-        let gain = noise_gain(value(MIX_NOISE));
+        let now: [f32; PARAMS] = std::array::from_fn(|index| self.smoothers[index].tick());
+        self.amp_rates.sustain = now[AMP_SUSTAIN];
+        let balance = now[MIX_BALANCE];
         Controls {
             pitch: [
-                coarse(value(OSC1_COARSE)) * fine(value(OSC1_FINE)),
-                coarse(value(OSC2_COARSE)) * fine(value(OSC2_FINE)),
+                coarse(now[OSC1_COARSE]) * fine(now[OSC1_FINE]),
+                coarse(now[OSC2_COARSE]) * fine(now[OSC2_FINE]),
             ],
-            shape: [OSC1_SHAPE, OSC2_SHAPE].map(|index| value(index).clamp(0.0, 1.0)),
-            width: [OSC1_WIDTH, OSC2_WIDTH].map(|index| f64::from(value(index)) / 2.0),
+            shape: [now[OSC1_SHAPE], now[OSC2_SHAPE]],
+            width: [OSC1_WIDTH, OSC2_WIDTH].map(|index| f64::from(now[index]) / 2.0),
             level: [balance, 1.0 - balance],
-            noise: gain * self.noise.next().expect("endless"),
+            noise: noise_gain(now[MIX_NOISE]) * self.noise.next().expect("endless"),
             sync: self.params[SYNC] >= 0.5,
-            mode: self.params[AMP_MODE] as usize,
+            modes: [AMP_MODE, MOD_MODE].map(|index| self.params[index] as usize),
+            envelopes: [
+                Linear::amp(now[AMP_SUSTAIN], self.amp_segments),
+                Linear::new(MOD_LEVELS.map(|index| now[index]), self.mod_segments),
+            ],
+            amounts: std::array::from_fn(|osc| {
+                std::array::from_fn(|destination| {
+                    let route = 4 * osc + destination;
+                    let velocity = if destination == LEVEL {
+                        now[VELOCITY_LEVELS]
+                    } else {
+                        0.5
+                    };
+                    [
+                        now[AMP_ENV_ROUTES + route],
+                        now[MOD_ENV_ROUTES + route],
+                        velocity,
+                    ]
+                    .map(amount)
+                })
+            }),
         }
     }
 
@@ -514,7 +811,7 @@ impl Armida {
             for (slot, voice) in self.slots.iter_mut().zip(&mut self.voices) {
                 let share = match self.policy.tick(slot) {
                     Turn::Start => {
-                        voice.start();
+                        voice.start(&c.envelopes);
                         1.0
                     }
                     Turn::Sound(share) => share,
@@ -522,11 +819,11 @@ impl Armida {
                 if !slot.sounding {
                     continue;
                 }
-                let increments = increments(&c, slot.note, self.fs);
-                let envelope = (&self.amp_rates, self.amp_segments);
-                sum += share * voice.tick(&self.table, &c, increments, envelope, slot.gate);
+                let (rates, fs) = (&self.amp_rates, self.fs);
+                sum += share * voice.tick(&self.table, &c, rates, slot.note, slot.gate, fs);
                 // a held loop goes on through an envelope that reached 0
-                slot.sounding = !voice.amp.envelope.is_idle() || ((c.mode == LOOP) && slot.gate);
+                slot.sounding =
+                    !voice.amp.envelope.is_idle() || ((c.modes[0] == LOOP) && slot.gate);
             }
             outputs[0][i] = sum;
             outputs[1][i] = sum;
@@ -554,13 +851,17 @@ impl Module for Armida {
                 ..
             } = self;
             let mut on_voices = |play: Play| match play {
-                Play::On { key, .. } => policy.note_on(slots, key),
-                Play::Off { key } => VoicePolicy::release(slots, |&note| note == key),
+                Play::On { key, velocity, .. } => {
+                    policy.note_on(slots, VoiceNote::new(key, velocity));
+                }
+                Play::Off { key } => VoicePolicy::release(slots, |note| note.key == key),
             };
             match event.kind {
-                EventKind::Midi(Midi::NoteOn { key, .. }) => policy.note_on(slots, key),
+                EventKind::Midi(Midi::NoteOn { key, velocity, .. }) => {
+                    policy.note_on(slots, VoiceNote::new(key, velocity));
+                }
                 EventKind::Midi(Midi::NoteOff { key, .. }) => {
-                    VoicePolicy::release(slots, |&note| note == key);
+                    VoicePolicy::release(slots, |note| note.key == key);
                 }
                 EventKind::Param { index, value } => self.set_param(usize::from(index), value),
                 EventKind::Step {
@@ -639,10 +940,65 @@ mod tests {
         n as f64 + f64::from((levels[n] - target) / (levels[n] - levels[n + 1]))
     }
 
+    /// ADSR 2 at positions of its attack, decay and release, from 0.25 to the peak 1, the
+    /// sustain 0.75 and the end 0.
+    fn mod_linear(times: [f32; 3], fs: f64) -> Linear {
+        let params = state(&[
+            (MOD_ATTACK, times[0]),
+            (MOD_DECAY, times[1]),
+            (MOD_RELEASE, times[2]),
+            (MOD_START, 0.25),
+            (MOD_PEAK, 1.0),
+            (MOD_SUSTAIN, 0.75),
+            (MOD_END, 0.0),
+        ])
+        .params;
+        Linear::new(
+            MOD_LEVELS.map(|index| params[index]),
+            segments(&params, MOD_TIMES, fs),
+        )
+    }
+
+    /// The largest distance of `levels` from the line from `from` that reaches `to` at their last.
+    fn off_line(from: f64, levels: &[f64], to: f64) -> f64 {
+        let len = levels.len() as f64;
+        (levels.iter().enumerate())
+            .map(|(i, level)| (level - (from + (to - from) * (i as f64 + 1.0) / len)).abs())
+            .fold(0.0, f64::max)
+    }
+
+    /// Each route's id, oscillators, destination (pitch, width, level, shape) and source.
+    fn routes() -> Vec<(String, Vec<usize>, usize, usize)> {
+        let mut routes = Vec::new();
+        for (source, name) in ["amp-env", "mod-env"].into_iter().enumerate() {
+            for osc in 0..2 {
+                for (destination, what) in ["pitch", "width", "level", "shape"].iter().enumerate() {
+                    let id = format!("{name}-osc{}-{what}", osc + 1);
+                    routes.push((id, vec![osc], destination, source));
+                }
+            }
+        }
+        routes.push(("velocity-levels".to_owned(), vec![0, 1], LEVEL, 2));
+        routes
+    }
+
+    fn assert_waves_match(wave: &Wave, stated: &Wave, what: &str) {
+        let errors = [
+            (wave.increment / stated.increment - 1.0).abs(),
+            (wave.width - stated.width).abs(),
+            f64::from((wave.level - stated.level).abs()),
+            f64::from((wave.shape - stated.shape).abs()),
+        ];
+        assert!(
+            errors.iter().all(|&error| error < 1e-6),
+            "{what}: {wave:?}, stated {stated:?}"
+        );
+    }
+
     fn sounding(module: &Armida) -> Vec<u8> {
         (module.slots.iter())
             .filter(|slot| slot.sounding)
-            .map(|slot| slot.note)
+            .map(|slot| slot.note.key)
             .collect()
     }
 
@@ -653,9 +1009,17 @@ mod tests {
             (OSC1_COARSE, "osc1-coarse"),
             (AMP_DECAY, "amp-decay"),
             (AMP_SUSTAIN, "amp-sustain"),
+            (MOD_ATTACK, "mod-attack"),
+            (MOD_DECAY, "mod-decay"),
+            (MOD_SUSTAIN, "mod-sustain"),
+            (MOD_RELEASE, "mod-release"),
+            (MOD_START, "mod-start"),
+            (MOD_PEAK, "mod-peak"),
+            (MOD_END, "mod-end"),
             (SWITCHES.start, "filter-mode"),
             (SYNC, "sync"),
             (AMP_MODE, "amp-mode"),
+            (MOD_MODE, "mod-mode"),
             (SWITCHES.end - 1, "tempo-sync"),
             (MIX_BALANCE, "mix-balance"),
             (MIX_NOISE, "mix-noise"),
@@ -742,15 +1106,23 @@ mod tests {
         let mut events: Vec<_> = (60..=67).map(|key| (0, note(key, 100))).collect();
         events.extend([
             (1000, note_off(63)),
-            (2000, note(70, 100)),
-            (2100, note(71, 100)),
+            (2000, note(70, 40)),
+            (2100, note(71, 90)),
         ]);
         process(&mut module, 2150, BLOCK, &events);
-        let keys: Vec<u8> = module.slots.iter().map(|slot| slot.note).collect();
+        let keys: Vec<u8> = module.slots.iter().map(|slot| slot.note.key).collect();
         assert_eq!(
             keys,
             [71, 61, 62, 70, 64, 65, 66, 67],
             "the released voice, then the oldest held"
+        );
+        let velocities: Vec<f64> = (module.slots.iter())
+            .map(|slot| slot.note.velocity * 127.0)
+            .collect();
+        assert_eq!(
+            velocities,
+            [90.0, 100.0, 100.0, 40.0, 100.0, 100.0, 100.0, 100.0],
+            "each taken voice with its own velocity"
         );
         let attacking: Vec<bool> = (module.voices.iter())
             .map(|voice| voice.amp.envelope.is_attacking())
@@ -1017,14 +1389,14 @@ mod tests {
                 ])
                 .params;
                 let (rates, segments) = amp_envelope(&params, sustain, fs);
-                let mut amp = Amp::default();
-                amp.envelope.trigger();
+                let linear = Linear::amp(sustain, segments);
+                let mut amp = Amp::started(&linear);
                 let mut peak = 0;
                 while amp.envelope.is_attacking() {
-                    amp.tick(&rates, segments, HOLD, true);
+                    amp.tick(&rates, &linear, HOLD, true);
                     peak += 1;
                 }
-                let mut tick = |gate| amp.tick(&rates, segments, HOLD, gate);
+                let mut tick = |gate| amp.tick(&rates, &linear, HOLD, gate).0;
                 let error_percent = 100.0 * (f64::from(peak) / fs / TIMES_S[attack] - 1.0);
                 assert!(
                     error_percent.abs() < 1.0,
@@ -1066,10 +1438,10 @@ mod tests {
         let params = state(&[(AMP_ATTACK, 0.0), (AMP_DECAY, 0.0)]).params;
         for sustain in [0.05, 0.25, 0.5, 0.75, 1.0] {
             let (rates, segments) = amp_envelope(&params, sustain, fs);
-            let mut amp = Amp::default();
-            amp.envelope.trigger();
+            let linear = Linear::amp(sustain, segments);
+            let mut amp = Amp::started(&linear);
             let held = (0..(0.1 * fs) as usize)
-                .map(|_| amp.tick(&rates, segments, HOLD, true))
+                .map(|_| amp.tick(&rates, &linear, HOLD, true).0)
                 .last()
                 .expect("100 ms");
             let db = 20.0 * (held / sustain).log10();
@@ -1087,14 +1459,14 @@ mod tests {
                     (AMP_RELEASE, position),
                 ]);
                 let (rates, segments) = amp_envelope(&state.params, 0.5, fs);
-                let mut amp = Amp::default();
-                amp.envelope.trigger();
-                let first = amp.tick(&rates, segments, LOOP, true);
+                let linear = Linear::amp(0.5, segments);
+                let mut amp = Amp::started(&linear);
+                let first = amp.tick(&rates, &linear, LOOP, true).0;
                 let (mut before, mut largest, mut lowest) = (first, 0.0_f32, 1.0_f32);
                 let mut peaks = Vec::new();
                 for n in 1.. {
                     let attacking = amp.envelope.is_attacking();
-                    let level = amp.tick(&rates, segments, LOOP, true);
+                    let level = amp.tick(&rates, &linear, LOOP, true).0;
                     largest = largest.max((level - before).abs());
                     if !peaks.is_empty() {
                         lowest = lowest.min(level);
@@ -1145,6 +1517,205 @@ mod tests {
                 let stated = 100.0 * (f64::from(y) - 1.0);
                 assert!((db - stated).abs() < 0.1, "y {y} at {fs} Hz: {db:.2} dB");
             }
+        }
+    }
+
+    #[test]
+    fn amounts_follow_their_odd_broken_line() {
+        for (position, stated) in [
+            (0.0, -1.0),
+            (0.1, -0.625),
+            (0.2, -0.25),
+            (0.3, -0.125),
+            (0.4, -0.01),
+            (0.5, 0.0),
+            (0.6, 0.01),
+            (0.7, 0.125),
+            (0.8, 0.25),
+            (0.9, 0.625),
+            (1.0, 1.0),
+        ] {
+            let amount = amount(position);
+            assert!((amount - stated).abs() < 1e-6, "{position}: {amount}");
+        }
+    }
+
+    #[test]
+    fn mod_envelope_is_linear_on_its_times() {
+        for fs in RATES {
+            for i in 0..POSITIONS.len() {
+                // each segment at another position
+                let times = [i, (i + 1) % 5, (i + 2) % 5];
+                let linear = mod_linear(times.map(|time| POSITIONS[time]), fs);
+                let mut envelope = Modulator::started(&linear);
+                let mut run = |gate: bool, len: u32| -> Vec<f64> {
+                    (0..len)
+                        .map(|_| envelope.tick(&linear, HOLD, gate))
+                        .collect()
+                };
+                let [attack, decay, release] = linear.samples;
+                let attacked = run(true, attack);
+                let decayed = run(true, decay / 2);
+                let released = run(false, release);
+                let ended = run(false, 100);
+                let half_decay = f64::from(decay / 2) / f64::from(decay);
+                let found = linear.peak + (linear.sustain - linear.peak) * half_decay;
+                for (what, error) in [
+                    ("attack", off_line(linear.start, &attacked, linear.peak)),
+                    ("decay", off_line(linear.peak, &decayed, found)),
+                    ("release", off_line(found, &released, linear.end)),
+                ] {
+                    assert!(error < 1e-6, "{fs} Hz, {i}: {what} {error}");
+                }
+                assert_eq!(ended, [linear.end; 100], "holds its end");
+                for (samples, time) in linear.samples.into_iter().zip(times) {
+                    let error_percent = 100.0 * (f64::from(samples) / fs / TIMES_S[time] - 1.0);
+                    assert!(error_percent.abs() < 1.0, "{fs} Hz, {i}: {error_percent} %");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn looping_mod_envelope_restarts_from_its_level() {
+        let fs = 44100.0;
+        // ends at 0, between its start and its peak
+        let linear = Linear {
+            end: 0.0,
+            ..mod_linear([0.25; 3], fs)
+        };
+        let mut envelope = Modulator::started(&linear);
+        let period: u32 = linear.samples.iter().sum();
+        let levels: Vec<f64> = (0..2 * period)
+            .map(|_| envelope.tick(&linear, LOOP, true))
+            .collect();
+        let slope = (linear.peak - linear.start) / f64::from(linear.samples[0]);
+        let rise = ((linear.peak - linear.end) / slope).round() as usize;
+        // the restarted attack takes whole samples
+        let tolerance = 1.0 / rise as f64;
+        let steps: Vec<f64> = levels.windows(2).map(|pair| pair[1] - pair[0]).collect();
+        assert!(
+            steps
+                .iter()
+                .all(|step| step.abs() <= slope * (1.0 + tolerance)),
+            "no step past the attack's"
+        );
+        let attack = linear.samples[0] as usize;
+        let restart = attack
+            + steps[attack..]
+                .iter()
+                .position(|&step| step > 0.0)
+                .expect("again");
+        assert_eq!(levels[restart], linear.end, "from the end's level");
+        assert!(
+            steps[restart..restart + rise - 1]
+                .iter()
+                .all(|step| (step / slope - 1.0).abs() < tolerance),
+            "at the attack's slope"
+        );
+    }
+
+    #[test]
+    fn amp_level_for_the_matrix_is_linear_from_minus_1() {
+        let fs = 44100.0;
+        let (rates, segments) = amp_envelope(&state(&[]).params, 0.5, fs);
+        let linear = Linear::amp(0.5, segments);
+        let mut amp = Amp::started(&linear);
+        let mut run = |gate: bool, len: u32| -> Vec<f64> {
+            (0..len)
+                .map(|_| amp.tick(&rates, &linear, HOLD, gate).1)
+                .collect()
+        };
+        let [attack, decay, release] = segments;
+        let attacked = run(true, attack);
+        let decayed = run(true, decay);
+        let released = run(false, release);
+        let sustain = -0.01;
+        for (what, error) in [
+            ("attack", off_line(-1.0, &attacked, 1.0)),
+            ("decay", off_line(1.0, &decayed, sustain)),
+            ("release", off_line(sustain, &released, -1.0)),
+        ] {
+            assert!(error < 1e-6, "{what} {error}");
+        }
+    }
+
+    #[test]
+    fn each_route_follows_its_law() {
+        let sources = [0.6, -0.7, 0.8];
+        let increment = 0.01;
+        for (id, oscillators, destination, source) in routes() {
+            let index = (ARMIDA.params.iter())
+                .position(|param| param.id == id)
+                .expect("a route");
+            for (position, amount) in [(0.0, -1.0), (0.5, 0.0), (1.0, 1.0)] {
+                let c = Armida::new(&state(&[(index, position)]), 44100.0).controls();
+                let modulation = modulation(&c.amounts, sources);
+                for (osc, &modulation) in modulation.iter().enumerate() {
+                    let m = if oscillators.contains(&osc) {
+                        amount * sources[source]
+                    } else {
+                        0.0
+                    };
+                    let base = modulated(&c, osc, increment, [0.0; 4]);
+                    let stated = match destination {
+                        0 => Wave {
+                            increment: increment * 4_f64.powf(m),
+                            ..base
+                        },
+                        1 => Wave {
+                            width: base.width + m / 4.0,
+                            ..base
+                        },
+                        LEVEL => Wave {
+                            level: base.level * 10_f32.powf(m as f32),
+                            ..base
+                        },
+                        _ => Wave {
+                            shape: base.shape + m as f32 / 2.0,
+                            ..base
+                        },
+                    };
+                    let wave = modulated(&c, osc, increment, modulation);
+                    assert_waves_match(&wave, &stated, &format!("{id} at {amount}, osc {osc}"));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn pitch_and_level_clamp_at_two_octaves_and_20_db() {
+        let increment = 0.01;
+        for (position, factor) in [(1.0, 1.0), (0.0, -1.0)] {
+            // both envelopes at full amount into oscillator 1's pitch and level, both at 1
+            let routes = [
+                "amp-env-osc1-pitch",
+                "mod-env-osc1-pitch",
+                "amp-env-osc1-level",
+                "mod-env-osc1-level",
+            ];
+            let params: Vec<_> = (routes.iter())
+                .map(|&id| {
+                    (
+                        ARMIDA
+                            .params
+                            .iter()
+                            .position(|param| param.id == id)
+                            .expect("a route"),
+                        position,
+                    )
+                })
+                .collect();
+            let c = Armida::new(&state(&params), 44100.0).controls();
+            let modulation = modulation(&c.amounts, [1.0, 1.0, 0.0]);
+            let base = modulated(&c, 0, increment, [0.0; 4]);
+            let stated = Wave {
+                increment: increment * 4_f64.powf(factor),
+                level: base.level * 10_f32.powf(factor as f32),
+                ..base
+            };
+            let wave = modulated(&c, 0, increment, modulation[0]);
+            assert_waves_match(&wave, &stated, &format!("at {position}"));
         }
     }
 }
