@@ -12,7 +12,7 @@ use cleo_module::{
 };
 use serde::{Deserialize, Serialize};
 use std::any::Any;
-use std::f64::consts::LN_10;
+use std::f64::consts::{LN_10, TAU};
 use std::ops::Range;
 
 /// A position 0 to 1 the preset sets, without a control or a lane.
@@ -260,23 +260,38 @@ const MOD_RELEASE: usize = 8;
 const MOD_START: usize = 9;
 const MOD_PEAK: usize = 10;
 const MOD_END: usize = 11;
+/// LFO 1's and LFO 2's.
+const LFO_RATES: [usize; 2] = [13, 12];
+const LFO_WIDTHS: [usize; 2] = [15, 14];
 /// The first of the oscillators' routes from ADSR 1: oscillator 1's pitch, width, level and
 /// shape, then oscillator 2's.
 const AMP_ENV_ROUTES: usize = 16;
 const VELOCITY_LEVELS: usize = 26;
 /// ADSR 2's routes, as ADSR 1's.
 const MOD_ENV_ROUTES: usize = 28;
+/// LFO 1's routes to oscillator 1's width, level and shape, then oscillator 2's.
+const LFO1_OSC_ROUTES: usize = 38;
+/// LFO 2's routes, as ADSR 1's.
+const LFO2_OSC_ROUTES: usize = 47;
+/// The other LFO's routes into LFO 1's and LFO 2's rate, and into their widths.
+const LFO_RATE_ROUTES: [usize; 2] = [57, 45];
+const LFO_WIDTH_ROUTES: [usize; 2] = [58, 46];
 /// Only a preset sets them: a change frees every voice.
 const SWITCHES: Range<usize> = 59..67;
 const SYNC: usize = 60;
 const AMP_MODE: usize = 61;
 const MOD_MODE: usize = 62;
+/// LFO 1's and LFO 2's.
+const LFO_SHAPE_SWITCHES: [usize; 2] = [64, 63];
+const TEMPO_SYNC: usize = 66;
 const MIX_BALANCE: usize = 67;
 const MIX_NOISE: usize = 68;
 const OSC2_FINE: usize = 69;
 const OSC2_COARSE: usize = 70;
 const AMP_RELEASE: usize = 71;
 const AMP_ATTACK: usize = 72;
+/// Page 4's `y`: LFO 1 into both oscillators' pitch.
+const LFO1_PITCH: usize = 74;
 const OSC1_SHAPE: usize = 75;
 const OSC1_WIDTH: usize = 76;
 const OSC2_SHAPE: usize = 77;
@@ -285,13 +300,21 @@ const OSC2_WIDTH: usize = 78;
 const AMP_TIMES: [usize; 3] = [AMP_ATTACK, AMP_DECAY, AMP_RELEASE];
 const MOD_TIMES: [usize; 3] = [MOD_ATTACK, MOD_DECAY, MOD_RELEASE];
 const MOD_LEVELS: [usize; 4] = [MOD_START, MOD_PEAK, MOD_SUSTAIN, MOD_END];
-/// The matrix's sources: ADSR 1's linear level, ADSR 2's and the velocity.
-const SOURCES: usize = 3;
-/// An oscillator's level among its destinations: pitch, width, level, shape.
+/// The matrix's sources: ADSR 1's linear level, ADSR 2's, LFO 1, LFO 2 and the velocity.
+const SOURCES: usize = 5;
+/// An oscillator's destinations: pitch, width, level, shape.
+const PITCH: usize = 0;
 const LEVEL: usize = 2;
 
 const LOOP: usize = 1;
 const ONE_SHOT: usize = 2;
+
+const SINE: usize = 0;
+const FALLING: usize = 1;
+const RISING: usize = 2;
+const SQUARE: usize = 3;
+/// The logistic map's step, in periods.
+const LOGISTIC_STEP: f64 = 0.4;
 
 const VOICES: usize = 8;
 const NOISE_SEED: u32 = 0x9E37_79B9;
@@ -592,6 +615,73 @@ impl Modulator {
     }
 }
 
+/// An LFO, global to the instance, free-running from phase 0.
+struct Lfo {
+    phase: f64,
+    /// Periods since the logistic map's last step.
+    since_step: f64,
+    logistic: f32,
+}
+
+impl Default for Lfo {
+    fn default() -> Self {
+        Self {
+            phase: 0.0,
+            since_step: 0.0,
+            logistic: 0.5,
+        }
+    }
+}
+
+impl Lfo {
+    /// The value at the phase in `shape` at width `w`, then the phase moves on by `increment`
+    /// cycles; the logistic map steps every 0.4 period at `r = 0.75 + w / 2`.
+    fn tick(&mut self, shape: usize, w: f64, increment: f64) -> f64 {
+        let p = self.phase;
+        // falls from 1 over the first `w` of the period and from 1 to −1 over the rest
+        let falling = || 1.0 - 2.0 * (if p < w { p } else { p - w }) / (1.0 - w);
+        let value = match shape {
+            SINE => (TAU * p).sin(),
+            FALLING => falling(),
+            RISING => -falling(),
+            SQUARE => {
+                if p < w {
+                    1.0
+                } else {
+                    -1.0
+                }
+            }
+            _ => f64::from(self.logistic),
+        };
+        self.phase = (p + increment).fract();
+        self.since_step += increment;
+        let four_r = 3.0 + 2.0 * w as f32;
+        while self.since_step >= LOGISTIC_STEP {
+            self.since_step -= LOGISTIC_STEP;
+            self.logistic = four_r * self.logistic * (1.0 - self.logistic);
+        }
+        value
+    }
+}
+
+/// LFO `lfo`'s rate in Hz and its width under the other LFO's output `other`; synced to
+/// `tempo_bpm`, the free period rounded down to whole sixteenths, at least one, before the
+/// other LFO moves it.
+fn lfo_motion(now: &[f32; PARAMS], lfo: usize, other: f64, tempo_bpm: Option<f64>) -> (f64, f64) {
+    let free_hz = (10_f64.powf(1.5 * f64::from(now[LFO_RATES[lfo]])) - 1.0).min(30.0);
+    let hz = match tempo_bpm {
+        Some(tempo_bpm) => {
+            let sixteenth_s = time::sixteenths_s(1.0, tempo_bpm);
+            1.0 / ((1.0 / free_hz / sixteenth_s).floor().max(1.0) * sixteenth_s)
+        }
+        None => free_hz,
+    };
+    let factor = (2.0 * amount(now[LFO_RATE_ROUTES[lfo]]) * other).exp2();
+    let width =
+        f64::from(now[LFO_WIDTHS[lfo]]) / 2.0 + amount(now[LFO_WIDTH_ROUTES[lfo]]) * other / 4.0;
+    (hz * factor, width.clamp(0.0, 0.5))
+}
+
 /// What every voice reads this sample.
 struct Controls {
     /// Each oscillator's frequency factor: coarse and fine.
@@ -602,6 +692,8 @@ struct Controls {
     /// The shared noise at its gain.
     noise: f32,
     sync: bool,
+    /// LFO 1's and LFO 2's outputs.
+    lfos: [f64; 2],
     /// ADSR 1's and ADSR 2's.
     modes: [usize; 2],
     envelopes: [Linear; 2],
@@ -684,7 +776,8 @@ impl Voice {
     ) -> f32 {
         let (amp, amp_level) = self.amp.tick(rates, &c.envelopes[0], c.modes[0], gate);
         let mod_level = self.modulator.tick(&c.envelopes[1], c.modes[1], gate);
-        let modulation = modulation(&c.amounts, [amp_level, mod_level, note.velocity]);
+        let sources = [amp_level, mod_level, c.lfos[0], c.lfos[1], note.velocity];
+        let modulation = modulation(&c.amounts, sources);
         let increments = increments(c, note.key, fs);
         let mut sum = 0.0;
         let mut wrap = None;
@@ -714,6 +807,10 @@ struct Armida {
     amp_rates: AttackDecayRates,
     amp_segments: [u32; 3],
     mod_segments: [u32; 3],
+    tempo_bpm: f64,
+    lfos: [Lfo; 2],
+    /// Their last outputs, which move each other's rate and width.
+    lfo_levels: [f64; 2],
     noise: Noise,
     policy: VoicePolicy,
     slots: [Slot<VoiceNote>; VOICES],
@@ -738,6 +835,9 @@ impl Armida {
             amp_rates,
             amp_segments,
             mod_segments,
+            tempo_bpm: 120.0,
+            lfos: Default::default(),
+            lfo_levels: [0.0; 2],
             noise: Noise::new(NOISE_SEED),
             policy: VoicePolicy::new(fs),
             slots: std::array::from_fn(|_| Slot::new(VoiceNote::new(0, 0))),
@@ -769,6 +869,14 @@ impl Armida {
     fn controls(&mut self) -> Controls {
         let now: [f32; PARAMS] = std::array::from_fn(|index| self.smoothers[index].tick());
         self.amp_rates.sustain = now[AMP_SUSTAIN];
+        let tempo_bpm = (self.params[TEMPO_SYNC] >= 0.5).then_some(self.tempo_bpm);
+        let others = self.lfo_levels;
+        for lfo in 0..2 {
+            let (hz, width) = lfo_motion(&now, lfo, others[1 - lfo], tempo_bpm);
+            let shape = self.params[LFO_SHAPE_SWITCHES[lfo]] as usize;
+            self.lfo_levels[lfo] = self.lfos[lfo].tick(shape, width, hz / self.fs);
+        }
+        let sync = self.params[SYNC] >= 0.5;
         let balance = now[MIX_BALANCE];
         Controls {
             pitch: [
@@ -779,7 +887,8 @@ impl Armida {
             width: [OSC1_WIDTH, OSC2_WIDTH].map(|index| f64::from(now[index]) / 2.0),
             level: [balance, 1.0 - balance],
             noise: noise_gain(now[MIX_NOISE]) * self.noise.next().expect("endless"),
-            sync: self.params[SYNC] >= 0.5,
+            sync,
+            lfos: self.lfo_levels,
             modes: [AMP_MODE, MOD_MODE].map(|index| self.params[index] as usize),
             envelopes: [
                 Linear::amp(now[AMP_SUSTAIN], self.amp_segments),
@@ -788,17 +897,25 @@ impl Armida {
             amounts: std::array::from_fn(|osc| {
                 std::array::from_fn(|destination| {
                     let route = 4 * osc + destination;
+                    let at = |index: usize| amount(now[index]);
+                    let lfo1 = match destination {
+                        // synced, LFO 1 keeps off the oscillator the other follows
+                        PITCH if sync && (osc == 0) => 0.0,
+                        PITCH => broken_line(&AMOUNT_POINTS, f64::from(now[LFO1_PITCH])),
+                        _ => at(LFO1_OSC_ROUTES + 3 * osc + destination - 1),
+                    };
                     let velocity = if destination == LEVEL {
-                        now[VELOCITY_LEVELS]
+                        at(VELOCITY_LEVELS)
                     } else {
-                        0.5
+                        0.0
                     };
                     [
-                        now[AMP_ENV_ROUTES + route],
-                        now[MOD_ENV_ROUTES + route],
+                        at(AMP_ENV_ROUTES + route),
+                        at(MOD_ENV_ROUTES + route),
+                        lfo1,
+                        at(LFO2_OSC_ROUTES + route),
                         velocity,
                     ]
-                    .map(amount)
                 })
             }),
         }
@@ -838,6 +955,7 @@ impl Armida {
 
 impl Module for Armida {
     fn process(&mut self, block: &mut Block<'_>) {
+        self.tempo_bpm = block.transport.tempo_bpm;
         let mut start = 0;
         for i in 0..block.events().len() {
             let event = block.events()[i];
@@ -970,16 +1088,34 @@ mod tests {
     /// Each route's id, oscillators, destination (pitch, width, level, shape) and source.
     fn routes() -> Vec<(String, Vec<usize>, usize, usize)> {
         let mut routes = Vec::new();
-        for (source, name) in ["amp-env", "mod-env"].into_iter().enumerate() {
+        for (source, name) in ["amp-env", "mod-env", "lfo1", "lfo2"]
+            .into_iter()
+            .enumerate()
+        {
             for osc in 0..2 {
                 for (destination, what) in ["pitch", "width", "level", "shape"].iter().enumerate() {
+                    if (name == "lfo1") && (destination == PITCH) {
+                        continue;
+                    }
                     let id = format!("{name}-osc{}-{what}", osc + 1);
                     routes.push((id, vec![osc], destination, source));
                 }
             }
         }
-        routes.push(("velocity-levels".to_owned(), vec![0, 1], LEVEL, 2));
+        routes.push(("velocity-levels".to_owned(), vec![0, 1], LEVEL, 4));
         routes
+    }
+
+    fn index_of(id: &str) -> usize {
+        (ARMIDA.params.iter())
+            .position(|param| param.id == id)
+            .expect("a parameter")
+    }
+
+    /// An LFO's values from phase 0 at `increment` cycles a sample.
+    fn lfo_values(shape: usize, w: f64, increment: f64, len: usize) -> Vec<f64> {
+        let mut lfo = Lfo::default();
+        (0..len).map(|_| lfo.tick(shape, w, increment)).collect()
     }
 
     fn assert_waves_match(wave: &Wave, stated: &Wave, what: &str) {
@@ -1016,6 +1152,20 @@ mod tests {
             (MOD_START, "mod-start"),
             (MOD_PEAK, "mod-peak"),
             (MOD_END, "mod-end"),
+            (LFO_RATES[0], "lfo1-rate"),
+            (LFO_RATES[1], "lfo2-rate"),
+            (LFO_WIDTHS[0], "lfo1-width"),
+            (LFO_WIDTHS[1], "lfo2-width"),
+            (LFO1_OSC_ROUTES, "lfo1-osc1-width"),
+            (LFO2_OSC_ROUTES, "lfo2-osc1-pitch"),
+            (LFO_RATE_ROUTES[0], "lfo2-lfo1-rate"),
+            (LFO_RATE_ROUTES[1], "lfo1-lfo2-rate"),
+            (LFO_WIDTH_ROUTES[0], "lfo2-lfo1-width"),
+            (LFO_WIDTH_ROUTES[1], "lfo1-lfo2-width"),
+            (LFO_SHAPE_SWITCHES[0], "lfo1-shape"),
+            (LFO_SHAPE_SWITCHES[1], "lfo2-shape"),
+            (TEMPO_SYNC, "tempo-sync"),
+            (LFO1_PITCH, "lfo1-pitch"),
             (SWITCHES.start, "filter-mode"),
             (SYNC, "sync"),
             (AMP_MODE, "amp-mode"),
@@ -1036,6 +1186,14 @@ mod tests {
         }
         assert_eq!(ENVELOPE_MODES[LOOP], "armida-envelope-loop");
         assert_eq!(ENVELOPE_MODES[ONE_SHOT], "armida-envelope-one-shot");
+        for (shape, label) in [
+            (SINE, "armida-lfo-sine"),
+            (FALLING, "armida-lfo-falling"),
+            (RISING, "armida-lfo-rising"),
+            (SQUARE, "armida-lfo-square"),
+        ] {
+            assert_eq!(LFO_SHAPES[shape], label);
+        }
     }
 
     #[test]
@@ -1642,12 +1800,10 @@ mod tests {
 
     #[test]
     fn each_route_follows_its_law() {
-        let sources = [0.6, -0.7, 0.8];
+        let sources = [0.6, -0.7, 0.5, -0.4, 0.8];
         let increment = 0.01;
         for (id, oscillators, destination, source) in routes() {
-            let index = (ARMIDA.params.iter())
-                .position(|param| param.id == id)
-                .expect("a route");
+            let index = index_of(&id);
             for (position, amount) in [(0.0, -1.0), (0.5, 0.0), (1.0, 1.0)] {
                 let c = Armida::new(&state(&[(index, position)]), 44100.0).controls();
                 let modulation = modulation(&c.amounts, sources);
@@ -1707,7 +1863,7 @@ mod tests {
                 })
                 .collect();
             let c = Armida::new(&state(&params), 44100.0).controls();
-            let modulation = modulation(&c.amounts, [1.0, 1.0, 0.0]);
+            let modulation = modulation(&c.amounts, [1.0, 1.0, 0.0, 0.0, 0.0]);
             let base = modulated(&c, 0, increment, [0.0; 4]);
             let stated = Wave {
                 increment: increment * 4_f64.powf(factor),
@@ -1716,6 +1872,206 @@ mod tests {
             };
             let wave = modulated(&c, 0, increment, modulation[0]);
             assert_waves_match(&wave, &stated, &format!("at {position}"));
+        }
+    }
+
+    #[test]
+    fn page_4_y_moves_both_pitches_and_synced_only_oscillator_2s() {
+        let lfo1 = 0.6;
+        let increment = 0.01;
+        for sync in [false, true] {
+            for (y, depth) in [(0.0, 0.0), (0.5, 0.1875), (1.0, 1.0)] {
+                let state = state(&[(LFO1_PITCH, y), (SYNC, f32::from(u8::from(sync)))]);
+                let c = Armida::new(&state, 44100.0).controls();
+                let modulation = modulation(&c.amounts, [0.0, 0.0, lfo1, 0.0, 0.0]);
+                for (osc, &modulation) in modulation.iter().enumerate() {
+                    let m = if sync && (osc == 0) {
+                        0.0
+                    } else {
+                        depth * lfo1
+                    };
+                    let base = modulated(&c, osc, increment, [0.0; 4]);
+                    let stated = Wave {
+                        increment: increment * 4_f64.powf(m),
+                        ..base
+                    };
+                    let wave = modulated(&c, osc, increment, modulation);
+                    let what = format!("sync {sync}, y {y}, osc {osc}");
+                    assert_waves_match(&wave, &stated, &what);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn lfo_shape_2_is_the_rising_saw() {
+        for w in [0.0, 0.25, 0.5] {
+            let falling = lfo_values(FALLING, w, 1.0 / 64.0, 64);
+            let rising = lfo_values(RISING, w, 1.0 / 64.0, 64);
+            for (k, (rising, falling)) in rising.iter().zip(&falling).enumerate() {
+                assert!((rising + falling).abs() < 1e-12, "width {w}, {k}/64");
+            }
+        }
+        let rising = lfo_values(RISING, 0.0, 1.0 / 64.0, 64);
+        for (k, value) in rising.iter().enumerate() {
+            let stated = -1.0 + 2.0 * k as f64 / 64.0;
+            assert!((value - stated).abs() < 1e-12, "{k}/64: {value}");
+        }
+    }
+
+    #[test]
+    fn each_lfo_shape_follows_its_law_at_widths_0_a_quarter_and_a_half() {
+        // (shape, width, phase in 64ths, value)
+        let mut stated = Vec::new();
+        for w in [0.0, 0.25, 0.5] {
+            for (k, value) in [(0, 0.0), (16, 1.0), (32, 0.0), (48, -1.0)] {
+                stated.push((SINE, w, k, value));
+            }
+        }
+        stated.extend([
+            (FALLING, 0.0, 0, 1.0),
+            (FALLING, 0.0, 16, 0.5),
+            (FALLING, 0.0, 48, -0.5),
+            (FALLING, 0.0, 63, -0.96875),
+            (FALLING, 0.25, 0, 1.0),
+            (FALLING, 0.25, 8, 2.0 / 3.0),
+            (FALLING, 0.25, 15, 0.375),
+            (FALLING, 0.25, 16, 1.0),
+            (FALLING, 0.25, 40, 0.0),
+            (FALLING, 0.25, 63, -23.0 / 24.0),
+            (FALLING, 0.5, 0, 1.0),
+            (FALLING, 0.5, 16, 0.0),
+            (FALLING, 0.5, 31, -0.9375),
+            (FALLING, 0.5, 32, 1.0),
+            (FALLING, 0.5, 48, 0.0),
+            (SQUARE, 0.0, 0, -1.0),
+            (SQUARE, 0.0, 32, -1.0),
+            (SQUARE, 0.25, 0, 1.0),
+            (SQUARE, 0.25, 15, 1.0),
+            (SQUARE, 0.25, 16, -1.0),
+            (SQUARE, 0.25, 63, -1.0),
+            (SQUARE, 0.5, 31, 1.0),
+            (SQUARE, 0.5, 32, -1.0),
+        ]);
+        for (shape, w, k, value) in stated {
+            let found = lfo_values(shape, w, 1.0 / 64.0, 64)[k];
+            assert!(
+                (found - value).abs() < 1e-6,
+                "shape {shape}, width {w}, {k}/64: {found}, stated {value}"
+            );
+        }
+    }
+
+    #[test]
+    fn logistic_figure_at_4r_3_5_is_the_maps_four_values() {
+        // a step every sample; width 0.25 is `4r` 3.5
+        let values = lfo_values(4, 0.25, LOGISTIC_STEP, 1004);
+        assert_eq!(values[..2], [0.5, 0.875], "from 0.5");
+        let mut figure: Vec<f64> = values[1000..].to_vec();
+        figure.sort_by(f64::total_cmp);
+        for (found, stated) in
+            figure
+                .iter()
+                .zip([0.382_819_7, 0.500_884_2, 0.826_940_7, 0.874_997_3])
+        {
+            assert!((found - stated).abs() < 1e-6, "{found}, stated {stated}");
+        }
+    }
+
+    #[test]
+    fn both_lfos_run_at_their_rates() {
+        let stated_hz = [0.0, 1.371_374, 4.623_413, 12.335_214, 30.0];
+        for (lfo, &rate) in LFO_RATES.iter().enumerate() {
+            for (&position, stated) in POSITIONS.iter().zip(stated_hz) {
+                let now = state(&[(rate, position)]).params;
+                let (hz, _) = lfo_motion(&now, lfo, 0.0, None);
+                assert!(
+                    (hz - stated).abs() <= 1e-6 * stated,
+                    "LFO {}, {position}: {hz} Hz",
+                    lfo + 1
+                );
+            }
+        }
+        // the module's phase moves by the rate over the device rate
+        for fs in RATES {
+            let mut module = Armida::new(&state(&[(LFO_RATES[1], 0.5)]), fs);
+            for _ in 0..fs as usize {
+                module.controls();
+            }
+            let error = (module.lfos[1].phase - stated_hz[2].fract()).abs();
+            assert!(error < 1e-6, "{fs} Hz: {error}");
+        }
+    }
+
+    #[test]
+    fn synced_rates_take_whole_sixteenths() {
+        for tempo_bpm in [60.0, 120.0, 180.0] {
+            let sixteenth_s = 15.0 / tempo_bpm;
+            for (lfo, &rate) in LFO_RATES.iter().enumerate() {
+                for &position in &POSITIONS[1..] {
+                    let now = state(&[(rate, position)]).params;
+                    let (free_hz, _) = lfo_motion(&now, lfo, 0.0, None);
+                    let (hz, _) = lfo_motion(&now, lfo, 0.0, Some(tempo_bpm));
+                    let synced = 1.0 / hz / sixteenth_s;
+                    let free = 1.0 / free_hz / sixteenth_s;
+                    assert!(
+                        (synced - free.floor().max(1.0)).abs() < 1e-9,
+                        "{tempo_bpm} BPM, LFO {}, {position}: {synced} sixteenths, free {free}",
+                        lfo + 1
+                    );
+                }
+            }
+        }
+        for (&position, stated) in POSITIONS[1..].iter().zip([1.6, 8.0, 8.0, 8.0]) {
+            let now = state(&[(LFO_RATES[0], position)]).params;
+            let (hz, _) = lfo_motion(&now, 0, 0.0, Some(120.0));
+            assert!((hz - stated).abs() < 1e-9, "{position}: {hz} Hz");
+        }
+        let (hz, _) = lfo_motion(&state(&[(LFO_RATES[0], 0.0)]).params, 0, 0.0, Some(120.0));
+        assert_eq!(hz, 0.0, "a still LFO stays still");
+        // the module takes the block's tempo
+        let fs = 48000.0;
+        let mut module = Armida::new(&state(&[(LFO_RATES[0], 0.5), (TEMPO_SYNC, 1.0)]), fs);
+        module.tempo_bpm = 60.0;
+        for _ in 0..fs as usize {
+            module.controls();
+        }
+        // 4 Hz: whole periods in a second
+        let phase = module.lfos[0].phase;
+        assert!(phase.min(1.0 - phase) < 1e-6, "{phase}");
+    }
+
+    #[test]
+    fn each_lfo_moves_the_others_rate_and_width_by_their_laws() {
+        let other = 0.6;
+        for lfo in 0..2 {
+            for (position, amount) in [(0.0, -1.0), (0.5, 0.0), (1.0, 1.0)] {
+                let now = state(&[
+                    (LFO_RATES[lfo], 0.5),
+                    (LFO_WIDTHS[lfo], 0.4),
+                    (LFO_RATE_ROUTES[lfo], position),
+                    (LFO_WIDTH_ROUTES[lfo], position),
+                ])
+                .params;
+                let (free_hz, _) =
+                    lfo_motion(&state(&[(LFO_RATES[lfo], 0.5)]).params, lfo, 0.0, None);
+                let (hz, width) = lfo_motion(&now, lfo, other, None);
+                let what = format!("LFO {} at {amount}", lfo + 1);
+                let stated_hz = free_hz * 4_f64.powf(amount * other);
+                assert!((hz / stated_hz - 1.0).abs() < 1e-6, "{what}: {hz} Hz");
+                let stated_width = f64::from(0.4_f32) / 2.0 + amount * other / 4.0;
+                assert!((width - stated_width).abs() < 1e-6, "{what}: width {width}");
+            }
+            // the width clamps to 0 … 0.5
+            for (position, stated) in [(1.0, 0.5), (0.0, 0.0)] {
+                let now = state(&[
+                    (LFO_WIDTHS[lfo], position),
+                    (LFO_WIDTH_ROUTES[lfo], position),
+                ])
+                .params;
+                let (_, width) = lfo_motion(&now, lfo, 1.0, None);
+                assert_eq!(width, stated, "LFO {} at {position}", lfo + 1);
+            }
         }
     }
 }
