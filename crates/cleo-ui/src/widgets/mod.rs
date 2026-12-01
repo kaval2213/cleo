@@ -69,6 +69,9 @@ const ECHO: f64 = 0.2;
 const FRAME: Duration = Duration::from_millis(33);
 /// A dB value at or below it reads as silence: the meters' repaint threshold.
 const SILENT_DB: f32 = -90.0;
+/// The positions a typed value is matched against on a continuous control whose module maps it
+/// by a curve.
+const TYPED_POSITIONS: usize = 1001;
 /// Enter value's field is at least this wide, over a narrower control.
 const TYPED_WIDTH: f32 = 72.0;
 const RACK_SCROLLED: &str = "rack scrolled";
@@ -765,7 +768,8 @@ fn parse_value(desc: &ParamDesc, strings: &Strings, text: &str) -> Option<f32> {
         }
     }
     let number = parse_number(text, desc.unit)? as f32;
-    if let (Some(shown), Some(count)) = (desc.shown, count(desc)) {
+    if let Some(shown) = desc.shown {
+        let count = count(desc).unwrap_or(TYPED_POSITIONS);
         let off = |value: f32| (shown(value) - number).abs();
         return (0..count)
             .map(|step| at_step(desc, step as f32, count))
@@ -1169,6 +1173,16 @@ mod tests {
             parse_value(&curved, &strings, "0.1"),
             Some(0.0),
             "the lowest"
+        );
+        let continuous = ParamDesc {
+            shown: Some(|position| 50.0 * position),
+            ..desc(0.0, 1.0, Steps::Continuous, Some(Unit::Percent))
+        };
+        assert_eq!(value_text(&strings, &continuous, 0.5), "25%");
+        assert_eq!(
+            parse_value(&continuous, &strings, "25%"),
+            Some(0.5),
+            "continuous, through the curve"
         );
     }
 

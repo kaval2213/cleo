@@ -2,11 +2,13 @@
 //! row, scrolled horizontally when wider than the rack.
 
 mod angelica;
+mod armida;
 mod astolfo;
 mod ferrau;
 mod rodomonte;
 
 use crate::editors::chord_steps::ChordSteps;
+use crate::editors::chord_view::ChordView;
 use crate::editors::note_roll::NoteRoll;
 use crate::editors::step_roll::StepRoll;
 use crate::keys;
@@ -33,6 +35,9 @@ pub(crate) struct Panels {
     step_rolls: HashMap<NodeId, StepRoll>,
     chord_steps: HashMap<NodeId, ChordSteps>,
     note_rolls: HashMap<NodeId, NoteRoll>,
+    chord_views: HashMap<NodeId, ChordView>,
+    /// Armida's shown pad page, by its index in the switch.
+    pad_pages: HashMap<NodeId, usize>,
     /// The modules whose bottom row is folded, while the song is open.
     folded: HashSet<NodeId>,
 }
@@ -52,6 +57,7 @@ pub(crate) fn panel(
             "ferrau" => ferrau::panel,
             "angelica" => angelica::panel,
             "astolfo" => astolfo::panel,
+            "armida" => armida::panel,
             _ => return false,
         };
     // Its own scope, so that the editors' ids differ between two modules' panels.
@@ -157,16 +163,23 @@ mod tests {
     use crate::state::UiState;
     use cleo_engine::{Engine, EngineSetup};
     use cleo_model::{FilePreferences, Model, Song};
-    use cleo_module::ModuleType;
+    use cleo_module::{ModuleType, ParamDesc};
     use cleo_modules::{MODULE_TYPES, ModuleState};
     use egui::{Role, vec2};
     use egui_kittest::Harness;
     use egui_kittest::kittest::{NodeT, Queryable};
 
     /// The types whose panel is drawn: not the test modules.
-    // shortcut: Armida's panel is a later step; drop its id here with it.
     fn with_panels() -> impl Iterator<Item = &'static &'static ModuleType> {
-        (MODULE_TYPES.iter()).filter(|t| (!t.id.starts_with("probe")) && (t.id != "armida"))
+        (MODULE_TYPES.iter()).filter(|t| !t.id.starts_with("probe"))
+    }
+
+    /// Whether the panel shows the parameter at first: not Armida's preset parameters, which
+    /// have no control, nor her pad pages but the first.
+    fn shown_at_first(module_type: &ModuleType, desc: &ParamDesc) -> bool {
+        let hidden_pages = super::armida::PAGES[1..].iter().flat_map(|(_, ids)| ids);
+        (module_type.id != "armida")
+            || ((desc.automated) && (!hidden_pages.into_iter().any(|&id| id == desc.id)))
     }
 
     /// A track of each module type with a panel, the rack `rack` points wide.
@@ -207,7 +220,7 @@ mod tests {
         let mut engine = None;
         let harness = harness(&mut engine, 1800.0);
         for module_type in with_panels() {
-            for desc in module_type.params {
+            for desc in (module_type.params.iter()).filter(|d| shown_at_first(module_type, d)) {
                 let control = crate::Strings::english().get(desc.name);
                 let named = |label: &str| {
                     label.starts_with(&format!("{} · ", module_type.id))

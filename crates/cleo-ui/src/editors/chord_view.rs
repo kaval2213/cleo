@@ -31,7 +31,7 @@ const STEP_WIDTHS: (f32, f32) = (4.0, 12.0);
 const EDGE: f32 = 6.0;
 
 /// What the panel keeps of its chord view between frames.
-pub struct ChordView {
+pub(crate) struct ChordView {
     /// In steps.
     scroll: Scroll,
     step: f32,
@@ -72,7 +72,7 @@ impl Default for ChordView {
 
 /// The chord view, `width` points wide, over `uid`'s current pattern, each change written
 /// through the model; whether a Shift+click asks for the pattern in the piano roll.
-pub fn show(
+pub(crate) fn show(
     ui: &mut Ui,
     strings: &Strings,
     view: &mut ChordView,

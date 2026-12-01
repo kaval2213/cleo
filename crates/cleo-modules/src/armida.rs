@@ -64,6 +64,21 @@ const fn pad(id: &'static str, name: &'static str, default: f32) -> ParamDesc {
     }
 }
 
+/// A pad page's axis showing its value in `unit`.
+const fn shown_pad(
+    id: &'static str,
+    name: &'static str,
+    default: f32,
+    unit: Unit,
+    shown: fn(f32) -> f32,
+) -> ParamDesc {
+    ParamDesc {
+        unit: Some(unit),
+        shown: Some(shown),
+        ..pad(id, name, default)
+    }
+}
+
 /// A knob of 128 positions over 0 to 1.
 const fn knob(id: &'static str, name: &'static str, default: f32) -> ParamDesc {
     ParamDesc {
@@ -168,18 +183,72 @@ pub(crate) static ARMIDA: ModuleType = ModuleType {
         switch("key-tracking", "armida-key-tracking", &OFF_ON),
         switch("tempo-sync", "armida-tempo-sync", &OFF_ON),
         // The pad pages, in the switch's order.
-        pad("mix-balance", "armida-mix-balance", 0.5),
-        pad("mix-noise", "armida-mix-noise", 0.0),
-        pad("osc2-fine", "armida-osc2-fine", 0.5),
-        pad("osc2-coarse", "armida-osc2-coarse", 0.5),
-        pad("amp-release", "armida-amp-release", 0.5),
-        pad("amp-attack", "armida-amp-attack", 0.5),
-        pad("lfo1-cutoff", "armida-lfo1-cutoff", 0.0),
-        pad("lfo1-pitch", "armida-lfo1-pitch", 0.0),
-        pad("osc1-shape", "armida-osc1-shape", 0.5),
-        pad("osc1-width", "armida-osc1-width", 0.5),
-        pad("osc2-shape", "armida-osc2-shape", 0.5),
-        pad("osc2-width", "armida-osc2-width", 0.5),
+        shown_pad(
+            "mix-balance",
+            "armida-mix-balance",
+            0.5,
+            Unit::Percent,
+            percent,
+        ),
+        shown_pad("mix-noise", "armida-mix-noise", 0.0, Unit::Db, noise_db),
+        shown_pad(
+            "osc2-fine",
+            "armida-osc2-fine",
+            0.5,
+            Unit::Cents,
+            fine_cents,
+        ),
+        shown_pad(
+            "osc2-coarse",
+            "armida-osc2-coarse",
+            0.5,
+            Unit::Semitones,
+            coarse_semitones,
+        ),
+        shown_pad("amp-release", "armida-amp-release", 0.5, Unit::Ms, time_ms),
+        shown_pad("amp-attack", "armida-amp-attack", 0.5, Unit::Ms, time_ms),
+        shown_pad(
+            "lfo1-cutoff",
+            "armida-lfo1-cutoff",
+            0.0,
+            Unit::Semitones,
+            lfo1_cutoff_semitones,
+        ),
+        shown_pad(
+            "lfo1-pitch",
+            "armida-lfo1-pitch",
+            0.0,
+            Unit::Semitones,
+            lfo1_pitch_semitones,
+        ),
+        shown_pad(
+            "osc1-shape",
+            "armida-osc1-shape",
+            0.5,
+            Unit::Percent,
+            percent,
+        ),
+        shown_pad(
+            "osc1-width",
+            "armida-osc1-width",
+            0.5,
+            Unit::Percent,
+            width_percent,
+        ),
+        shown_pad(
+            "osc2-shape",
+            "armida-osc2-shape",
+            0.5,
+            Unit::Percent,
+            percent,
+        ),
+        shown_pad(
+            "osc2-width",
+            "armida-osc2-width",
+            0.5,
+            Unit::Percent,
+            width_percent,
+        ),
         ParamDesc {
             unit: Some(Unit::Hz),
             shown: Some(cutoff_hz),
@@ -203,6 +272,42 @@ fn knob_hz(position: f64) -> f64 {
 
 fn cutoff_hz(position: f32) -> f32 {
     knob_hz(f64::from(position)) as f32
+}
+
+/// Osc 1's share, or a wave's shape as the pulse's share.
+fn percent(position: f32) -> f32 {
+    100.0 * position
+}
+
+fn noise_db(y: f32) -> f32 {
+    100.0 * (y - 1.0)
+}
+
+fn fine_cents(position: f32) -> f32 {
+    (1200.0 * fine(position).log2()) as f32
+}
+
+fn coarse_semitones(position: f32) -> f32 {
+    ((48.0 * f64::from(position.clamp(0.0, 1.0))).floor() - 24.0) as f32
+}
+
+fn time_ms(position: f32) -> f32 {
+    (1000.0 * time_s(position)) as f32
+}
+
+/// LFO 1's swing of the cutoff at its peaks, ±4 octaves at most.
+fn lfo1_cutoff_semitones(x: f32) -> f32 {
+    (48.0 * broken_line(&AMOUNT_POINTS, f64::from(x))) as f32
+}
+
+/// LFO 1's swing of both pitches at its peaks, ±2 octaves at most.
+fn lfo1_pitch_semitones(y: f32) -> f32 {
+    (24.0 * broken_line(&AMOUNT_POINTS, f64::from(y))) as f32
+}
+
+/// The width's share of the period, 0 to 50 %, before the bank's clamps.
+fn width_percent(y: f32) -> f32 {
+    50.0 * y
 }
 
 /// A chord's mode: the first three set its rows, Auto snaps an edit to the nearest chord type,
@@ -614,8 +719,7 @@ fn broken_line(points: &[(f64, f64)], x: f64) -> f64 {
 
 /// −24 to +24 semitones in 49 steps, as a frequency factor.
 fn coarse(position: f32) -> f64 {
-    let semitones = (48.0 * f64::from(position.clamp(0.0, 1.0))).floor() - 24.0;
-    (semitones / 12.0).exp2()
+    (f64::from(coarse_semitones(position)) / 12.0).exp2()
 }
 
 fn fine(position: f32) -> f64 {
@@ -2775,6 +2879,31 @@ mod tests {
             let c = filter_controls(&[(BELL_GAIN, position)]);
             assert!((c.bell_db - db).abs() < 1e-6, "{position}: {}", c.bell_db);
         }
+    }
+
+    #[test]
+    fn pad_axes_show_their_laws_at_both_ends() {
+        let cases = [
+            (MIX_BALANCE, [0.0, 100.0]),
+            (MIX_NOISE, [-100.0, 0.0]),
+            (OSC2_FINE, [-225.2, 199.3]),
+            (OSC2_COARSE, [-24.0, 24.0]),
+            (AMP_ATTACK, [3.0, 10002.0]),
+            (LFO1_CUTOFF, [0.0, 48.0]),
+            (LFO1_PITCH, [0.0, 24.0]),
+            (OSC1_SHAPE, [0.0, 100.0]),
+            (OSC2_WIDTH, [0.0, 50.0]),
+        ];
+        for (index, ends) in cases {
+            let desc = &ARMIDA.params[index];
+            let shown = desc.shown.expect("a value text");
+            for (position, end) in [0.0, 1.0].into_iter().zip(ends) {
+                let at = shown(position);
+                assert!((at - end).abs() < 0.1, "{} at {position}: {at}", desc.id);
+            }
+        }
+        assert_eq!(coarse_semitones(0.5), 0.0);
+        assert!(fine_cents(0.5).abs() < 1e-6);
     }
 
     #[test]
