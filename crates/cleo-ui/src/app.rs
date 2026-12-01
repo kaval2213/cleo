@@ -869,6 +869,8 @@ impl App {
                     self.piano_roll = PianoRoll::default();
                     self.key_strip = None;
                     self.assistant = None;
+                    // A new song's tracks take the old uids: no panel state carries over.
+                    self.rack = Rack::default();
                 }
                 Event::Exported(Exported::Stems(_)) => {
                     self.rendering = None;

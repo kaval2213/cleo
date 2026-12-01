@@ -104,6 +104,7 @@ fn main() -> eframe::Result {
     song.add(ModuleState::new("rodomonte").expect("Rodomonte"), "Bass");
     song.add(ModuleState::new("ferrau").expect("Ferrau"), "String bass");
     song.add(ModuleState::new("angelica").expect("Angelica"), "Chords");
+    song.add(ModuleState::new("astolfo").expect("Astolfo"), "Pad");
     let setup = EngineSetup {
         fs: 48000.0,
         max_block: BLOCK,

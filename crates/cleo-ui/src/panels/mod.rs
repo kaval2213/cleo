@@ -2,10 +2,12 @@
 //! row, scrolled horizontally when wider than the rack.
 
 mod angelica;
+mod astolfo;
 mod ferrau;
 mod rodomonte;
 
 use crate::editors::chord_steps::ChordSteps;
+use crate::editors::note_roll::NoteRoll;
 use crate::editors::step_roll::StepRoll;
 use crate::keys;
 use crate::strings::Strings;
@@ -16,7 +18,7 @@ use egui::{
     Align, Frame, Label, Layout, Role, ScrollArea, Sense, Shape, Stroke, TextWrapMode, Ui,
     UiBuilder, pos2, vec2,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// A knob's column, its label wrapping under it.
 const KNOB_COLUMN: f32 = 56.0;
@@ -30,6 +32,9 @@ const PICTURE: egui::Vec2 = vec2(40.0, 16.0);
 pub(crate) struct Panels {
     step_rolls: HashMap<NodeId, StepRoll>,
     chord_steps: HashMap<NodeId, ChordSteps>,
+    note_rolls: HashMap<NodeId, NoteRoll>,
+    /// The modules whose bottom row is folded, while the song is open.
+    folded: HashSet<NodeId>,
 }
 
 /// The module's panel by its type's id, a type without one drawing nothing; whether a
@@ -46,6 +51,7 @@ pub(crate) fn panel(
             "rodomonte" => rodomonte::panel,
             "ferrau" => ferrau::panel,
             "angelica" => angelica::panel,
+            "astolfo" => astolfo::panel,
             _ => return false,
         };
     // Its own scope, so that the editors' ids differ between two modules' panels.
@@ -149,9 +155,8 @@ mod tests {
     use egui_kittest::kittest::{NodeT, Queryable};
 
     /// The types whose panel is drawn: not the test modules.
-    // shortcut: Astolfo's panel is a later step; drop its id here with it.
     fn with_panels() -> impl Iterator<Item = &'static &'static ModuleType> {
-        (MODULE_TYPES.iter()).filter(|t| (!t.id.starts_with("probe")) && (t.id != "astolfo"))
+        (MODULE_TYPES.iter()).filter(|t| !t.id.starts_with("probe"))
     }
 
     /// A track of each module type with a panel, the rack `rack` points wide.
