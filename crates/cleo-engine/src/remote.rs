@@ -9,7 +9,7 @@ use crate::sequence::Sequence;
 use crate::strip::{StripControl, StripValues};
 use crate::sync::{SyncMode, SyncOut, Synchroniser};
 use crate::tap::{self, Tap, TapId, TapPoint, TapRings};
-use crate::track::{MuteScore, PatternScore};
+use crate::track::{MuteScore, PatternPresets, PatternScore};
 use crate::transport::{Timeline, TransportValues};
 use cleo_module::{Midi, Module, ModuleType};
 use rtrb::{Consumer, Producer, PushError, RingBuffer};
@@ -102,6 +102,11 @@ pub enum Command {
         node: NodeId,
         sequences: Box<[Sequence]>,
     },
+    /// What each pattern recalls as it starts: Play, a locate, a selection, a score entry.
+    PatternPresets {
+        node: NodeId,
+        presets: Box<PatternPresets>,
+    },
     /// Plays at once while stopped, from the next bar start while playing.
     SelectPattern {
         node: NodeId,
@@ -191,6 +196,7 @@ pub(crate) enum Garbage {
     Plugs(Box<[usize]>),
     Timeline(Box<Timeline>),
     PatternScore(Box<PatternScore>),
+    PatternPresets(Box<PatternPresets>),
     BeatricePatterns(Box<ChordPatterns>),
     MuteScore(Box<MuteScore>),
     Sequences(Box<[Sequence]>),
@@ -425,6 +431,7 @@ impl Remote {
                 Garbage::Plugs(plugs) => drop(plugs),
                 Garbage::Timeline(timeline) => drop(timeline),
                 Garbage::PatternScore(score) => drop(score),
+                Garbage::PatternPresets(presets) => drop(presets),
                 Garbage::BeatricePatterns(patterns) => drop(patterns),
                 Garbage::MuteScore(score) => drop(score),
                 Garbage::Sequences(sequences) => drop(sequences),

@@ -968,21 +968,22 @@ impl Engine {
                 let replaced = self.playhead.set_timeline(timeline);
                 self.discard(Garbage::Timeline(replaced));
             }
-            Command::PatternScore { node, mut score } => {
-                if let Some(i) = self.find(node) {
-                    std::mem::swap(&mut self.nodes[i].track.patterns.score, &mut score);
-                }
-                self.discard(Garbage::PatternScore(score));
+            Command::PatternScore { node, score } => {
+                self.replace(node, score, Garbage::PatternScore, |track| {
+                    &mut track.patterns.score
+                });
+            }
+            Command::PatternPresets { node, presets } => {
+                self.replace(node, presets, Garbage::PatternPresets, |track| {
+                    &mut track.presets
+                });
             }
             Command::BeatricePatterns(patterns) => self.set_beatrice_patterns(patterns),
             Command::BeatriceScore(score) => self.set_beatrice_score(score),
             Command::SelectBeatricePattern(pattern) => self.select_beatrice_pattern(pattern),
             Command::Follow { node, on } => self.follow(node, on),
-            Command::MuteScore { node, mut score } => {
-                if let Some(i) = self.find(node) {
-                    std::mem::swap(&mut self.nodes[i].track.mutes, &mut score);
-                }
-                self.discard(Garbage::MuteScore(score));
+            Command::MuteScore { node, score } => {
+                self.replace(node, score, Garbage::MuteScore, |track| &mut track.mutes);
             }
             Command::Sequences {
                 node,
@@ -1026,6 +1027,21 @@ impl Engine {
             Command::SelectPattern { node, pattern } => self.select_pattern(node, pattern),
             Command::Edit { node, edit } => self.edit(node, edit),
         }
+    }
+
+    /// The node's track's field becomes `new`; the old value, or `new` for a missing node, goes
+    /// back as garbage.
+    fn replace<T>(
+        &mut self,
+        node: NodeId,
+        mut new: T,
+        garbage: fn(T) -> Garbage,
+        field: fn(&mut Track) -> &mut T,
+    ) {
+        if let Some(i) = self.find(node) {
+            std::mem::swap(field(&mut self.nodes[i].track), &mut new);
+        }
+        self.discard(garbage(new));
     }
 
     fn select_pattern(&mut self, node: NodeId, pattern: u8) {
@@ -2052,6 +2068,66 @@ pub(crate) mod tests {
             patterns_heard(&heard).last(),
             Some(&(stopped_at, 7, 0)),
             "at once while stopped"
+        );
+    }
+
+    static LINKED: ModuleType = ModuleType {
+        id: "linked",
+        uses_patterns: true,
+        ..AUTOMATED
+    };
+
+    #[test]
+    fn a_starting_pattern_recalls_its_values_before_its_event() {
+        let (mut engine, mut remote) = engine(0, 2);
+        let heard = recorder(&mut remote, 0, &LINKED);
+        tempo(&mut remote, 120);
+        let mut presets: Box<crate::PatternPresets> =
+            Box::new(std::array::from_fn(|_| Box::default()));
+        presets[3] = Box::new([(0, 10.0)]);
+        remote.send(Command::PatternPresets {
+            node: NodeId(0),
+            presets,
+        });
+        let mut score = Box::new([None; crate::BARS]);
+        score[0] = Some(3);
+        score[1] = Some(5);
+        score[2] = Some(3);
+        remote.send(Command::PatternScore {
+            node: NodeId(0),
+            score,
+        });
+        remote.send(Command::Play);
+        run(&mut engine, 0.0, 4 * BAR - BLOCK);
+        assert_eq!(
+            params_heard(&heard),
+            [(0, 10.0), (2 * BAR, 10.0)],
+            "at Play and at its entry; not at the unlinked 5 nor where 3 plays on",
+        );
+        let at_entry: Vec<_> = (heard.lock().expect("the engine holds no lock").iter())
+            .filter(|&&(frame, _)| frame == 2 * BAR)
+            .map(|&(_, kind)| kind)
+            .take(2)
+            .collect();
+        assert_eq!(
+            at_entry,
+            [
+                EventKind::Param {
+                    index: 0,
+                    value: 10.0
+                },
+                EventKind::Pattern { index: 3, since: 0 },
+            ],
+        );
+        let recalled: Vec<_> = (remote.recorded())
+            .filter(|recorded| matches!(recorded, Recorded::Recalled { .. }))
+            .collect();
+        assert_eq!(
+            recalled,
+            [Recorded::Recalled {
+                node: NodeId(0),
+                pattern: 3,
+            }; 2],
         );
     }
 

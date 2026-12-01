@@ -33,5 +33,5 @@ pub use sequence::{SeqEvent, SeqKind, Sequence};
 pub use strip::{Band, StripControl, StripSettings, StripValues};
 pub use sync::{SyncMessage, SyncMode, SyncOut};
 pub use tap::{Beat, CHUNK, Chunk, TapId, TapPoint, TapRings};
-pub use track::{MuteScore, PatternScore};
+pub use track::{MuteScore, PatternPresets, PatternScore};
 pub use transport::{BARS, TEMPO, Tick, Timeline, TransportValues};

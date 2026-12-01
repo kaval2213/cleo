@@ -5,6 +5,7 @@ use crate::panels::{self, Panels};
 use crate::strings::Strings;
 use crate::theme;
 use crate::widgets::{self, ModuleDrag};
+use crate::{keys, mixer};
 use cleo_engine::NodeId;
 use cleo_model::Model;
 use cleo_model::clipboard::Owner;
@@ -107,12 +108,27 @@ pub(crate) fn show(
     asked
 }
 
-/// The name field and the preset chooser; the file dialog's mode the chooser asks for.
+/// The name field, Astolfo's Link and the preset chooser; the file dialog's mode the chooser
+/// asks for.
 fn header(ui: &mut Ui, model: &mut Model, strings: &Strings, uid: NodeId) -> Option<Mode> {
     let layout = Layout::right_to_left(Align::Center);
     let size = vec2(ui.available_width(), HEADER);
     let shown = ui.allocate_ui_with_layout(size, layout, |ui| {
         let (_, file) = widgets::preset_chooser(ui, model, strings, uid);
+        let track = model.song().track(uid);
+        if track.module.module_type().id == "astolfo" {
+            let linked = track.linked();
+            let label = format!("{} · {}", track.name, strings.get(keys::PRESET_LINK_LABEL));
+            let text = strings.get(keys::PRESET_LINK);
+            let clicked = ui
+                .add_enabled_ui(track.preset.is_some(), |ui| {
+                    mixer::toggle(ui, linked, &text, label)
+                })
+                .inner;
+            if clicked {
+                model.set_pattern_link(uid, !linked);
+            }
+        }
         ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
             widgets::name_field(ui, model, strings, uid);
         });

@@ -337,6 +337,11 @@ impl Model {
                         scores.push(node);
                     }
                 }
+                Recorded::Recalled { node, pattern } => {
+                    if let Some(track) = track_mut(&mut self.song, node) {
+                        recalled(track, pattern);
+                    }
+                }
                 Recorded::Beatrice { bar, pattern } => {
                     self.song.beatrice.score[usize::from(bar)] = Some(pattern);
                     beatrice_score = true;
@@ -1365,15 +1370,19 @@ impl Model {
 
     /// Sets the preset's values (an id the module lacks is ignored); not an undo step.
     pub fn select_preset(&mut self, uid: NodeId, id: PresetId) {
-        let track = self.song.track(uid);
-        let params = track.module.module_type().params;
-        let values: Vec<(usize, f32)> = (track.preset_of(id).values.iter())
-            .filter_map(|(id, &value)| Some((params.iter().position(|desc| desc.id == id)?, value)))
-            .collect();
-        for (index, value) in values {
+        for (index, value) in self.song.track(uid).preset_values(id) {
             self.set_param(uid, index, value);
         }
         self.song.track_mut(uid).preset = Some(id);
+        self.edits += 1;
+    }
+
+    /// Link: whether the current pattern recalls the selected preset as it starts; not an undo
+    /// step.
+    pub fn set_pattern_link(&mut self, uid: NodeId, on: bool) {
+        let track = self.song.track_mut(uid);
+        track.pattern_presets[usize::from(track.pattern)] = track.preset.filter(|_| on);
+        send_pattern_presets(&mut self.remote, self.song.track(uid));
         self.edits += 1;
     }
 
@@ -1397,17 +1406,23 @@ impl Model {
         self.edits += 1;
     }
 
-    /// Deleting the selected user preset leaves none selected; the values stay.
+    /// Deleting the selected user preset leaves none selected, and the patterns linked to it
+    /// none; the values stay.
     pub fn delete_preset(&mut self, uid: NodeId, index: usize) {
         let track = self.song.track_mut(uid);
         track.presets.remove(index);
-        track.preset = match track.preset {
+        let after_delete = |preset: Option<PresetId>| match preset {
             Some(PresetId::User(selected)) if selected == index => None,
             Some(PresetId::User(selected)) if selected > index => {
                 Some(PresetId::User(selected - 1))
             }
             selected => selected,
         };
+        track.preset = after_delete(track.preset);
+        for preset in &mut *track.pattern_presets {
+            *preset = after_delete(*preset);
+        }
+        send_pattern_presets(&mut self.remote, self.song.track(uid));
         self.edits += 1;
     }
 
@@ -1744,6 +1759,18 @@ fn write_lanes(
 }
 
 /// What the track view's bars hold, but the lanes.
+/// The engine recalled the pattern's linked preset: the song takes its values and selects it,
+/// not an edit, as playing is none.
+fn recalled(track: &mut Track, pattern: u8) {
+    let Some(id) = track.pattern_presets[usize::from(pattern)] else {
+        return;
+    };
+    for (index, value) in track.preset_values(id) {
+        track.module.set_param(index, value);
+    }
+    track.preset = Some(id);
+}
+
 fn send_track_bars(remote: &mut Remote, track: &Track) {
     let node = track.uid;
     remote.send(Command::PatternScore {
@@ -1828,6 +1855,7 @@ fn send_track(remote: &mut Remote, song: &Song, track: &Track) {
         node,
         score: track.pattern_score.clone(),
     });
+    send_pattern_presets(remote, track);
     remote.send(Command::SelectPattern {
         node,
         pattern: track.pattern,
@@ -1843,6 +1871,22 @@ fn send_track(remote: &mut Remote, song: &Song, track: &Track) {
     remote.send(Command::Sequences {
         node,
         sequences: track.sequences.clone().into_boxed_slice(),
+    });
+}
+
+/// Each pattern's linked preset as the parameter values it recalls.
+fn send_pattern_presets(remote: &mut Remote, track: &Track) {
+    let presets = (track.pattern_presets.iter())
+        .map(|preset| {
+            let values = preset.map_or_else(Vec::new, |id| track.preset_values(id));
+            (values.into_iter())
+                .map(|(index, value)| (index as u16, value))
+                .collect()
+        })
+        .collect::<Vec<_>>();
+    remote.send(Command::PatternPresets {
+        node: track.uid,
+        presets: Box::new(presets.try_into().expect("a preset slot a pattern")),
     });
 }
 
@@ -2519,6 +2563,38 @@ mod tests {
             [0.25, 2.0],
             "a value the preset lacks stays",
         );
+    }
+
+    #[test]
+    fn a_linked_pattern_recalls_its_preset_as_it_starts() {
+        let (mut song, uid) = song(100);
+        let track = song.track_mut(uid);
+        track.pattern = 2;
+        track.pattern_presets[2] = Some(PresetId::Factory(1));
+        let (mut model, mut engine) = Model::new(song, setup());
+        run(&mut model, &mut engine, RENDER_BLOCK);
+        model.drain_recorded();
+        let track = model.song().track(uid);
+        assert_eq!(track.module.params(), [1.0, 2.0]);
+        assert_eq!(track.preset, Some(PresetId::Factory(1)));
+        assert!(track.linked());
+        assert!(!model.modified(), "playing is no edit");
+        let values = model.values(StripId::Node(uid)).unwrap();
+        assert_eq!((values.param(0), values.param(1)), (1.0, 2.0));
+
+        model.set_pattern_link(uid, false);
+        assert!(!model.song().track(uid).linked());
+        assert!(model.modified());
+        assert_eq!(model.undo_name(), None, "not an undo step");
+        model.save_user_preset(uid, "A");
+        model.save_user_preset(uid, "B");
+        model.set_pattern_link(uid, true);
+        let slot = |model: &Model| model.song().track(uid).pattern_presets[2];
+        assert_eq!(slot(&model), Some(PresetId::User(1)));
+        model.delete_preset(uid, 0);
+        assert_eq!(slot(&model), Some(PresetId::User(0)), "follows its preset");
+        model.delete_preset(uid, 0);
+        assert_eq!(slot(&model), None);
     }
 
     #[test]

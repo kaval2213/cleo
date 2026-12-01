@@ -357,6 +357,8 @@ keys! {
     PRESET_SAVE_FILE = "preset-save-file",
     PRESET_LOAD_FILE = "preset-load-file",
     PRESET_NAME = "preset-name",
+    PRESET_LINK = "preset-link",
+    PRESET_LINK_LABEL = "preset-link-label",
     NAME_FIELD = "name-field",
     SCOPE_TITLE = "scope-title",
     SCOPE_MASTER = "scope-master",

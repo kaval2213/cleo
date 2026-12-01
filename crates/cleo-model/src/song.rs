@@ -3,7 +3,7 @@ use cleo_engine::{
     BARS, Control, Lane, MuteScore, NodeId, PatternScore, SendSettings, Sequence, StripId,
     StripSettings, Timeline,
 };
-use cleo_modules::{ModuleState, PatternNote};
+use cleo_modules::{ModuleState, PATTERNS, PatternNote};
 use std::collections::BTreeMap;
 use std::ops::RangeInclusive;
 
@@ -78,6 +78,8 @@ pub struct Track {
     pub presets: Vec<Preset>,
     /// The preset last selected, which the preset chooser names.
     pub preset: Option<PresetId>,
+    /// Per pattern the preset it recalls as it starts (Link).
+    pub pattern_presets: Box<[Option<PresetId>; PATTERNS as usize]>,
     /// Whether the module takes Beatrice's chords; the engine ignores it for a type that cannot.
     pub follow: bool,
 }
@@ -109,6 +111,19 @@ impl Track {
             })
             .collect();
         Some((notes.keys(), in_bar))
+    }
+
+    /// Whether the current pattern recalls the selected preset.
+    pub fn linked(&self) -> bool {
+        self.preset.is_some() && (self.pattern_presets[usize::from(self.pattern)] == self.preset)
+    }
+
+    /// The preset's values by parameter index; an id the module lacks is ignored.
+    pub fn preset_values(&self, id: PresetId) -> Vec<(usize, f32)> {
+        let params = self.module.module_type().params;
+        (self.preset_of(id).values.iter())
+            .filter_map(|(id, &value)| Some((params.iter().position(|desc| desc.id == id)?, value)))
+            .collect()
     }
 
     /// A factory preset as a user preset holds it.
@@ -288,6 +303,7 @@ impl Song {
             sequences: Vec::new(),
             presets: Vec::new(),
             preset: None,
+            pattern_presets: Box::new([None; PATTERNS as usize]),
             follow: false,
         });
         uid

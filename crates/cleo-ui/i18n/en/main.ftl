@@ -273,6 +273,8 @@ preset-delete = Delete
 preset-save-file = Save preset file…
 preset-load-file = Load preset file…
 preset-name = Preset name
+preset-link = Link
+preset-link-label = Recall the preset as the pattern starts
 name-field = Module name
 
 ## Scope

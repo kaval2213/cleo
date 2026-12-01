@@ -186,7 +186,7 @@ mod tests {
     use crate::app::tests::model;
     use crate::state::UiState;
     use cleo_engine::{Control, Engine, NodeId, StripId};
-    use cleo_model::{FilePreferences, LearnedControl};
+    use cleo_model::{FilePreferences, LearnedControl, PresetId};
     use cleo_modules::{ModuleState, Note, NotePattern, Pattern};
     use egui::{Role, vec2};
     use egui_kittest::Harness;
@@ -267,6 +267,33 @@ mod tests {
         let after = harness.state_mut().model_mut().song().track(uid);
         assert_eq!(after.module.params(), before.module.params());
         assert_eq!(after.learned, before.learned);
+    }
+
+    #[test]
+    fn link_ties_the_selected_preset_to_the_current_pattern() {
+        let mut engine = None;
+        let mut harness = harness(&mut engine);
+        let uid = pad(&mut harness);
+        let link = "Pad · Recall the preset as the pattern starts";
+        click(&mut harness, link);
+        let slot = |harness: &mut Harness<'static, App>| {
+            harness
+                .state_mut()
+                .model_mut()
+                .song()
+                .track(uid)
+                .pattern_presets[0]
+        };
+        assert_eq!(slot(&mut harness), None, "no preset to link");
+        harness
+            .state_mut()
+            .model_mut()
+            .save_user_preset(uid, "Mine");
+        harness.run();
+        click(&mut harness, link);
+        assert_eq!(slot(&mut harness), Some(PresetId::User(0)));
+        click(&mut harness, link);
+        assert_eq!(slot(&mut harness), None);
     }
 
     /// The sliders whose label ends with the control's name.

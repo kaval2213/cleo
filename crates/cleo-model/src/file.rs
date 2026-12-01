@@ -171,6 +171,8 @@ struct TrackFile<S> {
     presets: Vec<PresetFile>,
     /// `factory:` or `user:` and its index.
     preset: Option<String>,
+    /// Per pattern its linked preset, named as `preset`.
+    pattern_presets: BTreeMap<u8, String>,
     follow: bool,
     state: S,
 }
@@ -203,6 +205,7 @@ impl<S: Default> Default for TrackFile<S> {
             sequences: Vec::new(),
             presets: Vec::new(),
             preset: None,
+            pattern_presets: BTreeMap::new(),
             follow: false,
             state: S::default(),
         }
@@ -644,8 +647,11 @@ fn fill_track(track: &mut Track, file: &TrackFile<StateIn>) {
             values: preset.values.clone(),
         })
         .collect();
-    track.preset = (file.preset.as_deref())
-        .and_then(|name| preset_id(name, module.presets.len(), track.presets.len()));
+    let preset = |name: &str| preset_id(name, module.presets.len(), track.presets.len());
+    track.preset = file.preset.as_deref().and_then(preset);
+    for (pattern, name) in file.pattern_presets.range(..PATTERNS) {
+        track.pattern_presets[usize::from(*pattern)] = preset(name);
+    }
     track.follow = file.follow;
 }
 
@@ -658,6 +664,13 @@ fn preset_id(name: &str, factory: usize, user: usize) -> Option<PresetId> {
             (name.strip_prefix(USER)?, user, PresetId::User)
         };
     index.parse().ok().filter(|&index| index < count).map(id)
+}
+
+fn preset_name(preset: PresetId) -> String {
+    match preset {
+        PresetId::Factory(index) => format!("{FACTORY}{index}"),
+        PresetId::User(index) => format!("{USER}{index}"),
+    }
 }
 
 fn track_file(track: &Track) -> TrackFile<StateOut<'_>> {
@@ -704,10 +717,11 @@ fn track_file(track: &Track) -> TrackFile<StateOut<'_>> {
                 values: preset.values.clone(),
             })
             .collect(),
-        preset: track.preset.map(|preset| match preset {
-            PresetId::Factory(index) => format!("{FACTORY}{index}"),
-            PresetId::User(index) => format!("{USER}{index}"),
-        }),
+        preset: track.preset.map(preset_name),
+        pattern_presets: (0..PATTERNS)
+            .zip(track.pattern_presets.iter())
+            .filter_map(|(pattern, preset)| Some((pattern, preset_name((*preset)?))))
+            .collect(),
         follow: track.follow,
         state: StateOut {
             params: (module.params.iter())
@@ -1143,8 +1157,10 @@ pub(crate) mod tests {
     #[test]
     fn song_round_trip_gives_the_same_ron() {
         let mut song = full_song();
-        // Not in `full_song`: the version 1 fixture has no `follow`.
+        // Not in `full_song`: the version 1 fixture has neither.
         song.tracks[1].follow = true;
+        song.tracks[1].pattern_presets[7] = Some(PresetId::User(0));
+        song.tracks[1].pattern_presets[63] = Some(PresetId::Factory(1));
         let text = song_to_ron(&song, &BTreeMap::new());
         let (read, unknown) = read(&text);
         assert_eq!(unknown, Vec::<String>::new());

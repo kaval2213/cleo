@@ -10,7 +10,7 @@ use std::sync::atomic::Ordering::Relaxed;
 pub(crate) const RECORDED: usize = 65536;
 
 /// What the engine tells the model: an entry recording writes into the song, which the model
-/// writes, a learned CC's value, or the controller learning waited for.
+/// writes, a learned CC's value, a recalled preset, or the controller learning waited for.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Recorded {
     /// A control lane's entry; a module parameter's lane is a node's.
@@ -23,6 +23,8 @@ pub enum Recorded {
     },
     /// A pattern score's entry.
     Pattern { node: NodeId, bar: u16, pattern: u8 },
+    /// The pattern that started recalled its linked values; the song takes its preset.
+    Recalled { node: NodeId, pattern: u8 },
     /// An entry of Beatrice's pattern score.
     Beatrice { bar: u16, pattern: u8 },
     /// A channel message of MIDI input a track took, at its song position; `tick` is in the bar,

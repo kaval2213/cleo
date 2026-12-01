@@ -13,6 +13,8 @@ pub(crate) const UI_ROOM: usize = 64;
 pub type PatternScore = [Option<u8>; BARS];
 /// Per bar whether the track is silent.
 pub type MuteScore = [bool; BARS];
+/// Per pattern the parameter values it recalls as it starts, by index; empty recalls none.
+pub type PatternPresets = [Box<[(u16, f32)]>; 64];
 
 /// What happened to the transport since the last block, for every track alike.
 #[derive(Clone, Copy, Debug, Default)]
@@ -106,6 +108,11 @@ impl Patterns {
         selected || (bar.is_multiple_of(4) && self.score[usize::from(bar)].is_none())
     }
 
+    /// Whether the playing pattern started at `bar`.
+    pub(crate) fn started(&self, bar: u16) -> bool {
+        self.entry == bar
+    }
+
     pub(crate) fn take_announce(&mut self) -> bool {
         std::mem::take(&mut self.announce)
     }
@@ -142,6 +149,7 @@ pub(crate) struct Track {
     values: Box<[u8]>,
     pub(crate) strip_lanes: StripLanes,
     pub(crate) patterns: Patterns,
+    pub(crate) presets: Box<PatternPresets>,
     pub(crate) mutes: Box<MuteScore>,
     pub(crate) sequences: Sequences,
     /// Built with room for every event a block can have, so pushing never allocates.
@@ -176,13 +184,14 @@ impl Track {
                 .collect(),
             strip_lanes: StripLanes::new(fs, max_ticks),
             patterns: Patterns::new(),
+            presets: Box::new(std::array::from_fn(|_| Box::default())),
             mutes: Box::new([false; BARS]),
             sequences: Sequences::new(),
-            // Per sixteenth a pattern, a chord, a step and the parameters' lane entries, the
-            // first sixteenth's, play, stop and Follow off's chord, the UI's values and messages;
-            // then the sequences' events and the MIDI input.
+            // Per sixteenth a pattern with its recalled values, a chord, a step and the
+            // parameters' lane entries, the first sixteenth's, play, stop and Follow off's chord,
+            // the UI's values and messages; then the sequences' events and the MIDI input.
             events: Vec::with_capacity(
-                (3 + params.len()) * (max_ticks + 1)
+                (3 + 2 * params.len()) * (max_ticks + 1)
                     + 3
                     + params.len()
                     + UI_ROOM
@@ -190,8 +199,8 @@ impl Track {
                     + midi::ROOM,
             ),
             held_input: HeldInput::default(),
-            // Per sixteenth a pattern and the parameters.
-            recorded: Vec::with_capacity((1 + params.len()) * (max_ticks + 1)),
+            // Per sixteenth a pattern, its recall and the parameters.
+            recorded: Vec::with_capacity((2 + params.len()) * (max_ticks + 1)),
         }
     }
 
@@ -287,6 +296,7 @@ impl Track {
             }
         }
         if self.patterns.take_announce() && self.uses_patterns {
+            self.recall(0);
             push(&mut self.events, 0, self.patterns.event(transport.bar));
         }
         let mut next_chord = 0;
@@ -332,11 +342,32 @@ impl Track {
     fn bar_start(&mut self, frame: usize, bar: u16, recording: bool) {
         let selected = self.patterns.bar_start(bar);
         if self.uses_patterns {
+            if self.patterns.started(bar) {
+                self.recall(frame);
+            }
             push(&mut self.events, frame, self.patterns.event(bar));
         }
         if recording {
             self.record_pattern(bar, selected);
         }
+    }
+
+    /// The playing pattern's linked values at `frame`, before its pattern event.
+    fn recall(&mut self, frame: usize) {
+        let pattern = self.patterns.playing();
+        let values = &self.presets[usize::from(pattern)];
+        if values.is_empty() {
+            return;
+        }
+        for &(index, value) in values {
+            let i = usize::from(index);
+            self.values[i] = self.params[i].to_midi(value);
+            push(&mut self.events, frame, EventKind::Param { index, value });
+        }
+        self.record(Recorded::Recalled {
+            node: self.id,
+            pattern,
+        });
     }
 
     fn record_pattern(&mut self, bar: u16, selected: bool) {
