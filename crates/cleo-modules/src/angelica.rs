@@ -229,15 +229,17 @@ impl BankOscillator {
         }
     }
 
+    /// `sync` restarts its period, as [`Blep::tick`]'s.
     pub(crate) fn tick(
         &mut self,
         table: &BlepTable,
         increment: f64,
         width: f64,
         shape: f32,
+        sync: Option<f64>,
     ) -> f32 {
         let width = bank_width(width, shape);
-        let (high, saw) = self.waves.tick(table, increment, width);
+        let (high, saw) = self.waves.tick(table, increment, width, sync);
         // Rodomonte's waves fall by `2 + 4 width` and swing ±1; the bank's fall by
         // `1 / (1 − width)` and swing 1.
         let saw = saw / ((1.0 - width) * (2.0 + 4.0 * width)) as f32;
@@ -542,7 +544,7 @@ impl Angelica {
                 idle &= voice.envelope.is_idle();
                 for (oscillator, &increment) in voice.oscillators.iter_mut().zip(&voice.increments)
                 {
-                    sum += level * oscillator.tick(&self.table, increment, width, shape);
+                    sum += level * oscillator.tick(&self.table, increment, width, shape, None);
                 }
             }
             let x = self.roll_off.tick(sum);
@@ -577,6 +579,7 @@ impl Module for Angelica {
                 } => self.play_step(usize::from(sixteenth) % STEPS),
                 EventKind::Pattern { index, .. } => self.playing = index,
                 EventKind::Chord(chord) => {
+                    let chord = chord.unwrap_or_default();
                     self.root = chord.key.min(11) + if chord.octave { 12 } else { 0 };
                     self.minor = chord.minor;
                 }
@@ -634,7 +637,7 @@ mod tests {
         let table = BlepTable::new();
         let mut oscillator = BankOscillator::at_phase(0.0);
         (0..skip + len)
-            .map(|_| oscillator.tick(&table, hz / fs, width, shape))
+            .map(|_| oscillator.tick(&table, hz / fs, width, shape, None))
             .skip(skip)
             .collect()
     }
@@ -891,11 +894,11 @@ mod tests {
     #[test]
     fn minor_scale_only_under_a_minor_chord() {
         let chord = |key, minor| {
-            EventKind::Chord(Chord {
+            EventKind::Chord(Some(Chord {
                 key,
                 minor,
                 octave: false,
-            })
+            }))
         };
         let cases = [
             (None, [60.0, 64.0, 67.0]),

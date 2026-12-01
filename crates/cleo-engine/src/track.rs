@@ -286,7 +286,7 @@ impl Track {
             push(&mut self.events, 0, EventKind::Midi(midi));
         }
         if self.following == Following::Ending {
-            push(&mut self.events, 0, EventKind::Chord(Chord::default()));
+            push(&mut self.events, 0, EventKind::Chord(None));
             self.following = Following::Off;
         }
         if transport.playing && cues.start {
@@ -386,7 +386,7 @@ impl Track {
             && (at <= frame)
         {
             if self.following == Following::On {
-                push(&mut self.events, at, EventKind::Chord(chord));
+                push(&mut self.events, at, EventKind::Chord(Some(chord)));
             }
             *next += 1;
         }

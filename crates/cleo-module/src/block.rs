@@ -101,7 +101,8 @@ pub enum EventKind {
         index: u8,
         since: u16,
     },
-    Chord(Chord),
+    /// Beatrice's chord, or `None` once the track stops following her.
+    Chord(Option<Chord>),
     Play,
     Stop,
 }

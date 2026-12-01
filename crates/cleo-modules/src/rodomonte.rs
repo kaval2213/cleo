@@ -363,10 +363,17 @@ impl Oscillator {
         }
     }
 
-    /// The pulse and the saw; `width` lies in 0 to 0.5.
-    pub(crate) fn tick(&mut self, table: &BlepTable, increment: f64, width: f64) -> (f32, f32) {
-        let saw = self.saw.tick(table, increment, Wave::Saw, None);
-        let high = self.pulse.tick(table, increment, Wave::Pulse(width), None);
+    /// The pulse and the saw; `width` lies in 0 to 0.5. `sync` restarts both, as
+    /// [`Blep::tick`]'s.
+    pub(crate) fn tick(
+        &mut self,
+        table: &BlepTable,
+        increment: f64,
+        width: f64,
+        sync: Option<f64>,
+    ) -> (f32, f32) {
+        let saw = self.saw.tick(table, increment, Wave::Saw, sync);
+        let high = self.pulse.tick(table, increment, Wave::Pulse(width), sync);
         let high = high - (2.0 * width - 1.0) as f32;
         // The rising saw and the pulse at its width, both of mean 0, sum to the two ramps.
         (
@@ -567,7 +574,7 @@ impl Rodomonte {
             self.key = self.glide.tick();
             let hz = key_hz(self.key);
             let width = width(self.width.tick(), hz);
-            let (high, saw) = self.oscillator.tick(&self.table, hz / self.fs, width);
+            let (high, saw) = self.oscillator.tick(&self.table, hz / self.fs, width, None);
             let wave = if pulse { high } else { saw };
             let velocity = self.velocity.tick();
             let amp = self.amp.tick(&self.amp_rates, self.gate);
@@ -605,6 +612,7 @@ impl Module for Rodomonte {
                 } => self.play_step(usize::from(sixteenth) % STEPS),
                 EventKind::Pattern { index, .. } => self.playing = index,
                 EventKind::Chord(chord) => {
+                    let chord = chord.unwrap_or_default();
                     self.transpose = chord.key.min(11) + if chord.octave { 12 } else { 0 };
                 }
                 EventKind::Play | EventKind::Stop => self.gate = false,
@@ -660,7 +668,7 @@ mod tests {
         let width = width(position, hz);
         (0..len + 64)
             .map(|_| {
-                let (high, saw) = oscillator.tick(&table, hz / fs, width);
+                let (high, saw) = oscillator.tick(&table, hz / fs, width, None);
                 if pulse { high } else { saw }
             })
             .skip(64)
@@ -985,11 +993,11 @@ mod tests {
             replaced.downcast::<(u8, RodomontePattern)>().unwrap().1,
             RodomontePattern::default(),
         );
-        let chord = EventKind::Chord(Chord {
+        let chord = EventKind::Chord(Some(Chord {
             key: 2,
             minor: false,
             octave: true,
-        });
+        }));
         let sixteenth = time::samples(0.125, fs) as usize;
         let events = [
             (0, EventKind::Pattern { index: 3, since: 0 }),

@@ -710,6 +710,7 @@ impl Module for Ferrau {
                 } => self.play_step(usize::from(sixteenth) % STEPS),
                 EventKind::Pattern { index, .. } => self.playing = index,
                 EventKind::Chord(chord) => {
+                    let chord = chord.unwrap_or_default();
                     self.transpose = chord.key.min(11) + if chord.octave { 12 } else { 0 };
                 }
                 EventKind::Play | EventKind::Stop => {
@@ -1030,11 +1031,11 @@ mod tests {
     fn note_moved_past_127_is_silent() {
         // Every offset is upwards, so only a step's note out of range from a file passes 127.
         let fs = 48000.0;
-        let chord = EventKind::Chord(Chord {
+        let chord = EventKind::Chord(Some(Chord {
             key: 11,
             minor: false,
             octave: true,
-        });
+        }));
         for (note, sounds) in [(NOTES, true), (104, false), (255, false)] {
             let mut state = FerrauState::default();
             state.patterns[0].steps[0] = Some(step_note(note, 1, 0, false));
@@ -1168,11 +1169,11 @@ mod tests {
             replaced.downcast::<(u8, FerrauPattern)>().unwrap().1,
             FerrauPattern::default(),
         );
-        let chord = EventKind::Chord(Chord {
+        let chord = EventKind::Chord(Some(Chord {
             key: 2,
             minor: false,
             octave: true,
-        });
+        }));
         let sixteenth = time::samples(0.125, fs) as usize;
         process(
             &mut module,

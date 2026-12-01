@@ -3183,7 +3183,7 @@ pub(crate) mod tests {
         }
     }
 
-    fn chords_heard(heard: &Heard) -> Vec<(usize, Chord)> {
+    fn chords_heard(heard: &Heard) -> Vec<(usize, Option<Chord>)> {
         let heard = heard.lock().expect("the engine holds no lock");
         (heard.iter())
             .filter_map(|&(frame, kind)| match kind {
@@ -3220,7 +3220,8 @@ pub(crate) mod tests {
         run(&mut engine, 0.0, BAR / 2);
         assert_eq!(
             chords_heard(&heard),
-            [(0, chord(0)), (BAR / 2, chord(0)), (BAR, chord(7))],
+            [(0, chord(0)), (BAR / 2, chord(0)), (BAR, chord(7))]
+                .map(|(at, chord)| (at, Some(chord))),
         );
         assert_eq!((values.pattern(), values.queued()), (5, None), "playing");
         remote.send(Command::Stop);
@@ -3244,7 +3245,7 @@ pub(crate) mod tests {
         remote.send(Command::BeatricePatterns(patterns));
         remote.send(Command::Play);
         run(&mut engine, 0.0, 37 * SIXTEENTH);
-        let at = |sixteenth: usize, key: u8| (sixteenth * SIXTEENTH, chord(key));
+        let at = |sixteenth: usize, key: u8| (sixteenth * SIXTEENTH, Some(chord(key)));
         assert_eq!(
             chords_heard(&heard),
             [
@@ -3311,7 +3312,7 @@ pub(crate) mod tests {
             sixteenth: 8,
             sequence: false,
         };
-        assert_eq!(at_half, [EventKind::Chord(chord(2)), step]);
+        assert_eq!(at_half, [EventKind::Chord(Some(chord(2))), step]);
         assert_eq!(chords_heard(&not_following), []);
         assert_eq!(chords_heard(&cannot_follow), []);
         remote.send(Command::Follow {
@@ -3322,8 +3323,8 @@ pub(crate) mod tests {
         let off = BAR / 2 + BLOCK;
         assert_eq!(
             chords_heard(&following)[2..],
-            [(off, Chord::default())],
-            "C major once, then nothing",
+            [(off, None)],
+            "no chord once, then nothing",
         );
     }
 

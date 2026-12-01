@@ -4,6 +4,10 @@ use crate::time;
 pub const ATTACK_END: f32 = 0.9;
 /// 2^-17, about −102 dB: below it the envelope is exactly 0 and stops.
 pub const END_LEVEL: f32 = 1.0 / 131072.0;
+/// A cut segment's time over its time constant.
+const CUT_TIME_CONSTANTS: f64 = 3.6;
+/// A cut attack's target, `1 / (1 − e^−3.6)`: from 0 it passes 1 after its time.
+const CUT_TARGET: f64 = 1.028_091_280_807_259;
 
 /// The per-sample factors of an [`AttackDecay`], shared by the voices that use them.
 #[derive(Clone, Copy, Debug)]
@@ -12,6 +16,9 @@ pub struct AttackDecayRates {
     pub decay: f64,
     pub release: f64,
     pub sustain: f32,
+    /// The attack rises towards [`CUT_TARGET`] and is cut at 1, and a held decay falls towards
+    /// the sustain rather than towards 0.
+    pub cut: bool,
 }
 
 impl AttackDecayRates {
@@ -29,6 +36,20 @@ impl AttackDecayRates {
             decay: time::decay_multiplier(decay_tau_s, fs),
             release: time::decay_multiplier(release_tau_s, fs),
             sustain,
+            cut: false,
+        }
+    }
+
+    /// Each segment's curve takes its time over 3.6 time constants: the attack from 0 reaches 1
+    /// after `attack_s`, the decay and the release fall by `e^−3.6` in theirs.
+    pub fn cut(attack_s: f64, decay_s: f64, release_s: f64, sustain: f32, fs: f64) -> Self {
+        let tau = |time_s: f64| time_s / CUT_TIME_CONSTANTS;
+        Self {
+            attack: time::one_pole_factor(tau(attack_s), fs),
+            decay: time::decay_multiplier(tau(decay_s), fs),
+            release: time::decay_multiplier(tau(release_s), fs),
+            sustain,
+            cut: true,
         }
     }
 }
@@ -74,6 +95,12 @@ impl AttackDecay {
         let sustain = f64::from(rates.sustain);
         match self.stage {
             Stage::Idle => {}
+            Stage::Attack if rates.cut => {
+                self.level = (self.level + (CUT_TARGET - self.level) * rates.attack).min(1.0);
+                if self.level >= 1.0 {
+                    self.stage = Stage::Decay;
+                }
+            }
             Stage::Attack => {
                 let risen = self.level + (1.0 - self.level) * rates.attack;
                 // The attack only nears 1, so it ends within END_LEVEL of a sustain there.
@@ -89,6 +116,13 @@ impl AttackDecay {
                 }
             }
             Stage::Sustain if gate => self.level = sustain,
+            Stage::Decay if (gate && rates.cut) => {
+                self.level = sustain + (self.level - sustain) * rates.decay;
+                if (self.level - sustain).abs() <= f64::from(END_LEVEL) {
+                    self.level = sustain;
+                    self.stage = Stage::Sustain;
+                }
+            }
             Stage::Decay if (gate && (self.level <= sustain)) => {
                 self.level = sustain;
                 self.stage = Stage::Sustain;
@@ -275,6 +309,90 @@ mod tests {
                 retriggered.windows(2).all(|pair| pair[1] > pair[0]),
                 "{fs} Hz"
             );
+        }
+    }
+
+    #[test]
+    fn adsr1_lands_on_its_levels() {
+        assert!((CUT_TARGET - 1.0 / (1.0 - (-CUT_TIME_CONSTANTS).exp())).abs() < 1e-15);
+        let sustain = 0.5;
+        for fs in RATES {
+            for time_s in [0.003, 0.012, 0.102, 1.002, 10.002] {
+                let rates = AttackDecayRates::cut(time_s, time_s, time_s, sustain, fs);
+                let tau_s = time_s / CUT_TIME_CONSTANTS;
+                let mut envelope = AttackDecay::default();
+                envelope.trigger();
+                let peak = (1..=(2.0 * time_s * fs) as u32)
+                    .find(|_| {
+                        envelope.tick(&rates, true);
+                        envelope.stage != Stage::Attack
+                    })
+                    .expect("the attack lands on 1");
+                assert!((envelope.level - 1.0).abs() < 1e-15);
+                let error_percent = 100.0 * (f64::from(peak) / fs / time_s - 1.0);
+                assert!(
+                    error_percent.abs() < 1.0,
+                    "{fs} Hz, {time_s} s: attack {error_percent} %"
+                );
+                let mut decay = vec![1.0];
+                decay.extend(render(
+                    &mut envelope,
+                    &rates,
+                    true,
+                    (2.0 * time_s * fs) as usize,
+                ));
+                let excess: Vec<f32> = decay.iter().map(|&v| v - sustain).collect();
+                let tau = crossing_s(&excess, excess[0] / std::f32::consts::E, true, fs);
+                let error_percent = 100.0 * (tau / tau_s - 1.0);
+                assert!(
+                    error_percent.abs() < 1.0,
+                    "{fs} Hz, {time_s} s: decay {error_percent} %"
+                );
+                let held = envelope.tick(&rates, true);
+                assert!(
+                    20.0 * (held / sustain).log10().abs() < 0.1,
+                    "{fs} Hz, {time_s} s: {held}"
+                );
+                let mut release = vec![held];
+                release.extend(render(
+                    &mut envelope,
+                    &rates,
+                    false,
+                    (2.0 * time_s * fs) as usize,
+                ));
+                let tau = crossing_s(&release, held / std::f32::consts::E, true, fs);
+                let error_percent = 100.0 * (tau / tau_s - 1.0);
+                assert!(
+                    error_percent.abs() < 1.0,
+                    "{fs} Hz, {time_s} s: release {error_percent} %"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_cut_attack_from_a_level_lands_on_1_by_its_curve() {
+        for fs in RATES {
+            let time_s = 0.102;
+            let rates = AttackDecayRates::cut(time_s, time_s, time_s, 0.0, fs);
+            let mut envelope = AttackDecay {
+                level: 0.6,
+                stage: Stage::Decay,
+            };
+            envelope.trigger();
+            let mut level = 0.6;
+            let peak = (1..=(time_s * fs) as u32)
+                .find(|_| {
+                    let risen = envelope.tick(&rates, true);
+                    assert!(risen > level, "{fs} Hz: a continuous rise");
+                    level = risen;
+                    envelope.stage != Stage::Attack
+                })
+                .expect("the attack lands on 1");
+            let stated_s =
+                time_s / CUT_TIME_CONSTANTS * ((CUT_TARGET - 0.6) / (CUT_TARGET - 1.0)).ln();
+            let error_percent = 100.0 * (f64::from(peak) / fs / stated_s - 1.0);
+            assert!(error_percent.abs() < 1.0, "{fs} Hz: {error_percent} %");
         }
     }
 
