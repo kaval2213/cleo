@@ -271,6 +271,7 @@ const LOOP: usize = 1;
 const ONE_SHOT: usize = 2;
 
 const VOICES: usize = 8;
+const NOISE_SEED: u32 = 0x9E37_79B9;
 /// The highest frequency an oscillator plays, in cycles a sample: `Blep`'s band edge.
 const EDGE: f64 = BAND_EDGE / 2.0;
 const FINE_POINTS: [(f64, f64); 8] = [
@@ -463,7 +464,7 @@ impl Armida {
             params,
             amp_rates,
             amp_segments,
-            noise: Noise::new(0x9E37_79B9),
+            noise: Noise::new(NOISE_SEED),
             policy: VoicePolicy::new(fs),
             slots: std::array::from_fn(|_| Slot::new(0)),
             voices: std::array::from_fn(|_| Voice {
@@ -598,7 +599,13 @@ mod tests {
     use super::*;
     use crate::note_block::Note;
     use crate::test_events::{BLOCK, note, note_off, process, step};
-    use cleo_dsp::test_util::{RATES, period_frequency, silent_from};
+    use cleo_dsp::test_util::{RATES, alias_db, period_frequency, rms_db, silent_from};
+
+    const POSITIONS: [f32; 5] = [0.0, 0.25, 0.5, 0.75, 1.0];
+    /// The envelope times at `POSITIONS`, `2 + 10^(4u)` ms.
+    const TIMES_S: [f64; 5] = [0.003, 0.012, 0.102, 1.002, 10.002];
+    /// ADSR 1's mode that holds the sustain while the key is.
+    const HOLD: usize = 0;
 
     fn state(params: &[(usize, f32)]) -> ArmidaState {
         let mut state = ArmidaState::default();
@@ -617,6 +624,19 @@ mod tests {
             index: index as u16,
             value,
         }
+    }
+
+    fn one_sample(module: &mut Armida) {
+        let mut outputs = [&mut [0.0][..], &mut [0.0][..]];
+        module.render(&mut outputs, 0..1);
+    }
+
+    /// Where `levels` first falls through `target`, in samples, linearly between two.
+    fn falls_through(levels: &[f32], target: f32) -> f64 {
+        let n = (levels.windows(2))
+            .position(|pair| pair[1] <= target)
+            .expect("falls through the target");
+        n as f64 + f64::from((levels[n] - target) / (levels[n] - levels[n + 1]))
     }
 
     fn sounding(module: &Armida) -> Vec<u8> {
@@ -758,36 +778,6 @@ mod tests {
     }
 
     #[test]
-    fn looping_attack_rises_from_the_current_level() {
-        let fs = 44100.0;
-        // every segment 12 ms
-        let params = state(&[(AMP_ATTACK, 0.25), (AMP_DECAY, 0.25), (AMP_RELEASE, 0.25)]).params;
-        let (rates, segments) = amp_envelope(&params, 0.5, fs);
-        let mut amp = Amp::default();
-        amp.envelope.trigger();
-        let levels: Vec<f32> = (0..(0.2 * fs) as usize)
-            .map(|_| amp.tick(&rates, segments, LOOP, true))
-            .collect();
-        let peaks: Vec<usize> = (1..levels.len())
-            .filter(|&n| (levels[n] >= 1.0) && (levels[n - 1] < 1.0))
-            .collect();
-        assert_eq!(peaks.len(), 6, "at 12 ms, then every 36 ms: {peaks:?}");
-        let largest = (levels.windows(2))
-            .map(|pair| (pair[1] - pair[0]).abs())
-            .fold(0.0, f32::max);
-        assert!(
-            largest <= levels[0],
-            "a step of {largest} over the first {}",
-            levels[0]
-        );
-        let lowest = levels[peaks[0]..].iter().copied().fold(1.0, f32::min);
-        assert!(
-            lowest > 0.005,
-            "each attack from the release's level: {lowest}"
-        );
-    }
-
-    #[test]
     fn each_oscillator_sounds_at_its_key_coarse_and_fine() {
         let key_hz = |key: u8| 440.0 * ((f64::from(key) - 69.0) / 12.0).exp2();
         let mut cases = Vec::new();
@@ -905,5 +895,256 @@ mod tests {
             y[..44].iter().all(|&x| x != 0.0),
             "the chord fades rather than stops"
         );
+    }
+
+    #[test]
+    fn width_and_shape_follow_their_pads() {
+        for (osc, shape, width) in [(0, OSC1_SHAPE, OSC1_WIDTH), (1, OSC2_SHAPE, OSC2_WIDTH)] {
+            for position in POSITIONS {
+                let state = state(&[(shape, position), (width, position)]);
+                let c = Armida::new(&state, 44100.0).controls();
+                assert!((c.shape[osc] - position).abs() < 1e-6, "shape {position}");
+                let stated = f64::from(position) / 2.0;
+                assert!((c.width[osc] - stated).abs() < 1e-6, "width {position}");
+            }
+        }
+        // the blend is the sum of the saw's and the pulse's shares
+        let table = BlepTable::new();
+        for fs in RATES {
+            let increment = key_hz(69.0) / fs;
+            for shape in POSITIONS {
+                let [mut blend, mut saw, mut pulse] = [0; 3].map(|_| BankOscillator::at_phase(0.3));
+                let (mut error, mut energy) = (0.0, 0.0);
+                for _ in 0..8192 {
+                    let blended = blend.tick(&table, increment, 0.25, shape, None);
+                    let sum = (1.0 - shape) * saw.tick(&table, increment, 0.25, 0.0, None)
+                        + shape * pulse.tick(&table, increment, 0.25, 1.0, None);
+                    error += f64::from(blended - sum).powi(2);
+                    energy += f64::from(sum).powi(2);
+                }
+                let db = 10.0 * (error / energy).log10();
+                assert!(db < -100.0, "shape {shape} at {fs} Hz: {db:.1} dB");
+            }
+        }
+    }
+
+    #[test]
+    fn sync_restarts_oscillator_2_at_oscillator_1s_wraps() {
+        // oscillator 2 a fifth above wraps once on its own between two restarts
+        let state = state(&[(SYNC, 1.0), (OSC2_COARSE, 31.5 / 48.0)]);
+        for fs in RATES {
+            let mut module = Armida::new(&state, fs);
+            process(&mut module, 1, 1, &[(0, note(58, 100))]);
+            let voice = module
+                .slots
+                .iter()
+                .position(|slot| slot.sounding)
+                .expect("a voice");
+            let [one, two] = increments(&Armida::new(&state, fs).controls(), 58, fs);
+            let (mut first, mut restarts, mut wraps) = (None, 0, 0);
+            for n in 1..(0.2 * fs) as usize {
+                one_sample(&mut module);
+                // a wrap's time in samples from the first sample's start
+                let at = |wrap: Option<f64>| wrap.map(|before| n as f64 + 1.0 - before);
+                let [master, synced] = module.voices[voice]
+                    .oscillators
+                    .each_ref()
+                    .map(|o| at(o.wrap()));
+                if let Some(t) = master {
+                    let first = *first.get_or_insert(t);
+                    let periods = ((t - first) * one).round();
+                    assert!(
+                        (t - first - periods / one).abs() < 1e-9,
+                        "{fs} Hz: wrap at {t}"
+                    );
+                    restarts += 1;
+                }
+                if let (Some(t), Some(first)) = (synced, first) {
+                    let since = t - 1.0 / two - first;
+                    let error = since - (since * one).round() / one;
+                    assert!(error.abs() < 1e-9, "{fs} Hz: {error} samples off");
+                    wraps += 1;
+                }
+            }
+            assert!(
+                (f64::from(restarts) - 0.2 * fs * one).abs() <= 1.0,
+                "{fs} Hz: {restarts} restarts"
+            );
+            assert!(
+                (wraps == restarts) || (wraps + 1 == restarts),
+                "{fs} Hz: {wraps} wraps, {restarts} restarts"
+            );
+        }
+    }
+
+    #[test]
+    fn synced_waves_stay_band_limited() {
+        for fs in RATES {
+            for shape in [0.0, 1.0] {
+                // oscillator 2 alone, a fifth above oscillator 1, at width 0.25
+                let state = state(&[
+                    (SYNC, 1.0),
+                    (OSC2_COARSE, 31.5 / 48.0),
+                    (MIX_BALANCE, 0.0),
+                    (OSC2_SHAPE, shape),
+                    (OSC2_WIDTH, 0.5),
+                    (AMP_ATTACK, 0.0),
+                ]);
+                for key in [45, 69] {
+                    let skip = 4096;
+                    let y = render(&state, fs, skip + (1 << 16), &[(0, note(key, 100))]);
+                    let alias = alias_db(&y[skip..], key_hz(f64::from(key)), fs);
+                    assert!(
+                        alias < -80.0,
+                        "shape {shape} key {key} at {fs} Hz: {alias:.1} dB"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn amp_envelope_times_follow_their_curve() {
+        let sustain = 0.5;
+        for fs in RATES {
+            for i in 0..POSITIONS.len() {
+                // each segment at another position
+                let [attack, decay, release] = [i, (i + 1) % 5, (i + 2) % 5];
+                let params = state(&[
+                    (AMP_ATTACK, POSITIONS[attack]),
+                    (AMP_DECAY, POSITIONS[decay]),
+                    (AMP_RELEASE, POSITIONS[release]),
+                ])
+                .params;
+                let (rates, segments) = amp_envelope(&params, sustain, fs);
+                let mut amp = Amp::default();
+                amp.envelope.trigger();
+                let mut peak = 0;
+                while amp.envelope.is_attacking() {
+                    amp.tick(&rates, segments, HOLD, true);
+                    peak += 1;
+                }
+                let mut tick = |gate| amp.tick(&rates, segments, HOLD, gate);
+                let error_percent = 100.0 * (f64::from(peak) / fs / TIMES_S[attack] - 1.0);
+                assert!(
+                    error_percent.abs() < 1.0,
+                    "{fs} Hz, attack {i}: {error_percent} %"
+                );
+                let len = (2.0 * TIMES_S[decay] * fs) as usize;
+                let excess: Vec<f32> = std::iter::once(1.0)
+                    .chain((0..len).map(|_| tick(true)))
+                    .map(|level| level - sustain)
+                    .collect();
+                let tau_s = falls_through(&excess, excess[0] / std::f32::consts::E) / fs;
+                let error_percent = 100.0 * (tau_s / (TIMES_S[decay] / 3.6) - 1.0);
+                assert!(
+                    error_percent.abs() < 1.0,
+                    "{fs} Hz, decay {i}: {error_percent} %"
+                );
+                let held = tick(true);
+                assert!(
+                    20.0 * (held / sustain).log10().abs() < 0.1,
+                    "{fs} Hz: held {held}"
+                );
+                let len = (2.0 * TIMES_S[release] * fs) as usize;
+                let levels: Vec<f32> = std::iter::once(held)
+                    .chain((0..len).map(|_| tick(false)))
+                    .collect();
+                let tau_s = falls_through(&levels, held / std::f32::consts::E) / fs;
+                let error_percent = 100.0 * (tau_s / (TIMES_S[release] / 3.6) - 1.0);
+                assert!(
+                    error_percent.abs() < 1.0,
+                    "{fs} Hz, release {i}: {error_percent} %"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn sustain_holds_its_level() {
+        let fs = 44100.0;
+        let params = state(&[(AMP_ATTACK, 0.0), (AMP_DECAY, 0.0)]).params;
+        for sustain in [0.05, 0.25, 0.5, 0.75, 1.0] {
+            let (rates, segments) = amp_envelope(&params, sustain, fs);
+            let mut amp = Amp::default();
+            amp.envelope.trigger();
+            let held = (0..(0.1 * fs) as usize)
+                .map(|_| amp.tick(&rates, segments, HOLD, true))
+                .last()
+                .expect("100 ms");
+            let db = 20.0 * (held / sustain).log10();
+            assert!(db.abs() < 0.1, "sustain {sustain}: {db} dB");
+        }
+    }
+
+    #[test]
+    fn looping_envelope_repeats_its_three_times_from_the_current_level() {
+        for fs in RATES {
+            for (position, time_s) in POSITIONS.into_iter().zip(TIMES_S) {
+                let state = state(&[
+                    (AMP_ATTACK, position),
+                    (AMP_DECAY, position),
+                    (AMP_RELEASE, position),
+                ]);
+                let (rates, segments) = amp_envelope(&state.params, 0.5, fs);
+                let mut amp = Amp::default();
+                amp.envelope.trigger();
+                let first = amp.tick(&rates, segments, LOOP, true);
+                let (mut before, mut largest, mut lowest) = (first, 0.0_f32, 1.0_f32);
+                let mut peaks = Vec::new();
+                for n in 1.. {
+                    let attacking = amp.envelope.is_attacking();
+                    let level = amp.tick(&rates, segments, LOOP, true);
+                    largest = largest.max((level - before).abs());
+                    if !peaks.is_empty() {
+                        lowest = lowest.min(level);
+                    }
+                    if attacking && !amp.envelope.is_attacking() {
+                        peaks.push(n);
+                        if peaks.len() == 3 {
+                            break;
+                        }
+                    }
+                    before = level;
+                }
+                let period_s = f64::from(peaks[2] - peaks[1]) / fs;
+                let error_percent = 100.0 * (period_s / (3.0 * time_s) - 1.0);
+                assert!(
+                    error_percent.abs() < 1.0,
+                    "{fs} Hz, {time_s} s: period {error_percent} %"
+                );
+                assert!(
+                    largest <= first,
+                    "{fs} Hz, {time_s} s: a step of {largest} over the first {first}"
+                );
+                assert!(
+                    lowest > 0.005,
+                    "{fs} Hz, {time_s} s: each attack from the release's level, {lowest}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn noise_gain_follows_page_1s_y() {
+        for fs in RATES {
+            let len = (0.1 * fs) as usize;
+            // after the 3 ms attack, at the sustain of 1
+            let skip = (0.01 * fs) as usize;
+            let source: Vec<f32> = Noise::new(NOISE_SEED).take(len).collect();
+            for y in POSITIONS {
+                // both oscillators two octaves over key 127 pass the band edge: the noise alone
+                let state = state(&[
+                    (OSC1_COARSE, 1.0),
+                    (OSC2_COARSE, 1.0),
+                    (AMP_ATTACK, 0.0),
+                    (MIX_NOISE, y),
+                ]);
+                let out = render(&state, fs, len, &[(0, note(127, 100))]);
+                let db = rms_db(&out[skip..]) - rms_db(&source[skip..]);
+                let stated = 100.0 * (f64::from(y) - 1.0);
+                assert!((db - stated).abs() < 0.1, "y {y} at {fs} Hz: {db:.2} dB");
+            }
+        }
     }
 }
