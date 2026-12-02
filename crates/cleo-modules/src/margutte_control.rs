@@ -173,6 +173,9 @@ pub(crate) fn taper_a(p: f64) -> f64 {
     (k.powf(p) - 1.0) / (k - 1.0)
 }
 
+/// DECAY's rheostat at its end or shorted: an ohm, so its conductance stays finite.
+const SHORTED_SIEMENS: f64 = 1.0;
+
 /// The time the circuits settle from their rest's estimate when built.
 const SETTLE_S: f64 = 0.1;
 
@@ -200,13 +203,13 @@ impl Control {
         };
         control.set_decay(decay);
         for _ in 0..(SETTLE_S * fs) as usize {
-            control.tick(false);
+            control.tick(false, false);
         }
         control
     }
 
     pub(crate) fn set_decay(&mut self, p: f32) {
-        self.decay_siemens = 1.0 / (1e6 * taper_a(f64::from(p))).max(1.0);
+        self.decay_siemens = 1.0 / (1e6 * taper_a(f64::from(p))).max(1.0 / SHORTED_SIEMENS);
     }
 
     /// Node N, the VCA's gate.
@@ -219,9 +222,9 @@ impl Control {
         self.trigger.v[usize::from(trigger::MEG)]
     }
 
-    /// Advances a sample with the CPU's GATE high or low; returns the VCA's control current in
-    /// amperes, which the mirror only sinks.
-    pub(crate) fn tick(&mut self, gate_high: bool) -> f64 {
+    /// Advances a sample with the CPU's GATE high or low; an accent shorts DECAY (IC12B). Returns
+    /// the VCA's control current in amperes, which the mirror only sinks.
+    pub(crate) fn tick(&mut self, gate_high: bool, accented: bool) -> f64 {
         let d35 = self.iabc.current_into(iabc::DIODE, iabc::N);
         let q31_base = self.iabc.current_into(iabc::Q31, iabc::VEG);
         let d36 = self.veg.current_into(veg::DIODE, veg::P);
@@ -242,7 +245,12 @@ impl Control {
         self.iabc.solve(&[], &[0.0; 3]);
 
         self.decay.v[usize::from(decay::MEG)] = self.meg();
-        self.decay.solve(&[self.decay_siemens], &[0.0; 4]);
+        let decay = if accented {
+            SHORTED_SIEMENS
+        } else {
+            self.decay_siemens
+        };
+        self.decay.solve(&[decay], &[0.0; 4]);
 
         let pin = self.iabc.v[usize::from(iabc::C31)];
         (BJT_IS * (cleo_dsp::math::exp(pin / VT) - 1.0)).max(0.0)
@@ -262,8 +270,8 @@ mod tests {
         iabc: Vec<f64>,
     }
 
-    /// GATE high for `high_s` from the start, then low until `len_s`.
-    fn run(fs: f64, decay: f32, high_s: f64, len_s: f64) -> Run {
+    /// GATE high for `high_s` from the start, then low until `len_s`, accented throughout or not.
+    fn run(fs: f64, decay: f32, accented: bool, high_s: f64, len_s: f64) -> Run {
         let mut control = Control::new(fs, decay);
         let high = (high_s * fs) as usize;
         let mut run = Run {
@@ -273,7 +281,7 @@ mod tests {
             iabc: vec![],
         };
         for k in 0..(len_s * fs) as usize {
-            run.iabc.push(control.tick(k < high));
+            run.iabc.push(control.tick(k < high, accented));
             run.n.push(control.n());
             run.meg.push(control.meg());
         }
@@ -304,7 +312,7 @@ mod tests {
     #[test]
     fn node_n_opens_5_7_ms_after_gate_and_the_vca_closes_14_ms_after_it_falls() {
         for fs in RATES {
-            let run = run(fs, 0.0, 0.1, 0.15);
+            let run = run(fs, 0.0, false, 0.1, 0.15);
             let opens = run.n.iter().position(|&n| n > 6.0).unwrap();
             assert_within_1_percent(run.ms(opens), 5.7, "node N above 6 V", fs);
             let falls = (0.1 * fs) as usize;
@@ -316,7 +324,7 @@ mod tests {
     #[test]
     fn veg_gives_47_7_ua_at_10_ms_and_falls_60_db_by_4_92_s_with_the_gate_held() {
         for fs in RATES {
-            let run = run(fs, 0.0, 5.1, 5.1);
+            let run = run(fs, 0.0, false, 5.1, 5.1);
             let at_10_ms = run.iabc[(0.01 * fs) as usize];
             assert_within_1_percent(at_10_ms * 1e6, 47.7, "Iabc at 10 ms", fs);
             let peak = run.iabc.iter().copied().fold(0.0, f64::max);
@@ -326,16 +334,24 @@ mod tests {
     }
 
     #[test]
-    fn meg_line_falls_to_10_percent_in_168_ms_and_2397_ms() {
+    fn meg_line_falls_to_10_percent_by_decay_and_in_168_ms_accented() {
+        let cases = [
+            (0.0, false, 168.0, 0.4),
+            (0.25, false, 273.0, 0.5),
+            (0.5, false, 517.0, 0.8),
+            (0.75, false, 1083.0, 1.4),
+            (1.0, false, 2397.0, 2.7),
+            (1.0, true, 168.0, 0.4),
+        ];
         for fs in RATES {
-            for (decay, stated_ms, len_s) in [(0.0, 168.0, 0.4), (1.0, 2397.0, 2.7)] {
-                let run = run(fs, decay, 0.1, len_s);
+            for (decay, accented, stated_ms, len_s) in cases {
+                let run = run(fs, decay, accented, 0.1, len_s);
                 let line: Vec<f64> = run.meg.iter().map(|m| (m - MEG_DROP).max(0.0)).collect();
                 let (top, &peak) = (line.iter().enumerate())
                     .max_by(|a, b| a.1.total_cmp(b.1))
                     .unwrap();
                 let low = top + line[top..].iter().position(|&l| l < 0.1 * peak).unwrap();
-                let what = format!("DECAY {decay}: to 10 %");
+                let what = format!("DECAY {decay} accented {accented}: to 10 %");
                 assert_within_1_percent(run.ms(low - top), stated_ms, &what, fs);
             }
         }

@@ -272,10 +272,13 @@ const DECAY: usize = 5;
 /// The CPU's GATE is high for half a step.
 const GATE_SIXTEENTHS: f64 = 0.5;
 
+/// SLIDE's pole: the CV ladder's 100k output resistance into C35 0.22 µF.
+const SLIDE_TAU_S: f64 = 100e3 * 0.22e-6;
+
 /// The VCO's pitch: the CV is 1 V at C1 (key 24), 1 V an octave, and the exponential converter
 /// is trimmed to 110 Hz at 2.75 V; TUNING adds its cents.
-fn vco_hz(key: u8, cents: f64) -> f64 {
-    let cv = 1.0 + (f64::from(key) - 24.0) / 12.0;
+fn vco_hz(key: f64, cents: f64) -> f64 {
+    let cv = 1.0 + (key - 24.0) / 12.0;
     110.0 * (cv - 2.75 + cents / 1200.0).exp2()
 }
 
@@ -659,8 +662,14 @@ struct Margutte {
     resonance: Smoother,
     env_mod: Smoother,
     tempo_bpm: f64,
-    /// The CV's key: it jumps to each note.
+    /// The latched note's key.
     key: u8,
+    /// The CV in keys: it follows `key` at once, or through SLIDE's pole while `slide` is on.
+    cv: f64,
+    slide: bool,
+    slide_pole: f64,
+    /// The accent latch: the playing step's accent, or the last MIDI note's.
+    accent: bool,
     gate: bool,
     /// Samples until the CPU's GATE falls; none while it holds into a slid step or a key.
     gate_left: Option<u64>,
@@ -697,6 +706,10 @@ impl Margutte {
             env_mod: smoother(ENV_MOD),
             tempo_bpm: 120.0,
             key: 36,
+            cv: 36.0,
+            slide: false,
+            slide_pole: (-1.0 / (SLIDE_TAU_S * fs)).exp(),
+            accent: false,
             gate: false,
             gate_left: None,
             gate_key: None,
@@ -719,12 +732,16 @@ impl Margutte {
     }
 
     /// A step's note raises the gate for half the step, or holds it into the next step when that
-    /// one slides into its note; a rest leaves the gate as it is, which has fallen.
+    /// one slides into its note; a rest leaves the gate as it is, which has fallen. The step's
+    /// accent and slide hold until the next step; a rest has neither.
     // shortcut: the next step is read in the playing pattern, wrapping to its start, not in the
     // next bar's pattern; read that one if a slide across a pattern change should hold.
     fn play_step(&mut self, index: usize) {
         let pattern = &self.patterns[usize::from(self.playing)];
-        let Some(step) = pattern.steps[index] else {
+        let step = pattern.steps[index];
+        self.accent = step.is_some() && pattern.accents[index];
+        self.slide = step.is_some_and(|step| step.slide);
+        let Some(step) = step else {
             return;
         };
         self.key = pattern.lowest() + step.note.min(NOTES) + self.transpose;
@@ -734,10 +751,13 @@ impl Margutte {
             .then(|| time::samples(time::sixteenths_s(GATE_SIXTEENTHS, self.tempo_bpm), self.fs));
     }
 
-    /// A note on raises the gate, or slides while it is up; the gate falls at its key's note off.
+    /// A note on raises the gate, or slides while it is up, and accents from velocity 100; the
+    /// gate falls at its key's note off.
     fn midi(&mut self, midi: Midi) {
         match midi {
-            Midi::NoteOn { key, .. } => {
+            Midi::NoteOn { key, velocity, .. } => {
+                self.slide = self.gate;
+                self.accent = velocity >= ACCENTED_FROM;
                 self.key = key;
                 self.gate = true;
                 self.gate_left = None;
@@ -769,9 +789,15 @@ impl Margutte {
                     *left -= 1;
                 }
             }
-            let iabc = self.control.tick(self.gate);
+            let key = f64::from(self.key);
+            self.cv = if self.slide {
+                key + (self.cv - key) * self.slide_pole
+            } else {
+                key
+            };
+            let iabc = self.control.tick(self.gate, self.accent);
             let y = if self.gate || (iabc > SILENT_IABC) {
-                let increment = vco_hz(self.key, cents) / self.fs;
+                let increment = vco_hz(self.cv, cents) / self.fs;
                 let (saw, pulse) = self.vco.tick(&self.table, increment);
                 let i_f = cutoff_current(cutoff, env_mod, self.control.meg(), 0.0);
                 self.filter
@@ -1022,6 +1048,80 @@ mod tests {
         );
         process(&mut module, 1, BLOCK, &[(0, note_off(47))]);
         assert!(!module.gate);
+    }
+
+    /// A held key's next note slides by SLIDE's 22 ms pole: half way in 15.2 ms, and within a cent
+    /// of its note in 156, 144 and 101 ms from an octave, a fifth and a semitone below.
+    #[test]
+    fn a_slide_is_half_way_in_15_2_ms_and_within_a_cent_by_its_interval() {
+        let close = |ms: f64, stated: f64, what: &str| {
+            assert!((ms / stated - 1.0).abs() < 0.01, "{what}: {ms} ms");
+        };
+        for fs in RATES {
+            for (interval, stated_ms) in [(12, 156.0), (7, 144.0), (1, 101.0)] {
+                let mut module = Margutte::new(&MargutteState::default(), fs);
+                process(&mut module, 10, BLOCK, &[(0, note(36, 64))]);
+                process(&mut module, 1, BLOCK, &[(0, note(36 + interval, 64))]);
+                let target = f64::from(36 + interval);
+                let distance = f64::from(interval);
+                let (mut half, mut within) = (None, None);
+                for k in 1..(0.2 * fs) as usize {
+                    let left = target - module.cv;
+                    if half.is_none() && (left <= distance / 2.0) {
+                        half = Some(k);
+                    }
+                    if within.is_none() && (left < 0.01) {
+                        within = Some(k);
+                    }
+                    process(&mut module, 1, BLOCK, &[]);
+                }
+                let ms = |k: Option<usize>| 1000.0 * k.unwrap() as f64 / fs;
+                let what = format!("{interval} keys at {fs} Hz");
+                close(ms(half), 15.25, &format!("{what}: half way"));
+                close(ms(within), stated_ms, &format!("{what}: within a cent"));
+            }
+        }
+    }
+
+    /// A step's slide glides the CV and its accent latches until the next step; a plain step
+    /// jumps, a rest has neither.
+    #[test]
+    fn a_step_latches_its_accent_and_slide_until_the_next() {
+        let mut state = pattern_state(&[(0, 0, false), (1, 12, true), (3, 7, false)]);
+        state.patterns[2].accents[1] = true;
+        state.patterns[2].accents[2] = true;
+        let mut module = Margutte::new(&state, 44100.0);
+        let pattern = EventKind::Pattern { index: 2, since: 0 };
+        process(&mut module, 100, BLOCK, &[(0, pattern), (0, step(0))]);
+        assert_eq!((module.cv, module.accent), (24.0, false), "a plain step");
+        process(&mut module, 100, BLOCK, &[(0, step(1))]);
+        assert!(
+            (24.0 < module.cv) && (module.cv < 36.0) && module.accent,
+            "a slid, accented step: {}",
+            module.cv
+        );
+        process(&mut module, 1, BLOCK, &[(0, step(2))]);
+        assert!(
+            (!module.accent) && (!module.slide),
+            "a rest's accent is not played"
+        );
+        assert_eq!(module.cv, 36.0, "SLIDE off: the CV at its note");
+        process(&mut module, 1, BLOCK, &[(0, step(3))]);
+        assert_eq!(module.cv, 31.0, "a plain step jumps");
+    }
+
+    /// Velocity 100 accents a MIDI note: DECAY is shorted, so its filter envelope falls faster.
+    #[test]
+    fn a_midi_note_accents_from_velocity_100() {
+        let state = with(&[(DECAY, 1.0)]);
+        let meg = |velocity: u8| {
+            let mut module = Margutte::new(&state, 44100.0);
+            process(&mut module, 13230, BLOCK, &[(0, note(36, velocity))]);
+            (module.accent, module.control.meg())
+        };
+        let (plain, accented) = (meg(ACCENTED_FROM - 1), meg(ACCENTED_FROM));
+        assert!((!plain.0) && accented.0);
+        assert!(accented.1 < plain.1 - 1.0, "{accented:?} against {plain:?}");
     }
 
     /// The VCA closes 14 ms after the gate falls; the tail rule's bound is twice that and 1 s. The
