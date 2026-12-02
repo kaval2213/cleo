@@ -12,6 +12,7 @@ mod astolfo_waves;
 mod astolfo_presets;
 mod ferrau;
 mod margutte;
+mod margutte_control;
 mod note_block;
 mod rodomonte;
 #[cfg(test)]

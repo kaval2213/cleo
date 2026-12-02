@@ -8,6 +8,7 @@ mod interpolator;
 mod level;
 mod lfo;
 pub mod math;
+pub mod nodal;
 mod noise;
 mod oversampler;
 mod smoother;

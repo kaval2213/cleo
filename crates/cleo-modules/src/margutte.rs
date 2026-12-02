@@ -1,8 +1,10 @@
 //! Margutte: a monophonic bass line synthesizer whose voice is a circuit model: a saw or a
 //! transistor-shaped square into a diode ladder low-pass, with an accent and an RC slide.
 
+use crate::margutte_control::Control;
 use crate::{Lane, PATTERNS, Pattern, PatternNote, PatternNotes, State};
-use cleo_dsp::{Blep, BlepEdges, BlepTable, Smoother, Wave, time};
+use cleo_dsp::nodal::VT;
+use cleo_dsp::{Blep, BlepEdges, BlepTable, Smoother, Wave, math, time};
 use cleo_module::{
     Block, EventKind, Kind, Midi, Module, ModuleType, ParamDesc, Setup, Steps, Unit,
 };
@@ -259,6 +261,7 @@ impl State for MargutteState {
 
 const WAVEFORM: usize = 0;
 const TUNING: usize = 1;
+const DECAY: usize = 5;
 
 /// The CPU's GATE is high for half a step.
 const GATE_SIXTEENTHS: f64 = 0.5;
@@ -609,6 +612,7 @@ struct Margutte {
     /// The MIDI key that holds the gate.
     gate_key: Option<u8>,
     vco: Vco,
+    control: Control,
 }
 
 impl Margutte {
@@ -628,13 +632,16 @@ impl Margutte {
             gate_left: None,
             gate_key: None,
             vco: Vco::new(fs),
+            control: Control::new(fs, params[DECAY]),
         }
     }
 
     fn set_param(&mut self, index: usize, value: f32) {
         self.params[index] = value;
-        if index == TUNING {
-            self.tuning.set_target(value);
+        match index {
+            TUNING => self.tuning.set_target(value),
+            DECAY => self.control.set_decay(value),
+            _ => {}
         }
     }
 
@@ -674,9 +681,9 @@ impl Margutte {
         self.gate_key = None;
     }
 
-    // shortcut: the output is the wave less the saw's middle over its half swing, times the gate,
-    // and the VCO runs only while the gate is up, until the envelopes, the VCA (step 16c) and the
-    // VCF (step 17) take its volts.
+    // shortcut: the VCA's input is the wave less the saw's middle over its half swing, times
+    // `PIN_PEAK`, and the output its current over `FULL_SCALE`, until the VCF (step 17) gives the
+    // pin's voltage.
     fn render(&mut self, outputs: &mut [&mut [f32]; 2], frames: std::ops::Range<usize>) {
         let square = self.params[WAVEFORM] >= 0.5;
         for i in frames {
@@ -689,11 +696,13 @@ impl Margutte {
                     *left -= 1;
                 }
             }
-            let y = if self.gate {
+            let iabc = self.control.tick(self.gate);
+            let y = if self.gate || (iabc > SILENT_IABC) {
                 let increment = vco_hz(self.key, cents) / self.fs;
                 let (saw, pulse) = self.vco.tick(&self.table, increment);
                 let volts = f64::from(if square { pulse } else { saw });
-                ((volts - SAW_MIDDLE) / SAW_HALF) as f32
+                let pin = (volts - SAW_MIDDLE) / SAW_HALF * PIN_PEAK;
+                (vca(pin, iabc) / FULL_SCALE) as f32
             } else {
                 0.0
             };
@@ -701,6 +710,20 @@ impl Margutte {
             outputs[1][i] = y;
         }
     }
+}
+
+/// The VCA's input at the wave's peak: the VCF gives 17 to 46 mVpp there.
+const PIN_PEAK: f64 = 0.023;
+/// An unaccented note's peak control current, in amperes.
+const PEAK_IABC: f64 = 48.6e-6;
+/// `PEAK_IABC · tanh(PIN_PEAK / 2 V_T)`: that note's peak at full scale.
+const FULL_SCALE: f64 = PEAK_IABC * 0.41768;
+/// Below this control current, 144 dB under a note's peak, the VCA is closed and gives exactly 0.
+const SILENT_IABC: f64 = PEAK_IABC / (1u32 << 24) as f64;
+
+/// IC15 (BA662A), an OTA: its output current from its control current and its input's voltage.
+fn vca(pin: f64, iabc: f64) -> f64 {
+    iabc * math::tanh(pin / (2.0 * VT))
 }
 
 impl Module for Margutte {
@@ -749,7 +772,7 @@ impl Module for Margutte {
 mod tests {
     use super::*;
     use crate::test_events::{BLOCK, note, note_off, process, step};
-    use cleo_dsp::test_util::{RATES, alias_db, period_frequency};
+    use cleo_dsp::test_util::{RATES, alias_db, period_frequency, silent_from};
     use cleo_module::Chord;
 
     fn render(
@@ -927,23 +950,27 @@ mod tests {
         assert!(!module.gate);
     }
 
+    /// The VCA closes 14 ms after the gate falls; the tail rule's bound is twice that and 1 s.
     #[test]
-    fn silent_without_a_note_and_after_the_gate_falls() {
+    fn silent_without_a_note_and_a_released_note_reaches_exactly_0() {
         let state = pattern_state(&[(0, 0, false)]);
         for fs in RATES {
             let len = (0.3 * fs) as usize;
             let y = render(&state, fs, len, &[]);
             assert!(y.iter().all(|&x| x == 0.0), "{fs} Hz: no note");
             let events = [(0, EventKind::Pattern { index: 2, since: 0 }), (0, step(0))];
+            let len = (1.1 * fs) as usize;
             let y = render(&state, fs, len, &events);
             let half = time::samples(0.0625, fs) as usize;
             assert!(y[..half].iter().any(|&x| x != 0.0), "{fs} Hz: the note");
-            assert!(y[half + 1..].iter().all(|&x| x == 0.0), "{fs} Hz: after it");
+            let silent = silent_from(&y).expect("the note ends");
+            assert!(silent > half, "{fs} Hz: the VCA's release");
+            assert!(silent < half + (1.028 * fs) as usize, "{fs} Hz: {silent}");
         }
     }
 
     #[test]
-    fn every_key_and_tuning_end_stays_finite_and_under_24_dbfs() {
+    fn every_key_tuning_and_decay_end_stays_finite_and_under_24_dbfs() {
         let ceiling = 10.0_f32.powf(24.0 / 20.0);
         for fs in RATES {
             // Every key for 10 ms, each sliding into the next.
@@ -952,8 +979,8 @@ mod tests {
                 .map(|key| (usize::from(key) * each, note(key, 64)))
                 .collect();
             for waveform in [0.0, 1.0] {
-                for cents in [-700.0, 0.0, 700.0] {
-                    let state = with(&[(WAVEFORM, waveform), (TUNING, cents)]);
+                for (cents, decay) in [(-700.0, 0.0), (0.0, 0.5), (700.0, 1.0)] {
+                    let state = with(&[(WAVEFORM, waveform), (TUNING, cents), (DECAY, decay)]);
                     let y = render(&state, fs, 128 * each, &events);
                     for (key, y) in y.chunks(each).enumerate() {
                         let peak = y.iter().fold(0.0_f32, |peak, &x| peak.max(x.abs()));
