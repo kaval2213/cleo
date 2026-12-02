@@ -2560,7 +2560,7 @@ mod tests {
         model.select_preset(uid, PresetId::Factory(0));
         assert_eq!(
             model.song().track(uid).module.params(),
-            [0.25, 2.0],
+            [32.0 / 127.0, 2.0],
             "a value the preset lacks stays",
         );
     }

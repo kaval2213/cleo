@@ -1206,6 +1206,24 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_song_names_a_factory_preset_by_its_index() {
+        let mut song = Song::new(120);
+        let uid = song.add(ModuleState::new("astolfo").unwrap(), "Lead");
+        let track = song.track_mut(uid);
+        for (index, value) in track.preset_values(PresetId::Factory(5)) {
+            track.module.set_param(index, value);
+        }
+        track.preset = Some(PresetId::Factory(5));
+        let text = song_to_ron(&song, &BTreeMap::new());
+        assert!(text.contains("preset: Some(\"factory:5\")"), "{text}");
+        let read = read(&text).0;
+        assert_eq!(read, song, "{text}");
+        let track = read.track(uid);
+        assert_eq!(track.preset_of(PresetId::Factory(5)).name, "Sync lead");
+        assert_eq!(track.preset_values(PresetId::Factory(5)).len(), 30);
+    }
+
+    #[test]
     fn drum_line_states_are_saved() {
         let mut song = Song::new(120);
         let mut probe = ModuleState::new("probe").unwrap();

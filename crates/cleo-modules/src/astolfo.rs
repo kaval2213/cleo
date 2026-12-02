@@ -1,6 +1,7 @@
 //! Astolfo: a 16-voice wavetable synthesizer. Its oscillators read families of four waves, each
 //! wave a list of harmonics played band-limited at any pitch.
 
+use crate::astolfo_presets::PRESETS;
 use crate::astolfo_waves::{FAMILIES, MODELLED};
 use crate::note_block::{NotePattern, NotePlayer, Play, Slot, Turn, VoicePolicy};
 use crate::rodomonte::{CHUNK_S, SlewedFilter, attack_s, decay_tau_s, key_hz, log_curve};
@@ -148,109 +149,111 @@ pub(crate) static ASTOLFO: ModuleType = ModuleType {
     id: "astolfo",
     kind: Kind::Instrument,
     inputs: 0,
-    params: &[
-        family("osc1-family", "astolfo-osc1-family"),
-        shown(
-            "osc1-coarse",
-            "astolfo-osc1-coarse",
-            34.0,
-            coarse_semitones,
-            Unit::Semitones,
-        ),
-        shown(
-            "osc1-fine",
-            "astolfo-osc1-fine",
-            76.0,
-            fine_cents,
-            Unit::Cents,
-        ),
-        switch("osc1-sync", "astolfo-osc1-sync", &OFF_ON),
-        family("osc2-family", "astolfo-osc2-family"),
-        curve("osc2-fm", "astolfo-osc2-fm", 21.0),
-        pad("pad-x", "astolfo-pad-x", 0.21),
-        pad("pad-y", "astolfo-pad-y", 0.28),
-        curve("balance", "astolfo-balance", 70.0),
-        shown("cutoff", "astolfo-cutoff", 22.0, cutoff_hz, Unit::Hz),
-        curve("resonance", "astolfo-resonance", 48.0),
-        curve("envelope-amount", "astolfo-envelope-amount", 0.0),
-        switch("keyboard", "astolfo-keyboard", &OFF_ON),
-        ParamDesc {
-            default: 2.0,
-            ..switch("mode", "astolfo-mode", &MODES)
-        },
-        shown("amp-attack", "astolfo-amp-attack", 0.0, attack_ms, Unit::Ms),
-        shown("amp-decay", "astolfo-amp-decay", 120.0, decay_ms, Unit::Ms),
-        shown(
-            "amp-sustain",
-            "astolfo-amp-sustain",
-            127.0,
-            sustain_percent,
-            Unit::Percent,
-        ),
-        shown(
-            "amp-release",
-            "astolfo-amp-release",
-            0.0,
-            release_ms,
-            Unit::Ms,
-        ),
-        shown(
-            "filter-attack",
-            "astolfo-filter-attack",
-            0.0,
-            attack_ms,
-            Unit::Ms,
-        ),
-        shown(
-            "filter-decay",
-            "astolfo-filter-decay",
-            2.0,
-            decay_ms,
-            Unit::Ms,
-        ),
-        shown(
-            "filter-sustain",
-            "astolfo-filter-sustain",
-            127.0,
-            sustain_percent,
-            Unit::Percent,
-        ),
-        shown(
-            "filter-release",
-            "astolfo-filter-release",
-            0.0,
-            release_ms,
-            Unit::Ms,
-        ),
-        shown("lfo1-rate", "astolfo-lfo1-rate", 16.0, lfo1_hz, Unit::Hz),
-        curve("lfo1-amount", "astolfo-lfo1-amount", 9.0),
-        switch("lfo1-wave", "astolfo-lfo1-wave", &LFO_WAVES),
-        switch(
-            "lfo1-destination",
-            "astolfo-lfo1-destination",
-            &LFO1_DESTINATIONS,
-        ),
-        shown("lfo2-rate", "astolfo-lfo2-rate", 82.0, lfo2_hz, Unit::Hz),
-        curve("lfo2-amount", "astolfo-lfo2-amount", 54.0),
-        switch("lfo2-wave", "astolfo-lfo2-wave", &LFO_WAVES),
-        ParamDesc {
-            default: 3.0,
-            ..switch(
-                "lfo2-destination",
-                "astolfo-lfo2-destination",
-                &LFO2_DESTINATIONS,
-            )
-        },
-    ],
+    params: &PARAM_DESCS,
     // the pad's slewed position, in `Astolfo::pad`'s order
     indicators: &[IndicatorDesc { id: "pad-x" }, IndicatorDesc { id: "pad-y" }],
     uses_patterns: true,
     follows: true,
     sequences: true,
-    presets: &[],
+    presets: PRESETS,
 };
 
-const PARAMS: usize = 30;
+pub(crate) const PARAM_DESCS: [ParamDesc; PARAMS] = [
+    family("osc1-family", "astolfo-osc1-family"),
+    shown(
+        "osc1-coarse",
+        "astolfo-osc1-coarse",
+        34.0,
+        coarse_semitones,
+        Unit::Semitones,
+    ),
+    shown(
+        "osc1-fine",
+        "astolfo-osc1-fine",
+        76.0,
+        fine_cents,
+        Unit::Cents,
+    ),
+    switch("osc1-sync", "astolfo-osc1-sync", &OFF_ON),
+    family("osc2-family", "astolfo-osc2-family"),
+    curve("osc2-fm", "astolfo-osc2-fm", 21.0),
+    pad("pad-x", "astolfo-pad-x", 0.21),
+    pad("pad-y", "astolfo-pad-y", 0.28),
+    curve("balance", "astolfo-balance", 70.0),
+    shown("cutoff", "astolfo-cutoff", 22.0, cutoff_hz, Unit::Hz),
+    curve("resonance", "astolfo-resonance", 48.0),
+    curve("envelope-amount", "astolfo-envelope-amount", 0.0),
+    switch("keyboard", "astolfo-keyboard", &OFF_ON),
+    ParamDesc {
+        default: 2.0,
+        ..switch("mode", "astolfo-mode", &MODES)
+    },
+    shown("amp-attack", "astolfo-amp-attack", 0.0, attack_ms, Unit::Ms),
+    shown("amp-decay", "astolfo-amp-decay", 120.0, decay_ms, Unit::Ms),
+    shown(
+        "amp-sustain",
+        "astolfo-amp-sustain",
+        127.0,
+        sustain_percent,
+        Unit::Percent,
+    ),
+    shown(
+        "amp-release",
+        "astolfo-amp-release",
+        0.0,
+        release_ms,
+        Unit::Ms,
+    ),
+    shown(
+        "filter-attack",
+        "astolfo-filter-attack",
+        0.0,
+        attack_ms,
+        Unit::Ms,
+    ),
+    shown(
+        "filter-decay",
+        "astolfo-filter-decay",
+        2.0,
+        decay_ms,
+        Unit::Ms,
+    ),
+    shown(
+        "filter-sustain",
+        "astolfo-filter-sustain",
+        127.0,
+        sustain_percent,
+        Unit::Percent,
+    ),
+    shown(
+        "filter-release",
+        "astolfo-filter-release",
+        0.0,
+        release_ms,
+        Unit::Ms,
+    ),
+    shown("lfo1-rate", "astolfo-lfo1-rate", 16.0, lfo1_hz, Unit::Hz),
+    curve("lfo1-amount", "astolfo-lfo1-amount", 9.0),
+    switch("lfo1-wave", "astolfo-lfo1-wave", &LFO_WAVES),
+    switch(
+        "lfo1-destination",
+        "astolfo-lfo1-destination",
+        &LFO1_DESTINATIONS,
+    ),
+    shown("lfo2-rate", "astolfo-lfo2-rate", 82.0, lfo2_hz, Unit::Hz),
+    curve("lfo2-amount", "astolfo-lfo2-amount", 54.0),
+    switch("lfo2-wave", "astolfo-lfo2-wave", &LFO_WAVES),
+    ParamDesc {
+        default: 3.0,
+        ..switch(
+            "lfo2-destination",
+            "astolfo-lfo2-destination",
+            &LFO2_DESTINATIONS,
+        )
+    },
+];
+
+pub(crate) const PARAMS: usize = 30;
 
 fn t(position: f32) -> f64 {
     f64::from(position) / 127.0

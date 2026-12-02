@@ -51,7 +51,7 @@ pub(crate) static PROBE: ModuleType = ModuleType {
         FactoryPreset {
             group: "Levels",
             name: "Quiet",
-            values: &[("level", 0.25)],
+            values: &[("level", 32.0 / 127.0)],
         },
         FactoryPreset {
             group: "Levels",

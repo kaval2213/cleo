@@ -8,12 +8,16 @@
 //! rate = 44100
 //! seconds = 2.0
 //! tempo = 120.0  # the default
+//! preset = 3      # a factory preset's index, its values from the start; none by default
 //! param = [{ at = 0.0, id = "cutoff", value = 64.0 }]
 //! note = [{ at = 0.0, key = 36, velocity = 100, length = 0.2 }]
 //! ```
 //!
-//! A parameter at time 0 is the module's value from its start; a later one moves it as the
-//! panel would.
+//! A parameter at time 0 is the module's value from its start, over the preset's; a later one
+//! moves it as the panel would.
+//!
+//! `cleo-render presets <module>` lists the module's factory presets, `index<TAB>group<TAB>name`
+//! a line.
 
 use cleo_module::{Block, Event, EventKind, Midi, Setup, Transport};
 use cleo_modules::ModuleState;
@@ -30,6 +34,7 @@ struct Case {
     seconds: f64,
     #[serde(default = "default_tempo")]
     tempo: f64,
+    preset: Option<usize>,
     #[serde(default)]
     param: Vec<ParamChange>,
     #[serde(default)]
@@ -57,8 +62,19 @@ struct Note {
 
 fn main() -> Result<(), Box<dyn Error>> {
     let args: Vec<String> = std::env::args().collect();
+    if let [_, command, module] = &args[..]
+        && (command == "presets")
+    {
+        let state = ModuleState::new(module).ok_or_else(|| format!("no module {module}"))?;
+        for (index, preset) in state.module_type().presets.iter().enumerate() {
+            println!("{index}\t{}\t{}", preset.group, preset.name);
+        }
+        return Ok(());
+    }
     let [_, case, out] = &args[..] else {
-        return Err("usage: cleo-render <case.toml> <out.wav>".into());
+        return Err(
+            "usage: cleo-render <case.toml> <out.wav> | cleo-render presets <module>".into(),
+        );
     };
     let case: Case = toml::from_str(&std::fs::read_to_string(case)?)?;
     write(Path::new(out), case.rate, &render(&case)?)?;
@@ -72,6 +88,17 @@ fn render(case: &Case) -> Result<Vec<f32>, String> {
     let module_type = state.module_type();
     let fs = f64::from(case.rate);
     let frame = |seconds: f64| (seconds * fs).round().max(0.0) as usize;
+
+    if let Some(index) = case.preset {
+        let preset = (module_type.presets.get(index))
+            .ok_or_else(|| format!("{} has no preset {index}", module_type.id))?;
+        for &(id, value) in preset.values {
+            let index = (module_type.params.iter())
+                .position(|desc| desc.id == id)
+                .expect("a factory preset names its module's parameters");
+            state.set_param(index, value);
+        }
+    }
 
     // By frame, a note off before a note on of the same frame, so a repeated key restarts.
     let mut events: Vec<(usize, bool, EventKind)> = Vec::new();
@@ -192,5 +219,33 @@ mod tests {
         assert_eq!(out.len(), 2 * 24000);
         let first = out.iter().position(|&x| x != 0.0).expect("the note sounds");
         assert_eq!(first / 2, 4800, "from its frame");
+    }
+
+    #[test]
+    fn a_preset_sets_its_values_before_the_case_params() {
+        let note = "note = [{ at = 0.0, key = 60, velocity = 100, length = 0.2 }]";
+        let render_with = |extra: &str| {
+            let text =
+                format!("module = \"astolfo\"\nrate = 44100\nseconds = 0.3\n{extra}\n{note}");
+            render(&toml::from_str(&text).expect("a case")).expect("rendered")
+        };
+        let plain = render_with("");
+        let bell = render_with("preset = 23");
+        assert_ne!(plain, bell, "the preset changes the sound");
+        let override_all = (cleo_modules::ModuleState::new("astolfo")
+            .unwrap()
+            .module_type()
+            .params
+            .iter())
+        .map(|desc| {
+            format!(
+                "{{ at = 0.0, id = \"{}\", value = {:?} }}",
+                desc.id, desc.default
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(", ");
+        let back = render_with(&format!("preset = 23\nparam = [{override_all}]"));
+        assert_eq!(plain, back, "the case's params come after the preset");
     }
 }

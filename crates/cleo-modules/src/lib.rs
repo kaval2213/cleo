@@ -8,6 +8,7 @@ mod armida;
 mod astolfo;
 #[rustfmt::skip]
 mod astolfo_waves;
+mod astolfo_presets;
 mod ferrau;
 mod note_block;
 mod rodomonte;
@@ -35,6 +36,51 @@ use std::sync::Arc;
 
 /// A pattern module's pattern count.
 pub const PATTERNS: u8 = 64;
+
+/// A factory preset holding every parameter: the descriptors' defaults, then each layer's
+/// values by id in turn. An id no descriptor has fails the build.
+const fn preset_values<const N: usize>(
+    params: &[ParamDesc; N],
+    layers: &[&[(&str, f32)]],
+) -> [(&'static str, f32); N] {
+    let mut values = [("", 0.0); N];
+    let mut index = 0;
+    while index < N {
+        values[index] = (params[index].id, params[index].default);
+        index += 1;
+    }
+    let mut layer = 0;
+    while layer < layers.len() {
+        let mut entry = 0;
+        while entry < layers[layer].len() {
+            let (id, value) = layers[layer][entry];
+            let mut index = 0;
+            while !same_id(params[index].id, id) {
+                index += 1;
+                assert!(index < N, "a preset names a parameter the module lacks");
+            }
+            values[index].1 = value;
+            entry += 1;
+        }
+        layer += 1;
+    }
+    values
+}
+
+const fn same_id(a: &str, b: &str) -> bool {
+    let (a, b) = (a.as_bytes(), b.as_bytes());
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut index = 0;
+    while index < a.len() {
+        if a[index] != b[index] {
+            return false;
+        }
+        index += 1;
+    }
+    true
+}
 
 /// Every module a song can hold.
 pub static MODULE_TYPES: &[&ModuleType] = &[
@@ -540,6 +586,7 @@ impl ModuleState {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cleo_module::Steps;
 
     #[test]
     fn every_type_has_its_own_id_and_new_state() {
@@ -571,6 +618,43 @@ mod tests {
                     module_type.id,
                 );
             }
+        }
+    }
+
+    #[test]
+    fn factory_presets_hold_values_on_their_descriptors_steps() {
+        for module_type in MODULE_TYPES {
+            for preset in module_type.presets {
+                for &(id, value) in preset.values {
+                    let desc = (module_type.params.iter())
+                        .find(|desc| desc.id == id)
+                        .unwrap_or_else(|| panic!("{} has no {id}", module_type.id));
+                    let t = (value - desc.min) / (desc.max - desc.min);
+                    let steps = match desc.steps {
+                        Steps::Continuous => None,
+                        Steps::Count(count) => Some(f32::from(count)),
+                        Steps::Labels(labels) => Some(labels.len() as f32),
+                    };
+                    let on_step = steps.is_none_or(|steps| {
+                        let step = t * (steps - 1.0);
+                        (step - step.round()).abs() < 1e-4
+                    });
+                    assert!(
+                        (0.0..=1.0).contains(&t) && on_step,
+                        "{} {} {id} = {value}",
+                        module_type.id,
+                        preset.name,
+                    );
+                }
+            }
+        }
+        for preset in astolfo::ASTOLFO.presets {
+            let ids = preset.values.iter().map(|&(id, _)| id);
+            assert!(
+                ids.eq(astolfo::ASTOLFO.params.iter().map(|desc| desc.id)),
+                "{} holds every parameter",
+                preset.name,
+            );
         }
     }
 
