@@ -11,6 +11,7 @@ mod astolfo;
 mod astolfo_waves;
 mod astolfo_presets;
 mod ferrau;
+mod margutte;
 mod note_block;
 mod rodomonte;
 #[cfg(test)]
@@ -23,6 +24,7 @@ pub use angelica::{
 pub use armida::{ArmidaChord, ArmidaPattern, ArmidaState, ChordMode};
 pub use astolfo::AstolfoState;
 pub use ferrau::{FerrauPattern, FerrauState};
+pub use margutte::{MarguttePattern, MargutteState, Step as MargutteStep};
 pub use note_block::{Note, NotePattern};
 #[cfg(any(test, feature = "test-module"))]
 pub use probe::{ProbeEffectState, ProbeState};
@@ -90,6 +92,7 @@ pub static MODULE_TYPES: &[&ModuleType] = &[
     &angelica::ANGELICA,
     &astolfo::ASTOLFO,
     &armida::ARMIDA,
+    &margutte::MARGUTTE,
     #[cfg(any(test, feature = "test-module"))]
     &probe::PROBE,
     #[cfg(any(test, feature = "test-module"))]
@@ -106,6 +109,7 @@ pub enum ModuleState {
     Angelica(angelica::AngelicaState),
     Astolfo(astolfo::AstolfoState),
     Armida(armida::ArmidaState),
+    Margutte(margutte::MargutteState),
     #[cfg(any(test, feature = "test-module"))]
     Probe(probe::ProbeState),
     #[cfg(any(test, feature = "test-module"))]
@@ -120,6 +124,7 @@ pub enum Pattern {
     Angelica(angelica::AngelicaPattern),
     Astolfo(note_block::NotePattern),
     Armida(armida::ArmidaPattern),
+    Margutte(margutte::MarguttePattern),
     #[cfg(any(test, feature = "test-module"))]
     Probe([Option<u8>; probe::STEPS]),
 }
@@ -134,6 +139,7 @@ impl Pattern {
             Self::Angelica(ref pattern) => pattern,
             Self::Astolfo(ref pattern) => pattern,
             Self::Armida(ref pattern) => pattern,
+            Self::Margutte(ref pattern) => pattern,
         }
     }
 
@@ -146,6 +152,7 @@ impl Pattern {
             Self::Angelica(ref mut pattern) => pattern,
             Self::Astolfo(ref mut pattern) => pattern,
             Self::Armida(ref mut pattern) => pattern,
+            Self::Margutte(ref mut pattern) => pattern,
         }
     }
 
@@ -158,7 +165,8 @@ impl Pattern {
             | Self::Ferrau(_)
             | Self::Angelica(_)
             | Self::Astolfo(_)
-            | Self::Armida(_) => None,
+            | Self::Armida(_)
+            | Self::Margutte(_) => None,
         }
     }
 
@@ -170,7 +178,8 @@ impl Pattern {
             | Self::Ferrau(_)
             | Self::Angelica(_)
             | Self::Astolfo(_)
-            | Self::Armida(_) => None,
+            | Self::Armida(_)
+            | Self::Margutte(_) => None,
         }
     }
 }
@@ -430,6 +439,7 @@ impl ModuleState {
             "angelica" => Some(Self::Angelica(angelica::AngelicaState::default())),
             "astolfo" => Some(Self::Astolfo(astolfo::AstolfoState::default())),
             "armida" => Some(Self::Armida(armida::ArmidaState::default())),
+            "margutte" => Some(Self::Margutte(margutte::MargutteState::default())),
             #[cfg(any(test, feature = "test-module"))]
             "probe" => Some(Self::Probe(probe::ProbeState::default())),
             #[cfg(any(test, feature = "test-module"))]
@@ -454,6 +464,7 @@ impl ModuleState {
             "angelica" => Some(Self::Angelica(Deserialize::deserialize(deserializer)?)),
             "astolfo" => Some(Self::Astolfo(Deserialize::deserialize(deserializer)?)),
             "armida" => Some(Self::Armida(Deserialize::deserialize(deserializer)?)),
+            "margutte" => Some(Self::Margutte(Deserialize::deserialize(deserializer)?)),
             #[cfg(any(test, feature = "test-module"))]
             "probe" => Some(Self::Probe(Deserialize::deserialize(deserializer)?)),
             #[cfg(any(test, feature = "test-module"))]
@@ -518,6 +529,7 @@ impl ModuleState {
             Self::Angelica(_) => Some(Pattern::Angelica(angelica::AngelicaPattern::default())),
             Self::Astolfo(_) => Some(Pattern::Astolfo(note_block::NotePattern::default())),
             Self::Armida(_) => Some(Pattern::Armida(armida::ArmidaPattern::default())),
+            Self::Margutte(_) => Some(Pattern::Margutte(margutte::MarguttePattern::default())),
             #[cfg(any(test, feature = "test-module"))]
             Self::Probe(_) => Some(Pattern::Probe([None; probe::STEPS])),
             #[cfg(any(test, feature = "test-module"))]
@@ -562,6 +574,7 @@ impl ModuleState {
             Self::Angelica(ref state) => state,
             Self::Astolfo(ref state) => state,
             Self::Armida(ref state) => state,
+            Self::Margutte(ref state) => state,
             #[cfg(any(test, feature = "test-module"))]
             Self::Probe(ref state) => state,
             #[cfg(any(test, feature = "test-module"))]
@@ -576,6 +589,7 @@ impl ModuleState {
             Self::Angelica(ref mut state) => state,
             Self::Astolfo(ref mut state) => state,
             Self::Armida(ref mut state) => state,
+            Self::Margutte(ref mut state) => state,
             #[cfg(any(test, feature = "test-module"))]
             Self::Probe(ref mut state) => state,
             #[cfg(any(test, feature = "test-module"))]
