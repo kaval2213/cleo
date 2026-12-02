@@ -3735,11 +3735,6 @@ pub(crate) mod tests {
         );
     }
 
-    fn bank() -> Arc<cleo_dsp::Interpolator> {
-        static BANK: std::sync::OnceLock<Arc<cleo_dsp::Interpolator>> = std::sync::OnceLock::new();
-        Arc::clone(BANK.get_or_init(Arc::default))
-    }
-
     /// Each channel constant at its value, so a read away from the ends gives it back.
     fn constant_sample(fs: f64, values: &[f32], frames: usize, i16_data: bool) -> Arc<SampleData> {
         let (depth, samples) = if i16_data {
@@ -3762,7 +3757,7 @@ pub(crate) mod tests {
     fn listen(remote: &mut Remote, sample: Arc<SampleData>, rate: f64, gain: f32) {
         remote.send(Command::Preview(Some(Preview {
             sample,
-            interpolator: bank(),
+            interpolator: cleo_dsp::Interpolator::shared(),
             rate,
             gain,
         })));

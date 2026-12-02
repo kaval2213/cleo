@@ -38,8 +38,6 @@ pub struct Model {
     owner: Option<Owner>,
     /// The shell's open MIDI inputs, by name.
     inputs: Vec<(PortId, String)>,
-    /// Listen's kernel bank, built at the first listen and kept by New and Open.
-    interpolator: Option<Arc<Interpolator>>,
     /// The tracks taking MIDI input on channel All; not saved.
     armed: Vec<NodeId>,
     static_target: Option<Static>,
@@ -92,7 +90,6 @@ impl Model {
                 clipboard: None,
                 owner: None,
                 inputs: Vec::new(),
-                interpolator: None,
                 armed: Vec::new(),
                 static_target: None,
             },
@@ -160,7 +157,6 @@ impl Model {
         let (mut model, engine) = Self::new(song, self.setup);
         model.file = file;
         model.clear_new_patterns = self.clear_new_patterns;
-        model.interpolator.clone_from(&self.interpolator);
         (model, engine)
     }
 
@@ -530,10 +526,9 @@ impl Model {
         let preview = sample.map(|(sample, settings)| {
             let cents = f64::from(settings.fine_tune_cents.unwrap_or(0.0));
             let db = settings.gain_db.unwrap_or(0.0);
-            let bank = (self.interpolator).get_or_insert_with(|| Arc::new(Interpolator::new()));
             Preview {
                 sample,
-                interpolator: Arc::clone(bank),
+                interpolator: Interpolator::shared(),
                 rate: 1.000577789_f64.powf(cents),
                 gain: 10.0_f32.powf(db / 20.0),
             }

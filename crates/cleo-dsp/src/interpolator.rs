@@ -1,4 +1,5 @@
 use std::f64::consts::PI;
+use std::sync::OnceLock;
 
 const BASE_TAPS: usize = 32;
 const BASE_CUTOFF: f64 = 0.94;
@@ -43,6 +44,13 @@ impl Interpolator {
             .map(|j| Kernel::new((j as f64 / STEPS_PER_OCTAVE).exp2()))
             .collect();
         Self { kernels }
+    }
+
+    /// The bank every reader shares, built at the first call: call it where a module is built,
+    /// never first on the audio thread.
+    pub fn shared() -> &'static Self {
+        static BANK: OnceLock<Interpolator> = OnceLock::new();
+        BANK.get_or_init(Self::new)
     }
 
     /// The kernel for reading `ratio` source frames a sample: the one of the smallest `r_j` at
@@ -146,12 +154,6 @@ mod tests {
     use super::*;
     use crate::test_util::{RATES, response, rms_db};
     use std::f64::consts::TAU;
-    use std::sync::OnceLock;
-
-    fn bank() -> &'static Interpolator {
-        static BANK: OnceLock<Interpolator> = OnceLock::new();
-        BANK.get_or_init(Interpolator::new)
-    }
 
     // A read every `step` frames from frame 100 on, against the sine's exact value there.
     fn read_error_db(kernel: &Kernel, frequency_hz: f64, fs: f64, step: f64) -> f64 {
@@ -176,7 +178,8 @@ mod tests {
     fn a_read_is_within_80_db_of_the_exact_value_up_to_16_khz() {
         for fs in RATES {
             for frequency_hz in [1000.0, 5000.0, 10000.0, 16000.0] {
-                let error_db = read_error_db(bank().kernel(1.0), frequency_hz, fs, 0.37);
+                let error_db =
+                    read_error_db(Interpolator::shared().kernel(1.0), frequency_hz, fs, 0.37);
                 assert!(
                     error_db < -80.0,
                     "{frequency_hz} Hz at {fs} Hz: {error_db} dB"
@@ -189,7 +192,7 @@ mod tests {
     fn a_stretched_kernel_reads_the_band_under_its_cutoff() {
         for ratio in [1.5, 2.0, 4.0] {
             let fs = 48000.0;
-            let kernel = bank().kernel(ratio);
+            let kernel = Interpolator::shared().kernel(ratio);
             let frequency_hz = 0.6 * kernel.cutoff() * fs / 2.0;
             let error_db = read_error_db(kernel, frequency_hz, fs, ratio);
             assert!(error_db < -80.0, "r {ratio}: {error_db} dB");
@@ -198,12 +201,16 @@ mod tests {
 
     #[test]
     fn the_bank_has_62_kernels_of_32_to_192_taps_each_a_multiple_of_16() {
-        let taps: Vec<usize> = bank().kernels.iter().map(Kernel::taps).collect();
+        let taps: Vec<usize> = Interpolator::shared()
+            .kernels
+            .iter()
+            .map(Kernel::taps)
+            .collect();
         assert_eq!(taps.len(), 62);
         assert_eq!((taps[0], taps[61]), (32, 192));
         assert!(taps.iter().all(|&n| n % LANES == 0));
         assert!(taps.windows(2).all(|pair| pair[0] <= pair[1]));
-        let bytes: usize = bank()
+        let bytes: usize = Interpolator::shared()
             .kernels
             .iter()
             .map(|kernel| kernel.rows.len() * 4)
@@ -216,7 +223,7 @@ mod tests {
         let fs = 48000.0;
         let mut ratio: f64 = 1.0;
         while ratio <= 5.82 {
-            let kernel = bank().kernel(ratio);
+            let kernel = Interpolator::shared().kernel(ratio);
             let cutoff = kernel.cutoff();
             assert!(
                 (cutoff >= 0.913 / ratio) && (cutoff <= 0.94 / ratio + 1e-12),
@@ -226,9 +233,9 @@ mod tests {
             assert!((half_gain - 0.5).abs() < 0.03, "r {ratio}: {half_gain}");
             ratio *= 1.01;
         }
-        assert!((bank().kernel(0.25).cutoff() - 0.94).abs() < 1e-12);
+        assert!((Interpolator::shared().kernel(0.25).cutoff() - 0.94).abs() < 1e-12);
         let top_cutoff = 0.94 / (61.0_f64 / 24.0).exp2();
-        assert!((bank().kernel(100.0).cutoff() - top_cutoff).abs() < 1e-12);
+        assert!((Interpolator::shared().kernel(100.0).cutoff() - top_cutoff).abs() < 1e-12);
     }
 
     #[test]
@@ -240,7 +247,7 @@ mod tests {
             let signal: Vec<f32> = (0..8000)
                 .map(|i| (0.5 * (omega * f64::from(i)).sin()) as f32)
                 .collect();
-            let kernel = bank().kernel(ratio);
+            let kernel = Interpolator::shared().kernel(ratio);
             let increment = fixed_point(ratio);
             let mut position = fixed_point(200.0);
             let mut output = Vec::new();
@@ -255,7 +262,7 @@ mod tests {
 
     #[test]
     fn samples_outside_the_signal_read_as_zero() {
-        let kernel = bank().kernel(1.0);
+        let kernel = Interpolator::shared().kernel(1.0);
         let signal: Vec<f32> = (0..40).map(|i| ((i * 7919) % 13) as f32 - 6.0).collect();
         let mut padded = vec![0.0; 100];
         padded[30..70].copy_from_slice(&signal);
@@ -272,7 +279,7 @@ mod tests {
 
     #[test]
     fn an_i16_signal_reads_as_its_values_in_f32() {
-        let kernel = bank().kernel(1.3);
+        let kernel = Interpolator::shared().kernel(1.3);
         let signal: Vec<i16> = (0..200)
             .map(|i| ((i * 7919) % 2001 - 1000) as i16)
             .collect();

@@ -8,7 +8,7 @@ use std::sync::Arc;
 pub struct Preview {
     pub sample: Arc<SampleData>,
     /// The shared kernel bank the sample is read through.
-    pub interpolator: Arc<Interpolator>,
+    pub interpolator: &'static Interpolator,
     /// The fine tune's factor on the sample's own rate.
     pub rate: f64,
     /// Linear.
