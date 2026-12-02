@@ -818,6 +818,13 @@ mod tests {
         assert_eq!(grid(&harness).height(), ROW);
     }
 
+    fn drums(song: &mut cleo_model::Song) {
+        song.add(
+            cleo_modules::ModuleState::new("probe-drums").unwrap(),
+            "Drums",
+        );
+    }
+
     struct ShowBench {
         grid: DrumGrid,
         strings: Strings,
@@ -826,8 +833,8 @@ mod tests {
 
     #[test]
     fn a_gesture_is_one_undo_step_named_by_its_line() {
-        let (model, _engine) = crate::app::tests::model(|_| {});
-        let uid = model.song().tracks[0].uid;
+        let (model, _engine) = crate::app::tests::model(drums);
+        let uid = model.song().tracks[1].uid;
         let bench = ShowBench {
             grid: DrumGrid::default(),
             strings: Strings::english(),
@@ -845,12 +852,15 @@ mod tests {
             bench,
         );
         harness.run();
-        let steps = |harness: &Harness<'_, ShowBench>| match harness.state().model.song().tracks[0]
-            .module
-            .pattern(0)
-        {
-            Some(Pattern::Probe(steps)) => steps,
-            _ => panic!("Probe has its patterns"),
+        let steps = |harness: &Harness<'_, ShowBench>| {
+            let pattern = harness.state().model.song().tracks[1].module.pattern(0);
+            let hits = pattern
+                .as_ref()
+                .and_then(Pattern::hits)
+                .expect("a drum pattern");
+            (0..STEPS)
+                .map(|step| hits.level(step, 1))
+                .collect::<Vec<u8>>()
         };
         let before = steps(&harness);
         let points: Vec<_> = [(1, 1), (4, 1)]
@@ -859,12 +869,12 @@ mod tests {
             .collect();
         drag(&mut harness, &points, PointerButton::Primary);
         let painted = steps(&harness);
-        assert_eq!(painted[1..5], [Some(38); 4]);
+        assert_eq!(painted[1..5], [1; 4]);
         let state = harness.state_mut();
         let name = state.model.undo_name().expect("a step");
-        assert_eq!(name.line, Some("Snare"));
-        let args = [("line", "Snare".into())];
-        assert_eq!(state.strings.format(name.key, &args), "Draw hits on Snare");
+        assert_eq!(name.line, Some("Click"));
+        let args = [("line", "Click".into())];
+        assert_eq!(state.strings.format(name.key, &args), "Draw hits on Click");
         state.model.undo();
         assert_eq!(steps(&harness), before, "undone whole");
         assert_eq!(harness.state().model.redo_name(), Some(name));
@@ -873,9 +883,10 @@ mod tests {
 
     #[test]
     fn a_mute_drag_over_three_names_applies_the_firsts_new_state_as_one_step() {
-        let (mut model, _engine) = crate::app::tests::model(|_| {});
-        let uid = model.song().tracks[0].uid;
-        let before = [LineState::Normal, LineState::Solo, LineState::Normal];
+        let (mut model, _engine) = crate::app::tests::model(drums);
+        let uid = model.song().tracks[1].uid;
+        let mut before = [LineState::Normal; 7];
+        before[1] = LineState::Solo;
         let name = StepName {
             key: undo::LINE_STATES,
             pattern: None,
@@ -905,19 +916,21 @@ mod tests {
             );
         harness.run();
         let states = |harness: &Harness<'_, ShowBench>| {
-            harness.state().model.song().tracks[0]
+            harness.state().model.song().tracks[1]
                 .module
                 .line_states()
                 .to_vec()
         };
         let points: Vec<_> = (0..3).map(|line| self::name(&harness, line)).collect();
         drag(&mut harness, &points, PointerButton::Primary);
-        assert_eq!(states(&harness), [LineState::Muted; 3]);
+        let mut muted = before;
+        muted[..3].fill(LineState::Muted);
+        assert_eq!(states(&harness), muted);
         let state = harness.state_mut();
         let name = state.model.undo_name().expect("a step");
-        let args = [("line", "Kick".into())];
-        assert_eq!(state.strings.format(name.key, &args), "Mute or solo Kick");
-        assert_eq!(name.line, Some("Kick"));
+        let args = [("line", "Sine".into())];
+        assert_eq!(state.strings.format(name.key, &args), "Mute or solo Sine");
+        assert_eq!(name.line, Some("Sine"));
         state.model.undo();
         assert_eq!(states(&harness), before, "undone whole");
         assert_eq!(harness.state().model.redo_name(), Some(name), "one step");

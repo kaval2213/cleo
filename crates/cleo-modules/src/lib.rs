@@ -1,7 +1,12 @@
 //! Cleo's modules: each one's descriptor, its saved state and the `Module` that plays it.
 
+// shortcut: the drum front has only its test machine yet; drop the cfg with Marfisa.
+#[cfg(any(test, feature = "test-module"))]
+mod drum_line;
 #[cfg(any(test, feature = "test-module"))]
 mod probe;
+#[cfg(any(test, feature = "test-module"))]
+mod probe_drums;
 
 mod angelica;
 mod armida;
@@ -25,11 +30,15 @@ pub use angelica::{
 };
 pub use armida::{ArmidaChord, ArmidaPattern, ArmidaState, ChordMode};
 pub use astolfo::AstolfoState;
+#[cfg(any(test, feature = "test-module"))]
+pub use drum_line::Hits;
 pub use ferrau::{FerrauPattern, FerrauState};
 pub use margutte::{MarguttePattern, MargutteState, Step as MargutteStep};
 pub use note_block::{Note, NotePattern};
 #[cfg(any(test, feature = "test-module"))]
 pub use probe::{ProbeEffectState, ProbeState};
+#[cfg(any(test, feature = "test-module"))]
+pub use probe_drums::{ProbeDrumsState, ProbeKit};
 pub use rodomonte::{RodomontePattern, RodomonteState, width as rodomonte_width};
 
 use cleo_module::{Module, ModuleType, ParamDesc, SampleData, Setup};
@@ -99,6 +108,8 @@ pub static MODULE_TYPES: &[&ModuleType] = &[
     &probe::PROBE,
     #[cfg(any(test, feature = "test-module"))]
     &probe::PROBE_EFFECT,
+    #[cfg(any(test, feature = "test-module"))]
+    &probe_drums::PROBE_DRUMS,
 ];
 
 /// A module's saved state: its parameters' values and its own data. Serialised as its data
@@ -116,6 +127,8 @@ pub enum ModuleState {
     Probe(probe::ProbeState),
     #[cfg(any(test, feature = "test-module"))]
     ProbeEffect(probe::ProbeEffectState),
+    #[cfg(any(test, feature = "test-module"))]
+    ProbeDrums(probe_drums::ProbeDrumsState),
 }
 
 /// One pattern of a pattern module, of the module's own type: what the clipboard and undo hold.
@@ -129,6 +142,8 @@ pub enum Pattern {
     Margutte(margutte::MarguttePattern),
     #[cfg(any(test, feature = "test-module"))]
     Probe([Option<u8>; probe::STEPS]),
+    #[cfg(any(test, feature = "test-module"))]
+    ProbeDrums(drum_line::Hits<probe_drums::ProbeKit>),
 }
 
 impl Pattern {
@@ -136,6 +151,8 @@ impl Pattern {
         match *self {
             #[cfg(any(test, feature = "test-module"))]
             Self::Probe(ref steps) => steps,
+            #[cfg(any(test, feature = "test-module"))]
+            Self::ProbeDrums(ref hits) => hits,
             Self::Rodomonte(ref pattern) => pattern,
             Self::Ferrau(ref pattern) => pattern,
             Self::Angelica(ref pattern) => pattern,
@@ -149,6 +166,8 @@ impl Pattern {
         match *self {
             #[cfg(any(test, feature = "test-module"))]
             Self::Probe(ref mut steps) => steps,
+            #[cfg(any(test, feature = "test-module"))]
+            Self::ProbeDrums(ref mut hits) => hits,
             Self::Rodomonte(ref mut pattern) => pattern,
             Self::Ferrau(ref mut pattern) => pattern,
             Self::Angelica(ref mut pattern) => pattern,
@@ -162,7 +181,9 @@ impl Pattern {
     pub fn hits(&self) -> Option<&dyn PatternHits> {
         match *self {
             #[cfg(any(test, feature = "test-module"))]
-            Self::Probe(ref steps) => Some(steps),
+            Self::ProbeDrums(ref hits) => Some(hits),
+            #[cfg(any(test, feature = "test-module"))]
+            Self::Probe(_) => None,
             Self::Rodomonte(_)
             | Self::Ferrau(_)
             | Self::Angelica(_)
@@ -175,7 +196,9 @@ impl Pattern {
     pub fn hits_mut(&mut self) -> Option<&mut dyn PatternHits> {
         match *self {
             #[cfg(any(test, feature = "test-module"))]
-            Self::Probe(ref mut steps) => Some(steps),
+            Self::ProbeDrums(ref mut hits) => Some(hits),
+            #[cfg(any(test, feature = "test-module"))]
+            Self::Probe(_) => None,
             Self::Rodomonte(_)
             | Self::Ferrau(_)
             | Self::Angelica(_)
@@ -446,6 +469,8 @@ impl ModuleState {
             "probe" => Some(Self::Probe(probe::ProbeState::default())),
             #[cfg(any(test, feature = "test-module"))]
             "probe-effect" => Some(Self::ProbeEffect(probe::ProbeEffectState::default())),
+            #[cfg(any(test, feature = "test-module"))]
+            "probe-drums" => Some(Self::ProbeDrums(probe_drums::ProbeDrumsState::default())),
             _ => None,
         }
     }
@@ -471,6 +496,8 @@ impl ModuleState {
             "probe" => Some(Self::Probe(Deserialize::deserialize(deserializer)?)),
             #[cfg(any(test, feature = "test-module"))]
             "probe-effect" => Some(Self::ProbeEffect(Deserialize::deserialize(deserializer)?)),
+            #[cfg(any(test, feature = "test-module"))]
+            "probe-drums" => Some(Self::ProbeDrums(Deserialize::deserialize(deserializer)?)),
             _ => {
                 serde::de::IgnoredAny::deserialize(deserializer)?;
                 None
@@ -536,6 +563,8 @@ impl ModuleState {
             Self::Probe(_) => Some(Pattern::Probe([None; probe::STEPS])),
             #[cfg(any(test, feature = "test-module"))]
             Self::ProbeEffect(_) => None,
+            #[cfg(any(test, feature = "test-module"))]
+            Self::ProbeDrums(_) => Some(Pattern::ProbeDrums(drum_line::Hits::default())),
         }
     }
 
@@ -581,6 +610,8 @@ impl ModuleState {
             Self::Probe(ref state) => state,
             #[cfg(any(test, feature = "test-module"))]
             Self::ProbeEffect(ref state) => state,
+            #[cfg(any(test, feature = "test-module"))]
+            Self::ProbeDrums(ref state) => state,
         }
     }
 
@@ -596,6 +627,8 @@ impl ModuleState {
             Self::Probe(ref mut state) => state,
             #[cfg(any(test, feature = "test-module"))]
             Self::ProbeEffect(ref mut state) => state,
+            #[cfg(any(test, feature = "test-module"))]
+            Self::ProbeDrums(ref mut state) => state,
         }
     }
 }

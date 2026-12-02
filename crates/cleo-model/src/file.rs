@@ -1224,20 +1224,25 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn drum_line_states_are_saved() {
+    fn drum_patterns_and_line_states_are_saved() {
         let mut song = Song::new(120);
-        let mut probe = ModuleState::new("probe").unwrap();
-        probe.set_line_states(&[LineState::Muted, LineState::Normal, LineState::Solo]);
-        song.add(probe, "Drums");
+        let mut drums = ModuleState::new("probe-drums").unwrap();
+        let mut states = [LineState::Normal; 7];
+        (states[0], states[2]) = (LineState::Muted, LineState::Solo);
+        drums.set_line_states(&states);
+        let mut pattern = drums.pattern(3).unwrap();
+        let hits = pattern.hits_mut().unwrap();
+        hits.set_level(5, 2, 3);
+        hits.set_value(5, 2, 1, 100);
+        hits.set_value(7, 6, 0, 0);
+        drums.set_pattern(3, pattern);
+        song.add(drums, "Drums");
         let text = song_to_ron(&song, &BTreeMap::new());
         assert_eq!(read(&text).0, song);
-        let unknown = text.replacen("lines: (1, 0, 2)", "lines: (1, 0, 9)", 1);
+        let unknown = text.replacen("lines: (1, 0, 2,", "lines: (1, 0, 9,", 1);
         assert_ne!(unknown, text, "{text}");
-        let states = read(&unknown).0.tracks[0].module.line_states().to_vec();
-        assert_eq!(
-            states,
-            [LineState::Muted, LineState::Normal, LineState::Normal]
-        );
+        states[2] = LineState::Normal;
+        assert_eq!(read(&unknown).0.tracks[0].module.line_states(), states);
     }
 
     #[test]

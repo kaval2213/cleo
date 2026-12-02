@@ -1,7 +1,7 @@
 //! Two small modules whose output shows what reached them: an instrument sounding a constant
 //! level while a note is held, and an effect passing its input through.
 
-use crate::{Line, LineState, PATTERNS, Pattern, PatternHits, PatternNote, PatternNotes, State};
+use crate::{PATTERNS, Pattern, PatternNote, PatternNotes, State};
 use cleo_module::{
     Block, EventKind, FactoryPreset, Kind, Midi, Module, ModuleType, ParamDesc, SampleData,
     Samples, Setup, Steps,
@@ -86,7 +86,6 @@ pub struct ProbeState {
     #[serde(with = "crate::patterns")]
     pub patterns: Vec<[Option<u8>; STEPS]>,
     pub sample: Option<u32>,
-    lines: [LineState; LINES.len()],
 }
 
 impl Default for ProbeState {
@@ -95,7 +94,6 @@ impl Default for ProbeState {
             params: [LEVEL.default, SHAPE.default],
             patterns: vec![[None; STEPS]; usize::from(PATTERNS)],
             sample: None,
-            lines: [LineState::Normal; LINES.len()],
         }
     }
 }
@@ -158,51 +156,6 @@ impl PatternNotes for [Option<u8>; STEPS] {
     }
 }
 
-/// Probe's drum lines, for the drum grid's tests.
-const LINES: &[Line] = &[
-    Line {
-        name: "Kick",
-        key: 36,
-    },
-    Line {
-        name: "Snare",
-        key: 38,
-    },
-    Line {
-        name: "Hat",
-        key: 42,
-    },
-];
-
-/// A step holds one line's key; a hit's level is dropped, so a hit reads as level 4.
-impl PatternHits for [Option<u8>; STEPS] {
-    fn lines(&self) -> &'static [Line] {
-        LINES
-    }
-
-    fn steps(&self) -> u16 {
-        STEPS as u16
-    }
-
-    fn level(&self, step: u16, line: usize) -> u8 {
-        if self[usize::from(step)] == Some(LINES[line].key) {
-            4
-        } else {
-            0
-        }
-    }
-
-    fn set_level(&mut self, step: u16, line: usize, level: u8) {
-        let key = LINES[line].key;
-        let held = &mut self[usize::from(step)];
-        if level > 0 {
-            *held = Some(key);
-        } else if *held == Some(key) {
-            *held = None;
-        }
-    }
-}
-
 /// Not empty, so that reset differs from clear: the first step holds the pattern's index.
 fn factory_pattern(index: u8) -> [Option<u8>; STEPS] {
     let mut steps = [None; STEPS];
@@ -255,16 +208,6 @@ impl State for ProbeState {
 
     fn factory_pattern(&self, index: u8) -> Option<Pattern> {
         Some(Pattern::Probe(factory_pattern(index)))
-    }
-
-    fn line_states(&self) -> &[LineState] {
-        &self.lines
-    }
-
-    /// The probe plays no pattern, so the states reach its module unread.
-    fn set_line_states(&mut self, states: &[LineState]) -> Box<dyn Any + Send> {
-        self.lines.copy_from_slice(states);
-        Box::new(self.lines)
     }
 
     fn set_pattern(&mut self, index: u8, pattern: Pattern) -> Box<dyn Any + Send> {
