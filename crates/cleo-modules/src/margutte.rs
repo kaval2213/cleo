@@ -2,9 +2,12 @@
 //! transistor-shaped square into a diode ladder low-pass, with an accent and an RC slide.
 
 use crate::margutte_control::Control;
+use crate::margutte_vcf::{Vcf, cutoff_current};
 use crate::{Lane, PATTERNS, Pattern, PatternNote, PatternNotes, State};
 use cleo_dsp::nodal::VT;
-use cleo_dsp::{Blep, BlepEdges, BlepTable, Smoother, Wave, math, time};
+use cleo_dsp::{
+    Blep, BlepEdges, BlepTable, LATENCY, MAX_FACTOR, Oversampler, Smoother, Wave, math, time,
+};
 use cleo_module::{
     Block, EventKind, Kind, Midi, Module, ModuleType, ParamDesc, Setup, Steps, Unit,
 };
@@ -261,6 +264,9 @@ impl State for MargutteState {
 
 const WAVEFORM: usize = 0;
 const TUNING: usize = 1;
+const CUTOFF: usize = 2;
+const RESONANCE: usize = 3;
+const ENV_MOD: usize = 4;
 const DECAY: usize = 5;
 
 /// The CPU's GATE is high for half a step.
@@ -586,11 +592,57 @@ impl Vco {
         }
     }
 
+    /// Its voltage at rest for each wave, once its edges' delay holds the rest.
+    fn rest(&mut self, table: &BlepTable) -> (f32, f32) {
+        for _ in 0..LATENCY {
+            self.tick(table, 0.0);
+        }
+        self.tick(table, 0.0)
+    }
+
     fn tick(&mut self, table: &BlepTable, increment: f64) -> (f32, f32) {
         // Blep's saw rises from −1 to 1.
         let rising = f64::from(self.saw.tick(table, increment, Wave::Saw, None));
         let saw = SAW_MIDDLE - SAW_HALF * rising;
         (saw as f32, self.square.tick(table, increment))
+    }
+}
+
+/// The VCF runs at this power of two times the rate, with the VCA.
+const OVERSAMPLE_LOG2: u32 = 2;
+
+/// The VCO's volts raised to the VCF's rate, the VCF and the VCA there, and their current
+/// brought back to the rate over `FULL_SCALE`.
+struct Filter {
+    oversampler: Oversampler,
+    vcf: Vcf,
+}
+
+impl Filter {
+    /// At rest for the VCO's `v_rest`, so the voice starts without a step into the loop, which
+    /// would ring its 9 Hz peak for seconds.
+    fn new(fs: f64, factor_log2: u32, v_rest: f32, i_f: f64, resonance: f64) -> Self {
+        let mut oversampler = Oversampler::new(factor_log2, fs);
+        let mut high = [0.0; MAX_FACTOR];
+        for _ in 0..time::samples(0.01, fs) {
+            oversampler.up(v_rest, &mut high);
+        }
+        let rate = oversampler.factor() as f64 * fs;
+        Self {
+            oversampler,
+            vcf: Vcf::new(rate, f64::from(v_rest), i_f, resonance),
+        }
+    }
+
+    fn tick(&mut self, volts: f32, i_f: f64, resonance: f64, iabc: f64) -> f32 {
+        let mut high = [0.0; MAX_FACTOR];
+        let high = &mut high[..self.oversampler.factor()];
+        self.oversampler.up(volts, high);
+        for x in high.iter_mut() {
+            let pin = self.vcf.tick(f64::from(*x), i_f, resonance);
+            *x = (vca(pin, iabc) / FULL_SCALE) as f32;
+        }
+        self.oversampler.down(high)
     }
 }
 
@@ -603,6 +655,9 @@ struct Margutte {
     transpose: u8,
     params: [f32; 7],
     tuning: Smoother,
+    cutoff: Smoother,
+    resonance: Smoother,
+    env_mod: Smoother,
     tempo_bpm: f64,
     /// The CV's key: it jumps to each note.
     key: u8,
@@ -613,26 +668,41 @@ struct Margutte {
     gate_key: Option<u8>,
     vco: Vco,
     control: Control,
+    filter: Filter,
 }
 
 impl Margutte {
     fn new(state: &MargutteState, fs: f64) -> Self {
         let params = state.params;
+        let smoother =
+            |index: usize| Smoother::new(params[index], MARGUTTE.params[index].smoothing_s(), fs);
+        let table = BlepTable::new();
+        let mut vco = Vco::new(fs);
+        let (saw, pulse) = vco.rest(&table);
+        let control = Control::new(fs, params[DECAY]);
+        let (cutoff, env_mod) = (f64::from(params[CUTOFF]), f64::from(params[ENV_MOD]));
+        let i_f = cutoff_current(cutoff, env_mod, control.meg(), 0.0);
+        let v_rest = if params[WAVEFORM] >= 0.5 { pulse } else { saw };
+        let resonance = f64::from(params[RESONANCE]);
         Self {
             fs,
-            table: BlepTable::new(),
+            table,
             patterns: state.patterns.clone(),
             playing: 0,
             transpose: 0,
             params,
-            tuning: Smoother::new(params[TUNING], MARGUTTE.params[TUNING].smoothing_s(), fs),
+            tuning: smoother(TUNING),
+            cutoff: smoother(CUTOFF),
+            resonance: smoother(RESONANCE),
+            env_mod: smoother(ENV_MOD),
             tempo_bpm: 120.0,
             key: 36,
             gate: false,
             gate_left: None,
             gate_key: None,
-            vco: Vco::new(fs),
-            control: Control::new(fs, params[DECAY]),
+            vco,
+            control,
+            filter: Filter::new(fs, OVERSAMPLE_LOG2, v_rest, i_f, resonance),
         }
     }
 
@@ -640,6 +710,9 @@ impl Margutte {
         self.params[index] = value;
         match index {
             TUNING => self.tuning.set_target(value),
+            CUTOFF => self.cutoff.set_target(value),
+            RESONANCE => self.resonance.set_target(value),
+            ENV_MOD => self.env_mod.set_target(value),
             DECAY => self.control.set_decay(value),
             _ => {}
         }
@@ -681,13 +754,13 @@ impl Margutte {
         self.gate_key = None;
     }
 
-    // shortcut: the VCA's input is the wave less the saw's middle over its half swing, times
-    // `PIN_PEAK`, and the output its current over `FULL_SCALE`, until the VCF (step 17) gives the
-    // pin's voltage.
     fn render(&mut self, outputs: &mut [&mut [f32]; 2], frames: std::ops::Range<usize>) {
         let square = self.params[WAVEFORM] >= 0.5;
         for i in frames {
             let cents = f64::from(self.tuning.tick());
+            let cutoff = f64::from(self.cutoff.tick());
+            let resonance = f64::from(self.resonance.tick());
+            let env_mod = f64::from(self.env_mod.tick());
             if let Some(left) = &mut self.gate_left {
                 if *left == 0 {
                     self.gate = false;
@@ -700,9 +773,9 @@ impl Margutte {
             let y = if self.gate || (iabc > SILENT_IABC) {
                 let increment = vco_hz(self.key, cents) / self.fs;
                 let (saw, pulse) = self.vco.tick(&self.table, increment);
-                let volts = f64::from(if square { pulse } else { saw });
-                let pin = (volts - SAW_MIDDLE) / SAW_HALF * PIN_PEAK;
-                (vca(pin, iabc) / FULL_SCALE) as f32
+                let i_f = cutoff_current(cutoff, env_mod, self.control.meg(), 0.0);
+                self.filter
+                    .tick(if square { pulse } else { saw }, i_f, resonance, iabc)
             } else {
                 0.0
             };
@@ -712,12 +785,11 @@ impl Margutte {
     }
 }
 
-/// The VCA's input at the wave's peak: the VCF gives 17 to 46 mVpp there.
-const PIN_PEAK: f64 = 0.023;
 /// An unaccented note's peak control current, in amperes.
 const PEAK_IABC: f64 = 48.6e-6;
-/// `PEAK_IABC · tanh(PIN_PEAK / 2 V_T)`: that note's peak at full scale.
-const FULL_SCALE: f64 = PEAK_IABC * 0.41768;
+/// The VCA's current at full scale: the peak of the loudest unaccented note at the defaults, the
+/// saw at E2 (`the_loudest_unaccented_note_at_the_defaults_peaks_at_full_scale`).
+const FULL_SCALE: f64 = 16.73e-6;
 /// Below this control current, 144 dB under a note's peak, the VCA is closed and gives exactly 0.
 const SILENT_IABC: f64 = PEAK_IABC / (1u32 << 24) as f64;
 
@@ -797,10 +869,12 @@ mod tests {
         440.0 * ((f64::from(key) - 69.0) / 12.0 + cents / 1200.0).exp2()
     }
 
+    /// Measured half a second in, once the filter's input coupling and its loop's 9 Hz peak have
+    /// settled from the note's start: at 0.1 s they move the square's crossings by up to 4 cents.
     #[test]
     fn pitch_is_tempered_from_a_at_110_hz_and_tuning_moves_it_700_cents() {
         for fs in RATES {
-            let settle = (0.1 * fs) as usize;
+            let settle = (0.5 * fs) as usize;
             for (key, cents) in [(24, 0.0), (45, 0.0), (72, 0.0), (45, -700.0), (45, 700.0)] {
                 for waveform in [0.0, 1.0] {
                     let state = with(&[(WAVEFORM, waveform), (TUNING, cents as f32)]);
@@ -950,7 +1024,8 @@ mod tests {
         assert!(!module.gate);
     }
 
-    /// The VCA closes 14 ms after the gate falls; the tail rule's bound is twice that and 1 s.
+    /// The VCA closes 14 ms after the gate falls; the tail rule's bound is twice that and 1 s. The
+    /// oversampler's taps hold nothing above 2^-24 when the VCA's current falls under its floor.
     #[test]
     fn silent_without_a_note_and_a_released_note_reaches_exactly_0() {
         let state = pattern_state(&[(0, 0, false)]);
@@ -965,13 +1040,26 @@ mod tests {
             assert!(y[..half].iter().any(|&x| x != 0.0), "{fs} Hz: the note");
             let silent = silent_from(&y).expect("the note ends");
             assert!(silent > half, "{fs} Hz: the VCA's release");
+            let last = y[silent - 1].abs();
+            assert!(last < 2.0_f32.powi(-24), "{fs} Hz: ends from {last}");
             assert!(silent < half + (1.028 * fs) as usize, "{fs} Hz: {silent}");
         }
     }
 
+    /// Every control at its ends, each pair of Cutoff, Resonance and Env mod at their four corners.
     #[test]
-    fn every_key_tuning_and_decay_end_stays_finite_and_under_24_dbfs() {
+    fn every_key_and_control_end_stays_finite_and_under_24_dbfs() {
         let ceiling = 10.0_f32.powf(24.0 / 20.0);
+        // Tuning, Decay, Cutoff, Resonance, Env mod.
+        let rows = [
+            (-700.0, 0.0, 0.0, 0.0, 0.0),
+            (0.0, 0.5, 0.5, 0.5, 0.5),
+            (700.0, 1.0, 1.0, 1.0, 1.0),
+            (-700.0, 1.0, 1.0, 0.0, 1.0),
+            (700.0, 0.0, 0.0, 1.0, 0.0),
+            (0.0, 1.0, 1.0, 1.0, 0.0),
+            (0.0, 0.0, 0.0, 1.0, 1.0),
+        ];
         for fs in RATES {
             // Every key for 10 ms, each sliding into the next.
             let each = (0.01 * fs) as usize;
@@ -979,17 +1067,100 @@ mod tests {
                 .map(|key| (usize::from(key) * each, note(key, 64)))
                 .collect();
             for waveform in [0.0, 1.0] {
-                for (cents, decay) in [(-700.0, 0.0), (0.0, 0.5), (700.0, 1.0)] {
-                    let state = with(&[(WAVEFORM, waveform), (TUNING, cents), (DECAY, decay)]);
+                for (cents, decay, cutoff, resonance, env_mod) in rows {
+                    let state = with(&[
+                        (WAVEFORM, waveform),
+                        (TUNING, cents),
+                        (DECAY, decay),
+                        (CUTOFF, cutoff),
+                        (RESONANCE, resonance),
+                        (ENV_MOD, env_mod),
+                    ]);
                     let y = render(&state, fs, 128 * each, &events);
                     for (key, y) in y.chunks(each).enumerate() {
                         let peak = y.iter().fold(0.0_f32, |peak, &x| peak.max(x.abs()));
-                        let at = format!("key {key} {cents} cents wave {waveform} at {fs} Hz");
+                        let at = format!(
+                            "key {key} wave {waveform} at {fs} Hz, Tuning {cents} Decay {decay} \
+                             Cutoff {cutoff} Resonance {resonance} Env mod {env_mod}"
+                        );
                         assert!(peak.is_finite() && (peak < ceiling), "{at}: {peak}");
                     }
                 }
             }
         }
+    }
+
+    fn note_peak(fs: f64, key: u8) -> f32 {
+        let half = time::samples(0.0625, fs) as usize;
+        let events = [(0, note(key, 64)), (half, note_off(key))];
+        let y = render(&MargutteState::default(), fs, (0.1 * fs) as usize, &events);
+        y.iter().fold(0.0, |peak, &x| peak.max(x.abs()))
+    }
+
+    /// Half a step of each key of the default octave, the saw.
+    #[test]
+    fn the_loudest_unaccented_note_at_the_defaults_peaks_at_full_scale() {
+        let loudest = (24..=60)
+            .map(|key| (note_peak(44100.0, key), key))
+            .max_by(|a, b| a.0.total_cmp(&b.0))
+            .unwrap();
+        assert_eq!(loudest.1, 40, "{loudest:?}");
+        for fs in RATES {
+            let peak = note_peak(fs, 40);
+            assert!((peak - 1.0).abs() < 0.01, "{fs} Hz: {peak}");
+        }
+    }
+
+    /// The saw at G5 through the filter at 4 and at 8 times the rate, Cutoff, Env mod and
+    /// Resonance full with C62 at its peak: their windowed magnitude spectra to 20 kHz, as the
+    /// oversamplers' phases differ, the 8 × one's extra stage delaying it.
+    #[test]
+    fn four_times_the_rate_is_within_45_db_of_eight_at_g5() {
+        let i_f = cutoff_current(1.0, 1.0, 11.3, 0.0);
+        for fs in RATES {
+            let table = BlepTable::new();
+            let increment = tempered_hz(79, 0.0) / fs;
+            let spectra = [2, 3].map(|factor_log2| {
+                let mut vco = Vco::new(fs);
+                let (saw, _) = vco.rest(&table);
+                let mut filter = Filter::new(fs, factor_log2, saw, i_f, 1.0);
+                let y: Vec<f64> = (0..(0.4 * fs) as usize)
+                    .map(|_| {
+                        let (saw, _) = vco.tick(&table, increment);
+                        f64::from(filter.tick(saw, i_f, 1.0, PEAK_IABC))
+                    })
+                    .skip((0.2 * fs) as usize)
+                    .collect();
+                magnitudes(&y, fs)
+            });
+            let (difference, total) = spectra[0].iter().zip(&spectra[1]).fold(
+                (0.0, 0.0),
+                |(difference, total), (four, eight)| {
+                    (difference + (four - eight).powi(2), total + eight * eight)
+                },
+            );
+            let db = 10.0 * (difference / total).log10();
+            assert!(db < -45.0, "{fs} Hz: {db} dB");
+        }
+    }
+
+    /// The magnitude spectrum to 20 kHz of the longest power-of-two start of `y`, Blackman–Harris
+    /// windowed.
+    fn magnitudes(y: &[f64], fs: f64) -> Vec<f64> {
+        let n = 1 << y.len().ilog2();
+        let mut windowed: Vec<f64> = (y[..n].iter().enumerate())
+            .map(|(i, v)| {
+                let x = std::f64::consts::TAU * i as f64 / n as f64;
+                let window = 0.35875 - 0.48829 * x.cos() + 0.14128 * (2.0 * x).cos()
+                    - 0.01168 * (3.0 * x).cos();
+                v * window
+            })
+            .collect();
+        let fft = realfft::RealFftPlanner::<f64>::new().plan_fft_forward(n);
+        let mut spectrum = fft.make_output_vec();
+        fft.process(&mut windowed, &mut spectrum).unwrap();
+        let audible = (20000.0 * n as f64 / fs) as usize;
+        spectrum[..=audible].iter().map(|c| c.norm()).collect()
     }
 
     fn pattern_note(step: u16, key: u8, velocity: u8) -> PatternNote {

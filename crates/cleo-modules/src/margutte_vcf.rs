@@ -38,7 +38,7 @@ pub(crate) const MEG_DROP: f64 = 1.19;
 /// VR5 runs from the MEG line to R61 10k at E, its wiper feeds Q10's base through R63 220k onto
 /// R71 2.2k from E. Q10 follows its base into Q11's, so
 /// `I_f = I_e10 exp(R71 (I_R63 + i72 − I_b10) / V_T)`. Solved as the loaded dividers by a fixed
-/// point.
+/// point, to 1e-12 of `I_f` (nine to thirteen rounds).
 pub(crate) fn cutoff_current(cutoff: f64, env_mod: f64, meg: f64, i72: f64) -> f64 {
     let line = (meg - MEG_DROP).max(0.0);
     let below_cutoff = (50e3 * taper_a(cutoff)).max(1.0) + 10e3;
@@ -57,7 +57,11 @@ pub(crate) fn cutoff_current(cutoff: f64, env_mod: f64, meg: f64, i72: f64) -> f
         let i63 = (w5 - m) / 220e3;
         m = e + 2.2e3 * (i63 + i72 - ie10 / (BETA_F + 1.0));
         b = m + VT * (ie10 / BJT_IS + 1.0).ln();
+        let previous = i_f;
         i_f = BJT_IS * exp((b - e) / VT);
+        if (i_f - previous).abs() <= 1e-12 * i_f {
+            break;
+        }
         let i9 = i_f + ie10 + (w3 - e) / below_cutoff + (w5 - e) / below_env_mod + (m - e) / 2.2e3;
         e = REF / 2.0 + VT * (i9.max(1e-9) / BJT_IS + 1.0).ln();
     }
@@ -157,7 +161,9 @@ impl Q21 {
 
 /// The loop's unknowns, in this order: the rungs' voltages bottom to top, Q19's emitter,
 /// RESONANCE's top and wiper, Q18's collector, base and emitter.
+#[cfg(test)]
 const D4: usize = 3;
+#[cfg(test)]
 const OUT: usize = 4;
 const UNKNOWNS: usize = 10;
 
@@ -217,7 +223,7 @@ pub(crate) struct Vcf {
     y: [f64; UNKNOWNS],
     history: History,
     /// Q12's bases' difference at the last sample.
-    pub(crate) u: f64,
+    u: f64,
 }
 
 impl Vcf {
@@ -262,12 +268,14 @@ impl Vcf {
     }
 
     /// The ladder's top rung.
-    pub(crate) fn top(&self) -> f64 {
+    #[cfg(test)]
+    fn top(&self) -> f64 {
         self.y[D4]
     }
 
     /// Q19's emitter, the loop's output.
-    pub(crate) fn out(&self) -> f64 {
+    #[cfg(test)]
+    fn out(&self) -> f64 {
         self.y[OUT]
     }
 

@@ -50,3 +50,9 @@ missing_panics_doc = "allow"
 
 [profile.dev.package.cleo-theory]
 opt-level = 1
+
+[profile.dev.package.cleo-dsp]
+opt-level = 2
+
+[profile.dev.package.cleo-modules]
+opt-level = 2

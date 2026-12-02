@@ -13,10 +13,6 @@ mod astolfo_presets;
 mod ferrau;
 mod margutte;
 mod margutte_control;
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the voice takes the filter in the next step")
-)]
 mod margutte_vcf;
 mod note_block;
 mod rodomonte;
