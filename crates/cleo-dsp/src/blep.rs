@@ -18,15 +18,17 @@ pub const LATENCY: usize = TAPS / 2;
 pub const BAND_EDGE: f64 = 0.85;
 
 /// The residuals of a band-limited step (Stilson and Smith 1996, "Alias-Free Digital Synthesis of
-/// Classic Analog Waveforms") and of a band-limited ramp (Välimäki and Huovilainen 2007,
-/// "Antialiasing Oscillators in Subtractive Synthesis"): a linear-phase Kaiser-windowed sinc's
-/// running sum less the unit step, and its integral, tabulated at 128 phases of 24 taps and read
-/// linearly between them. Built once and shared by every voice.
+/// Classic Analog Waveforms"), of a band-limited ramp (Välimäki and Huovilainen 2007,
+/// "Antialiasing Oscillators in Subtractive Synthesis") and of a band-limited parabola: a
+/// linear-phase Kaiser-windowed sinc's running sum less the unit step, its integral and that
+/// one's integral, tabulated at 128 phases of 24 taps and read linearly between them. Built once
+/// and shared by every voice.
 #[derive(Debug)]
 pub struct BlepTable {
     // PHASES + 1 rows of TAPS, so the phase after the last is at hand.
     step: Vec<f32>,
     ramp: Vec<f32>,
+    parabola: Vec<f32>,
 }
 
 impl Default for BlepTable {
@@ -69,6 +71,17 @@ impl BlepTable {
             let residuals = step[k - 1] - unit(k - 1) + step[k] - unit(k);
             ramp[k] = ramp[k - 1] + residuals / 2.0 / GRAIN as f64;
         }
+        // The parabola's residual tends to half the kernel's second moment (0.0011) past the
+        // kernel; less that times the band-limited step it ends at 0, leaving the parabola a
+        // band-limited offset instead of a step at the kernel's end.
+        let mut parabola = vec![0.0; points];
+        for k in 1..points {
+            parabola[k] = parabola[k - 1] + f64::midpoint(ramp[k - 1], ramp[k]) / GRAIN as f64;
+        }
+        let tail = parabola[points - 1];
+        for (p, s) in parabola.iter_mut().zip(&step) {
+            *p -= tail * s;
+        }
         // Tap i of row p is the sample i - 12 + p / 128 after the edge: the taps from 12 on
         // have taken the unit step, so each tap's residual is continuous over its phases.
         let rows = |value: &dyn Fn(usize, usize) -> f64| -> Vec<f32> {
@@ -81,6 +94,7 @@ impl BlepTable {
         Self {
             step: rows(&|k, i| step[k] - if i < TAPS / 2 { 0.0 } else { 1.0 }),
             ramp: rows(&|k, _| ramp[k]),
+            parabola: rows(&|k, _| parabola[k]),
         }
     }
 }
@@ -125,6 +139,22 @@ impl BlepEdges {
             .zip(ramp_next)
         {
             *y += jump * (s0 + blend * (s1 - s0)) + slope * (r0 + blend * (r1 - r0));
+        }
+    }
+
+    /// An edge as [`add`](Self::add)'s where the second derivative, a sample squared, changes by
+    /// `curve`: the residual that leaves a curved rise band-limited where a ramp's would not.
+    pub fn add_curve(&mut self, table: &BlepTable, before: f64, curve: f32) {
+        let x = before * PHASES as f64;
+        let row = (x as usize).min(PHASES - 1);
+        let blend = (x - row as f64) as f32;
+        let (now, next) = table.parabola[row * TAPS..(row + 2) * TAPS].split_at(TAPS);
+        for ((y, &p0), &p1) in self.buffer[self.output..self.output + TAPS]
+            .iter_mut()
+            .zip(now)
+            .zip(next)
+        {
+            *y += curve * (p0 + blend * (p1 - p0));
         }
     }
 
@@ -323,8 +353,10 @@ mod tests {
         for residual in [
             table.step[0],
             table.ramp[0],
+            table.parabola[0],
             table.step[last],
             table.ramp[last],
+            table.parabola[last],
         ] {
             assert!(residual.abs() < 1e-6, "{residual}");
         }
@@ -377,6 +409,29 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn a_curvature_change_stays_band_limited() {
+        // `p (p − ½)(p − 1)` of the phase: its value and slope go on over the wrap, its second
+        // derivative falls from 3 to −3, so only the parabola's residual band-limits it.
+        let table = BlepTable::new();
+        let cubic = |p: f64| (p * (p - 0.5) * (p - 1.0)) as f32;
+        for key in (60..=108).step_by(12) {
+            let increment = key_hz(key) / 44100.0;
+            let (mut phase, mut edges) = (0.0, BlepEdges::new());
+            let y = render(LEN, |_| {
+                phase += increment;
+                if phase >= 1.0 {
+                    phase -= 1.0;
+                    let curve = -6.0 * increment * increment;
+                    edges.add_curve(&table, phase / increment, curve as f32);
+                }
+                edges.push(cubic(phase))
+            });
+            let alias = alias_db(&y, key_hz(key), 44100.0);
+            assert!(alias < -100.0, "key {key}: {alias:.1} dB");
         }
     }
 

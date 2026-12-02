@@ -2,7 +2,10 @@
 //! transistor-shaped square into a diode ladder low-pass, with an accent and an RC slide.
 
 use crate::{Lane, PATTERNS, Pattern, PatternNote, PatternNotes, State};
-use cleo_module::{Block, Kind, Module, ModuleType, ParamDesc, Setup, Steps, Unit};
+use cleo_dsp::{Blep, BlepEdges, BlepTable, Smoother, Wave, time};
+use cleo_module::{
+    Block, EventKind, Kind, Midi, Module, ModuleType, ParamDesc, Setup, Steps, Unit,
+};
 use serde::{Deserialize, Serialize};
 use std::any::Any;
 use std::ops::RangeInclusive;
@@ -233,10 +236,8 @@ impl State for MargutteState {
         &mut self.params
     }
 
-    fn build(&self, _setup: &Setup) -> Box<dyn Module> {
-        Box::new(Margutte {
-            patterns: self.patterns.clone(),
-        })
+    fn build(&self, setup: &Setup) -> Box<dyn Module> {
+        Box::new(Margutte::new(self, setup.fs))
     }
 
     fn pattern(&self, index: u8) -> Option<Pattern> {
@@ -256,16 +257,479 @@ impl State for MargutteState {
     }
 }
 
-// shortcut: it keeps its patterns and sounds nothing, until its oscillators are written.
+const WAVEFORM: usize = 0;
+const TUNING: usize = 1;
+
+/// The CPU's GATE is high for half a step.
+const GATE_SIXTEENTHS: f64 = 0.5;
+
+/// The VCO's pitch: the CV is 1 V at C1 (key 24), 1 V an octave, and the exponential converter
+/// is trimmed to 110 Hz at 2.75 V; TUNING adds its cents.
+fn vco_hz(key: u8, cents: f64) -> f64 {
+    let cv = 1.0 + (f64::from(key) - 24.0) / 12.0;
+    110.0 * (cv - 2.75 + cents / 1200.0).exp2()
+}
+
+// The square's network, by the service notes' main board.
+const VCC: f64 = 12.0;
+/// IC16's reference, the CPU's logic level, where R36 ends.
+const REF: f64 = 5.333;
+/// C33 falls in a straight line from the top to the bottom, then Q24 and Q27 recharge it.
+const SAW_TOP: f64 = 12.0;
+const SAW_BOTTOM: f64 = 5.5;
+const R34: f64 = 10e3;
+const R35: f64 = 100e3;
+const R36: f64 = 10e3;
+const R45: f64 = 22e3;
+const C10: f64 = 0.01e-6;
+const C11: f64 = 1e-6;
+/// Q8's emitter-base voltage conducting and its emitter-collector voltage saturated, from an
+/// Ebers–Moll solve of the network; `Q8_RD` is the base-emitter slope in ohms, which makes the
+/// rise as gradual as that solve's.
+const Q8_ON: f64 = 0.625;
+const Q8_SAT: f64 = 0.03;
+const Q8_BETA: f64 = 400.0;
+const Q8_RD: f64 = 300.0;
+/// The share of C10's voltage at the base while Q8 is off, and the base node's conductance.
+const K_OFF: f64 = R35 / (R34 + R35);
+const K_B: f64 = 1.0 / R35 + 1.0 / R34;
+const SUBSTEPS: usize = 16;
+
+const SAW_MIDDLE: f64 = f64::midpoint(SAW_TOP, SAW_BOTTOM);
+const SAW_HALF: f64 = (SAW_TOP - SAW_BOTTOM) / 2.0;
+
+fn saw_volts(phase: f64) -> f64 {
+    SAW_TOP - (SAW_TOP - SAW_BOTTOM) * phase
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Q8 {
+    Off,
+    On,
+    Saturated,
+}
+
+/// The network in one of Q8's states at C10's voltage `q`, the emitter `e` and the saw `s`
+/// falling at `ds` V/s: the base current, the collector, and the derivatives of `q`, `e` and
+/// the collector.
+struct Solved {
+    ib: f64,
+    c: f64,
+    dq: f64,
+    de: f64,
+    dc: f64,
+}
+
+fn solve(mode: Q8, q: f64, e: f64, s: f64, ds: f64) -> Solved {
+    let x = s - q;
+    let (gain, ib, ic, ie) = match mode {
+        Q8::Off => {
+            return Solved {
+                ib: 0.0,
+                c: REF,
+                dq: -q / (C10 * (R34 + R35)),
+                de: (VCC - e) / (R45 * C11),
+                dc: 0.0,
+            };
+        }
+        // V_eb = Q8_ON + r_d I_e, I_c = β I_b.
+        Q8::On => {
+            let gain = 1.0 + K_B * Q8_RD * (1.0 + Q8_BETA);
+            let ib = (K_B * (e - Q8_ON) - s / R35 - x / R34) / gain;
+            (gain, ib, Q8_BETA * ib, (1.0 + Q8_BETA) * ib)
+        }
+        // V_ec = Q8_SAT.
+        Q8::Saturated => {
+            let gain = 1.0 + K_B * Q8_RD;
+            let ic = (e - Q8_SAT - REF) / R36;
+            let ib = (K_B * (e - Q8_ON - Q8_RD * ic) - s / R35 - x / R34) / gain;
+            (gain, ib, ic, ib + ic)
+        }
+    };
+    let b = e - Q8_ON - Q8_RD * ie;
+    let dq = (x - b) / (R34 * C10);
+    let de = ((VCC - e) / R45 - ie) / C11;
+    if mode == Q8::On {
+        let dib = (K_B * de - ds / R35 - (ds - dq) / R34) / gain;
+        Solved {
+            ib,
+            c: REF + R36 * ic,
+            dq,
+            de,
+            dc: R36 * Q8_BETA * dib,
+        }
+    } else {
+        Solved {
+            ib,
+            c: e - Q8_SAT,
+            dq,
+            de,
+            dc: de,
+        }
+    }
+}
+
+/// The collector's second derivative: each state is linear, so a difference along its own path
+/// is exact.
+fn curvature(mode: Q8, q: f64, e: f64, s: f64, ds: f64) -> f64 {
+    const DT: f64 = 1e-7;
+    let now = solve(mode, q, e, s, ds);
+    let later = solve(mode, q + now.dq * DT, e + now.de * DT, s + ds * DT, ds);
+    (later.dc - now.dc) / DT
+}
+
+/// The conditions of a state, each positive while it holds: off, the emitter-base voltage under
+/// `Q8_ON`; conducting, the base current positive and β times it under the collector's limit;
+/// saturated, the base current positive and β times it over the limit.
+fn margins(mode: Q8, q: f64, e: f64, s: f64) -> (f64, f64) {
+    if mode == Q8::Off {
+        let margin = Q8_ON - (e - (s - q * K_OFF));
+        return (margin, margin);
+    }
+    let ib = solve(mode, q, e, s, 0.0).ib;
+    let limit = (e - Q8_SAT - REF) / R36;
+    if mode == Q8::On {
+        (ib, limit - Q8_BETA * ib)
+    } else {
+        (ib, Q8_BETA * ib - limit)
+    }
+}
+
+fn margin(mode: Q8, q: f64, e: f64, s: f64) -> f64 {
+    let (a, b) = margins(mode, q, e, s);
+    a.min(b)
+}
+
+/// The state a state ends into, by the condition that fails first, so a crossing found a hair
+/// early still leaves the state it ends.
+fn next_mode(mode: Q8, q: f64, e: f64, s: f64) -> Q8 {
+    if mode == Q8::Off {
+        let ib = solve(Q8::On, q, e, s, 0.0).ib;
+        return if Q8_BETA * ib > (e - Q8_SAT - REF) / R36 {
+            Q8::Saturated
+        } else {
+            Q8::On
+        };
+    }
+    let (base_current, limit) = margins(mode, q, e, s);
+    match mode {
+        _ if base_current <= limit => Q8::Off,
+        Q8::On => Q8::Saturated,
+        _ => Q8::On,
+    }
+}
+
+/// The square: the saw into Q8's base through R35 in parallel with C10 and R34, the emitter on
+/// R45 from +12 V held by C11, the collector on R36 to the reference. Q8 is a switch of three
+/// states, each linear; C10's and C11's voltages are integrated in 16 substeps a sample (Heun);
+/// a change of state is found within its substep by regula falsi (Illinois) on its condition,
+/// the saw's reset at its time, and each change's jump, slope and curvature go to Blep's
+/// residuals. Its output, in volts, lags by `LATENCY`.
+struct Square {
+    fs: f64,
+    mode: Q8,
+    q: f64,
+    e: f64,
+    phase: f64,
+    edges: BlepEdges,
+}
+
+impl Square {
+    fn new(fs: f64) -> Self {
+        Self {
+            fs,
+            mode: Q8::Off,
+            q: 0.0,
+            e: 9.0,
+            phase: 0.0,
+            edges: BlepEdges::new(),
+        }
+    }
+
+    fn heun(&self, mode: Q8, s: f64, ds: f64, dt: f64) -> (f64, f64) {
+        let a = solve(mode, self.q, self.e, s, ds);
+        let b = solve(
+            mode,
+            self.q + a.dq * dt,
+            self.e + a.de * dt,
+            s + ds * dt,
+            ds,
+        );
+        (
+            self.q + (a.dq + b.dq) * dt / 2.0,
+            self.e + (a.de + b.de) * dt / 2.0,
+        )
+    }
+
+    /// Leaves `self.mode` at `before` samples before the current sample's end, the saw moving
+    /// from `s_before` to `s_after`. At the saw's reset the state is the one whose conditions
+    /// hold; at a crossing, the one the state ends into.
+    fn change(
+        &mut self,
+        table: &BlepTable,
+        before: f64,
+        (s_before, s_after): (f64, f64),
+        ds: f64,
+        reset: bool,
+    ) {
+        let (mode, q, e) = (self.mode, self.q, self.e);
+        let mut new = if reset {
+            mode
+        } else {
+            next_mode(mode, q, e, s_after)
+        };
+        while reset && (margin(new, q, e, s_after) < 0.0) {
+            new = next_mode(new, q, e, s_after);
+        }
+        let (from, to) = (
+            solve(mode, q, e, s_before, ds),
+            solve(new, q, e, s_after, ds),
+        );
+        let per_sample = 1.0 / self.fs;
+        let curve = curvature(new, q, e, s_after, ds) - curvature(mode, q, e, s_before, ds);
+        self.edges.add(
+            table,
+            before,
+            (to.c - from.c) as f32,
+            ((to.dc - from.dc) * per_sample) as f32,
+        );
+        self.edges
+            .add_curve(table, before, (curve * per_sample * per_sample) as f32);
+        self.mode = new;
+    }
+
+    fn tick(&mut self, table: &BlepTable, increment: f64) -> f32 {
+        let h = 1.0 / (self.fs * SUBSTEPS as f64);
+        let per_substep = increment / SUBSTEPS as f64;
+        let ds = -(SAW_TOP - SAW_BOTTOM) * increment * self.fs;
+        let before = |j: usize, r: f64| 1.0 - (j as f64 + r) / SUBSTEPS as f64;
+        for j in 0..SUBSTEPS {
+            let s0 = saw_volts(self.phase);
+            if self.phase + per_substep >= 1.0 {
+                let r = (1.0 - self.phase) / per_substep;
+                (self.q, self.e) = self.heun(self.mode, s0, ds, r * h);
+                let saw = (SAW_BOTTOM, SAW_TOP);
+                self.change(table, before(j, r), saw, ds, true);
+                (self.q, self.e) = self.heun(self.mode, SAW_TOP, ds, (1.0 - r) * h);
+                self.phase = per_substep * (1.0 - r);
+                continue;
+            }
+            let mut m0 = margin(self.mode, self.q, self.e, s0);
+            // A state entered at a crossing that already fails its own condition: the next one
+            // at once.
+            if m0 < 0.0 {
+                self.change(table, before(j, 0.0), (s0, s0), ds, false);
+                m0 = margin(self.mode, self.q, self.e, s0);
+            }
+            let (q1, e1) = self.heun(self.mode, s0, ds, h);
+            let m1 = margin(self.mode, q1, e1, s0 + ds * h);
+            if (m1 < 0.0) && (m0 >= 0.0) {
+                let r = self.crossing(s0, ds, h, m0, m1);
+                (self.q, self.e) = self.heun(self.mode, s0, ds, r * h);
+                let s = s0 + ds * r * h;
+                self.change(table, before(j, r), (s, s), ds, false);
+                (self.q, self.e) = self.heun(self.mode, s, ds, (1.0 - r) * h);
+            } else {
+                (self.q, self.e) = (q1, e1);
+            }
+            self.phase += per_substep;
+        }
+        let s = saw_volts(self.phase);
+        let naive = solve(self.mode, self.q, self.e, s, ds).c;
+        self.edges.push(naive as f32)
+    }
+
+    /// Where within the substep, 0 to 1, the state's margin falls from `m0` through 0 to `m1`.
+    fn crossing(&self, s0: f64, ds: f64, h: f64, m0: f64, m1: f64) -> f64 {
+        let (mut lo, mut hi, mut m_lo, mut m_hi) = (0.0, 1.0, m0, m1);
+        let mut r = 0.0;
+        for _ in 0..40 {
+            r = lo + (hi - lo) * m_lo / (m_lo - m_hi);
+            let (q, e) = self.heun(self.mode, s0, ds, r * h);
+            let m = margin(self.mode, q, e, s0 + ds * r * h);
+            if m.abs() < 1e-15 {
+                break;
+            }
+            if m > 0.0 {
+                (lo, m_lo) = (r, m);
+            } else {
+                (hi, m_hi) = (r, m);
+                // Illinois: keeps the retained end from stalling.
+                m_lo /= 2.0;
+            }
+        }
+        r
+    }
+
+    /// The collector without Blep at the last sample's end.
+    #[cfg(test)]
+    fn collector(&self) -> f64 {
+        solve(self.mode, self.q, self.e, saw_volts(self.phase), 0.0).c
+    }
+}
+
+/// The saw, C33 discharged in a straight line by the converter's current and recharged at once,
+/// and the square; both in volts, `LATENCY` late.
+struct Vco {
+    saw: Blep,
+    square: Square,
+}
+
+impl Vco {
+    fn new(fs: f64) -> Self {
+        Self {
+            saw: Blep::new(),
+            square: Square::new(fs),
+        }
+    }
+
+    fn tick(&mut self, table: &BlepTable, increment: f64) -> (f32, f32) {
+        // Blep's saw rises from −1 to 1.
+        let rising = f64::from(self.saw.tick(table, increment, Wave::Saw, None));
+        let saw = SAW_MIDDLE - SAW_HALF * rising;
+        (saw as f32, self.square.tick(table, increment))
+    }
+}
+
 struct Margutte {
+    fs: f64,
+    table: BlepTable,
     patterns: Vec<MarguttePattern>,
+    playing: u8,
+    /// Beatrice's last chord, in keys.
+    transpose: u8,
+    params: [f32; 7],
+    tuning: Smoother,
+    tempo_bpm: f64,
+    /// The CV's key: it jumps to each note.
+    key: u8,
+    gate: bool,
+    /// Samples until the CPU's GATE falls; none while it holds into a slid step or a key.
+    gate_left: Option<u64>,
+    /// The MIDI key that holds the gate.
+    gate_key: Option<u8>,
+    vco: Vco,
+}
+
+impl Margutte {
+    fn new(state: &MargutteState, fs: f64) -> Self {
+        let params = state.params;
+        Self {
+            fs,
+            table: BlepTable::new(),
+            patterns: state.patterns.clone(),
+            playing: 0,
+            transpose: 0,
+            params,
+            tuning: Smoother::new(params[TUNING], MARGUTTE.params[TUNING].smoothing_s(), fs),
+            tempo_bpm: 120.0,
+            key: 36,
+            gate: false,
+            gate_left: None,
+            gate_key: None,
+            vco: Vco::new(fs),
+        }
+    }
+
+    fn set_param(&mut self, index: usize, value: f32) {
+        self.params[index] = value;
+        if index == TUNING {
+            self.tuning.set_target(value);
+        }
+    }
+
+    /// A step's note raises the gate for half the step, or holds it into the next step when that
+    /// one slides into its note; a rest leaves the gate as it is, which has fallen.
+    // shortcut: the next step is read in the playing pattern, wrapping to its start, not in the
+    // next bar's pattern; read that one if a slide across a pattern change should hold.
+    fn play_step(&mut self, index: usize) {
+        let pattern = &self.patterns[usize::from(self.playing)];
+        let Some(step) = pattern.steps[index] else {
+            return;
+        };
+        self.key = pattern.lowest() + step.note.min(NOTES) + self.transpose;
+        let slides_on = pattern.steps[(index + 1) % STEPS].is_some_and(|next| next.slide);
+        self.gate = true;
+        self.gate_left = (!slides_on)
+            .then(|| time::samples(time::sixteenths_s(GATE_SIXTEENTHS, self.tempo_bpm), self.fs));
+    }
+
+    /// A note on raises the gate, or slides while it is up; the gate falls at its key's note off.
+    fn midi(&mut self, midi: Midi) {
+        match midi {
+            Midi::NoteOn { key, .. } => {
+                self.key = key;
+                self.gate = true;
+                self.gate_left = None;
+                self.gate_key = Some(key);
+            }
+            Midi::NoteOff { key, .. } if self.gate_key == Some(key) => self.release(),
+            _ => {}
+        }
+    }
+
+    fn release(&mut self) {
+        self.gate = false;
+        self.gate_left = None;
+        self.gate_key = None;
+    }
+
+    // shortcut: the output is the wave less the saw's middle over its half swing, times the gate,
+    // and the VCO runs only while the gate is up, until the envelopes, the VCA (step 16c) and the
+    // VCF (step 17) take its volts.
+    fn render(&mut self, outputs: &mut [&mut [f32]; 2], frames: std::ops::Range<usize>) {
+        let square = self.params[WAVEFORM] >= 0.5;
+        for i in frames {
+            let cents = f64::from(self.tuning.tick());
+            if let Some(left) = &mut self.gate_left {
+                if *left == 0 {
+                    self.gate = false;
+                    self.gate_left = None;
+                } else {
+                    *left -= 1;
+                }
+            }
+            let y = if self.gate {
+                let increment = vco_hz(self.key, cents) / self.fs;
+                let (saw, pulse) = self.vco.tick(&self.table, increment);
+                let volts = f64::from(if square { pulse } else { saw });
+                ((volts - SAW_MIDDLE) / SAW_HALF) as f32
+            } else {
+                0.0
+            };
+            outputs[0][i] = y;
+            outputs[1][i] = y;
+        }
+    }
 }
 
 impl Module for Margutte {
     fn process(&mut self, block: &mut Block<'_>) {
-        for output in &mut block.outputs {
-            output.fill(0.0);
+        self.tempo_bpm = block.transport.tempo_bpm;
+        let mut start = 0;
+        for i in 0..block.events().len() {
+            let event = block.events()[i];
+            self.render(&mut block.outputs, start..event.frame);
+            start = event.frame;
+            match event.kind {
+                EventKind::Midi(midi) => self.midi(midi),
+                EventKind::Param { index, value } => self.set_param(usize::from(index), value),
+                EventKind::Step {
+                    sixteenth,
+                    sequence: false,
+                    ..
+                } => self.play_step(usize::from(sixteenth) % STEPS),
+                EventKind::Pattern { index, .. } => self.playing = index,
+                EventKind::Chord(chord) => {
+                    let chord = chord.unwrap_or_default();
+                    self.transpose = chord.key.min(11) + if chord.octave { 12 } else { 0 };
+                }
+                EventKind::Play | EventKind::Stop => self.release(),
+                EventKind::Step { .. } => {}
+            }
         }
+        let frames = block.frames();
+        self.render(&mut block.outputs, start..frames);
     }
 
     /// The edit is the state's `(index, pattern)`; it goes back holding the pattern it replaced.
@@ -276,14 +740,232 @@ impl Module for Margutte {
         Some(edit)
     }
 
-    fn stop(&mut self) {}
+    fn stop(&mut self) {
+        self.release();
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_events::{BLOCK, note, note_off, process, step};
+    use cleo_dsp::test_util::{RATES, alias_db, period_frequency};
+    use cleo_module::Chord;
 
-    fn note(step: u16, key: u8, velocity: u8) -> PatternNote {
+    fn render(
+        state: &MargutteState,
+        fs: f64,
+        len: usize,
+        events: &[(usize, EventKind)],
+    ) -> Vec<f32> {
+        process(&mut Margutte::new(state, fs), len, BLOCK, events)
+    }
+
+    fn with(params: &[(usize, f32)]) -> MargutteState {
+        let mut state = MargutteState::default();
+        for &(index, value) in params {
+            state.params[index] = value;
+        }
+        state
+    }
+
+    /// Equal temperament from A4 at 440 Hz, moved by cents.
+    fn tempered_hz(key: u8, cents: f64) -> f64 {
+        440.0 * ((f64::from(key) - 69.0) / 12.0 + cents / 1200.0).exp2()
+    }
+
+    #[test]
+    fn pitch_is_tempered_from_a_at_110_hz_and_tuning_moves_it_700_cents() {
+        for fs in RATES {
+            let settle = (0.1 * fs) as usize;
+            for (key, cents) in [(24, 0.0), (45, 0.0), (72, 0.0), (45, -700.0), (45, 700.0)] {
+                for waveform in [0.0, 1.0] {
+                    let state = with(&[(WAVEFORM, waveform), (TUNING, cents as f32)]);
+                    let y = render(&state, fs, settle + (1 << 15), &[(0, note(key, 64))]);
+                    let hz = period_frequency(&y[settle..], fs).unwrap();
+                    let error = 1200.0 * (hz / tempered_hz(key, cents)).log2();
+                    assert!(
+                        error.abs() < 1.0,
+                        "key {key} {cents} cents wave {waveform} at {fs} Hz: {error} cents"
+                    );
+                }
+            }
+        }
+    }
+
+    /// The VCO alone, after C11 settles.
+    fn vco(fs: f64, hz: f64, len: usize) -> (Vec<f32>, Vec<f32>) {
+        let table = BlepTable::new();
+        let mut vco = Vco::new(fs);
+        let settle = (0.15 * fs) as usize;
+        (0..settle + len)
+            .map(|_| vco.tick(&table, hz / fs))
+            .skip(settle)
+            .unzip()
+    }
+
+    /// The bound is −80 dB; the square reads −96 dB at G5, and −87 dB with a state left a substep
+    /// late (a crossing found a hair early, its state taken again), so it holds −90 dB.
+    #[test]
+    fn saw_and_square_stay_band_limited_to_g5() {
+        let fs = 44100.0;
+        let cases = [24, 36, 45, 60, 67, 72].map(|key| (key, 0.0));
+        for (key, cents) in cases.into_iter().chain([(72, 700.0)]) {
+            let hz = tempered_hz(key, cents);
+            let (saw, square) = vco(fs, hz, 1 << 16);
+            for (name, y) in [("saw", saw), ("square", square)] {
+                let alias = alias_db(&y, hz, fs);
+                assert!(
+                    alias < -90.0,
+                    "{name} key {key} {cents} cents: {alias:.1} dB"
+                );
+            }
+        }
+    }
+
+    /// A whole period of the naive collector near 0.25 s, when C11 has settled: where it passes
+    /// 10 % of its swing after its low as a share of the period from the saw's reset (between
+    /// samples linearly), its peak, and its last sample before the next reset. After `k` samples
+    /// the state is at time `k`; the saw resets at whole periods from 0.
+    fn square_shape(fs: f64, hz: f64) -> (f64, f64, f64) {
+        let table = BlepTable::new();
+        let mut square = Square::new(fs);
+        let len = (0.25 * fs) as usize;
+        let naive: Vec<f64> = (0..len)
+            .map(|_| {
+                square.tick(&table, hz / fs);
+                square.collector()
+            })
+            .collect();
+        // naive[i] lies at time i + 1.
+        let period = fs / hz;
+        let start = ((len as f64 / period).floor() - 2.0) * period;
+        let (k0, k1) = (
+            start.ceil() as usize - 1,
+            (start + period).floor() as usize - 1,
+        );
+        let cycle = &naive[k0..=k1];
+        let (lowest, &low) = (cycle.iter().enumerate())
+            .min_by(|a, b| a.1.total_cmp(b.1))
+            .unwrap();
+        let peak = cycle.iter().copied().fold(0.0, f64::max);
+        let level = low + 0.1 * (peak - low);
+        let k = lowest + cycle[lowest..].iter().position(|&v| v > level).unwrap();
+        let t10 = (k0 + k) as f64 + (level - cycle[k - 1]) / (cycle[k] - cycle[k - 1]);
+        ((t10 - start) / period, peak, cycle[cycle.len() - 1])
+    }
+
+    #[test]
+    fn square_rises_peaks_and_resets_where_the_switch_model_does() {
+        let stated = [
+            (24, 0.4550, 8.810, 7.603),
+            (45, 0.5537, 9.009, 8.271),
+            (72, 0.6529, 9.034, 8.871),
+        ];
+        let close = |measured: f64, stated: f64| (measured / stated - 1.0).abs() < 0.01;
+        for fs in RATES {
+            for (key, rise, peak, reset) in stated {
+                let (r, p, v) = square_shape(fs, tempered_hz(key, 0.0));
+                let at = format!("key {key} at {fs} Hz: {r:.4}, {p:.3} V, {v:.3} V");
+                assert!(close(r, rise) && close(p, peak) && close(v, reset), "{at}");
+            }
+        }
+    }
+
+    fn pattern_state(steps: &[(usize, u8, bool)]) -> MargutteState {
+        let mut state = MargutteState::default();
+        for &(index, note, slide) in steps {
+            state.patterns[2].steps[index] = Some(Step { note, slide });
+        }
+        state
+    }
+
+    #[test]
+    fn gate_is_half_a_step_and_holds_into_a_slid_step() {
+        let state = pattern_state(&[(0, 0, false), (1, 7, true), (3, 12, false)]);
+        for fs in RATES {
+            let mut module = Margutte::new(&state, fs);
+            let sixteenth = time::samples(0.125, fs) as usize;
+            let half = time::samples(0.0625, fs) as usize;
+            let chord = EventKind::Chord(Some(Chord {
+                key: 2,
+                minor: false,
+                octave: true,
+            }));
+            let pattern = EventKind::Pattern { index: 2, since: 0 };
+            process(
+                &mut module,
+                1,
+                BLOCK,
+                &[(0, pattern), (0, chord), (0, step(0))],
+            );
+            assert_eq!(module.key, 38, "key 24 moved by Beatrice's 14");
+            process(&mut module, sixteenth - 1, BLOCK, &[]);
+            assert!(module.gate, "{fs} Hz: held into the slid step");
+            process(&mut module, half, BLOCK, &[(0, step(1))]);
+            assert_eq!(module.key, 45);
+            assert!(module.gate, "{fs} Hz: up for half the slid step");
+            process(&mut module, 2, BLOCK, &[]);
+            assert!(!module.gate, "{fs} Hz: down after half the step");
+            process(&mut module, sixteenth, BLOCK, &[(0, step(2))]);
+            assert!(!module.gate, "{fs} Hz: a rest leaves it down");
+            assert_eq!(module.key, 45);
+        }
+    }
+
+    #[test]
+    fn a_held_key_slides_and_its_note_off_drops_the_gate() {
+        let mut module = Margutte::new(&MargutteState::default(), 48000.0);
+        let events = [(0, note(40, 64)), (10, note(47, 120)), (20, note_off(40))];
+        process(&mut module, 30, BLOCK, &events);
+        assert_eq!(
+            (module.key, module.gate),
+            (47, true),
+            "the older key's note off"
+        );
+        process(&mut module, 1, BLOCK, &[(0, note_off(47))]);
+        assert!(!module.gate);
+    }
+
+    #[test]
+    fn silent_without_a_note_and_after_the_gate_falls() {
+        let state = pattern_state(&[(0, 0, false)]);
+        for fs in RATES {
+            let len = (0.3 * fs) as usize;
+            let y = render(&state, fs, len, &[]);
+            assert!(y.iter().all(|&x| x == 0.0), "{fs} Hz: no note");
+            let events = [(0, EventKind::Pattern { index: 2, since: 0 }), (0, step(0))];
+            let y = render(&state, fs, len, &events);
+            let half = time::samples(0.0625, fs) as usize;
+            assert!(y[..half].iter().any(|&x| x != 0.0), "{fs} Hz: the note");
+            assert!(y[half + 1..].iter().all(|&x| x == 0.0), "{fs} Hz: after it");
+        }
+    }
+
+    #[test]
+    fn every_key_and_tuning_end_stays_finite_and_under_24_dbfs() {
+        let ceiling = 10.0_f32.powf(24.0 / 20.0);
+        for fs in RATES {
+            // Every key for 10 ms, each sliding into the next.
+            let each = (0.01 * fs) as usize;
+            let events: Vec<_> = (0..=127)
+                .map(|key| (usize::from(key) * each, note(key, 64)))
+                .collect();
+            for waveform in [0.0, 1.0] {
+                for cents in [-700.0, 0.0, 700.0] {
+                    let state = with(&[(WAVEFORM, waveform), (TUNING, cents)]);
+                    let y = render(&state, fs, 128 * each, &events);
+                    for (key, y) in y.chunks(each).enumerate() {
+                        let peak = y.iter().fold(0.0_f32, |peak, &x| peak.max(x.abs()));
+                        let at = format!("key {key} {cents} cents wave {waveform} at {fs} Hz");
+                        assert!(peak.is_finite() && (peak < ceiling), "{at}: {peak}");
+                    }
+                }
+            }
+        }
+    }
+
+    fn pattern_note(step: u16, key: u8, velocity: u8) -> PatternNote {
         PatternNote {
             step,
             key,
@@ -298,7 +980,7 @@ mod tests {
         let mut pattern = MarguttePattern::default();
         pattern.set_value((3, 0), 0, 1);
         assert_eq!(pattern.value((3, 0), 0), 1, "a rest takes an accent");
-        pattern.add(note(3, 30, ACCENTED_FROM - 1));
+        pattern.add(pattern_note(3, 30, ACCENTED_FROM - 1));
         assert_eq!(
             pattern.notes()[0].velocity,
             ACCENTED_VELOCITY,
@@ -316,7 +998,7 @@ mod tests {
     #[test]
     fn velocities_accent_from_100() {
         let mut pattern = MarguttePattern::default();
-        pattern.add(note(0, 24, 0));
+        pattern.add(pattern_note(0, 24, 0));
         pattern.set_velocity((0, 24), ACCENTED_FROM);
         assert!(pattern.accents[0]);
         pattern.set_velocity((0, 24), ACCENTED_FROM - 1);
@@ -338,7 +1020,7 @@ mod tests {
         let notes = pattern.notes();
         assert_eq!(pattern.keys(), 48..=84, "the octave clamped to 3");
         assert_eq!((notes[0].key, notes[0].flags), (84, PatternNote::SLIDE));
-        pattern.add(note(1, 47, PLAIN_VELOCITY));
+        pattern.add(pattern_note(1, 47, PLAIN_VELOCITY));
         assert_eq!(pattern.notes().len(), 1, "a key below the range is dropped");
     }
 }
