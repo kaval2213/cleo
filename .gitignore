@@ -1,2 +1,4 @@
 target/
 crates/cleo-theory/content/out/
+/libraries/
+/resources/*/
