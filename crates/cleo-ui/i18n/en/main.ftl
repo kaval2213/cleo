@@ -115,6 +115,7 @@ group-amplifier-envelope = Amplifier envelope
 group-lfo-1 = LFO 1
 group-lfo-2 = LFO 2
 group-pad = Pad
+group-envelope = Envelope
 pad-mix = Mix
 pad-tune-2 = Tune 2
 pad-envelope = Envelope

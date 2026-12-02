@@ -1,7 +1,7 @@
 //! Margutte: a monophonic bass line synthesizer whose voice is a circuit model: a saw or a
 //! transistor-shaped square into a diode ladder low-pass, with an accent and an RC slide.
 
-use crate::margutte_control::{AccentPaths, Control};
+use crate::margutte_control::{AccentPaths, Control, taper_a};
 use crate::margutte_vcf::{Vcf, cutoff_current};
 use crate::{Lane, PATTERNS, Pattern, PatternNote, PatternNotes, State};
 use cleo_dsp::nodal::VT;
@@ -49,7 +49,11 @@ pub(crate) static MARGUTTE: ModuleType = ModuleType {
         position("cutoff", "margutte-cutoff", 0.5),
         position("resonance", "margutte-resonance", 0.5),
         position("env-mod", "margutte-env-mod", 0.5),
-        position("decay", "margutte-decay", 0.8),
+        ParamDesc {
+            unit: Some(Unit::Ms),
+            shown: Some(decay_to_10_percent_ms),
+            ..position("decay", "margutte-decay", 0.8)
+        },
         position("accent", "margutte-accent", 0.5),
     ],
     indicators: &[],
@@ -58,6 +62,21 @@ pub(crate) static MARGUTTE: ModuleType = ModuleType {
     sequences: true,
     presets: &[],
 };
+
+/// The MEG line's time to 10 % at DECAY 0, 0.25, 0.5, 0.75 and 1, the circuit's.
+const DECAY_TO_10_PERCENT_MS: [f64; 5] = [168.0, 273.0, 517.0, 1083.0, 2397.0];
+
+/// DECAY's MEG line to 10 %: the time constant `1 µF (68k + 1M A(p))` times its ratio to the
+/// circuit's time, which the diodes' drop moves and which is near linear between the five
+/// positions (within 0.07 % of the circuit at 33 positions).
+fn decay_to_10_percent_ms(p: f32) -> f32 {
+    let tau_ms = |p: f64| 68.0 + 1000.0 * taper_a(p);
+    let ratio = |i: usize| DECAY_TO_10_PERCENT_MS[i] / tau_ms(i as f64 / 4.0);
+    let x = 4.0 * f64::from(p.clamp(0.0, 1.0));
+    let i = (x as usize).min(3);
+    let share = x - i as f64;
+    (tau_ms(x / 4.0) * (ratio(i) + share * (ratio(i + 1) - ratio(i)))) as f32
+}
 
 pub const STEPS: usize = 16;
 /// A pattern's notes span three octaves from its lowest.
@@ -1332,6 +1351,26 @@ mod tests {
         assert!(!pattern.accents[0]);
         pattern.set_velocity((1, 24), ACCENTED_FROM);
         assert!(!pattern.accents[1], "no note there");
+    }
+
+    #[test]
+    fn decay_shows_the_meg_line_s_time_to_10_percent() {
+        let table = (DECAY_TO_10_PERCENT_MS.into_iter().enumerate())
+            .map(|(i, stated_ms)| (i as f32 / 4.0, stated_ms));
+        // Between them, `Control`'s line measured at 44100 Hz.
+        let between = [
+            (0.125, 209.5),
+            (0.375, 369.2),
+            (0.625, 741.1),
+            (0.875, 1605.1),
+        ];
+        for (decay, stated_ms) in table.chain(between) {
+            let shown = f64::from(decay_to_10_percent_ms(decay));
+            assert!(
+                (shown / stated_ms - 1.0).abs() < 0.01,
+                "DECAY {decay}: {shown} ms against {stated_ms}"
+            );
+        }
     }
 
     #[test]

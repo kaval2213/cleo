@@ -1,16 +1,15 @@
 //! Rodomonte's panel: Pattern, Notes, Oscillator, Amplifier, Filter, Filter envelope.
 
-use super::{Panels, ROLL_HEIGHT, group, index, knob, param, pattern_group, wave_picture};
-use crate::dialogs::note_name;
+use super::{
+    Panels, ROLL_HEIGHT, group, index, knob, octave_switch, param, pattern_group, wave_picture,
+};
 use crate::editors::step_roll::{self, ROWS, StepRoll};
 use crate::strings::Strings;
 use crate::{keys, widgets};
 use cleo_engine::NodeId;
 use cleo_model::Model;
-use cleo_modules::{Pattern, PatternNotes, rodomonte_width};
-use egui::{Align, Layout, Role, Ui, UiBuilder};
-
-const OCTAVES: u8 = 4;
+use cleo_modules::rodomonte_width;
+use egui::Ui;
 
 pub(super) fn panel(
     ui: &mut Ui,
@@ -53,37 +52,6 @@ pub(super) fn panel(
         });
     }
     piano_roll
-}
-
-/// The current pattern's octave, the highest on top, each position named by the keys it
-/// gives; pattern data, so no learn and no undo.
-fn octave_switch(ui: &mut Ui, model: &mut Model, strings: &Strings, uid: NodeId) {
-    let track = model.song().track(uid);
-    let index = track.pattern;
-    let Some(Pattern::Rodomonte(current)) = track.module.pattern(index) else {
-        return;
-    };
-    let builder = UiBuilder::new()
-        .layout(Layout::top_down_justified(Align::Min))
-        .accessibility_role(Role::RadioGroup)
-        .accessibility_label(strings.get(keys::PATTERN_OCTAVE));
-    let chosen = ui.scope_builder(builder, |ui| {
-        let mut chosen = None;
-        for octave in (0..OCTAVES).rev() {
-            let mut pattern = current.clone();
-            pattern.octave = octave;
-            let keys = pattern.keys();
-            let text = format!("{}–{}", note_name(*keys.start()), note_name(*keys.end()));
-            let selected = current.octave.min(OCTAVES - 1) == octave;
-            if ui.selectable_label(selected, text).clicked() && !selected {
-                chosen = Some(pattern);
-            }
-        }
-        chosen
-    });
-    if let Some(pattern) = chosen.inner {
-        model.set_pattern(uid, index, Pattern::Rodomonte(pattern));
-    }
 }
 
 #[cfg(test)]

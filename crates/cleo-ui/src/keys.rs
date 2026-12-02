@@ -196,6 +196,7 @@ keys! {
     GROUP_LFO_1 = "group-lfo-1",
     GROUP_LFO_2 = "group-lfo-2",
     GROUP_PAD = "group-pad",
+    GROUP_ENVELOPE = "group-envelope",
     PAD_MIX = "pad-mix",
     PAD_TUNE_2 = "pad-tune-2",
     PAD_ENVELOPE = "pad-envelope",

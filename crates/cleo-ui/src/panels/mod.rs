@@ -5,8 +5,10 @@ mod angelica;
 mod armida;
 mod astolfo;
 mod ferrau;
+mod margutte;
 mod rodomonte;
 
+use crate::dialogs::note_name;
 use crate::editors::chord_steps::ChordSteps;
 use crate::editors::chord_view::ChordView;
 use crate::editors::note_roll::NoteRoll;
@@ -16,6 +18,7 @@ use crate::strings::Strings;
 use crate::widgets::{self, Param, Size};
 use cleo_engine::{NodeId, StripId};
 use cleo_model::Model;
+use cleo_modules::Pattern;
 use egui::{
     Align, Frame, Label, Layout, Role, ScrollArea, Sense, Shape, Stroke, TextWrapMode, Ui,
     UiBuilder, pos2, vec2,
@@ -28,6 +31,8 @@ const KNOB_COLUMN: f32 = 56.0;
 const ROLL_HEIGHT: f32 = 300.0;
 /// The wave picture's size.
 const PICTURE: egui::Vec2 = vec2(40.0, 16.0);
+/// The octave switch's positions.
+const OCTAVES: u8 = 4;
 
 /// What the panels keep between frames, by module.
 #[derive(Default)]
@@ -58,6 +63,7 @@ pub(crate) fn panel(
             "angelica" => angelica::panel,
             "astolfo" => astolfo::panel,
             "armida" => armida::panel,
+            "margutte" => margutte::panel,
             _ => return false,
         };
     // Its own scope, so that the editors' ids differ between two modules' panels.
@@ -127,6 +133,51 @@ fn knob(ui: &mut Ui, model: &mut Model, strings: &Strings, param: Param<'_>) {
     });
 }
 
+/// The current pattern's octave, the highest on top, each position named by the keys it
+/// gives; pattern data, so no learn and no undo.
+fn octave_switch(ui: &mut Ui, model: &mut Model, strings: &Strings, uid: NodeId) {
+    let track = model.song().track(uid);
+    let index = track.pattern;
+    let Some(mut current) = track.module.pattern(index) else {
+        return;
+    };
+    let Some(&mut now) = octave_mut(&mut current) else {
+        return;
+    };
+    let builder = UiBuilder::new()
+        .layout(Layout::top_down_justified(Align::Min))
+        .accessibility_role(Role::RadioGroup)
+        .accessibility_label(strings.get(keys::PATTERN_OCTAVE));
+    let chosen = ui.scope_builder(builder, |ui| {
+        let mut chosen = None;
+        for octave in (0..OCTAVES).rev() {
+            let mut pattern = current.clone();
+            if let Some(at) = octave_mut(&mut pattern) {
+                *at = octave;
+            }
+            let keys = pattern.notes().keys();
+            let text = format!("{}–{}", note_name(*keys.start()), note_name(*keys.end()));
+            let selected = now.min(OCTAVES - 1) == octave;
+            if ui.selectable_label(selected, text).clicked() && !selected {
+                chosen = Some(pattern);
+            }
+        }
+        chosen
+    });
+    if let Some(pattern) = chosen.inner {
+        model.set_pattern(uid, index, pattern);
+    }
+}
+
+/// The octave of a pattern that has one.
+fn octave_mut(pattern: &mut Pattern) -> Option<&mut u8> {
+    match pattern {
+        Pattern::Rodomonte(pattern) => Some(&mut pattern.octave),
+        Pattern::Margutte(pattern) => Some(&mut pattern.octave),
+        _ => None,
+    }
+}
+
 /// Two periods of the saw or the pulse at the width `w` (0 to 0.5): the saw's two ramps fall alike
 /// and step back up at `w` and at the period's end.
 fn wave_picture(ui: &mut Ui, pulse: bool, w: f32) {
@@ -170,9 +221,8 @@ mod tests {
     use egui_kittest::kittest::{NodeT, Queryable};
 
     /// The types whose panel is drawn: not the test modules.
-    // shortcut: Margutte's panel is a later step; drop its id here with it.
     fn with_panels() -> impl Iterator<Item = &'static &'static ModuleType> {
-        (MODULE_TYPES.iter()).filter(|t| (!t.id.starts_with("probe")) && (t.id != "margutte"))
+        (MODULE_TYPES.iter()).filter(|t| !t.id.starts_with("probe"))
     }
 
     /// Whether the panel shows the parameter at first: not Armida's preset parameters, which
