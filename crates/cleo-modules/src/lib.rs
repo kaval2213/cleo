@@ -5,6 +5,7 @@ mod probe;
 
 mod angelica;
 mod armida;
+mod armida_presets;
 mod astolfo;
 #[rustfmt::skip]
 mod astolfo_waves;
@@ -648,14 +649,27 @@ mod tests {
                 }
             }
         }
-        for preset in astolfo::ASTOLFO.presets {
-            let ids = preset.values.iter().map(|&(id, _)| id);
-            assert!(
-                ids.eq(astolfo::ASTOLFO.params.iter().map(|desc| desc.id)),
-                "{} holds every parameter",
-                preset.name,
-            );
+        for module_type in [&astolfo::ASTOLFO, &armida::ARMIDA] {
+            for preset in module_type.presets {
+                let ids = preset.values.iter().map(|&(id, _)| id);
+                assert!(
+                    ids.eq(module_type.params.iter().map(|desc| desc.id)),
+                    "{} holds every parameter",
+                    preset.name,
+                );
+            }
         }
+    }
+
+    #[test]
+    fn armidas_first_preset_is_her_default() {
+        let first = armida::ARMIDA.presets[0].values.iter().copied();
+        assert!(
+            first.eq(armida::ARMIDA
+                .params
+                .iter()
+                .map(|desc| (desc.id, desc.default)))
+        );
     }
 
     #[test]
