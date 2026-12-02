@@ -237,7 +237,7 @@ impl<const N: usize, const M: usize> Network<N, M> {
 }
 
 /// Solves `a x = b` in place into `b`, by Gaussian elimination with partial pivoting.
-fn gauss<const N: usize>(a: &mut [[f64; N]; N], b: &mut [f64; N]) {
+pub fn gauss<const N: usize>(a: &mut [[f64; N]; N], b: &mut [f64; N]) {
     for column in 0..N {
         let pivot = (column..N)
             .max_by(|&i, &j| a[i][column].abs().total_cmp(&a[j][column].abs()))

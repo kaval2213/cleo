@@ -168,7 +168,7 @@ mod decay {
 
 /// An A (audio) taper's resistance share from the wiper to its low end: exponential, 15 % at the
 /// middle.
-fn taper_a(p: f64) -> f64 {
+pub(crate) fn taper_a(p: f64) -> f64 {
     let k = (1.0_f64 / 0.15 - 1.0).powi(2);
     (k.powf(p) - 1.0) / (k - 1.0)
 }
@@ -252,10 +252,8 @@ impl Control {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::margutte_vcf::MEG_DROP;
     use cleo_dsp::test_util::RATES;
-
-    /// Q40 and Q41's `V_be` at Q39's drain current: the MEG line is C62 less it.
-    const MEG_DROP: f64 = 1.19;
 
     struct Run {
         fs: f64,
