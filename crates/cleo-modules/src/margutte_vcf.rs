@@ -29,6 +29,8 @@ const VQ: f64 = REF * 20e3 / 30e3;
 const TM3: f64 = 101.2e3;
 /// Q40 and Q41's `V_be` at Q39's drain current: the MEG line is C62 less it.
 pub(crate) const MEG_DROP: f64 = 1.19;
+/// R71: Q10's base from node E.
+const R71: f64 = 2.2e3;
 
 /// The ladder's current `I_f` (Q11's collector) from the CUTOFF (VR3, 50k A) and ENV MOD (VR5,
 /// 50k A) positions 0–1, C62's voltage and the accent sweep's current `i72` into Q10's base.
@@ -38,8 +40,9 @@ pub(crate) const MEG_DROP: f64 = 1.19;
 /// VR5 runs from the MEG line to R61 10k at E, its wiper feeds Q10's base through R63 220k onto
 /// R71 2.2k from E. Q10 follows its base into Q11's, so
 /// `I_f = I_e10 exp(R71 (I_R63 + i72 − I_b10) / V_T)`. Solved as the loaded dividers by a fixed
-/// point, to 1e-12 of `I_f` (nine to thirteen rounds).
-pub(crate) fn cutoff_current(cutoff: f64, env_mod: f64, meg: f64, i72: f64) -> f64 {
+/// point, to 1e-12 of `I_f` (nine to thirteen rounds). Returns `I_f` and Q10's base less R72's
+/// own drop across R71, the node the accent's network holds behind R71.
+pub(crate) fn cutoff_current(cutoff: f64, env_mod: f64, meg: f64, i72: f64) -> (f64, f64) {
     let line = (meg - MEG_DROP).max(0.0);
     let below_cutoff = (50e3 * taper_a(cutoff)).max(1.0) + 10e3;
     let above_cutoff = (50e3 - 50e3 * taper_a(cutoff)).max(1.0);
@@ -55,17 +58,17 @@ pub(crate) fn cutoff_current(cutoff: f64, env_mod: f64, meg: f64, i72: f64) -> f
         let w5 = (line / above_env_mod + e / below_env_mod + m / 220e3)
             / (1.0 / above_env_mod + 1.0 / below_env_mod + 1.0 / 220e3);
         let i63 = (w5 - m) / 220e3;
-        m = e + 2.2e3 * (i63 + i72 - ie10 / (BETA_F + 1.0));
+        m = e + R71 * (i63 + i72 - ie10 / (BETA_F + 1.0));
         b = m + VT * (ie10 / BJT_IS + 1.0).ln();
         let previous = i_f;
         i_f = BJT_IS * exp((b - e) / VT);
         if (i_f - previous).abs() <= 1e-12 * i_f {
             break;
         }
-        let i9 = i_f + ie10 + (w3 - e) / below_cutoff + (w5 - e) / below_env_mod + (m - e) / 2.2e3;
+        let i9 = i_f + ie10 + (w3 - e) / below_cutoff + (w5 - e) / below_env_mod + (m - e) / R71;
         e = REF / 2.0 + VT * (i9.max(1e-9) / BJT_IS + 1.0).ln();
     }
-    i_f
+    (i_f, m - R71 * i72)
 }
 
 /// Q21's bases' difference over which its table runs, ± volts.
@@ -157,6 +160,12 @@ impl Q21 {
         let lerp = |v: &[f64]| v[k] + t * (v[k + 1] - v[k]);
         (lerp(&self.collector), lerp(&self.slope))
     }
+}
+
+/// The ladder's natural frequency, from the `s⁴` term of Stinchcombe's denominator.
+#[cfg(test)]
+pub(crate) fn ladder_hz(i_f: f64) -> f64 {
+    i_f / (8.0 * std::f64::consts::PI * VT * (C_RUNG[0] * C_RUNG[1].powi(3)).powf(0.25))
 }
 
 /// The loop's unknowns, in this order: the rungs' voltages bottom to top, Q19's emitter,
@@ -477,11 +486,6 @@ mod tests {
     const OVERSAMPLE_LOG2: u32 = 2;
     const OVERSAMPLE: f64 = 4.0;
 
-    /// The ladder's natural frequency, from the `s⁴` term of Stinchcombe's denominator.
-    fn ladder_hz(i_f: f64) -> f64 {
-        i_f / (8.0 * PI * VT * (C_RUNG[0] * C_RUNG[1].powi(3)).powf(0.25))
-    }
-
     /// Stinchcombe's transfer function of the core without feedback, from Q12's bases to the top
     /// rung: its gain in dB and phase in degrees.
     fn stinchcombe(hz: f64, i_f: f64) -> (f64, f64) {
@@ -588,7 +592,7 @@ mod tests {
     /// that starts at the third reset from the end.
     #[test]
     fn ring_at_the_adjustment_lasts_2_ms_a_period() {
-        let i_f = cutoff_current(0.5, 0.0, 0.0, 0.0);
+        let i_f = cutoff_current(0.5, 0.0, 0.0, 0.0).0;
         for fs in RATES {
             let rate = OVERSAMPLE * fs;
             let hz = 55.0;
@@ -628,7 +632,7 @@ mod tests {
             (1.0, 32.87),
         ];
         for (cutoff, stated) in in_ua {
-            let i_f = cutoff_current(cutoff, 0.0, 0.0, 0.0) * 1e6;
+            let i_f = cutoff_current(cutoff, 0.0, 0.0, 0.0).0 * 1e6;
             assert!(
                 (i_f / stated - 1.0).abs() < 0.01,
                 "CUTOFF {cutoff}: {i_f} µA against {stated}"
@@ -646,7 +650,7 @@ mod tests {
             (0.5, 0.5, 363.0),
         ];
         for (cutoff, env_mod, stated) in in_hz {
-            let hz = ladder_hz(cutoff_current(cutoff, env_mod, 0.0, 0.0));
+            let hz = ladder_hz(cutoff_current(cutoff, env_mod, 0.0, 0.0).0);
             assert!(
                 (hz / stated - 1.0).abs() < 0.01,
                 "CUTOFF {cutoff} ENV MOD {env_mod}: {hz} Hz against {stated}"
@@ -659,7 +663,7 @@ mod tests {
             (0.5, 0.5, 1038.0),
         ];
         for (cutoff, env_mod, stated) in at_peak {
-            let hz = ladder_hz(cutoff_current(cutoff, env_mod, 11.3, 0.0));
+            let hz = ladder_hz(cutoff_current(cutoff, env_mod, 11.3, 0.0).0);
             assert!(
                 (hz / stated - 1.0).abs() < 0.01,
                 "CUTOFF {cutoff} ENV MOD {env_mod} at C62's peak: {hz} Hz against {stated}"
@@ -679,7 +683,7 @@ mod tests {
                 (1.0, 0.0, 0.0),
                 (1.0, 1.0, 11.3),
             ] {
-                let i_f = cutoff_current(cutoff, env_mod, meg, 0.0);
+                let i_f = cutoff_current(cutoff, env_mod, meg, 0.0).0;
                 let mut vcf = Vcf::new(rate, 0.0, i_f, 1.0);
                 let step = (0.01 * rate) as usize;
                 let out: Vec<f64> = (0..(0.2 * rate) as usize)
@@ -710,7 +714,7 @@ mod tests {
         // 10 mV of Q12's bases' difference for a sample: Newton's tolerance leaves a line of a
         // few nV, which a smaller impulse would lift over the falling response.
         const IMPULSE: f64 = 1.0;
-        let i_f = cutoff_current(0.5, 0.0, 0.0, 0.0);
+        let i_f = cutoff_current(0.5, 0.0, 0.0, 0.0).0;
         let bin_hz = RATE / LEN as f64;
         let fft = RealFftPlanner::<f64>::new().plan_fft_forward(LEN);
         // RESONANCE; the gain at 50 Hz in dB; the peaks in 30–3000 Hz and in 3–30 Hz (Hz, dB
@@ -775,8 +779,9 @@ mod tests {
                 (0..8).map(|k| (f64::from(k & 1), f64::from((k >> 1) & 1), f64::from(k >> 2)))
             {
                 let volts = saw_volts(hz, fs, 0.05);
-                let i_f =
-                    |k: usize| cutoff_current(cutoff, env_mod, 11.35 * k as f64 / len as f64, 0.0);
+                let i_f = |k: usize| {
+                    cutoff_current(cutoff, env_mod, 11.35 * k as f64 / len as f64, 0.0).0
+                };
                 let mut vcf = Vcf::new(rate, volts[0], i_f(0), resonance);
                 for (k, &v) in volts.iter().enumerate() {
                     let pin = vcf.tick(v, i_f(k), resonance);

@@ -1,7 +1,7 @@
 //! Margutte: a monophonic bass line synthesizer whose voice is a circuit model: a saw or a
 //! transistor-shaped square into a diode ladder low-pass, with an accent and an RC slide.
 
-use crate::margutte_control::Control;
+use crate::margutte_control::{AccentPaths, Control};
 use crate::margutte_vcf::{Vcf, cutoff_current};
 use crate::{Lane, PATTERNS, Pattern, PatternNote, PatternNotes, State};
 use cleo_dsp::nodal::VT;
@@ -268,6 +268,7 @@ const CUTOFF: usize = 2;
 const RESONANCE: usize = 3;
 const ENV_MOD: usize = 4;
 const DECAY: usize = 5;
+const ACCENT: usize = 6;
 
 /// The CPU's GATE is high for half a step.
 const GATE_SIXTEENTHS: f64 = 0.5;
@@ -661,6 +662,7 @@ struct Margutte {
     cutoff: Smoother,
     resonance: Smoother,
     env_mod: Smoother,
+    accent_level: Smoother,
     tempo_bpm: f64,
     /// The latched note's key.
     key: u8,
@@ -677,6 +679,7 @@ struct Margutte {
     gate_key: Option<u8>,
     vco: Vco,
     control: Control,
+    accent_paths: AccentPaths,
     filter: Filter,
 }
 
@@ -690,7 +693,8 @@ impl Margutte {
         let (saw, pulse) = vco.rest(&table);
         let control = Control::new(fs, params[DECAY]);
         let (cutoff, env_mod) = (f64::from(params[CUTOFF]), f64::from(params[ENV_MOD]));
-        let i_f = cutoff_current(cutoff, env_mod, control.meg(), 0.0);
+        let (i_f, m0) = cutoff_current(cutoff, env_mod, control.meg(), 0.0);
+        let accent_paths = AccentPaths::new(fs, control.meg(), m0);
         let v_rest = if params[WAVEFORM] >= 0.5 { pulse } else { saw };
         let resonance = f64::from(params[RESONANCE]);
         Self {
@@ -704,6 +708,7 @@ impl Margutte {
             cutoff: smoother(CUTOFF),
             resonance: smoother(RESONANCE),
             env_mod: smoother(ENV_MOD),
+            accent_level: smoother(ACCENT),
             tempo_bpm: 120.0,
             key: 36,
             cv: 36.0,
@@ -715,6 +720,7 @@ impl Margutte {
             gate_key: None,
             vco,
             control,
+            accent_paths,
             filter: Filter::new(fs, OVERSAMPLE_LOG2, v_rest, i_f, resonance),
         }
     }
@@ -726,6 +732,7 @@ impl Margutte {
             CUTOFF => self.cutoff.set_target(value),
             RESONANCE => self.resonance.set_target(value),
             ENV_MOD => self.env_mod.set_target(value),
+            ACCENT => self.accent_level.set_target(value),
             DECAY => self.control.set_decay(value),
             _ => {}
         }
@@ -781,6 +788,7 @@ impl Margutte {
             let cutoff = f64::from(self.cutoff.tick());
             let resonance = f64::from(self.resonance.tick());
             let env_mod = f64::from(self.env_mod.tick());
+            let accent_level = f64::from(self.accent_level.tick());
             if let Some(left) = &mut self.gate_left {
                 if *left == 0 {
                     self.gate = false;
@@ -795,11 +803,19 @@ impl Margutte {
             } else {
                 key
             };
-            let iabc = self.control.tick(self.gate, self.accent);
+            let veg = self.control.tick(self.gate, self.accent);
+            let (d27, i_f) = self.accent_paths.tick(
+                self.control.meg(),
+                self.accent,
+                accent_level,
+                cutoff,
+                env_mod,
+                resonance,
+            );
+            let iabc = veg + d27;
             let y = if self.gate || (iabc > SILENT_IABC) {
                 let increment = vco_hz(self.cv, cents) / self.fs;
                 let (saw, pulse) = self.vco.tick(&self.table, increment);
-                let i_f = cutoff_current(cutoff, env_mod, self.control.meg(), 0.0);
                 self.filter
                     .tick(if square { pulse } else { saw }, i_f, resonance, iabc)
             } else {
@@ -814,8 +830,8 @@ impl Margutte {
 /// An unaccented note's peak control current, in amperes.
 const PEAK_IABC: f64 = 48.6e-6;
 /// The VCA's current at full scale: the peak of the loudest unaccented note at the defaults, the
-/// saw at E2 (`the_loudest_unaccented_note_at_the_defaults_peaks_at_full_scale`).
-const FULL_SCALE: f64 = 16.73e-6;
+/// saw at E♭2 (`the_loudest_unaccented_note_at_the_defaults_peaks_at_full_scale`).
+const FULL_SCALE: f64 = 16.45e-6;
 /// Below this control current, 144 dB under a note's peak, the VCA is closed and gives exactly 0.
 const SILENT_IABC: f64 = PEAK_IABC / (1u32 << 24) as f64;
 
@@ -1126,16 +1142,23 @@ mod tests {
 
     /// The VCA closes 14 ms after the gate falls; the tail rule's bound is twice that and 1 s. The
     /// oversampler's taps hold nothing above 2^-24 when the VCA's current falls under its floor.
+    /// An accented note's level path closes with the MEG line, which DECAY's short ends sooner.
     #[test]
     fn silent_without_a_note_and_a_released_note_reaches_exactly_0() {
-        let state = pattern_state(&[(0, 0, false)]);
-        for fs in RATES {
+        let plain = pattern_state(&[(0, 0, false)]);
+        let mut accented = plain.clone();
+        accented.patterns[2].accents[0] = true;
+        accented.params[ACCENT] = 1.0;
+        for (state, fs) in [&plain, &accented]
+            .into_iter()
+            .flat_map(|state| RATES.map(|fs| (state, fs)))
+        {
             let len = (0.3 * fs) as usize;
-            let y = render(&state, fs, len, &[]);
+            let y = render(state, fs, len, &[]);
             assert!(y.iter().all(|&x| x == 0.0), "{fs} Hz: no note");
             let events = [(0, EventKind::Pattern { index: 2, since: 0 }), (0, step(0))];
             let len = (1.1 * fs) as usize;
-            let y = render(&state, fs, len, &events);
+            let y = render(state, fs, len, &events);
             let half = time::samples(0.0625, fs) as usize;
             assert!(y[..half].iter().any(|&x| x != 0.0), "{fs} Hz: the note");
             let silent = silent_from(&y).expect("the note ends");
@@ -1146,28 +1169,32 @@ mod tests {
         }
     }
 
-    /// Every control at its ends, each pair of Cutoff, Resonance and Env mod at their four corners.
+    /// Every control at its ends, each pair of Cutoff, Resonance and Env mod at their four corners,
+    /// Accent with each pair of Resonance and Cutoff.
     #[test]
     fn every_key_and_control_end_stays_finite_and_under_24_dbfs() {
         let ceiling = 10.0_f32.powf(24.0 / 20.0);
-        // Tuning, Decay, Cutoff, Resonance, Env mod.
+        // Tuning, Decay, Cutoff, Resonance, Env mod, Accent.
         let rows = [
-            (-700.0, 0.0, 0.0, 0.0, 0.0),
-            (0.0, 0.5, 0.5, 0.5, 0.5),
-            (700.0, 1.0, 1.0, 1.0, 1.0),
-            (-700.0, 1.0, 1.0, 0.0, 1.0),
-            (700.0, 0.0, 0.0, 1.0, 0.0),
-            (0.0, 1.0, 1.0, 1.0, 0.0),
-            (0.0, 0.0, 0.0, 1.0, 1.0),
+            (-700.0, 0.0, 0.0, 0.0, 0.0, 1.0),
+            (0.0, 0.5, 0.5, 0.5, 0.5, 0.5),
+            (700.0, 1.0, 1.0, 1.0, 1.0, 1.0),
+            (-700.0, 1.0, 1.0, 0.0, 1.0, 1.0),
+            (700.0, 0.0, 0.0, 1.0, 0.0, 1.0),
+            (0.0, 1.0, 1.0, 1.0, 0.0, 0.0),
+            (0.0, 0.0, 0.0, 1.0, 1.0, 0.0),
         ];
         for fs in RATES {
-            // Every key for 10 ms, each sliding into the next.
+            // Every key for 10 ms, each sliding into the next, accented from key 64.
             let each = (0.01 * fs) as usize;
             let events: Vec<_> = (0..=127)
-                .map(|key| (usize::from(key) * each, note(key, 64)))
+                .map(|key| {
+                    let velocity = if key < 64 { 64 } else { ACCENTED_VELOCITY };
+                    (usize::from(key) * each, note(key, velocity))
+                })
                 .collect();
             for waveform in [0.0, 1.0] {
-                for (cents, decay, cutoff, resonance, env_mod) in rows {
+                for (cents, decay, cutoff, resonance, env_mod, accent) in rows {
                     let state = with(&[
                         (WAVEFORM, waveform),
                         (TUNING, cents),
@@ -1175,13 +1202,15 @@ mod tests {
                         (CUTOFF, cutoff),
                         (RESONANCE, resonance),
                         (ENV_MOD, env_mod),
+                        (ACCENT, accent),
                     ]);
                     let y = render(&state, fs, 128 * each, &events);
                     for (key, y) in y.chunks(each).enumerate() {
                         let peak = y.iter().fold(0.0_f32, |peak, &x| peak.max(x.abs()));
                         let at = format!(
                             "key {key} wave {waveform} at {fs} Hz, Tuning {cents} Decay {decay} \
-                             Cutoff {cutoff} Resonance {resonance} Env mod {env_mod}"
+                             Cutoff {cutoff} Resonance {resonance} Env mod {env_mod} \
+                             Accent {accent}"
                         );
                         assert!(peak.is_finite() && (peak < ceiling), "{at}: {peak}");
                     }
@@ -1204,9 +1233,9 @@ mod tests {
             .map(|key| (note_peak(44100.0, key), key))
             .max_by(|a, b| a.0.total_cmp(&b.0))
             .unwrap();
-        assert_eq!(loudest.1, 40, "{loudest:?}");
+        assert_eq!(loudest.1, 39, "{loudest:?}");
         for fs in RATES {
-            let peak = note_peak(fs, 40);
+            let peak = note_peak(fs, 39);
             assert!((peak - 1.0).abs() < 0.01, "{fs} Hz: {peak}");
         }
     }
@@ -1216,7 +1245,7 @@ mod tests {
     /// oversamplers' phases differ, the 8 × one's extra stage delaying it.
     #[test]
     fn four_times_the_rate_is_within_45_db_of_eight_at_g5() {
-        let i_f = cutoff_current(1.0, 1.0, 11.3, 0.0);
+        let i_f = cutoff_current(1.0, 1.0, 11.3, 0.0).0;
         for fs in RATES {
             let table = BlepTable::new();
             let increment = tempered_hz(79, 0.0) / fs;

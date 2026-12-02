@@ -9,6 +9,7 @@
 //! sample late, as injected currents or a held voltage: each is small against its node's drive or
 //! slow against the sample.
 
+use crate::margutte_vcf::{MEG_DROP, cutoff_current};
 use cleo_dsp::nodal::{BJT_IS, GROUND, Network, Part, VT};
 
 const VCC: f64 = 12.0;
@@ -166,6 +167,119 @@ mod decay {
     ];
 }
 
+// The accent's two paths from ACCENT's wiper (VR7, 50k B, pin 1 to ground; IC12A, 4066 pins 1
+// and 2, puts the MEG line on its top while accented, together its upper part): R119 47k onto C36
+// 0.033 µF, R120 22k and D27 into IC15's pin 1, held; and D24, R46 47k into RESONANCE's second
+// gang (VR4, pin 1; pin 3 on C13 1 µF), its wiper through R72 100k into Q10's base, which R71 2.2k
+// ties to the base's node without R72's current, held.
+mod accent {
+    use super::{GROUND, Part, c, d, r};
+    pub const W7: u8 = 0;
+    pub const X36: u8 = 1;
+    pub const A27: u8 = 2;
+    pub const K24: u8 = 3;
+    pub const A: u8 = 4;
+    pub const W: u8 = 5;
+    pub const C13: u8 = 6;
+    pub const M: u8 = 7;
+    pub const LINE: u8 = 8;
+    pub const PIN1: u8 = 9;
+    pub const M0: u8 = 10;
+    pub const R120: f64 = 22e3;
+    pub const R72: f64 = 100e3;
+    pub const PARTS: &[Part] = &[
+        Part::Varying(LINE, W7, 0),
+        Part::Varying(W7, GROUND, 1),
+        r(W7, X36, 47e3),
+        c(X36, GROUND, 0.033e-6),
+        r(X36, A27, R120),
+        d(A27, PIN1),
+        d(W7, K24),
+        r(K24, A, 47e3),
+        Part::Varying(A, W, 2),
+        Part::Varying(W, C13, 3),
+        c(C13, GROUND, 1e-6),
+        r(W, M, R72),
+        r(M, M0, 2.2e3),
+    ];
+}
+
+/// The current IC15's pin 1 is taken at, its mirror's diode: within 30 mV over the accent's range.
+const PIN1_AMPERES: f64 = 50e-6;
+/// IC12A's on resistance.
+const SWITCH_OHMS: f64 = 10.0;
+
+/// A 50k pot's part, an ohm at its end.
+fn pot_ohms(share: f64) -> f64 {
+    (50e3 * share).max(1.0)
+}
+
+/// The accent's level and sweep paths with the ladder's current they set: solved with
+/// `cutoff_current` one round a sample, the network holding Q10's base from the sample before.
+pub(crate) struct AccentPaths {
+    network: Network<8, 11>,
+    /// Q10's base less R72's drop across R71, from the last `cutoff_current`.
+    m0: f64,
+}
+
+impl AccentPaths {
+    /// At rest for C62 at `meg` and Q10's base at `m0`: C13 sits at the base.
+    pub(crate) fn new(fs: f64, meg: f64, m0: f64) -> Self {
+        let line = (meg - MEG_DROP).max(0.0);
+        let pin1 = VT * (PIN1_AMPERES / BJT_IS).ln();
+        let initial = [0.0, 0.0, pin1, m0, m0, m0, m0, m0, line, pin1, m0];
+        Self {
+            network: Network::new(accent::PARTS, 1.0 / fs, initial),
+            m0,
+        }
+    }
+
+    /// Advances a sample from C62's voltage, the accent latch and the ACCENT, CUTOFF, ENV MOD and
+    /// RESONANCE positions 0–1. Returns D27's current into IC15's pin 1 and the ladder's `I_f`.
+    pub(crate) fn tick(
+        &mut self,
+        meg: f64,
+        accented: bool,
+        level: f64,
+        cutoff: f64,
+        env_mod: f64,
+        resonance: f64,
+    ) -> (f64, f64) {
+        let v = &mut self.network.v;
+        v[usize::from(accent::LINE)] = (meg - MEG_DROP).max(0.0);
+        v[usize::from(accent::M0)] = self.m0;
+        let switch = if accented {
+            1.0 / (SWITCH_OHMS + pot_ohms(1.0 - level))
+        } else {
+            0.0
+        };
+        let conductances = [
+            switch,
+            1.0 / pot_ohms(level),
+            1.0 / pot_ohms(resonance),
+            1.0 / pot_ohms(1.0 - resonance),
+        ];
+        self.network.solve(&conductances, &[0.0; 8]);
+        let (i_f, m0) = cutoff_current(cutoff, env_mod, meg, self.i72());
+        self.m0 = m0;
+        let v = &self.network.v;
+        let d27 =
+            (v[usize::from(accent::X36)] - v[usize::from(accent::A27)]).max(0.0) / accent::R120;
+        (d27, i_f)
+    }
+
+    /// R72's current into Q10's base.
+    fn i72(&self) -> f64 {
+        let v = &self.network.v;
+        (v[usize::from(accent::W)] - v[usize::from(accent::M)]) / accent::R72
+    }
+
+    #[cfg(test)]
+    fn c13(&self) -> f64 {
+        self.network.v[usize::from(accent::C13)]
+    }
+}
+
 /// An A (audio) taper's resistance share from the wiper to its low end: exponential, 15 % at the
 /// middle.
 pub(crate) fn taper_a(p: f64) -> f64 {
@@ -260,7 +374,7 @@ impl Control {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::margutte_vcf::MEG_DROP;
+    use crate::margutte_vcf::ladder_hz;
     use cleo_dsp::test_util::RATES;
 
     struct Run {
@@ -354,6 +468,133 @@ mod tests {
                 let what = format!("DECAY {decay} accented {accented}: to 10 %");
                 assert_within_1_percent(run.ms(low - top), stated_ms, &what, fs);
             }
+        }
+    }
+
+    /// A sixteenth at 130 BPM, in samples.
+    fn sixteenth(fs: f64) -> usize {
+        (60.0 / 130.0 / 4.0 * fs).round() as usize
+    }
+
+    fn accent_paths(fs: f64, control: &Control, cutoff: f64, env_mod: f64) -> AccentPaths {
+        let (_, m0) = cutoff_current(cutoff, env_mod, control.meg(), 0.0);
+        AccentPaths::new(fs, control.meg(), m0)
+    }
+
+    /// Six sixteenths at 130 BPM from GATE's rise, the first four accented, GATE high for half of
+    /// each; DECAY, CUTOFF and ENV MOD 0.5. Per sample: the VEG's current, D27's and `I_f`.
+    fn accented_sixteenths(fs: f64, level: f64, resonance: f64) -> Vec<(f64, f64, f64)> {
+        let step = sixteenth(fs);
+        let mut control = Control::new(fs, 0.5);
+        let mut paths = accent_paths(fs, &control, 0.5, 0.5);
+        (0..6 * step)
+            .map(|k| {
+                let accented = k < 4 * step;
+                let veg = control.tick(k % step < step / 2, accented);
+                let (d27, i_f) = paths.tick(control.meg(), accented, level, 0.5, 0.5, resonance);
+                (veg, d27, i_f)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn accent_lifts_the_vca_s_peak_and_its_gate_end_by_its_level() {
+        let db = |a: f64, b: f64| 20.0 * (a / b).log10();
+        let cases = [(0.0, 0.0, 0.0), (0.5, 5.47, 2.55), (1.0, 10.81, 6.38)];
+        for fs in RATES {
+            let step = sixteenth(fs);
+            for (level, peak_db, end_db) in cases {
+                let run = accented_sixteenths(fs, level, 0.5);
+                let first = &run[..step];
+                let veg = first.iter().map(|s| s.0).fold(0.0, f64::max);
+                let peak = first.iter().map(|s| s.0 + s.1).fold(0.0, f64::max);
+                let (end_veg, end_d27) = (first[step / 2].0, first[step / 2].1);
+                assert_within_1_percent(veg * 1e6, 48.6, "the VEG's peak", fs);
+                let (peak, end) = (db(peak, veg), db(end_veg + end_d27, end_veg));
+                let at = format!("ACCENT {level} at {fs} Hz: {peak:.2} dB, {end:.2} dB");
+                assert!((peak - peak_db).abs() < 0.1, "{at}");
+                assert!((end - end_db).abs() < 0.1, "{at}");
+            }
+        }
+    }
+
+    /// The ladder's natural frequency at its peak in each sixteenth, ACCENT 1.
+    #[test]
+    fn accents_in_a_row_raise_the_ladder_step_by_step_by_resonance() {
+        let table = [
+            (0.0, [8867.0, 11250.0, 12169.0, 12502.0, 1844.0, 1366.0]),
+            (0.5, [3218.0, 4494.0, 4918.0, 5041.0, 1808.0, 1304.0]),
+            (1.0, [1675.0, 2238.0, 2373.0, 2399.0, 1798.0, 1243.0]),
+        ];
+        for fs in RATES {
+            for (resonance, peaks) in table {
+                let run = accented_sixteenths(fs, 1.0, resonance);
+                for (k, (step, stated)) in run.chunks(sixteenth(fs)).zip(peaks).enumerate() {
+                    let i_f = step.iter().map(|s| s.2).fold(0.0, f64::max);
+                    let what = format!("RESONANCE {resonance}, step {}: Hz", k + 1);
+                    assert_within_1_percent(ladder_hz(i_f), stated, &what, fs);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn at_accent_0_an_accent_adds_no_current_and_leaves_r72_s() {
+        let fs = 44100.0;
+        let step = sixteenth(fs);
+        for resonance in [0.0, 1.0] {
+            let mut control = Control::new(fs, 0.5);
+            let mut paths = [(); 2].map(|()| accent_paths(fs, &control, 0.5, 0.5));
+            for k in 0..4 * step {
+                control.tick(k % step < step / 2, false);
+                let (d27, _) = paths[0].tick(control.meg(), true, 0.0, 0.5, 0.5, resonance);
+                paths[1].tick(control.meg(), false, 0.0, 0.5, 0.5, resonance);
+                let (accented, plain) = (paths[0].i72(), paths[1].i72());
+                let at = format!("RESONANCE {resonance}, sample {k}: {accented} against {plain} A");
+                assert_eq!(d27, 0.0, "{at}");
+                assert!((accented - plain).abs() < 1e-12, "{at}");
+            }
+        }
+    }
+
+    /// Sixteen accented sixteenths with GATE held, as slid steps, then four with GATE low, at the
+    /// controls' ends; C13 charges only through D24 from ACCENT's wiper.
+    #[test]
+    fn c13_stays_under_the_meg_line_s_peak_and_every_value_finite() {
+        let fs = 44100.0;
+        let step = sixteenth(fs);
+        // ACCENT, RESONANCE, CUTOFF, ENV MOD, DECAY.
+        let rows = [
+            (1.0, 1.0, 1.0, 1.0, 1.0),
+            (1.0, 1.0, 0.0, 0.0, 0.0),
+            (1.0, 0.0, 1.0, 1.0, 0.0),
+            (1.0, 0.0, 0.0, 0.0, 1.0),
+            (0.0, 1.0, 0.0, 1.0, 1.0),
+        ];
+        for (level, resonance, cutoff, env_mod, decay) in rows {
+            let mut control = Control::new(fs, decay as f32);
+            let mut paths = accent_paths(fs, &control, cutoff, env_mod);
+            let (mut line_peak, mut c13_peak) = (0.0_f64, 0.0_f64);
+            for k in 0..20 * step {
+                let held = k < 16 * step;
+                let veg = control.tick(held, held);
+                let meg = control.meg();
+                let (d27, i_f) = paths.tick(meg, held, level, cutoff, env_mod, resonance);
+                let at = format!(
+                    "ACCENT {level} RESONANCE {resonance} CUTOFF {cutoff} ENV MOD {env_mod} \
+                     DECAY {decay}, sample {k}"
+                );
+                assert!(
+                    veg.is_finite() && d27.is_finite() && i_f.is_finite(),
+                    "{at}"
+                );
+                line_peak = line_peak.max(meg - MEG_DROP);
+                c13_peak = c13_peak.max(paths.c13());
+            }
+            assert!(
+                c13_peak < line_peak,
+                "ACCENT {level} RESONANCE {resonance}: C13 {c13_peak} V, the line {line_peak} V"
+            );
         }
     }
 }
