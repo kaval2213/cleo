@@ -2,9 +2,9 @@
 //! for its level read at its own rate, decaying, the line's older sound fading out by a raised
 //! cosine, a choke group's higher ranks faded, the lines summed unclipped.
 
-use crate::{Line, PatternHits, PatternNote, PatternNotes};
+use crate::{Line, LineState, PatternHits, PatternNote, PatternNotes};
 use cleo_dsp::{END_LEVEL, Interpolator, Kernel, fixed_point, time};
-use cleo_module::{Block, EventKind, Module, ParamDesc, SampleData, Samples, Steps, Unit};
+use cleo_module::{Block, EventKind, Midi, Module, ParamDesc, SampleData, Samples, Steps, Unit};
 use serde::{Deserialize, Serialize};
 use std::any::Any;
 use std::collections::BTreeMap;
@@ -435,20 +435,37 @@ fn play<S: Copy + Into<f32>>(
     false
 }
 
-/// A drum machine playing its patterns' hits on `Drums`.
+/// A drum machine playing its patterns' hits and MIDI notes on `Drums`.
 pub(crate) struct DrumMachine<K> {
     patterns: Vec<Hits<K>>,
+    /// One a line of `K::LINES`.
+    states: Vec<LineState>,
     playing: u8,
     drums: Drums,
 }
 
 impl<K: Kit> DrumMachine<K> {
     /// Its turns start from each layer's first take, so a render from a build repeats.
-    pub(crate) fn new(patterns: Vec<Hits<K>>, lines: Vec<DrumLine>, fs: f64) -> Self {
+    pub(crate) fn new(
+        patterns: Vec<Hits<K>>,
+        states: &[LineState],
+        lines: Vec<DrumLine>,
+        fs: f64,
+    ) -> Self {
         Self {
             patterns,
+            states: states.to_vec(),
             playing: 0,
             drums: Drums::new(lines, fs),
+        }
+    }
+
+    /// The solo lines while any is solo, else every line not muted.
+    fn plays(&self, line: usize) -> bool {
+        if self.states.contains(&LineState::Solo) {
+            self.states[line] == LineState::Solo
+        } else {
+            self.states[line] != LineState::Muted
         }
     }
 
@@ -460,7 +477,7 @@ impl<K: Kit> DrumMachine<K> {
             let Some(player) = self.drums.players.get(line) else {
                 continue;
             };
-            if cell.level == 0 {
+            if (cell.level == 0) || !self.plays(line) {
                 continue;
             }
             let level = cell.level.min(4);
@@ -471,6 +488,22 @@ impl<K: Kit> DrumMachine<K> {
             };
             self.drums.hit(line, level, gain, value(0), value(1));
         }
+    }
+
+    /// Hits the key's line at the velocity's level and the gain `g_4 v / 127`.
+    fn note_on(&mut self, key: u8, velocity: u8) {
+        let Some(line) = K::LINES.iter().position(|line| line.key == key) else {
+            return;
+        };
+        let Some(player) = self.drums.players.get(line) else {
+            return;
+        };
+        if !self.plays(line) {
+            return;
+        }
+        let gain = player.line.gains[3] * f32::from(velocity) / 127.0;
+        let level = velocity_level(velocity);
+        (self.drums).hit(line, level, gain, PITCH.default, DECAY.default);
     }
 }
 
@@ -487,6 +520,7 @@ impl<K: Kit> Module for DrumMachine<K> {
                     sequence: false,
                     ..
                 } => self.play_step(sixteenth),
+                EventKind::Midi(Midi::NoteOn { key, velocity, .. }) => self.note_on(key, velocity),
                 EventKind::Pattern { index, .. } => self.playing = index,
                 EventKind::Play => self.drums.restart_turns(),
                 _ => {}
@@ -496,11 +530,13 @@ impl<K: Kit> Module for DrumMachine<K> {
         self.drums.render(&mut block.outputs, start..frames);
     }
 
-    /// The edit is the state's `(index, pattern)`, which goes back holding the pattern it
-    /// replaced; the line states are not played yet.
+    /// The edit is the state's `(index, pattern)` or its line states' `Vec`, which goes back
+    /// holding what it replaced.
     fn edit(&mut self, mut edit: Box<dyn Any + Send>) -> Option<Box<dyn Any + Send>> {
         if let Some((index, pattern)) = edit.downcast_mut::<(u8, Hits<K>)>() {
             std::mem::swap(pattern, &mut self.patterns[usize::from(*index)]);
+        } else if let Some(states) = edit.downcast_mut::<Vec<LineState>>() {
+            std::mem::swap(states, &mut self.states);
         }
         Some(edit)
     }
@@ -513,8 +549,9 @@ impl<K: Kit> Module for DrumMachine<K> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ModuleState;
-    use crate::test_events::{BLOCK, process, step};
+    use crate::probe_drums::{ProbeKit, lines as probe_lines};
+    use crate::test_events::{BLOCK, note, note_off, process, step};
+    use crate::{MODULE_TYPES, ModuleState};
     use cleo_dsp::test_util::{RATES, period_frequency, rms_db, silent_from};
     use cleo_module::{Depth, Setup};
     use std::f64::consts::TAU;
@@ -550,6 +587,37 @@ mod tests {
         drums.render(&mut [&mut left, &mut right], start..len);
         assert_eq!(left, right, "a mono take on both sides");
         left
+    }
+
+    fn setup() -> Setup {
+        Setup {
+            fs: 44100.0,
+            max_block: BLOCK,
+            samples: Vec::new(),
+        }
+    }
+
+    const NORMAL: [LineState; 7] = [LineState::Normal; 7];
+
+    fn probe_machine(hits: Hits<ProbeKit>, states: &[LineState]) -> DrumMachine<ProbeKit> {
+        DrumMachine::new(vec![hits], states, probe_lines(), 44100.0)
+    }
+
+    /// The lines holding a sound.
+    fn sounding<K>(machine: &DrumMachine<K>) -> Vec<usize> {
+        (machine.drums.players.iter().enumerate())
+            .filter(|(_, player)| player.sounds.iter().any(Option::is_some))
+            .map(|(line, _)| line)
+            .collect()
+    }
+
+    /// Every drum machine of `MODULE_TYPES`, as a new state and its line count.
+    fn drum_machines() -> impl Iterator<Item = (ModuleState, usize)> {
+        MODULE_TYPES.iter().filter_map(|module_type| {
+            let state = ModuleState::new(module_type.id).unwrap();
+            let lines = (state.pattern(0)).and_then(|pattern| Some(pattern.hits()?.lines().len()));
+            lines.map(|lines| (state, lines))
+        })
     }
 
     fn fade_gain(k: usize, fade_len: u32) -> f32 {
@@ -786,11 +854,7 @@ mod tests {
             pattern.hits_mut().unwrap().set_level(sixteenth, LAYERS, 4);
         }
         state.set_pattern(0, pattern);
-        let setup = Setup {
-            fs: 44100.0,
-            max_block: BLOCK,
-            samples: Vec::new(),
-        };
+        let setup = setup();
         let events = [
             (0, step(0)),
             (1000, step(1)),
@@ -820,7 +884,8 @@ mod tests {
         let fs = 44100.0;
         let lines = crate::probe_drums::lines();
         let source_fs = lines[0].layers[0][0].fs();
-        let mut machine = DrumMachine::new(vec![hits.clone()], lines, fs);
+        let states = [LineState::Normal; 7];
+        let mut machine = DrumMachine::new(vec![hits.clone()], &states, lines, fs);
         process(&mut machine, 10, BLOCK, &[(0, step(0))]);
         let sound = machine.drums.players[0].sounds[0].unwrap();
         assert_eq!(sound.increment, fixed_point(source_fs / fs));
@@ -828,5 +893,152 @@ mod tests {
         assert_eq!(sound.decay, decay);
         hits.set_level(0, 0, 0);
         assert!(hits.cells.is_empty(), "an emptied cell is dropped");
+    }
+
+    #[test]
+    fn each_key_hits_its_line() {
+        for (index, line) in ProbeKit::LINES.iter().enumerate() {
+            let mut machine = probe_machine(Hits::default(), &NORMAL);
+            process(&mut machine, 10, BLOCK, &[(0, note(line.key, 127))]);
+            assert_eq!(sounding(&machine), [index], "{}", line.name);
+        }
+        let mut machine = probe_machine(Hits::default(), &NORMAL);
+        process(&mut machine, 10, BLOCK, &[(0, note(60, 127))]);
+        assert_eq!(sounding(&machine), [], "a key of no line");
+    }
+
+    #[test]
+    fn a_muted_lines_pattern_hit_is_silent() {
+        let mut hits = Hits::<ProbeKit>::default();
+        hits.set_level(0, 0, 4);
+        hits.set_level(0, 1, 4);
+        let mut muted = NORMAL;
+        muted[0] = LineState::Muted;
+        let mut machine = probe_machine(hits, &muted);
+        process(&mut machine, 10, BLOCK, &[(0, step(0))]);
+        assert_eq!(sounding(&machine), [1]);
+    }
+
+    #[test]
+    fn a_sequence_bar_plays_no_pattern_hit_and_a_note_off_does_nothing() {
+        let mut hits = Hits::<ProbeKit>::default();
+        hits.set_level(0, 1, 4);
+        let sequence = EventKind::Step {
+            bar: 0,
+            sixteenth: 0,
+            sequence: true,
+        };
+        let mut machine = probe_machine(hits, &NORMAL);
+        process(&mut machine, 10, BLOCK, &[(0, sequence)]);
+        assert_eq!(sounding(&machine), []);
+        let on = (0, note(36, 127));
+        let held = process(
+            &mut probe_machine(Hits::default(), &NORMAL),
+            2000,
+            BLOCK,
+            &[on],
+        );
+        let off = [on, (100, note_off(36))];
+        let released = process(
+            &mut probe_machine(Hits::default(), &NORMAL),
+            2000,
+            BLOCK,
+            &off,
+        );
+        assert_eq!(held, released);
+    }
+
+    #[test]
+    fn mute_and_solo_silence_midi_hits() {
+        /// The probe's output with its line states set by an edit after its build.
+        fn heard(states: &[LineState], events: &[(usize, EventKind)]) -> Vec<f32> {
+            let mut state = ModuleState::new("probe-drums").unwrap();
+            let mut module = state.build(&setup());
+            module.edit(state.set_line_states(states));
+            process(&mut *module, 1000, BLOCK, events)
+        }
+        let (mut muted, mut solo) = (NORMAL, NORMAL);
+        muted[0] = LineState::Muted;
+        solo[1] = LineState::Solo;
+        let sequence = EventKind::Step {
+            bar: 0,
+            sixteenth: 0,
+            sequence: true,
+        };
+        for bar in [vec![], vec![(0, sequence)]] {
+            let with = |keys: &[u8]| -> Vec<(usize, EventKind)> {
+                let notes = keys.iter().map(|&key| (0, note(key, 127)));
+                bar.iter().copied().chain(notes).collect()
+            };
+            let click = heard(&NORMAL, &with(&[37]));
+            assert_ne!(heard(&NORMAL, &with(&[36, 37])), click);
+            assert_eq!(heard(&muted, &with(&[36, 37])), click, "muted, {bar:?}");
+            assert_eq!(heard(&solo, &with(&[36, 37])), click, "solo, {bar:?}");
+        }
+    }
+
+    #[test]
+    fn midi_velocity_picks_the_layer() {
+        const LAYERS: usize = 2;
+        let lines = || {
+            let mut lines = probe_lines();
+            lines[LAYERS].layers = (0..4).map(|_| vec![dc(100)]).collect();
+            lines
+        };
+        let g_4 = lines()[LAYERS].gains[3];
+        let key = ProbeKit::LINES[LAYERS].key;
+        for (velocity, level) in [(1_u8, 1_u8), (32, 1), (33, 2), (96, 3), (97, 4), (127, 4)] {
+            let mut machine =
+                DrumMachine::<ProbeKit>::new(vec![Hits::default()], &NORMAL, lines(), 44100.0);
+            process(&mut machine, 10, BLOCK, &[(0, note(key, velocity))]);
+            let sound = machine.drums.players[LAYERS].sounds[0].unwrap();
+            assert_eq!(sound.layer, usize::from(level - 1), "velocity {velocity}");
+            assert_eq!(
+                sound.gain,
+                g_4 * f32::from(velocity) / 127.0,
+                "velocity {velocity}"
+            );
+        }
+    }
+
+    #[test]
+    fn levels_rise_in_loudness() {
+        for (mut state, lines) in drum_machines() {
+            for line in 0..lines {
+                let loudness: Vec<f64> = (1..=4)
+                    .map(|level| {
+                        let mut pattern = state.cleared_pattern().unwrap();
+                        pattern.hits_mut().unwrap().set_level(0, line, level);
+                        state.set_pattern(0, pattern);
+                        let mut module = state.build(&setup());
+                        rms_db(&process(&mut *module, 4410, BLOCK, &[(0, step(0))]))
+                    })
+                    .collect();
+                assert!(
+                    loudness.windows(2).all(|pair| pair[0] < pair[1]),
+                    "{} line {line}: {loudness:?}",
+                    state.module_type().id,
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn moved_hit_keeps_its_level() {
+        for (state, lines) in drum_machines() {
+            let id = state.module_type().id;
+            for level in 1..=4 {
+                let mut pattern = state.cleared_pattern().unwrap();
+                pattern.hits_mut().unwrap().set_level(0, 0, level);
+                pattern.notes_mut().move_note((0, 0), (5, 0));
+                pattern
+                    .notes_mut()
+                    .move_note((5, 0), (5, (lines - 1) as u8));
+                let hits = pattern.hits().unwrap();
+                assert_eq!(hits.level(0, 0), 0, "{id}");
+                assert_eq!(hits.level(5, 0), 0, "{id}");
+                assert_eq!(hits.level(5, lines - 1), level, "{id} level {level}");
+            }
+        }
     }
 }

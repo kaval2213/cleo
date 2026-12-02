@@ -150,7 +150,12 @@ impl State for ProbeDrumsState {
     }
 
     fn build(&self, setup: &Setup) -> Box<dyn Module> {
-        Box::new(DrumMachine::new(self.patterns.clone(), lines(), setup.fs))
+        Box::new(DrumMachine::new(
+            self.patterns.clone(),
+            &self.lines,
+            lines(),
+            setup.fs,
+        ))
     }
 
     fn pattern(&self, index: u8) -> Option<Pattern> {
@@ -165,7 +170,7 @@ impl State for ProbeDrumsState {
 
     fn set_line_states(&mut self, states: &[LineState]) -> Box<dyn Any + Send> {
         self.lines.copy_from_slice(states);
-        Box::new(self.lines)
+        Box::new(self.lines.to_vec())
     }
 
     fn set_pattern(&mut self, index: u8, pattern: Pattern) -> Box<dyn Any + Send> {
