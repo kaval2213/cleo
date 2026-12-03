@@ -105,6 +105,10 @@ pub enum Unit {
     Cents,
     /// The value itself, 0–100 for a full share.
     Percent,
+    /// A filter's quality factor.
+    Q,
+    /// −100 fully left to +100 fully right.
+    Pan,
 }
 
 #[derive(Debug)]

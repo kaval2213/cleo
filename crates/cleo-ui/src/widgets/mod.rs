@@ -676,6 +676,12 @@ pub(crate) fn value_text(strings: &Strings, desc: &ParamDesc, value: f32) -> Str
         Some(Unit::Semitones) => format!("{} st", signed(value, decimals(desc, 1))),
         Some(Unit::Cents) => format!("{} ct", signed(value, decimals(desc, 1))),
         Some(Unit::Percent) => format!("{value:.0}%"),
+        Some(Unit::Q) => format!("Q {}", significant(value)),
+        Some(Unit::Pan) => match format!("{:.0}", value.abs()).as_str() {
+            "0" => "C".to_owned(),
+            share if value < 0.0 => format!("L {share} %"),
+            share => format!("R {share} %"),
+        },
         None if matches!(desc.steps, Steps::Count(128)) => desc.to_midi(value).to_string(),
         None => format!("{value:.*}", decimals(desc, 2)),
     }
@@ -692,6 +698,15 @@ fn decimals(desc: &ParamDesc, continuous: usize) -> usize {
 
 /// Three significant digits, in `thousand` from 1000 `unit` on.
 fn scaled(value: f32, unit: &str, thousand: &str) -> String {
+    if value.abs() >= 999.5 {
+        format!("{} {thousand}", significant(value / 1000.0))
+    } else {
+        format!("{} {unit}", significant(value))
+    }
+}
+
+/// Three significant digits, whole numbers past them.
+fn significant(value: f32) -> String {
     let digits = |value: f64| {
         if value == 0.0 {
             1
@@ -699,18 +714,11 @@ fn scaled(value: f32, unit: &str, thousand: &str) -> String {
             value.abs().log10().floor() as i32 + 1
         }
     };
-    let three = |value: f32| {
-        let value = f64::from(value);
-        // Rounded first, so 0.9996 counts as 1.00.
-        let scale = 10f64.powi(3 - digits(value));
-        let value = (value * scale).round() / scale;
-        format!("{value:.*}", (3 - digits(value)).max(0) as usize)
-    };
-    if value.abs() >= 999.5 {
-        format!("{} {thousand}", three(value / 1000.0))
-    } else {
-        format!("{} {unit}", three(value))
-    }
+    let value = f64::from(value);
+    // Rounded first, so 0.9996 counts as 1.00.
+    let scale = 10f64.powi(3 - digits(value));
+    let value = (value * scale).round() / scale;
+    format!("{value:.*}", (3 - digits(value)).max(0) as usize)
 }
 
 /// With its sign, the minus sign a typographic one; zero without.
@@ -726,7 +734,7 @@ fn signed(value: f32, decimals: usize) -> String {
 }
 
 /// A typed number: a comma or a point as the decimal sign, `k` for thousands, the unit's
-/// symbol or none, any case; `None` for anything else.
+/// symbol or none (Q's before the number, a pan's L, R or C), any case; `None` for anything else.
 pub(crate) fn parse_number(text: &str, unit: Option<Unit>) -> Option<f64> {
     let text = text
         .trim()
@@ -741,10 +749,27 @@ pub(crate) fn parse_number(text: &str, unit: Option<Unit>) -> Option<f64> {
         Some(Unit::Semitones) => &[("st", 1.0)],
         Some(Unit::Cents) => &[("ct", 1.0)],
         Some(Unit::Percent) => &[("%", 1.0)],
+        Some(Unit::Q) => {
+            return number_of(text.strip_prefix('q').unwrap_or(&text).trim_start(), &[]);
+        }
+        Some(Unit::Pan) => {
+            let (text, sign) = match text.chars().next() {
+                Some('l') => (&text[1..], -1.0),
+                Some('r') => (&text[1..], 1.0),
+                Some('c') if text[1..].trim().is_empty() => return Some(0.0),
+                _ => (text.as_str(), 1.0),
+            };
+            return number_of(text.trim(), &[("%", 1.0)]).map(|share| sign * share);
+        }
     };
+    number_of(&text, symbols)
+}
+
+/// A lower-case number with any of `symbols` after it, each its scale, and `k` for thousands.
+fn number_of(text: &str, symbols: &[(&str, f64)]) -> Option<f64> {
     let (number, scale) = (symbols.iter())
         .find_map(|&(symbol, scale)| Some((text.strip_suffix(symbol)?.trim_end(), scale)))
-        .unwrap_or((&text, 1.0));
+        .unwrap_or((text, 1.0));
     let (number, scale) = match number.strip_suffix('k') {
         Some(number) => (number.trim_end(), scale * 1000.0),
         None => (number, scale),
@@ -1139,6 +1164,14 @@ mod tests {
         assert_eq!(parse_value(&ms, &strings, "120ms"), Some(120.0));
         let db = desc(-60.0, 12.0, Steps::Continuous, Some(Unit::Db));
         assert_eq!(parse_value(&db, &strings, "−6,4 dB"), Some(-6.4));
+        let q = desc(0.5, 20.0, Steps::Continuous, Some(Unit::Q));
+        for typed in ["Q 15.2", "q15,2", "15.2"] {
+            assert_eq!(parse_value(&q, &strings, typed), Some(15.2), "{typed:?}");
+        }
+        let pan = desc(-100.0, 100.0, Steps::Continuous, Some(Unit::Pan));
+        for (typed, value) in [("L 30 %", -30.0), ("r30", 30.0), ("-30", -30.0), ("C", 0.0)] {
+            assert_eq!(parse_value(&pan, &strings, typed), Some(value), "{typed:?}");
+        }
         let labels = desc(
             0.0,
             1.0,
@@ -1252,6 +1285,17 @@ mod tests {
             (
                 text(Unit::Percent, Steps::Continuous, 0.0, 100.0, 50.0),
                 "50%",
+            ),
+            (text(Unit::Q, Steps::Continuous, 0.5, 20.0, 15.24), "Q 15.2"),
+            (text(Unit::Q, Steps::Continuous, 0.5, 20.0, 1.0), "Q 1.00"),
+            (
+                text(Unit::Pan, Steps::Continuous, -100.0, 100.0, -30.2),
+                "L 30 %",
+            ),
+            (text(Unit::Pan, Steps::Continuous, -100.0, 100.0, 0.4), "C"),
+            (
+                text(Unit::Pan, Steps::Continuous, -100.0, 100.0, 100.0),
+                "R 100 %",
             ),
         ];
         for (shown, expected) in cases {

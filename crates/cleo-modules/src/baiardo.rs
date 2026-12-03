@@ -5,7 +5,9 @@
 use crate::drum_line::{Hits, Kit, STEPS, line_names, line_states, plays};
 use crate::{Line, LineState, PATTERNS, Pattern, State, exp_curve};
 use cleo_dsp::{AttackDecay, AttackDecayRates, Noise, Response, Smoother, Svf};
-use cleo_module::{Block, EventKind, Kind, Midi, Module, ModuleType, ParamDesc, Setup, Steps};
+use cleo_module::{
+    Block, EventKind, Kind, Midi, Module, ModuleType, ParamDesc, Setup, Steps, Unit,
+};
 use serde::{Deserialize, Serialize};
 use std::any::Any;
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
@@ -129,12 +131,15 @@ const KNOB: ParamDesc = ParamDesc {
     automated: true,
 };
 
-/// The line's knob's parameter: id `<line>-<knob>`, name `baiardo-<knob>`.
+/// The line's knob's parameter: id `<line>-<knob>`, name `baiardo-<knob>`, its value text in
+/// `unit` from the position by `shown`.
 macro_rules! knob {
-    ($line:literal, $knob:literal) => {
+    ($line:literal, $knob:literal, $unit:ident, $shown:expr) => {
         ParamDesc {
             id: concat!($line, "-", $knob),
             name: concat!("baiardo-", $knob),
+            unit: Some(Unit::$unit),
+            shown: Some($shown),
             ..KNOB
         }
     };
@@ -146,24 +151,33 @@ macro_rules! params {
     ($($noise:literal),*; $($osc:literal),*) => {
         [
             $(
-                knob!($noise, "level"),
-                knob!($noise, "pan"),
-                knob!($noise, "attack"),
-                knob!($noise, "decay"),
-                knob!($noise, "cutoff"),
-                knob!($noise, "resonance"),
+                knob!($noise, "level", Db, |p| decibels(level_gain(p, false))),
+                knob!($noise, "pan", Pan, pan_share),
+                knob!($noise, "attack", Ms, |p| (1000.0 * noise_attack_s(p)) as f32),
+                knob!($noise, "decay", Ms, |p| (1000.0 * decay_tau_s(p, false)) as f32),
+                knob!($noise, "cutoff", Hz, |p| cutoff_hz(p) as f32),
+                knob!($noise, "resonance", Q, |p| resonance_q(p) as f32),
             )*
             $(
-                knob!($osc, "level"),
-                knob!($osc, "pan"),
-                knob!($osc, "mod-attack"),
-                knob!($osc, "mod-decay"),
-                knob!($osc, "amount"),
-                knob!($osc, "decay"),
-                knob!($osc, "pitch"),
+                knob!($osc, "level", Db, |p| decibels(level_gain(p, true))),
+                knob!($osc, "pan", Pan, pan_share),
+                knob!($osc, "mod-attack", Ms, |p| (1000.0 * modulation_s(p)) as f32),
+                knob!($osc, "mod-decay", Ms, |p| (1000.0 * modulation_s(p)) as f32),
+                knob!($osc, "amount", Hz, |p| amount_hz(p) as f32),
+                knob!($osc, "decay", Ms, |p| (1000.0 * decay_tau_s(p, true)) as f32),
+                knob!($osc, "pitch", Hz, |p| pitch_hz(p) as f32),
             )*
         ]
     };
+}
+
+fn decibels(gain: f64) -> f32 {
+    (20.0 * gain.log10()) as f32
+}
+
+/// −100 fully left to +100 fully right.
+fn pan_share(position: f32) -> f32 {
+    (200.0 * unit(position) - 100.0) as f32
 }
 
 static PARAMS: [ParamDesc; KNOBS] = params!(

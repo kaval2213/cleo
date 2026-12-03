@@ -42,7 +42,7 @@ pub type Controls<'a> = &'a mut dyn FnMut(&mut Ui, usize, usize);
 pub struct DrumGrid {
     scroll: Scroll,
     /// The line pressed last.
-    selected: usize,
+    pub selected: usize,
     /// The value the lane shows, by its index in the selected line's values.
     value: usize,
     editing: Editing,

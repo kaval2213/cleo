@@ -4,6 +4,7 @@
 mod angelica;
 mod armida;
 mod astolfo;
+mod baiardo;
 mod brigliadoro;
 mod ferrau;
 mod marfisa;
@@ -47,6 +48,8 @@ pub(crate) struct Panels {
     drum_grids: HashMap<NodeId, DrumGrid>,
     /// Armida's shown pad page, by its index in the switch.
     pad_pages: HashMap<NodeId, usize>,
+    /// Baiardo's shown noise line and osc line.
+    line_pages: HashMap<NodeId, [usize; 2]>,
     /// The modules whose bottom row is folded, while the song is open.
     folded: HashSet<NodeId>,
 }
@@ -70,6 +73,7 @@ pub(crate) fn panel(
             "margutte" => margutte::panel,
             "marfisa" => marfisa::panel,
             "brigliadoro" => brigliadoro::panel,
+            "baiardo" => baiardo::panel,
             _ => return false,
         };
     // Its own scope, so that the editors' ids differ between two modules' panels.
@@ -249,15 +253,16 @@ mod tests {
 
     /// Whether the panel shows the parameter at first: not Armida's preset parameters, which
     /// have no control, nor her pad pages but the first; a drum machine's of the rows its grid
-    /// shows.
+    /// shows, Baiardo's of its pages' first lines.
     fn shown_at_first(module_type: &ModuleType, desc: &ParamDesc) -> bool {
-        // shortcut: Baiardo has no panel yet; drop this when its pages show its knobs
-        if module_type.id == "baiardo" {
-            return false;
-        }
         let module = ModuleState::new(module_type.id).unwrap();
         let index = (module_type.params.iter()).position(|d| d.id == desc.id);
         if let Some(line) = index.and_then(|index| module.param_line(index)) {
+            if module_type.id == "baiardo" {
+                return super::baiardo::PAGES
+                    .iter()
+                    .any(|page| page.1.start == line);
+            }
             return (line as f32) < crate::editors::drum_grid::ROWS;
         }
         let hidden_pages = super::armida::PAGES[1..].iter().flat_map(|(_, ids)| ids);
