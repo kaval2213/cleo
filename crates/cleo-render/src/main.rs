@@ -17,9 +17,10 @@
 //! ```
 //!
 //! A parameter at time 0 is the module's value from its start, over the preset's; a later one
-//! moves it as the panel would. A hit goes into a drum machine's pattern 0 (its line by id,
-//! `pitch` and `decay` 0–127, each optional); with any hit the transport plays from the start,
-//! a step every sixteenth at the case's tempo.
+//! moves it as the panel would. A hit goes into a drum machine's pattern 0 (its line by id),
+//! with any of the line's step values 0–127 by id, the line's id before it left out (`pitch`, or
+//! `cutoff` for `noise-1-cutoff`); with any hit the transport plays from the start, a step every
+//! sixteenth at the case's tempo.
 //!
 //! `cleo-render presets <module>` lists the module's factory presets, `index<TAB>group<TAB>name`
 //! a line.
@@ -27,6 +28,7 @@
 use cleo_module::{Block, Event, EventKind, Midi, Setup, Transport};
 use cleo_modules::ModuleState;
 use serde::Deserialize;
+use std::collections::BTreeMap;
 use std::error::Error;
 use std::path::{Path, PathBuf};
 
@@ -72,8 +74,8 @@ struct Hit {
     step: u16,
     line: String,
     level: u8,
-    pitch: Option<u8>,
-    decay: Option<u8>,
+    #[serde(flatten)]
+    values: BTreeMap<String, u8>,
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
@@ -234,14 +236,24 @@ fn write_hits(state: &mut ModuleState, case_hits: &[Hit]) -> Result<(), String> 
         let line = (hits.lines().iter())
             .position(|line| line.id == hit.line)
             .ok_or_else(|| format!("{} has no line {}", state.module_type().id, hit.line))?;
-        if (hit.step >= hits.steps()) || (hit.level > 4) || (hit.pitch.max(hit.decay) > Some(127)) {
+        if (hit.step >= hits.steps())
+            || (hit.level > 4)
+            || (hit.values.values().any(|&value| value > 127))
+        {
             return Err(format!("hit {hit:?} out of range"));
         }
         hits.set_level(hit.step, line, hit.level);
-        for (index, value) in [hit.pitch, hit.decay].into_iter().enumerate() {
-            if let Some(value) = value {
-                hits.set_value(hit.step, line, index, value);
-            }
+        for (name, &value) in &hit.values {
+            let index = (hits.values(line).iter())
+                .position(|desc| {
+                    let short = desc
+                        .id
+                        .strip_prefix(&hit.line)
+                        .and_then(|id| id.strip_prefix('-'));
+                    (desc.id == name) || (short == Some(name))
+                })
+                .ok_or_else(|| format!("line {} has no step value {name}", hit.line))?;
+            hits.set_value(hit.step, line, index, value);
         }
     }
     state.set_pattern(0, pattern);
@@ -313,6 +325,24 @@ mod tests {
         let out = render(&case, Path::new("")).expect("rendered");
         let first = out.iter().position(|&x| x != 0.0).expect("the hit sounds");
         assert_eq!(first / 2, 4 * 6000, "a sixteenth at 120 BPM is 6000 frames");
+    }
+
+    #[test]
+    fn a_hit_sets_its_line_values_by_name() {
+        let render_with = |values: &str| {
+            let text = format!(
+                "module = \"baiardo\"\nrate = 44100\nseconds = 0.3\n\
+                 hit = [{{ step = 0, line = \"noise-1\", level = 4{values} }}]"
+            );
+            render(&toml::from_str(&text).expect("a case"), Path::new(""))
+        };
+        let low = render_with(", cutoff = 0, decay = 127").expect("rendered");
+        let high = render_with(", cutoff = 127").expect("rendered");
+        assert_ne!(low, high, "the cutoff reaches the noise line");
+        assert!(
+            render_with(", pitch = 0").is_err(),
+            "a noise line has no pitch"
+        );
     }
 
     #[test]
