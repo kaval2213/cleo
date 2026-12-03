@@ -1,8 +1,8 @@
 //! A drum machine of synthetic lines, for the drum front's, the model's and the UI's tests: a
 //! sine, a click, a line of two layers of three takes, and a choke group of three ranks.
 
-use crate::drum_line::{Choke, DrumLine, DrumMachine, Hits, Kit, level_gains, line_names};
-use crate::{Line, LineState, PATTERNS, Pattern, State};
+use crate::drum_line::{Choke, DrumLine, DrumMachine, Hits, Kit, Players, level_gains, line_names};
+use crate::{Line, LineState, PATTERNS, Pattern, State, Takes};
 use cleo_module::{Depth, Kind, Module, ModuleType, SampleData, Samples, Setup};
 use serde::{Deserialize, Serialize};
 use std::any::Any;
@@ -162,6 +162,21 @@ impl State for ProbeDrumsState {
         Some(Pattern::ProbeDrums(
             self.patterns[usize::from(index)].clone(),
         ))
+    }
+
+    fn resources(&self) -> Option<&'static str> {
+        Some("probe-drums")
+    }
+
+    /// A line of the takes, by its name in lower case, plays them at gain 1 in place of its own.
+    fn takes_loaded(&self, takes: &Takes) -> Box<dyn Any + Send> {
+        let mut lines = lines();
+        for (line, own) in LINES.iter().zip(&mut lines) {
+            if let Some(recorded) = takes.get(&line.name.to_lowercase()) {
+                own.layers.clone_from(&recorded.layers);
+            }
+        }
+        Box::new(Players::from(lines))
     }
 
     fn line_states(&self) -> &[LineState] {

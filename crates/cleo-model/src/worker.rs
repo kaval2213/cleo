@@ -1,10 +1,11 @@
 //! The sample worker: the slow work on samples, one job at a time, off the UI thread.
 
-use crate::Missing;
 use crate::overview::{Overview, overview_of};
 use crate::tempo::estimate_tempo;
+use crate::{Error, Missing, resources};
 use cleo_formats::{SampleFile, read_sample_by_blocks};
 use cleo_module::SampleData;
+use cleo_modules::Takes;
 use std::collections::BTreeMap;
 use std::ffi::OsStr;
 use std::ops::ControlFlow;
@@ -29,6 +30,12 @@ pub enum Job {
         folder: PathBuf,
         rows: Vec<Missing>,
     },
+    /// Loads a module's table of takes from the resource folder, for
+    /// [`Model::takes_loaded`](crate::Model).
+    Resources {
+        folder: PathBuf,
+        module: &'static str,
+    },
 }
 
 #[derive(Debug)]
@@ -45,6 +52,8 @@ pub enum Done {
     Searching(PathBuf),
     /// A readable file for the missing sample of the id.
     Found(u32, PathBuf, SampleFile),
+    /// A module's table of takes, and the lines it left out.
+    Resources(&'static str, Arc<Takes>, Vec<Error>),
 }
 
 enum Message {
@@ -177,6 +186,10 @@ fn run(id: JobId, cancel: &AtomicBool, job: Job, send: &mpsc::Sender<Message>) {
                 .map(Done::Decoded)
         }
         Job::Tempo(data) => Some(Done::Tempo(estimate_tempo(&data))),
+        Job::Resources { folder, module } => {
+            let (takes, errors) = resources::load(&folder, module);
+            Some(Done::Resources(module, takes, errors))
+        }
         Job::Search { folder, rows } => {
             for row in rows {
                 if cancelled() {

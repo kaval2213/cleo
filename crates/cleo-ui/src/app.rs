@@ -352,9 +352,17 @@ impl App {
         }
     }
 
-    /// The sample worker's results, for Listen and the song's samples.
+    /// The sample worker's results, for Listen, the song's samples and the drum machines' takes;
+    /// then the takes the song's tracks still need are asked for.
     fn drain_samples(&mut self) {
         for (job, done) in self.samples.drain() {
+            if let Done::Resources(module, takes, errors) = done {
+                for error in &errors {
+                    self.notices.push(Notice::failure(&self.strings, error));
+                }
+                self.model.takes_loaded(module, takes);
+                continue;
+            }
             if let Some((_, listening @ Some(_))) = &mut self.listened
                 && *listening == Some(job)
             {
@@ -408,6 +416,9 @@ impl App {
             && !self.samples.is_running(search)
         {
             missing.search = None;
+        }
+        for job in self.model.resource_jobs() {
+            self.samples.submit(job);
         }
     }
 

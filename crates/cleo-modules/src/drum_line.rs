@@ -272,6 +272,24 @@ struct Player {
     sounds: [Option<Sound>; 2],
 }
 
+/// A machine's lines ready to play, silent: what `DrumMachine::edit` swaps in when its takes
+/// arrive, built off the audio thread.
+pub(crate) struct Players(Vec<Player>);
+
+impl From<Vec<DrumLine>> for Players {
+    fn from(lines: Vec<DrumLine>) -> Self {
+        Self(
+            (lines.into_iter())
+                .map(|line| Player {
+                    turns: vec![0; line.layers.len()],
+                    line,
+                    sounds: [None; 2],
+                })
+                .collect(),
+        )
+    }
+}
+
 /// The lines' sounds.
 pub(crate) struct Drums {
     fs: f64,
@@ -283,18 +301,11 @@ pub(crate) struct Drums {
 impl Drums {
     /// Takes the shared kernel bank, so call it off the audio thread.
     pub(crate) fn new(lines: Vec<DrumLine>, fs: f64) -> Self {
-        let players = (lines.into_iter())
-            .map(|line| Player {
-                turns: vec![0; line.layers.len()],
-                line,
-                sounds: [None; 2],
-            })
-            .collect();
         Self {
             fs,
             fade_len: time::samples(FADE_S, fs) as u32,
             interpolator: Interpolator::shared(),
-            players,
+            players: Players::from(lines).0,
         }
     }
 
@@ -530,13 +541,15 @@ impl<K: Kit> Module for DrumMachine<K> {
         self.drums.render(&mut block.outputs, start..frames);
     }
 
-    /// The edit is the state's `(index, pattern)` or its line states' `Vec`, which goes back
-    /// holding what it replaced.
+    /// The edit is the state's `(index, pattern)`, its line states' `Vec` or the lines'
+    /// `Players`, which goes back holding what it replaced.
     fn edit(&mut self, mut edit: Box<dyn Any + Send>) -> Option<Box<dyn Any + Send>> {
         if let Some((index, pattern)) = edit.downcast_mut::<(u8, Hits<K>)>() {
             std::mem::swap(pattern, &mut self.patterns[usize::from(*index)]);
         } else if let Some(states) = edit.downcast_mut::<Vec<LineState>>() {
             std::mem::swap(states, &mut self.states);
+        } else if let Some(Players(players)) = edit.downcast_mut::<Players>() {
+            std::mem::swap(players, &mut self.drums.players);
         }
         Some(edit)
     }

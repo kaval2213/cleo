@@ -3,9 +3,10 @@ use cleo_engine::{
     BARS, Control, Lane, MuteScore, NodeId, PatternScore, SendSettings, Sequence, StripId,
     StripSettings, Timeline,
 };
-use cleo_modules::{ModuleState, PATTERNS, PatternNote};
+use cleo_modules::{ModuleState, PATTERNS, PatternNote, Takes};
 use std::collections::BTreeMap;
 use std::ops::RangeInclusive;
+use std::sync::Arc;
 
 /// The song: what the sequencer, the mixer and the rack show, and what the engine is built from.
 #[derive(Clone, Debug, PartialEq)]
@@ -19,6 +20,9 @@ pub struct Song {
     /// By id, which modules name them by; unused ones stay.
     pub samples: BTreeMap<u32, Sample>,
     pub routing: Routing,
+    /// The drum machines' takes by their resource table, loaded for the song's tracks; not
+    /// saved.
+    pub takes: BTreeMap<&'static str, Arc<Takes>>,
 }
 
 /// Its duration and tempo are the song's: `Song::duration_s`, the timeline's tempo.
@@ -257,6 +261,7 @@ impl Song {
                 outputs: BTreeMap::from([(0, (StripId::Master, 0)), (1, (StripId::Master, 1))]),
                 input_gains: BTreeMap::new(),
             },
+            takes: BTreeMap::new(),
         }
     }
 

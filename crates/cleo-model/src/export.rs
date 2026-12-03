@@ -247,6 +247,8 @@ impl Render<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::resources::load;
+    use crate::resources::tests::{Folder, write_takes};
     use crate::writing::tests::TempDir;
     use cleo_engine::{SeqEvent, SeqKind, Sequence};
     use cleo_formats::read_sample;
@@ -301,6 +303,44 @@ mod tests {
             panic!("stems are float");
         };
         channels[0].to_vec()
+    }
+
+    #[test]
+    fn an_export_plays_the_songs_takes() {
+        let folder = Folder::new("export-takes");
+        write_takes(
+            &folder.0,
+            &[("click-1-1.flac", 16384, 1.0 / 32768.0)],
+            &[("click", "[1.0]")],
+        );
+        let mut song = Song::new(120);
+        let uid = song.add(ModuleState::new("probe-drums").unwrap(), "Drums");
+        let note = SeqEvent {
+            tick: 0,
+            kind: SeqKind::Note {
+                channel: 0,
+                key: 37,
+                velocity: 127,
+                length: 96,
+            },
+        };
+        song.track_mut(uid).sequences = vec![Sequence::new(0, 1, 96, vec![note])];
+        let loudness = |song: Song| {
+            let stems = Export::Stems(vec![(StripId::Master, "Master".into())]);
+            let Ok(Some(Rendered::Stems(stems, _))) = render(job(song, 48000, 0..1, stems)) else {
+                panic!("the stems are rendered");
+            };
+            let Samples::F32(channels) = stems[0].1.samples() else {
+                panic!("stems are float");
+            };
+            channels[0].iter().map(|x| x.abs()).sum::<f32>()
+        };
+        let click = loudness(song.clone());
+        song.takes
+            .insert("probe-drums", load(&folder.0, "probe-drums").0);
+        let take = loudness(song);
+        // 100 frames of half scale against the probe's click of one frame at full scale.
+        assert!(take > 20.0 * click, "{take} against {click}");
     }
 
     #[test]

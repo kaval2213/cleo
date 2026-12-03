@@ -1,7 +1,9 @@
 //! Renders one module offline from a case file into a 32-bit float stereo WAV, so a module can
 //! be heard against another rendering of the same notes and control moves.
 //!
-//! `cleo-render <case.toml> <out.wav>`. A case, its times in seconds from the start:
+//! `cleo-render [--resources <dir>] <case.toml> <out.wav>`; a drum machine's takes come from
+//! the resource folder, by default the workspace's `resources/`. A case, its times in seconds
+//! from the start:
 //!
 //! ```toml
 //! module = "rodomonte"
@@ -23,7 +25,7 @@ use cleo_module::{Block, Event, EventKind, Midi, Setup, Transport};
 use cleo_modules::ModuleState;
 use serde::Deserialize;
 use std::error::Error;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 const BLOCK: usize = 1024;
 
@@ -61,7 +63,13 @@ struct Note {
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
-    let args: Vec<String> = std::env::args().collect();
+    let mut args: Vec<String> = std::env::args().collect();
+    let mut resources = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../resources");
+    if let Some(at) = args.iter().position(|arg| arg == "--resources") {
+        let folder = args.get(at + 1).ok_or("--resources names a folder")?;
+        resources = PathBuf::from(folder);
+        args.drain(at..at + 2);
+    }
     if let [_, command, module] = &args[..]
         && (command == "presets")
     {
@@ -73,16 +81,19 @@ fn main() -> Result<(), Box<dyn Error>> {
     }
     let [_, case, out] = &args[..] else {
         return Err(
-            "usage: cleo-render <case.toml> <out.wav> | cleo-render presets <module>".into(),
+            "usage: cleo-render [--resources <dir>] <case.toml> <out.wav> | cleo-render presets \
+             <module>"
+                .into(),
         );
     };
     let case: Case = toml::from_str(&std::fs::read_to_string(case)?)?;
-    write(Path::new(out), case.rate, &render(&case)?)?;
+    write(Path::new(out), case.rate, &render(&case, &resources)?)?;
     Ok(())
 }
 
-/// The case's frames, left and right interleaved.
-fn render(case: &Case) -> Result<Vec<f32>, String> {
+/// The case's frames, left and right interleaved; a line whose takes fail to load is silent,
+/// its error printed.
+fn render(case: &Case, resources: &Path) -> Result<Vec<f32>, String> {
     let mut state =
         ModuleState::new(&case.module).ok_or_else(|| format!("no module {}", case.module))?;
     let module_type = state.module_type();
@@ -138,6 +149,13 @@ fn render(case: &Case) -> Result<Vec<f32>, String> {
         max_block: BLOCK,
         samples: Vec::new(),
     });
+    if let Some(table) = state.resources() {
+        let (takes, errors) = cleo_model::load_takes(resources, table);
+        for error in errors {
+            eprintln!("{error}");
+        }
+        module.edit(state.takes_loaded(&takes));
+    }
     let transport = Transport {
         tempo_bpm: case.tempo,
         ..Transport::default()
@@ -194,7 +212,12 @@ mod tests {
         let case: Case =
             toml::from_str("module = \"rodomonte\"\nrate = 44100\nseconds = 1.0").expect("a case");
         let path = std::env::temp_dir().join(format!("cleo-render-{}.wav", std::process::id()));
-        write(&path, case.rate, &render(&case).expect("rendered")).expect("written");
+        write(
+            &path,
+            case.rate,
+            &render(&case, Path::new("")).expect("rendered"),
+        )
+        .expect("written");
         let mut reader = hound::WavReader::open(&path).expect("readable");
         let spec = reader.spec();
         let samples: Vec<f32> = (reader.samples::<f32>())
@@ -215,7 +238,7 @@ mod tests {
              note = [{ at = 0.1, key = 36, velocity = 127, length = 0.1 }]",
         )
         .expect("a case");
-        let out = render(&case).expect("rendered");
+        let out = render(&case, Path::new("")).expect("rendered");
         assert_eq!(out.len(), 2 * 24000);
         let first = out.iter().position(|&x| x != 0.0).expect("the note sounds");
         assert_eq!(first / 2, 4800, "from its frame");
@@ -227,7 +250,7 @@ mod tests {
         let render_with = |extra: &str| {
             let text =
                 format!("module = \"astolfo\"\nrate = 44100\nseconds = 0.3\n{extra}\n{note}");
-            render(&toml::from_str(&text).expect("a case")).expect("rendered")
+            render(&toml::from_str(&text).expect("a case"), Path::new("")).expect("rendered")
         };
         let plain = render_with("");
         let bell = render_with("preset = 23");

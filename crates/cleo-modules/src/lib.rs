@@ -374,6 +374,18 @@ impl From<LineState> for u8 {
     }
 }
 
+/// A drum machine's recorded line from the resource folder.
+#[derive(Debug, PartialEq)]
+pub struct Recorded {
+    /// Soft to loud, each its takes.
+    pub layers: Vec<Vec<Arc<SampleData>>>,
+    /// Each layer's loudness, its takes' median of the highest 50 ms RMS.
+    pub loudness: Vec<f32>,
+}
+
+/// A machine's recorded lines by their resource id; a line missing plays silent.
+pub type Takes = BTreeMap<String, Recorded>;
+
 /// A pattern module's patterns in a file: every one but the empty ones, by its index.
 mod patterns {
     use super::{BTreeMap, Deserialize, Deserializer, PATTERNS, Serialize, Serializer};
@@ -437,6 +449,16 @@ trait State {
     /// MP3), `None` when the module does not use it.
     fn sample_loaded(&self, _id: u32, _data: Arc<SampleData>) -> Option<Box<dyn Any + Send>> {
         None
+    }
+
+    /// Its table in the resource folder's `resources.toml`, `None` for a module without takes.
+    fn resources(&self) -> Option<&'static str> {
+        None
+    }
+
+    /// Returns the module's edit that plays its table's takes.
+    fn takes_loaded(&self, _takes: &Takes) -> Box<dyn Any + Send> {
+        panic!("{} has no takes", self.module_type().id)
     }
 
     /// A drum machine's, one a line of its patterns' `PatternHits::lines`.
@@ -538,6 +560,16 @@ impl ModuleState {
     /// use the sample.
     pub fn sample_loaded(&self, id: u32, data: Arc<SampleData>) -> Option<Box<dyn Any + Send>> {
         self.state().sample_loaded(id, data)
+    }
+
+    /// Its table in the resource folder's `resources.toml`, `None` for a module without takes.
+    pub fn resources(&self) -> Option<&'static str> {
+        self.state().resources()
+    }
+
+    /// The edit that plays the takes of its `resources` table.
+    pub fn takes_loaded(&self, takes: &Takes) -> Box<dyn Any + Send> {
+        self.state().takes_loaded(takes)
     }
 
     /// One of the `PATTERNS`, `None` for a module without patterns.

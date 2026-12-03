@@ -13,6 +13,7 @@ use cleo_modules::ModuleState;
 use cleo_ui::widgets::{self, Axis, Chooser, Layout, Lit, Param, Size};
 use cleo_ui::{App, Strings, UiState};
 use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 const BLOCK: usize = 256;
@@ -117,6 +118,10 @@ fn main() -> eframe::Result {
     };
     let first = song.tracks[0].uid;
     let (mut model, engine) = Model::new(song, setup);
+    model.set_resources(std::env::var_os("CLEO_RESOURCES").map_or_else(
+        || Path::new(env!("CARGO_MANIFEST_DIR")).join("../../resources"),
+        PathBuf::from,
+    ));
     model.set_owner(Some(Owner::Module(first)));
     model.set_info(Info {
         name: "Preview".to_owned(),

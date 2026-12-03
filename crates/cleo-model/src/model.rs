@@ -13,7 +13,8 @@ use cleo_engine::{
     StripId, StripSettings, StripValues, Timeline,
 };
 use cleo_module::{Midi, SampleData, Setup};
-use cleo_modules::{LineState, ModuleState, PATTERNS, Pattern};
+use cleo_modules::{LineState, ModuleState, PATTERNS, Pattern, Takes};
+use std::collections::BTreeSet;
 use std::ops::{Range, RangeInclusive};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -41,6 +42,10 @@ pub struct Model {
     /// The tracks taking MIDI input on channel All; not saved.
     armed: Vec<NodeId>,
     static_target: Option<Static>,
+    /// The folder of the drum machines' takes; `None` loads none.
+    resources: Option<PathBuf>,
+    /// The resource tables asked of the sample worker and not yet loaded.
+    requested: BTreeSet<&'static str>,
 }
 
 /// Static mode's target: the track view's selected rows and bars, and the colour the bars it
@@ -92,6 +97,8 @@ impl Model {
                 inputs: Vec::new(),
                 armed: Vec::new(),
                 static_target: None,
+                resources: None,
+                requested: BTreeSet::new(),
             },
             engine,
         )
@@ -157,6 +164,7 @@ impl Model {
         let (mut model, engine) = Self::new(song, self.setup);
         model.file = file;
         model.clear_new_patterns = self.clear_new_patterns;
+        model.resources.clone_from(&self.resources);
         (model, engine)
     }
 
@@ -503,6 +511,50 @@ impl Model {
         for (node, edit) in self.song.set_sample_data(id, file) {
             self.remote.send(Command::Edit { node, edit });
         }
+    }
+
+    /// The folder [`resource_jobs`](Self::resource_jobs) loads the drum machines' takes from.
+    pub fn set_resources(&mut self, folder: PathBuf) {
+        self.resources = Some(folder);
+    }
+
+    /// A job a resource table the song's tracks play and neither hold nor have asked for, whose
+    /// `Done::Resources` goes to [`takes_loaded`](Self::takes_loaded); call it after any change
+    /// to the tracks.
+    pub fn resource_jobs(&mut self) -> Vec<Job> {
+        let Some(folder) = &self.resources else {
+            return Vec::new();
+        };
+        let mut jobs = Vec::new();
+        for module in self
+            .song
+            .tracks
+            .iter()
+            .filter_map(|track| track.module.resources())
+        {
+            if !self.song.takes.contains_key(module) && self.requested.insert(module) {
+                jobs.push(Job::Resources {
+                    folder: folder.clone(),
+                    module,
+                });
+            }
+        }
+        jobs
+    }
+
+    /// A resource table's takes, played at once by every track of its module.
+    pub fn takes_loaded(&mut self, module: &'static str, takes: Arc<Takes>) {
+        self.requested.remove(module);
+        for track in &self.song.tracks {
+            if track.module.resources() == Some(module) {
+                let edit = track.module.takes_loaded(&takes);
+                (self.remote).send(Command::Edit {
+                    node: track.uid,
+                    edit,
+                });
+            }
+        }
+        self.song.takes.insert(module, takes);
     }
 
     /// The file found for a missing sample, by [`Song::locate_sample`], played at once by its
@@ -1811,6 +1863,12 @@ fn add_node(remote: &mut Remote, setup: &EngineSetup, song: &Song, track: &Track
         track.module.module_type(),
         track.module.build(&module_setup),
     );
+    if let Some(takes) = (track.module.resources()).and_then(|module| song.takes.get(module)) {
+        remote.send(Command::Edit {
+            node: track.uid,
+            edit: track.module.takes_loaded(takes),
+        });
+    }
 }
 
 /// Everything of the track but its node and its learned controls.
@@ -1920,6 +1978,8 @@ fn send_lanes(remote: &mut Remote, strip: StripId, lanes: &[(Control, Box<Lane>)
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::resources::load;
+    use crate::resources::tests::{Folder, write_takes};
     use crate::samples::tests::data;
     use cleo_engine::{RENDER_BLOCK, RenderProgress, SeqEvent, SeqKind, Sequence};
     use cleo_theory::{TICKS_PER_QUARTER, tiny};
@@ -2013,6 +2073,54 @@ mod tests {
     /// The volume law, `43 v / 128 − 40` dB.
     fn volume_gain(volume: u8) -> f32 {
         10.0_f32.powf((43.0 * f32::from(volume) / 128.0 - 40.0) / 20.0)
+    }
+
+    #[test]
+    fn takes_are_asked_once_a_table_and_played_by_every_track() {
+        let folder = Folder::new("model-takes");
+        write_takes(
+            &folder.0,
+            &[("click-1-1.flac", 16384, 1.0 / 32768.0)],
+            &[("click", "[1.0]")],
+        );
+        let mut song = Song::new(120);
+        let click = SeqEvent {
+            tick: 0,
+            kind: SeqKind::Note {
+                channel: 0,
+                key: 37,
+                velocity: 127,
+                length: 96,
+            },
+        };
+        let tracks = ["A", "B"].map(|name| {
+            let uid = song.add(ModuleState::new("probe-drums").unwrap(), name);
+            song.track_mut(uid).sequences = vec![Sequence::new(0, 1, 96, vec![click])];
+            uid
+        });
+        let (mut model, mut engine) = Model::new(song, setup());
+        assert_eq!(model.resource_jobs(), [], "no folder, no job");
+        model.set_resources(folder.0.clone());
+        let job = Job::Resources {
+            folder: folder.0.clone(),
+            module: "probe-drums",
+        };
+        assert_eq!(model.resource_jobs(), [job], "one a table");
+        assert_eq!(model.resource_jobs(), [], "asked already");
+        let mut loudness = |model: &mut Model| {
+            tracks.map(|uid| {
+                let left = play(model, &mut engine, StripId::Node(uid));
+                left.iter().map(|x| x.abs()).sum::<f32>()
+            })
+        };
+        let clicks = loudness(&mut model);
+        model.takes_loaded("probe-drums", load(&folder.0, "probe-drums").0);
+        let takes = loudness(&mut model);
+        for (take, click) in takes.into_iter().zip(clicks) {
+            assert!(take > 20.0 * click, "{take} against {click}");
+        }
+        model.add(ModuleState::new("probe-drums").unwrap(), "C");
+        assert_eq!(model.resource_jobs(), [], "held");
     }
 
     #[test]
