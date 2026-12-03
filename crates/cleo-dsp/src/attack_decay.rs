@@ -87,6 +87,18 @@ impl AttackDecay {
         self.stage = Stage::Attack;
     }
 
+    /// Restarts it from its level times `scale`, as a hit at a peak `1 / scale` times the last
+    /// one's goes on from the current gain: the attack from there, or the decay where that lies
+    /// past the attack's end.
+    pub fn retrigger(&mut self, scale: f64) {
+        self.level *= scale;
+        self.stage = if self.level >= f64::from(ATTACK_END) {
+            Stage::Decay
+        } else {
+            Stage::Attack
+        };
+    }
+
     pub fn is_idle(&self) -> bool {
         self.stage == Stage::Idle
     }
@@ -314,6 +326,32 @@ mod tests {
                 "{fs} Hz"
             );
         }
+    }
+
+    #[test]
+    fn retrigger_goes_on_from_the_scaled_level() {
+        let rates = AttackDecayRates::from_times(0.01, 0.05, 0.05, 0.0, 44100.0);
+        let mut envelope = AttackDecay::default();
+        envelope.trigger();
+        let mut level = envelope.tick(&rates, false);
+        while (envelope.stage != Stage::Decay) || (level > 0.4) {
+            level = envelope.tick(&rates, false);
+        }
+        let mut rising = envelope.clone();
+        rising.retrigger(2.0);
+        let risen = rising.tick(&rates, false);
+        let wanted = 2.0 * f64::from(level) + (1.0 - 2.0 * f64::from(level)) * rates.attack;
+        assert!(
+            (f64::from(risen) - wanted).abs() < 1e-6,
+            "{risen}, {wanted}"
+        );
+        envelope.retrigger(4.0);
+        let fallen = envelope.tick(&rates, false);
+        let wanted = 4.0 * f64::from(level) * rates.release;
+        assert!(
+            (f64::from(fallen) - wanted).abs() < 1e-6,
+            "past the attack's end it decays: {fallen}, {wanted}"
+        );
     }
 
     #[test]

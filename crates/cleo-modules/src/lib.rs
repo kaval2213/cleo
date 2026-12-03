@@ -13,6 +13,9 @@ mod astolfo;
 #[rustfmt::skip]
 mod astolfo_waves;
 mod astolfo_presets;
+// shortcut: compiled only for its tests until Baiardo's module plays it (step 7b)
+#[cfg(test)]
+mod baiardo;
 mod brigliadoro;
 mod ferrau;
 mod marfisa;
