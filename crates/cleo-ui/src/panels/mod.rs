@@ -5,12 +5,14 @@ mod angelica;
 mod armida;
 mod astolfo;
 mod ferrau;
+mod marfisa;
 mod margutte;
 mod rodomonte;
 
 use crate::dialogs::note_name;
 use crate::editors::chord_steps::ChordSteps;
 use crate::editors::chord_view::ChordView;
+use crate::editors::drum_grid::{self, DrumGrid};
 use crate::editors::note_roll::NoteRoll;
 use crate::editors::step_roll::StepRoll;
 use crate::keys;
@@ -41,6 +43,7 @@ pub(crate) struct Panels {
     chord_steps: HashMap<NodeId, ChordSteps>,
     note_rolls: HashMap<NodeId, NoteRoll>,
     chord_views: HashMap<NodeId, ChordView>,
+    drum_grids: HashMap<NodeId, DrumGrid>,
     /// Armida's shown pad page, by its index in the switch.
     pad_pages: HashMap<NodeId, usize>,
     /// The modules whose bottom row is folded, while the song is open.
@@ -64,6 +67,7 @@ pub(crate) fn panel(
             "astolfo" => astolfo::panel,
             "armida" => armida::panel,
             "margutte" => margutte::panel,
+            "marfisa" => marfisa::panel,
             _ => return false,
         };
     // Its own scope, so that the editors' ids differ between two modules' panels.
@@ -100,6 +104,22 @@ fn pattern_group(ui: &mut Ui, model: &mut Model, strings: &Strings, uid: NodeId)
     group(ui, &strings.get(keys::GROUP_PATTERN), |ui| {
         let chooser = widgets::Chooser::Module(uid);
         widgets::pattern_chooser(ui, model, strings, chooser, widgets::Layout::Banks);
+    });
+}
+
+/// A sample or circuit drum machine's panel: Pattern, then Lines, the drum grid with each
+/// line's Pitch and Decay sliders.
+fn drum_machine(
+    ui: &mut Ui,
+    model: &mut Model,
+    strings: &Strings,
+    panels: &mut Panels,
+    uid: NodeId,
+) {
+    pattern_group(ui, model, strings, uid);
+    let grid = panels.drum_grids.entry(uid).or_default();
+    group(ui, &strings.get(keys::DRUM_LINES), |ui| {
+        drum_grid::show(ui, strings, grid, model, uid);
     });
 }
 
@@ -216,7 +236,7 @@ mod tests {
     use cleo_model::{FilePreferences, Model, Song};
     use cleo_module::{ModuleType, ParamDesc};
     use cleo_modules::{MODULE_TYPES, ModuleState};
-    use egui::{Role, vec2};
+    use egui::{Event, Modifiers, PointerButton, Pos2, Role, pos2, vec2};
     use egui_kittest::Harness;
     use egui_kittest::kittest::{NodeT, Queryable};
 
@@ -226,12 +246,13 @@ mod tests {
     }
 
     /// Whether the panel shows the parameter at first: not Armida's preset parameters, which
-    /// have no control, nor her pad pages but the first.
+    /// have no control, nor her pad pages but the first; a drum machine's of the rows its grid
+    /// shows.
     fn shown_at_first(module_type: &ModuleType, desc: &ParamDesc) -> bool {
-        // shortcut: Marfisa has no panel yet, so none of its line sliders shows; drop this
-        // with its panel.
-        if module_type.id == "marfisa" {
-            return false;
+        let module = ModuleState::new(module_type.id).unwrap();
+        let index = (module_type.params.iter()).position(|d| d.id == desc.id);
+        if let Some(line) = index.and_then(|index| module.param_line(index)) {
+            return (line as f32) < crate::editors::drum_grid::ROWS;
         }
         let hidden_pages = super::armida::PAGES[1..].iter().flat_map(|(_, ids)| ids);
         (module_type.id != "armida")
@@ -271,33 +292,99 @@ mod tests {
         harness
     }
 
+    /// The parameter's one control, under the group its label names; the label.
+    fn shows_once_under_its_group(
+        harness: &Harness<'_, App>,
+        module_type: &ModuleType,
+        desc: &ParamDesc,
+    ) -> String {
+        let strings = crate::Strings::english();
+        let control = strings.get(desc.name);
+        let module = ModuleState::new(module_type.id).unwrap();
+        let index = (module_type.params.iter()).position(|d| d.id == desc.id);
+        let line = (index.and_then(|index| module.param_line(index)))
+            .map(|line| strings.get(module.lines()[line].name));
+        let named = |label: &str| {
+            label.starts_with(&format!("{} · ", module_type.id))
+                && label.ends_with(&format!(" · {control}"))
+                && line
+                    .as_ref()
+                    .is_none_or(|line| label.contains(&format!(" · {line} · ")))
+        };
+        let found: Vec<_> = (harness.get_all_by_role(Role::Slider))
+            .filter(|node| node.accesskit_node().label().is_some_and(|l| named(&l)))
+            .collect();
+        assert_eq!(found.len(), 1, "{} {}", module_type.id, desc.id);
+        let label = found[0].accesskit_node().label().unwrap();
+        let group = label.split(" · ").nth(1).expect("a group");
+        let mut parent = found[0].parent();
+        while let Some(node) = parent.filter(|node| {
+            (node.accesskit_node().role() != Role::Group)
+                || (node.accesskit_node().label().as_deref() != Some(group))
+        }) {
+            parent = node.parent();
+        }
+        assert!(parent.is_some(), "{label} under the group {group}");
+        label
+    }
+
     #[test]
     fn every_control_shows_once_under_its_group() {
         let mut engine = None;
         let harness = harness(&mut engine, 1800.0);
         for module_type in with_panels() {
             for desc in (module_type.params.iter()).filter(|d| shown_at_first(module_type, d)) {
-                let control = crate::Strings::english().get(desc.name);
-                let named = |label: &str| {
-                    label.starts_with(&format!("{} · ", module_type.id))
-                        && label.ends_with(&format!(" · {control}"))
-                };
-                let found: Vec<_> = (harness.get_all_by_role(Role::Slider))
-                    .filter(|node| node.accesskit_node().label().is_some_and(|l| named(&l)))
-                    .collect();
-                assert_eq!(found.len(), 1, "{} {}", module_type.id, desc.id);
-                let label = found[0].accesskit_node().label().unwrap();
-                let group = label.split(" · ").nth(1).expect("a group");
-                let mut parent = found[0].parent();
-                while let Some(node) = parent.filter(|node| {
-                    (node.accesskit_node().role() != Role::Group)
-                        || (node.accesskit_node().label().as_deref() != Some(group))
-                }) {
-                    parent = node.parent();
-                }
-                assert!(parent.is_some(), "{label} under the group {group}");
+                shows_once_under_its_group(&harness, module_type, desc);
             }
         }
+    }
+
+    fn button(harness: &mut Harness<'_, App>, pos: Pos2, pressed: bool) {
+        harness.event(Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        });
+    }
+
+    /// A press at `from`, the pointer at `to` the next frame, the release there.
+    fn drag(harness: &mut Harness<'_, App>, from: Pos2, to: Pos2) {
+        harness.hover_at(from);
+        button(harness, from, true);
+        harness.run();
+        harness.hover_at(to);
+        harness.run();
+        button(harness, to, false);
+        harness.run();
+    }
+
+    #[test]
+    fn marfisas_rows_each_show_their_sliders_and_a_drag_sets_the_parameter() {
+        let mut engine = None;
+        let mut harness = harness(&mut engine, 1800.0);
+        let marfisa = MODULE_TYPES.iter().find(|t| t.id == "marfisa").unwrap();
+        // Marfisa is the one drum machine with a panel.
+        let grid = harness
+            .get_by_role_and_label(Role::Grid, "Drum grid")
+            .rect();
+        let edge = pos2(grid.center().x, grid.bottom() + 2.0);
+        drag(&mut harness, edge, edge + vec2(0.0, 61.0 * 14.0));
+        for desc in marfisa.params {
+            shows_once_under_its_group(&harness, marfisa, desc);
+        }
+
+        let label = "marfisa · Conga 2 · Pitch";
+        let slider = harness.get_by_role_and_label(Role::Slider, label).rect();
+        let from = slider.center();
+        drag(&mut harness, from, from + vec2(32.0, 0.0));
+        let song = harness.state_mut().model_mut().song();
+        let track = (song.tracks.iter()).find(|track| track.module.module_type().id == "marfisa");
+        let pitch = track.unwrap().module.params()[2];
+        assert!(
+            (pitch - 6.0).abs() < 0.01,
+            "a quarter of the range up: {pitch}"
+        );
     }
 
     #[test]

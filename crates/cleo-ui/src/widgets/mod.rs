@@ -32,7 +32,7 @@ pub use pattern_chooser::{Chooser, Layout, pattern_chooser, pattern_name};
 pub use preset_chooser::preset_chooser;
 pub use scope::{Channels, Scope, ScopeSettings, ScopeState, Trigger, View};
 pub use selector::selector;
-pub use slider::slider;
+pub use slider::{WIDTH as SLIDER_WIDTH, slider};
 pub use stepper::stepper;
 pub(crate) use strip::desc_of;
 pub use switch::switch;
@@ -1301,7 +1301,7 @@ mod tests {
                 strings,
                 param(0, "Slider"),
                 Axis::Horizontal,
-                100.0,
+                vec2(100.0, SLIDER_WIDTH),
             )
         });
         ui.push_id("stepper", |ui| {

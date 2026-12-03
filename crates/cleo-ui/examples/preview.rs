@@ -65,7 +65,8 @@ impl eframe::App for Preview {
                 let uid = model.song().tracks[0].uid;
                 let param = |index| Param::module(uid, index, None);
                 ui.push_id("slider", |ui| {
-                    widgets::slider(ui, model, strings, param(0), Axis::Horizontal, 120.0)
+                    let size = egui::vec2(120.0, widgets::SLIDER_WIDTH);
+                    widgets::slider(ui, model, strings, param(0), Axis::Horizontal, size)
                 });
                 ui.push_id("stepper", |ui| {
                     widgets::stepper(ui, model, strings, param(0))

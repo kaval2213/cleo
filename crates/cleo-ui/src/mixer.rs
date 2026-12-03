@@ -131,7 +131,8 @@ fn strip(
         });
         ui.horizontal(|ui| {
             let volume = param(Control::Volume);
-            widgets::slider(ui, model, strings, volume, Axis::Vertical, VOLUME_LENGTH);
+            let size = vec2(widgets::SLIDER_WIDTH, VOLUME_LENGTH);
+            widgets::slider(ui, model, strings, volume, Axis::Vertical, size);
             let peaks = model.values(strip).expect("a live strip").peaks();
             widgets::meter(ui, &peaks, METER_RANGE, Axis::Vertical, VOLUME_LENGTH);
         });

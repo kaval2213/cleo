@@ -469,6 +469,11 @@ trait State {
         panic!("{} has no takes", self.module_type().id)
     }
 
+    /// A drum machine's, as its patterns' `PatternHits::lines`.
+    fn lines(&self) -> &'static [Line] {
+        &[]
+    }
+
     /// A drum machine's, one a line of its patterns' `PatternHits::lines`.
     fn line_states(&self) -> &[LineState] {
         &[]
@@ -622,6 +627,18 @@ impl ModuleState {
     pub fn set_pattern(&mut self, index: u8, pattern: Pattern) -> Box<dyn Any + Send> {
         assert!(self.accepts(&pattern), "a pattern of another module type");
         self.state_mut().set_pattern(index, pattern)
+    }
+
+    /// A drum machine's lines, as its patterns' `PatternHits::lines`; empty for any other module.
+    pub fn lines(&self) -> &'static [Line] {
+        self.state().lines()
+    }
+
+    /// The line whose own control is the parameter at `index`: a drum machine's Pitch and Decay,
+    /// two a line in line order. `None` for any other parameter.
+    pub fn param_line(&self, index: usize) -> Option<usize> {
+        let line = index / 2;
+        (line < self.lines().len()).then_some(line)
     }
 
     /// A drum machine's line states, one a line of its patterns' `PatternHits::lines`; empty

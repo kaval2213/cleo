@@ -1,11 +1,12 @@
 //! The drum grid of a drum machine's panel: a row a line against the pattern's first 16 steps,
 //! each cell its hit's level, each name its line's mute or solo, scrolled by the editors' own
-//! scroll bar; under it the selected line's per-step values.
+//! scroll bar, its line's own controls right of the steps; under it the selected line's
+//! per-step values.
 
 use super::gestures::{Along, Editing, Gesture};
 use super::scroll_bar::{self, Scroll};
 use crate::theme::{Palette, palette};
-use crate::widgets::value_text;
+use crate::widgets::{self, Axis, Param, value_text};
 use crate::{Strings, keys};
 use cleo_engine::NodeId;
 use cleo_model::Model;
@@ -13,7 +14,7 @@ use cleo_model::undo::{self, StepName};
 use cleo_modules::{Line, LineState, PatternHits};
 use egui::{
     Align2, Color32, ComboBox, CursorIcon, FontId, Pos2, Rect, Response, Role, Sense, Stroke, Ui,
-    UiBuilder, Visuals, WidgetInfo, pos2, vec2,
+    UiBuilder, Vec2, Visuals, WidgetInfo, pos2, vec2,
 };
 use std::ops::Range;
 
@@ -30,6 +31,12 @@ pub const ROWS: f32 = 12.0;
 const LEVELS: u8 = 5;
 /// The value lane's height.
 const LANE: f32 = 48.0;
+/// A line control's column, its slider in the middle.
+const COLUMN: f32 = 44.0;
+const SLIDER: Vec2 = vec2(40.0, 10.0);
+
+/// Draws line `line`'s own control `value`, an index in its `PatternHits::values`, in the `Ui`.
+pub type Controls<'a> = &'a mut dyn FnMut(&mut Ui, usize, usize);
 
 /// What the panel keeps of its drum grid between frames.
 pub struct DrumGrid {
@@ -59,24 +66,29 @@ impl Default for DrumGrid {
     }
 }
 
-/// The grid's parts: the name column, the steps, the scroll bar, the resizing edge.
+/// The grid's parts: the name column, the steps, the control columns under their headers' row,
+/// the scroll bar, the resizing edge.
 struct Layout {
     names: Rect,
     steps: Rect,
+    columns: Rect,
     bar: Rect,
     edge: Rect,
 }
 
 impl Layout {
-    fn new(min: Pos2, rows: f32) -> Self {
+    fn new(min: Pos2, rows: f32, columns: usize) -> Self {
+        let headers = if columns == 0 { 0.0 } else { ROW };
         let height = rows * ROW;
-        let names = Rect::from_min_size(min, vec2(NAMES, height));
+        let names = Rect::from_min_size(min + vec2(0.0, headers), vec2(NAMES, height));
         let steps = Rect::from_min_size(names.right_top(), vec2(f32::from(STEPS) * STEP, height));
-        let bar = Rect::from_min_size(steps.right_top(), vec2(BAR, height));
+        let columns = Rect::from_min_size(steps.right_top(), vec2(columns as f32 * COLUMN, height));
+        let bar = Rect::from_min_size(columns.right_top(), vec2(BAR, height));
         let edge = Rect::from_min_size(names.left_bottom(), vec2(bar.right() - min.x, EDGE));
         Self {
             names,
             steps,
+            columns,
             bar,
             edge,
         }
@@ -84,7 +96,8 @@ impl Layout {
 }
 
 /// The drum grid over `uid`'s current pattern and its line states, each gesture written
-/// through the model as one undo step named by its pressed line.
+/// through the model as one undo step named by its pressed line; a slider a line's own
+/// parameter in its row.
 pub fn show(ui: &mut Ui, strings: &Strings, grid: &mut DrumGrid, model: &mut Model, uid: NodeId) {
     let Some(mut shown) = grid.editing.begin(model, uid) else {
         return;
@@ -95,7 +108,19 @@ pub fn show(ui: &mut Ui, strings: &Strings, grid: &mut DrumGrid, model: &mut Mod
     let lines = hits.lines();
     let module = &model.song().track(uid).module;
     let mut states = (grid.states.take()).unwrap_or_else(|| module.line_states().to_vec());
-    view(ui, strings, grid, hits, &mut states, shown.step);
+    let has_controls = module.param_line(0).is_some();
+    let mut slider = |ui: &mut Ui, line: usize, value: usize| {
+        let module = &model.song().track(uid).module;
+        let index = (0..module.module_type().params.len())
+            .filter(|&index| module.param_line(index) == Some(line))
+            .nth(value)
+            .expect("a parameter a line's value");
+        let group = strings.get(lines[line].name);
+        let param = Param::module(uid, index, Some(&group));
+        widgets::slider(ui, model, strings, param, Axis::Horizontal, SLIDER);
+    };
+    let controls = has_controls.then_some(&mut slider as Controls<'_>);
+    view(ui, strings, grid, hits, &mut states, shown.step, controls);
     let line = lines.get(grid.selected).map(|line| line.name);
     let name = |key| StepName {
         key,
@@ -114,7 +139,8 @@ pub fn show(ui: &mut Ui, strings: &Strings, grid: &mut DrumGrid, model: &mut Mod
 }
 
 /// The drum grid over `hits` and its lines' `states`, edited by the pointer, the `playing`
-/// step's column lit.
+/// step's column lit; each row an AccessKit group named by its line, holding its state and
+/// the line's `controls`, a column each of its values.
 pub fn view(
     ui: &mut Ui,
     strings: &Strings,
@@ -122,13 +148,15 @@ pub fn view(
     hits: &mut dyn PatternHits,
     states: &mut [LineState],
     playing: Option<u16>,
+    mut controls: Option<Controls<'_>>,
 ) {
     let lines = hits.lines();
     let count = (lines.len() as f32).max(1.0);
     let rows = grid.scroll.view.clamp(1.0, count);
-    let width = NAMES + f32::from(STEPS) * STEP + BAR;
-    let (rect, _) = ui.allocate_exact_size(vec2(width, rows * ROW + EDGE), Sense::hover());
-    let layout = Layout::new(rect.min, rows);
+    let columns = controls.as_ref().map_or(0, |_| hits.values(0).len());
+    let size = Layout::new(Pos2::ZERO, rows, columns).edge.right_bottom();
+    let (rect, _) = ui.allocate_exact_size(size.to_vec2(), Sense::hover());
+    let layout = Layout::new(rect.min, rows, columns);
     let scroll = Scroll {
         view: rows,
         content: lines.len() as f32,
@@ -162,8 +190,54 @@ pub fn view(
         &layout,
         names,
         &lines[shown.clone()],
-        &states[shown],
+        &states[shown.clone()],
     );
+    let values = &hits.values(0)[..columns];
+    for (value, desc) in values.iter().enumerate() {
+        let at = pos2(
+            layout.columns.left() + (value as f32 + 0.5) * COLUMN,
+            layout.columns.top() - 0.5 * ROW,
+        );
+        let font = FontId::proportional(11.0);
+        let colour = ui.visuals().text_color();
+        (ui.painter()).text(
+            at,
+            Align2::CENTER_CENTER,
+            strings.get(desc.name),
+            font,
+            colour,
+        );
+    }
+    for (row, line) in shown.enumerate() {
+        let top = layout.steps.top() + row as f32 * ROW;
+        let across = Rect::from_x_y_ranges(
+            layout.names.left()..=layout.columns.right(),
+            top..=top + ROW,
+        );
+        let builder = UiBuilder::new()
+            .id_salt(("line", line))
+            .max_rect(across)
+            .accessibility_role(Role::Group)
+            .accessibility_label(strings.get(lines[line].name));
+        let mut row_ui = ui.new_child(builder);
+        let name = Rect::from_x_y_ranges(layout.names.x_range(), across.y_range());
+        line_state(&mut row_ui, strings, name, states[line]);
+        let Some(controls) = controls.as_mut() else {
+            continue;
+        };
+        for value in 0..columns {
+            let middle = pos2(
+                layout.columns.left() + (value as f32 + 0.5) * COLUMN,
+                top + 0.5 * ROW,
+            );
+            let cell = Rect::from_center_size(middle, SLIDER);
+            controls(
+                &mut row_ui.new_child(UiBuilder::new().max_rect(cell)),
+                line,
+                value,
+            );
+        }
+    }
     let text = hits_text(hits, strings);
     response.widget_info(|| WidgetInfo {
         current_text_value: Some(text.clone()),
@@ -487,6 +561,19 @@ fn draw_names(
     }
 }
 
+/// The line's state for AccessKit over its name: Mute and Solo, each a check box, set by the
+/// name column's gestures.
+fn line_state(ui: &mut Ui, strings: &Strings, name: Rect, state: LineState) {
+    for (key, on) in [
+        (keys::STRIP_MUTE, state == LineState::Muted),
+        (keys::STRIP_SOLO, state == LineState::Solo),
+    ] {
+        let response = ui.interact(name, ui.scope_id().with(key), Sense::hover());
+        let label = strings.get(key);
+        response.widget_info(|| WidgetInfo::selected(Role::CheckBox, true, on, &label));
+    }
+}
+
 /// "5 hits in 2 lines": the hits of the shown steps.
 fn hits_text(hits: &dyn PatternHits, strings: &Strings) -> String {
     let steps = hits.steps().min(STEPS);
@@ -514,7 +601,7 @@ mod tests {
     use cleo_modules::Pattern;
     use egui::{Event, Modifiers, PointerButton};
     use egui_kittest::Harness;
-    use egui_kittest::kittest::Queryable;
+    use egui_kittest::kittest::{NodeT, Queryable};
 
     macro_rules! lines {
         ($($name:literal = $key:literal),* $(,)?) => {
@@ -619,7 +706,7 @@ mod tests {
                         hits,
                         states,
                     } = bench;
-                    view(ui, strings, grid, hits, states, None);
+                    view(ui, strings, grid, hits, states, None, None);
                 },
                 bench,
             );
@@ -744,6 +831,13 @@ mod tests {
                 LineState::Solo
             ]
         );
+        let solo = |line: &str| {
+            let group = harness.get_by_role_and_label(Role::Group, line);
+            let solo = group.get_by_role_and_label(Role::CheckBox, "Solo");
+            solo.accesskit_node().toggled() == Some(egui::accesskit::Toggled::True)
+        };
+        assert!(solo("Snare"), "the row's group holds its state");
+        assert!(!solo("Kick"));
         let visuals = Visuals::dark();
         let colours = |state| name_colours(&visuals, &crate::theme::DARK, state);
         assert_ne!(colours(LineState::Solo), colours(LineState::Normal));

@@ -76,8 +76,17 @@ pub(super) fn controls(song: &Song, strip: StripId) -> Vec<Control> {
         .collect()
 }
 
+/// The control's name, a drum line's own control after its line's ("Conga 1 · Pitch").
 pub(super) fn name(song: &Song, strings: &Strings, strip: StripId, control: Control) -> String {
-    strings.get(desc_of(song, strip, control).name)
+    let name = strings.get(desc_of(song, strip, control).name);
+    let (StripId::Node(uid), Control::Param(index)) = (strip, control) else {
+        return name;
+    };
+    let module = &song.track(uid).module;
+    match module.param_line(usize::from(index)) {
+        Some(line) => format!("{} · {name}", strings.get(module.lines()[line].name)),
+        None => name,
+    }
 }
 
 /// The strip's lanes with entries.
@@ -815,6 +824,19 @@ mod tests {
         };
         assert_eq!(entry_text(&strings, &desc, 127), "2.00 s");
         assert_eq!(entry_text(&strings, &desc, 0), "0.00 ms");
+    }
+
+    #[test]
+    fn a_drum_lines_controls_are_named_by_its_line() {
+        let mut song = Song::new(120);
+        let module = cleo_modules::ModuleState::new("probe-drums").unwrap();
+        song.add(module, "Drums");
+        let strip = StripId::Node(song.tracks.last().unwrap().uid);
+        let strings = Strings::english();
+        let named = |index| name(&song, &strings, strip, Control::Param(index));
+        assert_eq!(named(2), "Click · Pitch");
+        assert_eq!(named(3), "Click · Decay");
+        assert_eq!(name(&song, &strings, strip, Control::Volume), "Volume");
     }
 
     #[test]

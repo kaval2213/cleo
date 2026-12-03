@@ -6,28 +6,24 @@ use crate::strings::Strings;
 use crate::theme;
 use cleo_model::Model;
 use cleo_module::ParamDesc;
-use egui::{Pos2, Rect, Response, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
+use egui::{Pos2, Rect, Response, Sense, Stroke, StrokeKind, Ui, Vec2, pos2, vec2};
 
-/// Across the axis.
-const WIDTH: f32 = 20.0;
+/// Across the axis, unless the panel asks for less.
+pub const WIDTH: f32 = 20.0;
 /// The thumb's length along the axis.
 const THUMB: f32 = 10.0;
 const GROOVE: f32 = 4.0;
 
-/// `length` points along `axis`, as the panel asks.
+/// `size` points, moving along `axis`, as the panel asks.
 pub fn slider(
     ui: &mut Ui,
     model: &mut Model,
     strings: &Strings,
     param: Param<'_>,
     axis: Axis,
-    length: f32,
+    size: Vec2,
 ) -> Response {
     let mut rules = Rules::new(ui, model, strings, param);
-    let size = match axis {
-        Axis::Vertical => vec2(WIDTH, length),
-        Axis::Horizontal => vec2(length, WIDTH),
-    };
     let (_, rect) = ui.allocate_space(size);
     let response = ui.interact(rect, rules.id, Sense::click_and_drag());
     rules.operate(ui, model, &response, Some(axis));
@@ -61,8 +57,8 @@ fn draw(ui: &Ui, response: &Response, desc: &ParamDesc, value: f32, axis: Axis) 
     painter.line_segment([travel(origin), travel(at)], accent);
     let visuals = ui.style().interact(response);
     let thumb = match axis {
-        Axis::Vertical => vec2(WIDTH, THUMB),
-        Axis::Horizontal => vec2(THUMB, WIDTH),
+        Axis::Vertical => vec2(rect.width(), THUMB),
+        Axis::Horizontal => vec2(THUMB, rect.height()),
     };
     let thumb = Rect::from_center_size(travel(at), thumb);
     painter.rect(

@@ -174,7 +174,8 @@ fn named(
 fn slider(ui: &mut Ui, model: &mut Model, strings: &Strings, param: Param<'_>) {
     let layout = Layout::top_down(Align::Center);
     ui.allocate_ui_with_layout(vec2(KNOB_COLUMN, 0.0), layout, |ui| {
-        widgets::slider(ui, model, strings, param, Axis::Vertical, SLIDER_LENGTH);
+        let size = vec2(widgets::SLIDER_WIDTH, SLIDER_LENGTH);
+        widgets::slider(ui, model, strings, param, Axis::Vertical, size);
         let desc = widgets::desc_of(model.song(), param.strip, param.control);
         ui.add(Label::new(strings.get(desc.name)).wrap());
     });

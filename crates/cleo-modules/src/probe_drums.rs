@@ -203,6 +203,10 @@ impl State for ProbeDrumsState {
         Box::new(Players::from(lines))
     }
 
+    fn lines(&self) -> &'static [Line] {
+        ProbeKit::LINES
+    }
+
     fn line_states(&self) -> &[LineState] {
         &self.lines
     }

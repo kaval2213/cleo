@@ -5,7 +5,7 @@ pub(crate) mod assistant;
 pub(crate) mod beatrice;
 pub(crate) mod chord_steps;
 pub(crate) mod chord_view;
-pub mod drum_grid;
+pub(crate) mod drum_grid;
 mod gestures;
 pub mod note_roll;
 pub(crate) mod piano_roll;

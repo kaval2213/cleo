@@ -225,6 +225,10 @@ impl State for MarfisaState {
         Box::new(Players::from(lines(takes)))
     }
 
+    fn lines(&self) -> &'static [Line] {
+        MarfisaKit::LINES
+    }
+
     fn line_states(&self) -> &[LineState] {
         &self.lines
     }

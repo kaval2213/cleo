@@ -1132,6 +1132,17 @@ mod tests {
     }
 
     #[test]
+    fn each_param_names_its_line() {
+        for (state, lines) in drum_machines() {
+            assert_eq!(state.lines().len(), lines);
+            for (index, desc) in state.module_type().params.iter().enumerate() {
+                let line = state.lines()[state.param_line(index).expect("a line's")];
+                assert!(desc.id.starts_with(&format!("{}-", line.id)), "{}", desc.id);
+            }
+        }
+    }
+
+    #[test]
     fn levels_rise_in_loudness() {
         for (mut state, lines) in drum_machines() {
             for line in 0..lines {
