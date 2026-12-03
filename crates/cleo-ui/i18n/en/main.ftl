@@ -734,6 +734,8 @@ armida-osc2-width = Osc 2 width
 armida-cutoff = Cutoff
 armida-resonance = Resonance
 
+drum-pitch = Pitch
+drum-decay = Decay
 module-marfisa = Marfisa
 module-marfisa-tooltip = A percussion sample player: 61 hand, orchestral and Latin percussion lines from CC0 libraries, each with velocity layers and alternating takes
 marfisa-conga-1 = Conga 1

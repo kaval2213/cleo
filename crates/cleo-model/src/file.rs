@@ -1236,9 +1236,11 @@ pub(crate) mod tests {
         hits.set_value(5, 2, 1, 100);
         hits.set_value(7, 6, 0, 0);
         drums.set_pattern(3, pattern);
+        drums.set_param(13, 3.0);
         song.add(drums, "Drums");
         let text = song_to_ron(&song, &BTreeMap::new());
         assert_eq!(read(&text).0, song);
+        assert!(text.contains("\"open-decay\": 3.0"), "{text}");
         let unknown = text.replacen("lines: (1, 0, 2,", "lines: (1, 0, 9,", 1);
         assert_ne!(unknown, text, "{text}");
         states[2] = LineState::Normal;

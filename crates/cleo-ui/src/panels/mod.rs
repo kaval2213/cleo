@@ -228,6 +228,11 @@ mod tests {
     /// Whether the panel shows the parameter at first: not Armida's preset parameters, which
     /// have no control, nor her pad pages but the first.
     fn shown_at_first(module_type: &ModuleType, desc: &ParamDesc) -> bool {
+        // shortcut: Marfisa has no panel yet, so none of its line sliders shows; drop this
+        // with its panel.
+        if module_type.id == "marfisa" {
+            return false;
+        }
         let hidden_pages = super::armida::PAGES[1..].iter().flat_map(|(_, ids)| ids);
         (module_type.id != "armida")
             || ((desc.automated) && (!hidden_pages.into_iter().any(|&id| id == desc.id)))

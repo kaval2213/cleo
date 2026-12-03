@@ -2,10 +2,11 @@
 //! Community Sample Library, each line's layers soft to loud and their takes in turn.
 
 use crate::drum_line::{
-    Choke, DrumLine, DrumMachine, Hits, Kit, Players, level_gains, line_names, recorded_gains,
+    Choke, DrumLine, DrumMachine, Hits, Kit, Players, level_gains, line_names, line_param_ids,
+    line_params, recorded_gains,
 };
 use crate::{Line, LineState, PATTERNS, Pattern, State, Takes};
-use cleo_module::{Kind, Module, ModuleType, Setup};
+use cleo_module::{Kind, Module, ModuleType, ParamDesc, Setup};
 use serde::{Deserialize, Serialize};
 use std::any::Any;
 
@@ -13,7 +14,7 @@ pub(crate) static MARFISA: ModuleType = ModuleType {
     id: "marfisa",
     kind: Kind::Instrument,
     inputs: 0,
-    params: &[],
+    params: &PARAMS,
     indicators: &[],
     uses_patterns: true,
     follows: false,
@@ -21,7 +22,8 @@ pub(crate) static MARFISA: ModuleType = ModuleType {
     presets: &[],
 };
 
-/// A line's resource id, its MIDI key and its level 4 gain `G` in dB on its takes' scale.
+/// A line's resource id, its MIDI key, its level 4 gain `G` in dB on its takes' scale and its
+/// parameters' ids.
 macro_rules! line {
     ($id:literal, $key:literal, $gain_db:literal) => {
         (
@@ -31,6 +33,7 @@ macro_rules! line {
                 key: $key,
             },
             $gain_db,
+            line_param_ids!($id),
         )
     };
 }
@@ -38,7 +41,7 @@ macro_rules! line {
 /// The lines in their tables' order: the original's, the added ones in both libraries, VCSL's
 /// own, VCSL's orchestral percussion. General MIDI's percussion key where it names the
 /// instrument, the others from 82 up in this order.
-const LINE_GAINS: [(Line, f32); 61] = [
+const LINE_GAINS: [(Line, f32, [&str; 2]); 61] = [
     line!("conga-1", 64, 24.0),
     line!("conga-2", 63, 12.3),
     line!("cabasa", 69, 28.6),
@@ -112,6 +115,16 @@ const LINES: [Line; 61] = {
     lines
 };
 
+static PARAMS: [ParamDesc; 2 * LINES.len()] = {
+    let mut ids = [["", ""]; 61];
+    let mut index = 0;
+    while index < ids.len() {
+        ids[index] = LINE_GAINS[index].2;
+        index += 1;
+    }
+    line_params(&ids)
+};
+
 /// A closing sound cuts the more open one's ring: the triangles, as Virtuosity Drums plays
 /// them, and the clash cymbals, as a player's hand does.
 fn choke(id: &str) -> Option<Choke> {
@@ -136,6 +149,8 @@ impl Kit for MarfisaKit {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct MarfisaState {
+    #[serde(skip)]
+    params: Vec<f32>,
     #[serde(with = "crate::patterns")]
     patterns: Vec<Hits<MarfisaKit>>,
     #[serde(deserialize_with = "crate::drum_line::line_states::<MarfisaKit, _>")]
@@ -145,6 +160,7 @@ pub struct MarfisaState {
 impl Default for MarfisaState {
     fn default() -> Self {
         Self {
+            params: PARAMS.iter().map(|desc| desc.default).collect(),
             patterns: vec![Hits::default(); usize::from(PATTERNS)],
             lines: vec![LineState::Normal; LINES.len()],
         }
@@ -154,7 +170,7 @@ impl Default for MarfisaState {
 /// The lines playing `takes`; a line missing from them is silent.
 fn lines(takes: &Takes) -> Vec<DrumLine> {
     (LINE_GAINS.iter())
-        .map(|&(line, gain_db)| {
+        .map(|&(line, gain_db, _)| {
             let g = 10.0_f32.powf(gain_db / 20.0);
             let choke = choke(line.id);
             match takes.get(line.id) {
@@ -179,11 +195,11 @@ impl State for MarfisaState {
     }
 
     fn params(&self) -> &[f32] {
-        &[]
+        &self.params
     }
 
     fn params_mut(&mut self) -> &mut [f32] {
-        &mut []
+        &mut self.params
     }
 
     /// Silent until its takes arrive.
@@ -191,6 +207,7 @@ impl State for MarfisaState {
         Box::new(DrumMachine::new(
             self.patterns.clone(),
             &self.lines,
+            &self.params,
             lines(&Takes::new()),
             setup.fs,
         ))
@@ -314,6 +331,16 @@ mod tests {
                 .iter()
                 .all(|&(_, id)| LINES.iter().any(|line| line.id == id))
         );
+    }
+
+    #[test]
+    fn each_line_has_its_pitch_and_decay() {
+        let ids: Vec<&str> = PARAMS.iter().map(|desc| desc.id).collect();
+        let wanted: Vec<String> = (LINES.iter())
+            .flat_map(|line| [format!("{}-pitch", line.id), format!("{}-decay", line.id)])
+            .collect();
+        assert_eq!(ids, wanted);
+        assert_eq!(ids.iter().collect::<BTreeSet<_>>().len(), 122);
     }
 
     #[test]

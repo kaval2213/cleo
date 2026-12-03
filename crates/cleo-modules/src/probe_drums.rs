@@ -1,9 +1,12 @@
 //! A drum machine of synthetic lines, for the drum front's, the model's and the UI's tests: a
 //! sine, a click, a line of two layers of three takes, and a choke group of three ranks.
 
-use crate::drum_line::{Choke, DrumLine, DrumMachine, Hits, Kit, Players, level_gains, line_names};
+use crate::drum_line::{
+    Choke, DrumLine, DrumMachine, Hits, Kit, Players, level_gains, line_names, line_param_ids,
+    line_params,
+};
 use crate::{Line, LineState, PATTERNS, Pattern, State, Takes};
-use cleo_module::{Depth, Kind, Module, ModuleType, SampleData, Samples, Setup};
+use cleo_module::{Depth, Kind, Module, ModuleType, ParamDesc, SampleData, Samples, Setup};
 use serde::{Deserialize, Serialize};
 use std::any::Any;
 use std::f64::consts::TAU;
@@ -13,7 +16,7 @@ pub(crate) static PROBE_DRUMS: ModuleType = ModuleType {
     id: "probe-drums",
     kind: Kind::Instrument,
     inputs: 0,
-    params: &[],
+    params: &PARAMS,
     indicators: &[],
     uses_patterns: true,
     follows: false,
@@ -59,6 +62,16 @@ const LINES: [Line; 7] = [
     },
 ];
 
+static PARAMS: [ParamDesc; 2 * LINES.len()] = line_params(&[
+    line_param_ids!("sine"),
+    line_param_ids!("click"),
+    line_param_ids!("layers"),
+    line_param_ids!("closed"),
+    line_param_ids!("pedal"),
+    line_param_ids!("half"),
+    line_param_ids!("open"),
+]);
+
 pub(crate) const SINE_HZ: f64 = 1000.0;
 pub(crate) const SINE_FS: f64 = 48000.0;
 
@@ -73,6 +86,8 @@ impl Kit for ProbeKit {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ProbeDrumsState {
+    #[serde(skip)]
+    params: [f32; PARAMS.len()],
     #[serde(with = "crate::patterns")]
     patterns: Vec<Hits<ProbeKit>>,
     lines: [LineState; LINES.len()],
@@ -81,6 +96,7 @@ pub struct ProbeDrumsState {
 impl Default for ProbeDrumsState {
     fn default() -> Self {
         Self {
+            params: std::array::from_fn(|index| PARAMS[index].default),
             patterns: vec![Hits::default(); usize::from(PATTERNS)],
             lines: [LineState::Normal; LINES.len()],
         }
@@ -149,17 +165,18 @@ impl State for ProbeDrumsState {
     }
 
     fn params(&self) -> &[f32] {
-        &[]
+        &self.params
     }
 
     fn params_mut(&mut self) -> &mut [f32] {
-        &mut []
+        &mut self.params
     }
 
     fn build(&self, setup: &Setup) -> Box<dyn Module> {
         Box::new(DrumMachine::new(
             self.patterns.clone(),
             &self.lines,
+            &self.params,
             lines(),
             setup.fs,
         ))

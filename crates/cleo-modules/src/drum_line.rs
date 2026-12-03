@@ -50,6 +50,34 @@ pub(crate) const DECAY: ParamDesc = ParamDesc {
 
 static VALUES: [ParamDesc; 2] = [PITCH, DECAY];
 
+/// A line's Pitch and Decay parameter ids.
+macro_rules! line_param_ids {
+    ($id:literal) => {
+        [concat!($id, "-pitch"), concat!($id, "-decay")]
+    };
+}
+pub(crate) use line_param_ids;
+
+/// The lines' own Pitch and Decay, two a line in their order, `ids` each line's
+/// `line_param_ids!`.
+pub(crate) const fn line_params<const N: usize>(ids: &[[&'static str; 2]]) -> [ParamDesc; N] {
+    assert!(N == 2 * ids.len(), "two parameters a line");
+    let mut params = [PITCH; N];
+    let mut index = 0;
+    while index < ids.len() {
+        params[2 * index] = ParamDesc {
+            id: ids[index][0],
+            ..PITCH
+        };
+        params[2 * index + 1] = ParamDesc {
+            id: ids[index][1],
+            ..DECAY
+        };
+        index += 1;
+    }
+    params
+}
+
 /// The decay's time constant at a position 0–127: the factor
 /// `0.99 + 0.00999 ln(1 + c t) / ln(1 + c)` a sample at 44100 Hz.
 pub(crate) fn decay_tau_s(position: f32) -> f64 {
@@ -477,6 +505,8 @@ pub(crate) struct DrumMachine<K> {
     patterns: Vec<Hits<K>>,
     /// One a line of `K::LINES`.
     states: Vec<LineState>,
+    /// Each line's Pitch and Decay, which a step's recorded value overrides.
+    params: Vec<f32>,
     playing: u8,
     drums: Drums,
 }
@@ -486,12 +516,14 @@ impl<K: Kit> DrumMachine<K> {
     pub(crate) fn new(
         patterns: Vec<Hits<K>>,
         states: &[LineState],
+        params: &[f32],
         lines: Vec<DrumLine>,
         fs: f64,
     ) -> Self {
         Self {
             patterns,
             states: states.to_vec(),
+            params: params.to_vec(),
             playing: 0,
             drums: Drums::new(lines, fs),
         }
@@ -519,9 +551,10 @@ impl<K: Kit> DrumMachine<K> {
             }
             let level = cell.level.min(4);
             let gain = player.line.gains[usize::from(level - 1)];
+            let own = &self.params[2 * line..2 * line + 2];
             let value = |index: usize| {
                 let desc = &VALUES[index];
-                cell.values[index].map_or(desc.default, |value| desc.from_midi(value))
+                cell.values[index].map_or(own[index], |value| desc.from_midi(value))
             };
             self.drums.hit(line, level, gain, value(0), value(1));
         }
@@ -540,7 +573,8 @@ impl<K: Kit> DrumMachine<K> {
         }
         let gain = player.line.gains[3] * f32::from(velocity) / 127.0;
         let level = velocity_level(velocity);
-        (self.drums).hit(line, level, gain, PITCH.default, DECAY.default);
+        let (pitch, decay) = (self.params[2 * line], self.params[2 * line + 1]);
+        self.drums.hit(line, level, gain, pitch, decay);
     }
 }
 
@@ -558,6 +592,7 @@ impl<K: Kit> Module for DrumMachine<K> {
                     ..
                 } => self.play_step(sixteenth),
                 EventKind::Midi(Midi::NoteOn { key, velocity, .. }) => self.note_on(key, velocity),
+                EventKind::Param { index, value } => self.params[usize::from(index)] = value,
                 EventKind::Pattern { index, .. } => self.playing = index,
                 EventKind::Play => self.drums.restart_turns(),
                 _ => {}
@@ -638,8 +673,14 @@ mod tests {
 
     const NORMAL: [LineState; 7] = [LineState::Normal; 7];
 
+    /// `probe-drums`' parameters at their defaults.
+    fn probe_params() -> Vec<f32> {
+        let params = crate::probe_drums::PROBE_DRUMS.params;
+        params.iter().map(|desc| desc.default).collect()
+    }
+
     fn probe_machine(hits: Hits<ProbeKit>, states: &[LineState]) -> DrumMachine<ProbeKit> {
-        DrumMachine::new(vec![hits], states, probe_lines(), 44100.0)
+        DrumMachine::new(vec![hits], states, &probe_params(), probe_lines(), 44100.0)
     }
 
     /// The lines holding a sound.
@@ -924,7 +965,8 @@ mod tests {
         let lines = crate::probe_drums::lines();
         let source_fs = lines[0].layers[0][0].fs();
         let states = [LineState::Normal; 7];
-        let mut machine = DrumMachine::new(vec![hits.clone()], &states, lines, fs);
+        let params = probe_params();
+        let mut machine = DrumMachine::new(vec![hits.clone()], &states, &params, lines, fs);
         process(&mut machine, 10, BLOCK, &[(0, step(0))]);
         let sound = machine.drums.players[0].sounds[0].unwrap();
         assert_eq!(sound.increment, fixed_point(source_fs / fs));
@@ -932,6 +974,34 @@ mod tests {
         assert_eq!(sound.decay, decay);
         hits.set_level(0, 0, 0);
         assert!(hits.cells.is_empty(), "an emptied cell is dropped");
+    }
+
+    #[test]
+    fn a_lines_own_values_play_where_a_step_has_none() {
+        let (pitch, decay) = (2 * 2, 2 * 2 + 1); // the Layers line's
+        let param = |index: u16, value: f32| EventKind::Param { index, value };
+        let mut hits = Hits::<ProbeKit>::default();
+        hits.set_level(0, 2, 4);
+        hits.set_level(1, 2, 4);
+        PatternHits::set_value(&mut hits, 1, 2, 0, 127);
+        let mut machine = probe_machine(hits, &NORMAL);
+        let sound = |machine: &DrumMachine<ProbeKit>| machine.drums.players[2].sounds[0].unwrap();
+        let events = [(0, param(pitch, 7.0)), (0, param(decay, 0.0)), (0, step(0))];
+        process(&mut machine, 1, BLOCK, &events);
+        let own = sound(&machine);
+        assert_eq!(own.increment, fixed_point((7.0_f64 / 12.0).exp2()));
+        let decay_at_0 = time::decay_multiplier(decay_tau_s(0.0), 44100.0) as f32;
+        assert_eq!(own.decay, decay_at_0);
+        machine.drums.silence();
+        process(&mut machine, 1, BLOCK, &[(0, step(1))]);
+        assert_eq!(
+            sound(&machine).increment,
+            fixed_point(2.0),
+            "the step's own +12"
+        );
+        machine.drums.silence();
+        process(&mut machine, 1, BLOCK, &[(0, note(38, 127))]);
+        assert_eq!(sound(&machine).increment, own.increment, "a MIDI hit");
     }
 
     #[test]
@@ -1027,8 +1097,13 @@ mod tests {
         let g_4 = lines()[LAYERS].gains[3];
         let key = ProbeKit::LINES[LAYERS].key;
         for (velocity, level) in [(1_u8, 1_u8), (32, 1), (33, 2), (96, 3), (97, 4), (127, 4)] {
-            let mut machine =
-                DrumMachine::<ProbeKit>::new(vec![Hits::default()], &NORMAL, lines(), 44100.0);
+            let mut machine = DrumMachine::<ProbeKit>::new(
+                vec![Hits::default()],
+                &NORMAL,
+                &probe_params(),
+                lines(),
+                44100.0,
+            );
             process(&mut machine, 10, BLOCK, &[(0, note(key, velocity))]);
             let sound = machine.drums.players[LAYERS].sounds[0].unwrap();
             assert_eq!(sound.layer, usize::from(level - 1), "velocity {velocity}");
