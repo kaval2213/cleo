@@ -518,7 +518,7 @@ mod tests {
 
     macro_rules! lines {
         ($($name:literal = $key:literal),* $(,)?) => {
-            &[$(Line { name: $name, key: $key }),*]
+            &[$(Line { id: $name, name: $name, key: $key }),*]
         };
     }
 

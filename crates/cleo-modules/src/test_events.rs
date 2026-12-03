@@ -1,7 +1,12 @@
 //! Events and a block loop for the instruments' tests.
 
+use crate::{ModuleState, Recorded, Takes};
 use cleo_dsp::{ATTACK_END, AttackDecay, AttackDecayRates};
-use cleo_module::{Block, Event, EventKind, Midi, Module, Transport};
+use cleo_module::{
+    Block, Depth, Event, EventKind, Midi, Module, SampleData, Samples, Setup, Transport,
+};
+use std::f64::consts::PI;
+use std::sync::Arc;
 
 /// The time an envelope takes from 0 to the attack's end, between samples linearly.
 pub fn attack_ms(rates: &AttackDecayRates, fs: f64) -> f64 {
@@ -86,4 +91,42 @@ pub fn process(
         out.extend(left);
     }
     out
+}
+
+/// The module built, given full-scale takes when it plays a resource table: each line one layer
+/// of one 16-bit take of 0.1 s at 44100 Hz, rising to 32767 by a 1 ms raised cosine (a step
+/// would overshoot through the interpolator, as no recorded take does).
+fn onset(frame: usize) -> i16 {
+    let rise = (0.5 - 0.5 * (PI * (frame as f64 / 44.1).min(1.0)).cos()) * f64::from(i16::MAX);
+    rise.round() as i16
+}
+
+pub fn build_with_takes(state: &ModuleState, setup: &Setup) -> Box<dyn Module> {
+    let mut module = state.build(setup);
+    if state.resources().is_some() {
+        let pattern = state.pattern(0).expect("a drum machine has patterns");
+        let lines = pattern
+            .hits()
+            .expect("a machine with takes has hits")
+            .lines();
+        let take = Arc::new(SampleData::new(
+            44100.0,
+            Depth::Int(16),
+            Samples::I16 {
+                channels: vec![(0..4410).map(onset).collect()].into(),
+                scale: 1.0 / f32::from(i16::MAX),
+            },
+        ));
+        let takes: Takes = (lines.iter())
+            .map(|line| {
+                let recorded = Recorded {
+                    layers: vec![vec![Arc::clone(&take)]],
+                    loudness: vec![1.0],
+                };
+                (line.id.to_owned(), recorded)
+            })
+            .collect();
+        module.edit(state.takes_loaded(&takes));
+    }
+    module
 }

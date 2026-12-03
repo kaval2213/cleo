@@ -1,7 +1,5 @@
 //! Cleo's modules: each one's descriptor, its saved state and the `Module` that plays it.
 
-// shortcut: the drum front has only its test machine yet; drop the cfg with Marfisa.
-#[cfg(any(test, feature = "test-module"))]
 mod drum_line;
 #[cfg(any(test, feature = "test-module"))]
 mod probe;
@@ -16,6 +14,7 @@ mod astolfo;
 mod astolfo_waves;
 mod astolfo_presets;
 mod ferrau;
+mod marfisa;
 mod margutte;
 mod margutte_control;
 mod margutte_vcf;
@@ -30,9 +29,9 @@ pub use angelica::{
 };
 pub use armida::{ArmidaChord, ArmidaPattern, ArmidaState, ChordMode};
 pub use astolfo::AstolfoState;
-#[cfg(any(test, feature = "test-module"))]
 pub use drum_line::Hits;
 pub use ferrau::{FerrauPattern, FerrauState};
+pub use marfisa::{MarfisaKit, MarfisaState};
 pub use margutte::{MarguttePattern, MargutteState, Step as MargutteStep};
 pub use note_block::{Note, NotePattern};
 #[cfg(any(test, feature = "test-module"))]
@@ -104,6 +103,7 @@ pub static MODULE_TYPES: &[&ModuleType] = &[
     &astolfo::ASTOLFO,
     &armida::ARMIDA,
     &margutte::MARGUTTE,
+    &marfisa::MARFISA,
     #[cfg(any(test, feature = "test-module"))]
     &probe::PROBE,
     #[cfg(any(test, feature = "test-module"))]
@@ -123,6 +123,7 @@ pub enum ModuleState {
     Astolfo(astolfo::AstolfoState),
     Armida(armida::ArmidaState),
     Margutte(margutte::MargutteState),
+    Marfisa(marfisa::MarfisaState),
     #[cfg(any(test, feature = "test-module"))]
     Probe(probe::ProbeState),
     #[cfg(any(test, feature = "test-module"))]
@@ -140,6 +141,7 @@ pub enum Pattern {
     Astolfo(note_block::NotePattern),
     Armida(armida::ArmidaPattern),
     Margutte(margutte::MarguttePattern),
+    Marfisa(drum_line::Hits<marfisa::MarfisaKit>),
     #[cfg(any(test, feature = "test-module"))]
     Probe([Option<u8>; probe::STEPS]),
     #[cfg(any(test, feature = "test-module"))]
@@ -159,6 +161,7 @@ impl Pattern {
             Self::Astolfo(ref pattern) => pattern,
             Self::Armida(ref pattern) => pattern,
             Self::Margutte(ref pattern) => pattern,
+            Self::Marfisa(ref hits) => hits,
         }
     }
 
@@ -174,6 +177,7 @@ impl Pattern {
             Self::Astolfo(ref mut pattern) => pattern,
             Self::Armida(ref mut pattern) => pattern,
             Self::Margutte(ref mut pattern) => pattern,
+            Self::Marfisa(ref mut hits) => hits,
         }
     }
 
@@ -182,6 +186,7 @@ impl Pattern {
         match *self {
             #[cfg(any(test, feature = "test-module"))]
             Self::ProbeDrums(ref hits) => Some(hits),
+            Self::Marfisa(ref hits) => Some(hits),
             #[cfg(any(test, feature = "test-module"))]
             Self::Probe(_) => None,
             Self::Rodomonte(_)
@@ -197,6 +202,7 @@ impl Pattern {
         match *self {
             #[cfg(any(test, feature = "test-module"))]
             Self::ProbeDrums(ref mut hits) => Some(hits),
+            Self::Marfisa(ref mut hits) => Some(hits),
             #[cfg(any(test, feature = "test-module"))]
             Self::Probe(_) => None,
             Self::Rodomonte(_)
@@ -320,9 +326,11 @@ pub trait PatternNotes {
     fn delete(&mut self, at: (u16, u8));
 }
 
-/// A drum machine's line: its name's catalogue key and its MIDI key.
-#[derive(Debug)]
+/// A drum machine's line: its id in the machine's resource table, its name's catalogue key and
+/// its MIDI key.
+#[derive(Clone, Copy, Debug)]
 pub struct Line {
+    pub id: &'static str,
     pub name: &'static str,
     pub key: u8,
 }
@@ -487,6 +495,7 @@ impl ModuleState {
             "astolfo" => Some(Self::Astolfo(astolfo::AstolfoState::default())),
             "armida" => Some(Self::Armida(armida::ArmidaState::default())),
             "margutte" => Some(Self::Margutte(margutte::MargutteState::default())),
+            "marfisa" => Some(Self::Marfisa(marfisa::MarfisaState::default())),
             #[cfg(any(test, feature = "test-module"))]
             "probe" => Some(Self::Probe(probe::ProbeState::default())),
             #[cfg(any(test, feature = "test-module"))]
@@ -514,6 +523,7 @@ impl ModuleState {
             "astolfo" => Some(Self::Astolfo(Deserialize::deserialize(deserializer)?)),
             "armida" => Some(Self::Armida(Deserialize::deserialize(deserializer)?)),
             "margutte" => Some(Self::Margutte(Deserialize::deserialize(deserializer)?)),
+            "marfisa" => Some(Self::Marfisa(Deserialize::deserialize(deserializer)?)),
             #[cfg(any(test, feature = "test-module"))]
             "probe" => Some(Self::Probe(Deserialize::deserialize(deserializer)?)),
             #[cfg(any(test, feature = "test-module"))]
@@ -591,6 +601,7 @@ impl ModuleState {
             Self::Astolfo(_) => Some(Pattern::Astolfo(note_block::NotePattern::default())),
             Self::Armida(_) => Some(Pattern::Armida(armida::ArmidaPattern::default())),
             Self::Margutte(_) => Some(Pattern::Margutte(margutte::MarguttePattern::default())),
+            Self::Marfisa(_) => Some(Pattern::Marfisa(drum_line::Hits::default())),
             #[cfg(any(test, feature = "test-module"))]
             Self::Probe(_) => Some(Pattern::Probe([None; probe::STEPS])),
             #[cfg(any(test, feature = "test-module"))]
@@ -638,6 +649,7 @@ impl ModuleState {
             Self::Astolfo(ref state) => state,
             Self::Armida(ref state) => state,
             Self::Margutte(ref state) => state,
+            Self::Marfisa(ref state) => state,
             #[cfg(any(test, feature = "test-module"))]
             Self::Probe(ref state) => state,
             #[cfg(any(test, feature = "test-module"))]
@@ -655,6 +667,7 @@ impl ModuleState {
             Self::Astolfo(ref mut state) => state,
             Self::Armida(ref mut state) => state,
             Self::Margutte(ref mut state) => state,
+            Self::Marfisa(ref mut state) => state,
             #[cfg(any(test, feature = "test-module"))]
             Self::Probe(ref mut state) => state,
             #[cfg(any(test, feature = "test-module"))]

@@ -60,7 +60,7 @@ mod tests {
     use super::*;
     use crate::keys;
     use cleo_module::Steps;
-    use cleo_modules::{Lane, MODULE_TYPES};
+    use cleo_modules::{Lane, MODULE_TYPES, ModuleState};
     use fluent_bundle::FluentResource;
     use fluent_syntax::ast::Entry;
     use std::collections::BTreeSet;
@@ -75,6 +75,13 @@ mod tests {
                 std::iter::once(desc.name).chain(labels.iter().copied())
             })
         });
+        let drum_lines = (MODULE_TYPES.iter())
+            .filter(|module_type| !module_type.id.starts_with("probe"))
+            .filter_map(|module_type| ModuleState::new(module_type.id)?.pattern(0))
+            .flat_map(|pattern| {
+                let lines = pattern.hits().map_or(&[][..], |hits| hits.lines());
+                lines.iter().map(|line| line.name)
+            });
         let modules = MODULE_TYPES.iter().flat_map(|module_type| {
             let name = format!("module-{}", module_type.id);
             [format!("{name}-tooltip"), name]
@@ -91,6 +98,7 @@ mod tests {
         (keys::ALL.iter().chain(keys::UNDO))
             .copied()
             .chain(descriptors)
+            .chain(drum_lines)
             .map(str::to_owned)
             .chain(modules)
             .chain(lanes.into_iter().flatten())

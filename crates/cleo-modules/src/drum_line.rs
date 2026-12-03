@@ -5,7 +5,7 @@
 use crate::{Line, LineState, PatternHits, PatternNote, PatternNotes};
 use cleo_dsp::{END_LEVEL, Interpolator, Kernel, fixed_point, time};
 use cleo_module::{Block, EventKind, Midi, Module, ParamDesc, SampleData, Samples, Steps, Unit};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use std::any::Any;
 use std::collections::BTreeMap;
 use std::f64::consts::PI;
@@ -52,7 +52,7 @@ static VALUES: [ParamDesc; 2] = [PITCH, DECAY];
 
 /// The decay's time constant at a position 0–127: the factor
 /// `0.99 + 0.00999 ln(1 + c t) / ln(1 + c)` a sample at 44100 Hz.
-fn decay_tau_s(position: f32) -> f64 {
+pub(crate) fn decay_tau_s(position: f32) -> f64 {
     let t = f64::from(position.clamp(0.0, 127.0)) / 127.0;
     let factor = 0.99 + 0.00999 * (DECAY_CURVE * t).ln_1p() / DECAY_CURVE.ln_1p();
     -1.0 / (44100.0 * factor.ln())
@@ -78,6 +78,16 @@ pub(crate) const fn line_names<const N: usize>(lines: &[Line; N]) -> [&'static s
         index += 1;
     }
     names
+}
+
+/// A machine's saved line states, one a line of `K`: a missing one `Normal`, one past the
+/// lines ignored.
+pub(crate) fn line_states<'de, K: Kit, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Vec<LineState>, D::Error> {
+    let mut states = Vec::<LineState>::deserialize(deserializer)?;
+    states.resize(K::LINES.len(), LineState::Normal);
+    Ok(states)
 }
 
 /// A step of a line: its level and its recorded values, `None` taking the descriptor's default.
@@ -248,6 +258,23 @@ pub(crate) fn level_gains(g: f32) -> [f32; 4] {
     [g / 8.0, g / 4.0, g / 2.0, g]
 }
 
+/// The gains of a recorded line of gain `g` whose layers have the loudness `loudness`, soft to
+/// loud: each level 6 dB under the next whatever its layer's own loudness.
+pub(crate) fn recorded_gains(g: f32, loudness: &[f32]) -> [f32; 4] {
+    let loudest = loudness[loudness.len() - 1];
+    let gains = level_gains(g);
+    std::array::from_fn(|index| {
+        let layer = layer_at(index as u8 + 1, loudness.len());
+        gains[index] * loudest / loudness[layer]
+    })
+}
+
+/// The layer of `layers` that level 1–4 plays, `round((ℓ − 1)(n − 1) / 3)`.
+fn layer_at(level: u8, layers: usize) -> usize {
+    // the thirds never fall on a half
+    (usize::from(level.clamp(1, 4) - 1) * (layers - 1) + 1) / 3
+}
+
 /// A hit's sound: a take read from its first frame, decaying, fading out once replaced.
 #[derive(Clone, Copy)]
 struct Sound {
@@ -332,8 +359,7 @@ impl Drums {
         if layers == 0 {
             return;
         }
-        // round((ℓ − 1)(n − 1) / 3), whose thirds never fall on a half
-        let layer = (usize::from(level.clamp(1, 4) - 1) * (layers - 1) + 1) / 3;
+        let layer = layer_at(level, layers);
         let takes = &player.line.layers[layer];
         if takes.is_empty() {
             return;
@@ -563,7 +589,7 @@ impl<K: Kit> Module for DrumMachine<K> {
 mod tests {
     use super::*;
     use crate::probe_drums::{ProbeKit, lines as probe_lines};
-    use crate::test_events::{BLOCK, note, note_off, process, step};
+    use crate::test_events::{BLOCK, build_with_takes, note, note_off, process, step};
     use crate::{MODULE_TYPES, ModuleState};
     use cleo_dsp::test_util::{RATES, period_frequency, rms_db, silent_from};
     use cleo_module::{Depth, Setup};
@@ -1015,6 +1041,22 @@ mod tests {
     }
 
     #[test]
+    fn recorded_levels_sound_6_db_apart() {
+        for loudness in [&[0.5][..], &[0.1, 0.4], &[0.01, 0.02, 0.2, 0.3, 0.8]] {
+            let gains = recorded_gains(2.0, loudness);
+            for (index, gain) in gains.iter().enumerate() {
+                let heard = gain * loudness[layer_at(index as u8 + 1, loudness.len())];
+                let wanted = 2.0 * loudness[loudness.len() - 1] / (1 << (3 - index)) as f32;
+                assert!(
+                    (heard - wanted).abs() < 1e-6,
+                    "{loudness:?} level {}",
+                    index + 1
+                );
+            }
+        }
+    }
+
+    #[test]
     fn levels_rise_in_loudness() {
         for (mut state, lines) in drum_machines() {
             for line in 0..lines {
@@ -1023,7 +1065,7 @@ mod tests {
                         let mut pattern = state.cleared_pattern().unwrap();
                         pattern.hits_mut().unwrap().set_level(0, line, level);
                         state.set_pattern(0, pattern);
-                        let mut module = state.build(&setup());
+                        let mut module = build_with_takes(&state, &setup());
                         rms_db(&process(&mut *module, 4410, BLOCK, &[(0, step(0))]))
                     })
                     .collect();

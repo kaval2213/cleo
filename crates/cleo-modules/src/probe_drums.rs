@@ -23,30 +23,37 @@ pub(crate) static PROBE_DRUMS: ModuleType = ModuleType {
 
 const LINES: [Line; 7] = [
     Line {
+        id: "sine",
         name: "Sine",
         key: 36,
     },
     Line {
+        id: "click",
         name: "Click",
         key: 37,
     },
     Line {
+        id: "layers",
         name: "Layers",
         key: 38,
     },
     Line {
+        id: "closed",
         name: "Closed",
         key: 42,
     },
     Line {
+        id: "pedal",
         name: "Pedal",
         key: 44,
     },
     Line {
+        id: "half",
         name: "Half",
         key: 45,
     },
     Line {
+        id: "open",
         name: "Open",
         key: 46,
     },
@@ -168,11 +175,11 @@ impl State for ProbeDrumsState {
         Some("probe-drums")
     }
 
-    /// A line of the takes, by its name in lower case, plays them at gain 1 in place of its own.
+    /// A line of the takes plays them at gain 1 in place of its own.
     fn takes_loaded(&self, takes: &Takes) -> Box<dyn Any + Send> {
         let mut lines = lines();
         for (line, own) in LINES.iter().zip(&mut lines) {
-            if let Some(recorded) = takes.get(&line.name.to_lowercase()) {
+            if let Some(recorded) = takes.get(line.id) {
                 own.layers.clone_from(&recorded.layers);
             }
         }
