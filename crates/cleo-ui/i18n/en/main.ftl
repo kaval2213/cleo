@@ -864,6 +864,18 @@ baiardo-mod-attack = Mod attack
 baiardo-mod-decay = Mod decay
 baiardo-amount = Mod amount
 baiardo-pitch = Pitch
+module-rabicano = Rabicano
+module-rabicano-tooltip = An analog drum machine: ten lines, each a circuit model of a classic drum machine's voice, from bass drum to cymbals
+rabicano-bass = Bass
+rabicano-snare = Snare
+rabicano-tom-low = Low tom
+rabicano-tom-high = High tom
+rabicano-clap = Clap
+rabicano-rim = Rim shot
+rabicano-closed-hat = Closed hat
+rabicano-open-hat = Open hat
+rabicano-crash = Crash
+rabicano-ride = Ride
 
 ## Modules for the tests
 

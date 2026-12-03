@@ -19,16 +19,24 @@ pub(crate) trait Voice: Send {
     fn tick(&mut self) -> f64;
 }
 
+/// The rate the circuits' settings were fitted at.
+pub(crate) const FITTED_RATE: f64 = 8.0 * 44100.0;
+
+/// A circuit runs at `2^k fs`, the lowest at or above `FITTED_RATE`, so it sounds as fitted: 8
+/// times at 44100 and 48000 Hz, 4 at 96000 Hz.
+pub(crate) fn factor_log2(fs: f64) -> u32 {
+    ((FITTED_RATE / fs).log2().ceil() as u32).clamp(1, 3)
+}
+
 /// A circuit line as its machine states it.
 pub(crate) struct CircuitLine {
-    pub voice: fn() -> Box<dyn Voice>,
+    /// A voice for a circuit at the given rate.
+    pub voice: fn(f64) -> Box<dyn Voice>,
     /// The accent input's volts at levels 1–4.
     pub accents: [f64; 4],
     /// `G`, on the voice's volts.
     pub gain: f64,
     pub choke: Option<Choke>,
-    /// The circuit runs at `2^k fs`, `k` 1 to 3.
-    pub factor_log2: u32,
 }
 
 impl CircuitLine {
@@ -94,10 +102,10 @@ struct Group {
 
 impl Group {
     fn new(line: CircuitLine, fs: f64, max_block: usize) -> Self {
-        let oversampler = Oversampler::new(line.factor_log2, fs);
+        let oversampler = Oversampler::new(factor_log2(fs), fs);
         let rate = fs * oversampler.factor() as f64;
         let sound = || Sound {
-            voice: (line.voice)(),
+            voice: (line.voice)(rate),
             sounding: false,
             envelope: 0.0,
             decay: 0.0,
@@ -343,7 +351,7 @@ mod tests {
         }
     }
 
-    fn sine() -> Box<dyn Voice> {
+    fn sine(_rate: f64) -> Box<dyn Voice> {
         Box::new(Probe {
             hz: SINE_HZ,
             accent: 0.0,
@@ -352,7 +360,7 @@ mod tests {
         })
     }
 
-    fn dc() -> Box<dyn Voice> {
+    fn dc(_rate: f64) -> Box<dyn Voice> {
         Box::new(Probe {
             hz: 0.0,
             accent: 0.0,
@@ -367,7 +375,6 @@ mod tests {
             accents: ACCENTS,
             gain: 1.0,
             choke,
-            factor_log2: 2,
         };
         let mut lines = vec![line(sine, None), line(dc, None), line(dc, None)];
         for rank in [0, 1, 1, 2] {
@@ -408,6 +415,20 @@ mod tests {
         let t = (frame - onset) as f64 + 0.5;
         let envelope = (-t / (44100.0 * decay_tau_s(DECAY.max))).exp();
         near(mean, accent * envelope, 0.002)
+    }
+
+    #[test]
+    fn circuits_run_at_the_fitted_rate_or_just_above() {
+        let factors = [
+            (44100.0, 8),
+            (48000.0, 8),
+            (88200.0, 4),
+            (96000.0, 4),
+            (192000.0, 2),
+        ];
+        for (fs, factor) in factors {
+            assert_eq!(1 << factor_log2(fs), factor, "{fs} Hz");
+        }
     }
 
     #[test]

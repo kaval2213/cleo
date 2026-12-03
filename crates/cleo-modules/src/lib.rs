@@ -1,7 +1,5 @@
 //! Cleo's modules: each one's descriptor, its saved state and the `Module` that plays it.
 
-// shortcut: a test-only module until Rabicano plays circuit lines; then compile it always.
-#[cfg(test)]
 mod circuit;
 mod drum_line;
 #[cfg(any(test, feature = "test-module"))]
@@ -24,6 +22,7 @@ mod margutte;
 mod margutte_control;
 mod margutte_vcf;
 mod note_block;
+mod rabicano;
 mod rodomonte;
 #[cfg(test)]
 mod test_events;
@@ -45,6 +44,7 @@ pub use note_block::{Note, NotePattern};
 pub use probe::{ProbeEffectState, ProbeState};
 #[cfg(any(test, feature = "test-module"))]
 pub use probe_drums::{ProbeDrumsState, ProbeKit};
+pub use rabicano::{RabicanoKit, RabicanoState};
 pub use rodomonte::{RodomontePattern, RodomonteState, width as rodomonte_width};
 
 use cleo_module::{Module, ModuleType, ParamDesc, SampleData, Setup};
@@ -113,6 +113,7 @@ pub static MODULE_TYPES: &[&ModuleType] = &[
     &marfisa::MARFISA,
     &brigliadoro::BRIGLIADORO,
     &baiardo::BAIARDO,
+    &rabicano::RABICANO,
     #[cfg(any(test, feature = "test-module"))]
     &probe::PROBE,
     #[cfg(any(test, feature = "test-module"))]
@@ -135,6 +136,7 @@ pub enum ModuleState {
     Marfisa(marfisa::MarfisaState),
     Brigliadoro(brigliadoro::BrigliadoroState),
     Baiardo(baiardo::BaiardoState),
+    Rabicano(rabicano::RabicanoState),
     #[cfg(any(test, feature = "test-module"))]
     Probe(probe::ProbeState),
     #[cfg(any(test, feature = "test-module"))]
@@ -155,6 +157,7 @@ pub enum Pattern {
     Marfisa(drum_line::Hits<marfisa::MarfisaKit>),
     Brigliadoro(drum_line::Hits<brigliadoro::BrigliadoroKit>),
     Baiardo(drum_line::Hits<baiardo::BaiardoKit>),
+    Rabicano(drum_line::Hits<rabicano::RabicanoKit>),
     #[cfg(any(test, feature = "test-module"))]
     Probe([Option<u8>; probe::STEPS]),
     #[cfg(any(test, feature = "test-module"))]
@@ -177,6 +180,7 @@ impl Pattern {
             Self::Marfisa(ref hits) => hits,
             Self::Brigliadoro(ref hits) => hits,
             Self::Baiardo(ref hits) => hits,
+            Self::Rabicano(ref hits) => hits,
         }
     }
 
@@ -195,6 +199,7 @@ impl Pattern {
             Self::Marfisa(ref mut hits) => hits,
             Self::Brigliadoro(ref mut hits) => hits,
             Self::Baiardo(ref mut hits) => hits,
+            Self::Rabicano(ref mut hits) => hits,
         }
     }
 
@@ -206,6 +211,7 @@ impl Pattern {
             Self::Marfisa(ref hits) => Some(hits),
             Self::Brigliadoro(ref hits) => Some(hits),
             Self::Baiardo(ref hits) => Some(hits),
+            Self::Rabicano(ref hits) => Some(hits),
             #[cfg(any(test, feature = "test-module"))]
             Self::Probe(_) => None,
             Self::Rodomonte(_)
@@ -224,6 +230,7 @@ impl Pattern {
             Self::Marfisa(ref mut hits) => Some(hits),
             Self::Brigliadoro(ref mut hits) => Some(hits),
             Self::Baiardo(ref mut hits) => Some(hits),
+            Self::Rabicano(ref mut hits) => Some(hits),
             #[cfg(any(test, feature = "test-module"))]
             Self::Probe(_) => None,
             Self::Rodomonte(_)
@@ -531,6 +538,7 @@ impl ModuleState {
             "marfisa" => Some(Self::Marfisa(marfisa::MarfisaState::default())),
             "brigliadoro" => Some(Self::Brigliadoro(brigliadoro::BrigliadoroState::default())),
             "baiardo" => Some(Self::Baiardo(baiardo::BaiardoState::default())),
+            "rabicano" => Some(Self::Rabicano(rabicano::RabicanoState::default())),
             #[cfg(any(test, feature = "test-module"))]
             "probe" => Some(Self::Probe(probe::ProbeState::default())),
             #[cfg(any(test, feature = "test-module"))]
@@ -561,6 +569,7 @@ impl ModuleState {
             "marfisa" => Some(Self::Marfisa(Deserialize::deserialize(deserializer)?)),
             "brigliadoro" => Some(Self::Brigliadoro(Deserialize::deserialize(deserializer)?)),
             "baiardo" => Some(Self::Baiardo(Deserialize::deserialize(deserializer)?)),
+            "rabicano" => Some(Self::Rabicano(Deserialize::deserialize(deserializer)?)),
             #[cfg(any(test, feature = "test-module"))]
             "probe" => Some(Self::Probe(Deserialize::deserialize(deserializer)?)),
             #[cfg(any(test, feature = "test-module"))]
@@ -641,6 +650,7 @@ impl ModuleState {
             Self::Marfisa(_) => Some(Pattern::Marfisa(drum_line::Hits::default())),
             Self::Brigliadoro(_) => Some(Pattern::Brigliadoro(drum_line::Hits::default())),
             Self::Baiardo(_) => Some(Pattern::Baiardo(drum_line::Hits::default())),
+            Self::Rabicano(_) => Some(Pattern::Rabicano(drum_line::Hits::default())),
             #[cfg(any(test, feature = "test-module"))]
             Self::Probe(_) => Some(Pattern::Probe([None; probe::STEPS])),
             #[cfg(any(test, feature = "test-module"))]
@@ -702,6 +712,7 @@ impl ModuleState {
             Self::Marfisa(ref state) => state,
             Self::Brigliadoro(ref state) => state,
             Self::Baiardo(ref state) => state,
+            Self::Rabicano(ref state) => state,
             #[cfg(any(test, feature = "test-module"))]
             Self::Probe(ref state) => state,
             #[cfg(any(test, feature = "test-module"))]
@@ -722,6 +733,7 @@ impl ModuleState {
             Self::Marfisa(ref mut state) => state,
             Self::Brigliadoro(ref mut state) => state,
             Self::Baiardo(ref mut state) => state,
+            Self::Rabicano(ref mut state) => state,
             #[cfg(any(test, feature = "test-module"))]
             Self::Probe(ref mut state) => state,
             #[cfg(any(test, feature = "test-module"))]

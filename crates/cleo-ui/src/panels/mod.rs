@@ -9,6 +9,7 @@ mod brigliadoro;
 mod ferrau;
 mod marfisa;
 mod margutte;
+mod rabicano;
 mod rodomonte;
 
 use crate::dialogs::note_name;
@@ -74,6 +75,7 @@ pub(crate) fn panel(
             "marfisa" => marfisa::panel,
             "brigliadoro" => brigliadoro::panel,
             "baiardo" => baiardo::panel,
+            "rabicano" => rabicano::panel,
             _ => return false,
         };
     // Its own scope, so that the editors' ids differ between two modules' panels.
