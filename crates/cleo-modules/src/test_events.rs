@@ -55,20 +55,20 @@ pub fn step(sixteenth: u8) -> EventKind {
     }
 }
 
-/// `len` frames from blocks of `frames` at 120 BPM, each event at its frame from the start; the
-/// module's output is mono on both channels.
-pub fn process(
+/// `len` frames of both outputs from blocks of `frames` at 120 BPM, each event at its frame from
+/// the start.
+pub fn process_stereo(
     module: &mut dyn Module,
     len: usize,
     frames: usize,
     events: &[(usize, EventKind)],
-) -> Vec<f32> {
+) -> [Vec<f32>; 2] {
     let transport = Transport {
         tempo_bpm: 120.0,
         playing: true,
         ..Transport::default()
     };
-    let mut out = Vec::with_capacity(len);
+    let mut out = [Vec::with_capacity(len), Vec::with_capacity(len)];
     for start in (0..len).step_by(frames) {
         let end = (start + frames).min(len);
         let mut block_events: Vec<Event> = (events.iter())
@@ -87,10 +87,22 @@ pub fn process(
             &mut [None; 9],
             &mut [],
         ));
-        assert_eq!(left, right, "mono on both channels");
-        out.extend(left);
+        out[0].extend(left);
+        out[1].extend(right);
     }
     out
+}
+
+/// As `process_stereo`, the module's output mono on both channels.
+pub fn process(
+    module: &mut dyn Module,
+    len: usize,
+    frames: usize,
+    events: &[(usize, EventKind)],
+) -> Vec<f32> {
+    let [left, right] = process_stereo(module, len, frames, events);
+    assert_eq!(left, right, "mono on both channels");
+    left
 }
 
 /// The module built, given full-scale takes when it plays a resource table: each line one layer

@@ -5,6 +5,7 @@
 use crate::{Line, LineState, PatternHits, PatternNote, PatternNotes, Takes};
 use cleo_dsp::{END_LEVEL, Interpolator, Kernel, fixed_point, time};
 use cleo_module::{Block, EventKind, Midi, Module, ParamDesc, SampleData, Samples, Steps, Unit};
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer, Serialize};
 use std::any::Any;
 use std::collections::BTreeMap;
@@ -95,6 +96,21 @@ pub trait Kit: Clone + std::fmt::Debug + Default + PartialEq + Send + 'static {
     const LINES: &'static [Line];
     /// The lines' names in their order, for `PatternNotes::names`.
     const NAMES: &'static [&'static str];
+    /// A step's recorded values, as many as the line with the most `values`.
+    type Values: Copy
+        + std::fmt::Debug
+        + Default
+        + Eq
+        + Send
+        + Serialize
+        + DeserializeOwned
+        + AsRef<[Option<u8>]>
+        + AsMut<[Option<u8>]>;
+
+    /// The line's per-step controls: a sample line's Pitch and Decay.
+    fn values(_line: usize) -> &'static [ParamDesc] {
+        &VALUES
+    }
 }
 
 /// The names of `lines`, in their order.
@@ -121,29 +137,29 @@ pub(crate) fn line_states<'de, K: Kit, D: Deserializer<'de>>(
 /// A step of a line: its level and its recorded values, `None` taking the descriptor's default.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
-struct Cell {
+struct Cell<V> {
     level: u8,
-    values: [Option<u8>; 2],
+    values: V,
 }
 
-/// A drum machine's pattern: a level 0–4 and Pitch and Decay a line and step. A line is a row,
-/// so its index is its key in `PatternNotes`.
+/// A drum machine's pattern: a level 0–4 and the line's values a line and step. A line is a
+/// row, so its index is its key in `PatternNotes`.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(bound = "")]
-pub struct Hits<K> {
+pub struct Hits<K: Kit> {
     /// By step and line; only the cells holding something.
-    cells: BTreeMap<(u16, u16), Cell>,
+    cells: BTreeMap<(u16, u16), Cell<K::Values>>,
     #[serde(skip)]
     kit: PhantomData<K>,
 }
 
 impl<K: Kit> Hits<K> {
-    fn cell(&self, step: u16, line: usize) -> Cell {
+    fn cell(&self, step: u16, line: usize) -> Cell<K::Values> {
         let key = (step, line as u16);
         self.cells.get(&key).copied().unwrap_or_default()
     }
 
-    fn set_cell(&mut self, step: u16, line: usize, cell: Cell) {
+    fn set_cell(&mut self, step: u16, line: usize, cell: Cell<K::Values>) {
         if (step >= STEPS) || (line >= K::LINES.len()) {
             return;
         }
@@ -153,6 +169,12 @@ impl<K: Kit> Hits<K> {
         } else {
             self.cells.insert(key, cell);
         }
+    }
+
+    /// The cells of `step` holding a hit or a recorded value: line, level, values.
+    pub(crate) fn step_cells(&self, step: u16) -> impl Iterator<Item = (usize, u8, &K::Values)> {
+        (self.cells.range((step, 0)..(step + 1, 0)))
+            .map(|(&(_, line), cell)| (usize::from(line), cell.level.min(4), &cell.values))
     }
 }
 
@@ -191,21 +213,21 @@ impl<K: Kit> PatternHits for Hits<K> {
         );
     }
 
-    fn values(&self, _line: usize) -> &'static [ParamDesc] {
-        &VALUES
+    fn values(&self, line: usize) -> &'static [ParamDesc] {
+        K::values(line)
     }
 
     /// An unrecorded step reads as the descriptor's default.
     fn value(&self, step: u16, line: usize, index: usize) -> u8 {
-        let desc = &VALUES[index];
-        (self.cell(step, line).values[index])
+        let desc = &K::values(line)[index];
+        (self.cell(step, line).values.as_ref()[index])
             .unwrap_or_else(|| desc.to_midi(desc.default))
             .min(127)
     }
 
     fn set_value(&mut self, step: u16, line: usize, index: usize, value: u8) {
         let mut cell = self.cell(step, line);
-        cell.values[index] = Some(value.min(127));
+        cell.values.as_mut()[index] = Some(value.min(127));
         self.set_cell(step, line, cell);
     }
 }
@@ -527,8 +549,18 @@ fn play<S: Copy + Into<f32>>(
     false
 }
 
+/// Whether `line` plays under `states`: the solo lines while any is solo, else every line not
+/// muted.
+pub(crate) fn plays(states: &[LineState], line: usize) -> bool {
+    if states.contains(&LineState::Solo) {
+        states[line] == LineState::Solo
+    } else {
+        states[line] != LineState::Muted
+    }
+}
+
 /// A drum machine playing its patterns' hits and MIDI notes on `Drums`.
-pub(crate) struct DrumMachine<K> {
+pub(crate) struct DrumMachine<K: Kit> {
     patterns: Vec<Hits<K>>,
     /// One a line of `K::LINES`.
     states: Vec<LineState>,
@@ -556,32 +588,21 @@ impl<K: Kit> DrumMachine<K> {
         }
     }
 
-    /// The solo lines while any is solo, else every line not muted.
-    fn plays(&self, line: usize) -> bool {
-        if self.states.contains(&LineState::Solo) {
-            self.states[line] == LineState::Solo
-        } else {
-            self.states[line] != LineState::Muted
-        }
-    }
-
     fn play_step(&mut self, sixteenth: u8) {
         let step = u16::from(sixteenth) % STEPS;
         let pattern = &self.patterns[usize::from(self.playing)];
-        for (&(_, line), cell) in pattern.cells.range((step, 0)..(step + 1, 0)) {
-            let line = usize::from(line);
+        for (line, level, values) in pattern.step_cells(step) {
             let Some(player) = self.drums.players.get(line) else {
                 continue;
             };
-            if (cell.level == 0) || !self.plays(line) {
+            if (level == 0) || !plays(&self.states, line) {
                 continue;
             }
-            let level = cell.level.min(4);
             let gain = player.line.gains[usize::from(level - 1)];
             let own = &self.params[2 * line..2 * line + 2];
             let value = |index: usize| {
                 let desc = &VALUES[index];
-                cell.values[index].map_or(own[index], |value| desc.from_midi(value))
+                (values.as_ref()[index]).map_or(own[index], |value| desc.from_midi(value))
             };
             self.drums.hit(line, level, gain, value(0), value(1));
         }
@@ -595,7 +616,7 @@ impl<K: Kit> DrumMachine<K> {
         let Some(player) = self.drums.players.get(line) else {
             return;
         };
-        if !self.plays(line) {
+        if !plays(&self.states, line) {
             return;
         }
         let gain = player.line.gains[3] * f32::from(velocity) / 127.0;
@@ -651,7 +672,9 @@ impl<K: Kit> Module for DrumMachine<K> {
 mod tests {
     use super::*;
     use crate::probe_drums::{ProbeKit, lines as probe_lines};
-    use crate::test_events::{BLOCK, build_with_takes, note, note_off, process, step};
+    use crate::test_events::{
+        BLOCK, build_with_takes, note, note_off, process, process_stereo, step,
+    };
     use crate::{MODULE_TYPES, ModuleState};
     use cleo_dsp::test_util::{RATES, period_frequency, rms_db, silent_from};
     use cleo_module::{Depth, Setup};
@@ -711,7 +734,7 @@ mod tests {
     }
 
     /// The lines holding a sound.
-    fn sounding<K>(machine: &DrumMachine<K>) -> Vec<usize> {
+    fn sounding<K: Kit>(machine: &DrumMachine<K>) -> Vec<usize> {
         (machine.drums.players.iter().enumerate())
             .filter(|(_, player)| player.sounds.iter().any(Option::is_some))
             .map(|(line, _)| line)
@@ -1179,7 +1202,8 @@ mod tests {
                         pattern.hits_mut().unwrap().set_level(0, line, level);
                         state.set_pattern(0, pattern);
                         let mut module = build_with_takes(&state, &setup());
-                        rms_db(&process(&mut *module, 4410, BLOCK, &[(0, step(0))]))
+                        let [left, _] = process_stereo(&mut *module, 4410, BLOCK, &[(0, step(0))]);
+                        rms_db(&left)
                     })
                     .collect();
                 assert!(

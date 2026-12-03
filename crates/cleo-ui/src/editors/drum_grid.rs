@@ -97,7 +97,7 @@ impl Layout {
 
 /// The drum grid over `uid`'s current pattern and its line states, each gesture written
 /// through the model as one undo step named by its pressed line; a slider a line's own
-/// parameter in its row.
+/// parameter in its row, where every line has the same values.
 pub fn show(ui: &mut Ui, strings: &Strings, grid: &mut DrumGrid, model: &mut Model, uid: NodeId) {
     let Some(mut shown) = grid.editing.begin(model, uid) else {
         return;
@@ -108,7 +108,10 @@ pub fn show(ui: &mut Ui, strings: &Strings, grid: &mut DrumGrid, model: &mut Mod
     let lines = hits.lines();
     let module = &model.song().track(uid).module;
     let mut states = (grid.states.take()).unwrap_or_else(|| module.line_states().to_vec());
-    let has_controls = module.param_line(0).is_some();
+    // a column a value needs the same values on every row
+    let values = hits.values(0);
+    let has_controls = (module.param_line(0).is_some())
+        && (0..lines.len()).all(|line| std::ptr::eq(hits.values(line), values));
     let mut slider = |ui: &mut Ui, line: usize, value: usize| {
         let module = &model.song().track(uid).module;
         let index = (0..module.module_type().params.len())

@@ -144,6 +144,7 @@ pub struct MarfisaKit;
 impl Kit for MarfisaKit {
     const LINES: &'static [Line] = &LINES;
     const NAMES: &'static [&'static str] = &line_names(&LINES);
+    type Values = [Option<u8>; 2];
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]

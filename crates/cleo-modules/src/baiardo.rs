@@ -2,14 +2,29 @@
 //! band-pass and four sines whose pitch an envelope raises, each with an attack-decay envelope,
 //! a level and a sine-law pan, summed unclipped.
 
-use crate::exp_curve;
+use crate::drum_line::{Hits, Kit, STEPS, line_names, line_states, plays};
+use crate::{Line, LineState, PATTERNS, Pattern, State, exp_curve};
 use cleo_dsp::{AttackDecay, AttackDecayRates, Noise, Response, Smoother, Svf};
+use cleo_module::{Block, EventKind, Kind, Midi, Module, ModuleType, ParamDesc, Setup, Steps};
+use serde::{Deserialize, Serialize};
+use std::any::Any;
 use std::f64::consts::{FRAC_PI_2, PI, TAU};
+
+pub(crate) static BAIARDO: ModuleType = ModuleType {
+    id: "baiardo",
+    kind: Kind::Instrument,
+    inputs: 0,
+    params: &PARAMS,
+    indicators: &[],
+    uses_patterns: true,
+    follows: false,
+    sequences: true,
+    presets: &[],
+};
 
 /// The step of the original's curves: a chunk of 44 frames at 44100 Hz.
 const CHUNK_S: f64 = 44.0 / 44100.0;
 const NOISE_LINES: usize = 4;
-const LINES: usize = 8;
 /// The gliding knobs' ramp.
 const GLIDE_S: f64 = 0.02;
 const NOISE_SEED: u32 = 0x2545_F491;
@@ -50,6 +65,120 @@ pub(crate) const OSC_KNOBS: [Knob; 7] = [
 ];
 /// Every line's knobs, the noise lines' then the osc lines', each in its kind's order.
 pub(crate) const KNOBS: usize = NOISE_LINES * NOISE_KNOBS.len() + NOISE_LINES * OSC_KNOBS.len();
+
+/// Noise 1–4 on keys 48, 47, 45, 43, Osc 1–4 on 41, 40, 38, 36.
+const LINES: [Line; 8] = [
+    Line {
+        id: "noise-1",
+        name: "baiardo-noise-1",
+        key: 48,
+    },
+    Line {
+        id: "noise-2",
+        name: "baiardo-noise-2",
+        key: 47,
+    },
+    Line {
+        id: "noise-3",
+        name: "baiardo-noise-3",
+        key: 45,
+    },
+    Line {
+        id: "noise-4",
+        name: "baiardo-noise-4",
+        key: 43,
+    },
+    Line {
+        id: "osc-1",
+        name: "baiardo-osc-1",
+        key: 41,
+    },
+    Line {
+        id: "osc-2",
+        name: "baiardo-osc-2",
+        key: 40,
+    },
+    Line {
+        id: "osc-3",
+        name: "baiardo-osc-3",
+        key: 38,
+    },
+    Line {
+        id: "osc-4",
+        name: "baiardo-osc-4",
+        key: 36,
+    },
+];
+
+/// A step's peak gain at levels 1–4.
+const STEP_VELOCITIES: [f32; 4] = [0.125, 0.25, 0.5, 1.0];
+/// A MIDI hit's peak gain is its velocity over this.
+const MIDI_VELOCITY: f32 = 120.0;
+
+/// A knob's position, 0–127.
+const KNOB: ParamDesc = ParamDesc {
+    id: "",
+    name: "",
+    min: 0.0,
+    max: 127.0,
+    default: 64.0,
+    steps: Steps::Count(128),
+    unit: None,
+    smoothing_ms: None,
+    shown: None,
+    automated: true,
+};
+
+/// The line's knob's parameter: id `<line>-<knob>`, name `baiardo-<knob>`.
+macro_rules! knob {
+    ($line:literal, $knob:literal) => {
+        ParamDesc {
+            id: concat!($line, "-", $knob),
+            name: concat!("baiardo-", $knob),
+            ..KNOB
+        }
+    };
+}
+
+/// Every knob in the `KNOBS`' order: each noise line's in `NOISE_KNOBS`' order, then each osc
+/// line's in `OSC_KNOBS`'.
+macro_rules! params {
+    ($($noise:literal),*; $($osc:literal),*) => {
+        [
+            $(
+                knob!($noise, "level"),
+                knob!($noise, "pan"),
+                knob!($noise, "attack"),
+                knob!($noise, "decay"),
+                knob!($noise, "cutoff"),
+                knob!($noise, "resonance"),
+            )*
+            $(
+                knob!($osc, "level"),
+                knob!($osc, "pan"),
+                knob!($osc, "mod-attack"),
+                knob!($osc, "mod-decay"),
+                knob!($osc, "amount"),
+                knob!($osc, "decay"),
+                knob!($osc, "pitch"),
+            )*
+        ]
+    };
+}
+
+static PARAMS: [ParamDesc; KNOBS] = params!(
+    "noise-1", "noise-2", "noise-3", "noise-4";
+    "osc-1", "osc-2", "osc-3", "osc-4"
+);
+
+/// The index into the `KNOBS` of the line's first knob.
+fn first_knob(line: usize) -> usize {
+    if line < NOISE_LINES {
+        line * NOISE_KNOBS.len()
+    } else {
+        NOISE_LINES * NOISE_KNOBS.len() + (line - NOISE_LINES) * OSC_KNOBS.len()
+    }
+}
 
 /// The line and its knob at an index into the `KNOBS`, and the knob's slot in its line.
 fn knob_at(index: usize) -> (usize, usize, Knob) {
@@ -207,7 +336,7 @@ impl Source {
     }
 }
 
-struct Line {
+struct Voice {
     osc: bool,
     /// Each knob's latest position, in its kind's order.
     targets: [f32; OSC_KNOBS.len()],
@@ -222,7 +351,7 @@ struct Line {
     source: Source,
 }
 
-impl Line {
+impl Voice {
     fn new(osc: bool, positions: &[f32], fs: f64) -> Self {
         let glide = |position: f32| Smoother::new(position, GLIDE_S, fs);
         let mut targets = [0.0; OSC_KNOBS.len()];
@@ -386,7 +515,7 @@ impl Line {
 pub(crate) struct Voices {
     fs: f64,
     noise: Noise,
-    lines: Vec<Line>,
+    lines: Vec<Voice>,
 }
 
 impl Voices {
@@ -395,9 +524,10 @@ impl Voices {
         assert_eq!(knobs.len(), KNOBS, "every knob's position");
         let (noise_knobs, osc_knobs) = knobs.split_at(NOISE_LINES * NOISE_KNOBS.len());
         let lines = (noise_knobs.chunks(NOISE_KNOBS.len()))
-            .map(|positions| Line::new(false, positions, fs))
+            .map(|positions| Voice::new(false, positions, fs))
             .chain(
-                (osc_knobs.chunks(OSC_KNOBS.len())).map(|positions| Line::new(true, positions, fs)),
+                (osc_knobs.chunks(OSC_KNOBS.len()))
+                    .map(|positions| Voice::new(true, positions, fs)),
             )
             .collect();
         Self {
@@ -417,6 +547,13 @@ impl Voices {
     /// Hits `line` at the peak gain `velocity`, more than 0.
     pub(crate) fn hit(&mut self, line: usize, velocity: f32) {
         self.lines[line].hit(velocity, self.fs);
+    }
+
+    /// Every line at its end.
+    pub(crate) fn silence(&mut self) {
+        for line in &mut self.lines {
+            line.envelope = AttackDecay::default();
+        }
     }
 
     /// Writes the lines' sum into `frames` of both outputs; a line at its end computes nothing.
@@ -444,9 +581,179 @@ impl Voices {
     }
 }
 
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct BaiardoKit;
+
+impl Kit for BaiardoKit {
+    const LINES: &'static [Line] = &LINES;
+    const NAMES: &'static [&'static str] = &line_names(&LINES);
+    type Values = [Option<u8>; OSC_KNOBS.len()];
+
+    /// Every knob of the line.
+    fn values(line: usize) -> &'static [ParamDesc] {
+        let first = first_knob(line);
+        &PARAMS[first..first + knobs(line >= NOISE_LINES).len()]
+    }
+}
+
+/// Baiardo playing its patterns' hits and recorded knob positions and MIDI notes on `Voices`.
+struct Baiardo {
+    patterns: Vec<Hits<BaiardoKit>>,
+    /// One a line.
+    states: Vec<LineState>,
+    playing: u8,
+    voices: Voices,
+}
+
+impl Baiardo {
+    /// A step's recorded values set their knobs, hit or not, before its hits sound.
+    fn play_step(&mut self, sixteenth: u8) {
+        let step = u16::from(sixteenth) % STEPS;
+        let pattern = &self.patterns[usize::from(self.playing)];
+        for (line, level, values) in pattern.step_cells(step) {
+            let first = first_knob(line);
+            for (index, desc) in BaiardoKit::values(line).iter().enumerate() {
+                if let Some(value) = values[index] {
+                    self.voices.set_knob(first + index, desc.from_midi(value));
+                }
+            }
+            if (level > 0) && plays(&self.states, line) {
+                self.voices
+                    .hit(line, STEP_VELOCITIES[usize::from(level - 1)]);
+            }
+        }
+    }
+
+    fn note_on(&mut self, key: u8, velocity: u8) {
+        let Some(line) = LINES.iter().position(|line| line.key == key) else {
+            return;
+        };
+        if plays(&self.states, line) {
+            self.voices.hit(line, f32::from(velocity) / MIDI_VELOCITY);
+        }
+    }
+}
+
+impl Module for Baiardo {
+    fn process(&mut self, block: &mut Block<'_>) {
+        let mut start = 0;
+        for i in 0..block.events().len() {
+            let event = block.events()[i];
+            self.voices.render(&mut block.outputs, start..event.frame);
+            start = event.frame;
+            match event.kind {
+                EventKind::Step {
+                    sixteenth,
+                    sequence: false,
+                    ..
+                } => self.play_step(sixteenth),
+                EventKind::Midi(Midi::NoteOn { key, velocity, .. }) => self.note_on(key, velocity),
+                EventKind::Param { index, value } => {
+                    self.voices.set_knob(usize::from(index), value);
+                }
+                EventKind::Pattern { index, .. } => self.playing = index,
+                _ => {}
+            }
+        }
+        let frames = block.frames();
+        self.voices.render(&mut block.outputs, start..frames);
+    }
+
+    /// The edit is the state's `(index, pattern)` or its line states' `Vec`, which goes back
+    /// holding what it replaced.
+    fn edit(&mut self, mut edit: Box<dyn Any + Send>) -> Option<Box<dyn Any + Send>> {
+        if let Some((index, pattern)) = edit.downcast_mut::<(u8, Hits<BaiardoKit>)>() {
+            std::mem::swap(pattern, &mut self.patterns[usize::from(*index)]);
+        } else if let Some(states) = edit.downcast_mut::<Vec<LineState>>() {
+            std::mem::swap(states, &mut self.states);
+        }
+        Some(edit)
+    }
+
+    fn stop(&mut self) {
+        self.voices.silence();
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct BaiardoState {
+    #[serde(skip)]
+    params: Vec<f32>,
+    #[serde(with = "crate::patterns")]
+    patterns: Vec<Hits<BaiardoKit>>,
+    #[serde(deserialize_with = "line_states::<BaiardoKit, _>")]
+    lines: Vec<LineState>,
+}
+
+impl Default for BaiardoState {
+    fn default() -> Self {
+        Self {
+            params: PARAMS.iter().map(|desc| desc.default).collect(),
+            patterns: vec![Hits::default(); usize::from(PATTERNS)],
+            lines: vec![LineState::Normal; LINES.len()],
+        }
+    }
+}
+
+impl State for BaiardoState {
+    fn module_type(&self) -> &'static ModuleType {
+        &BAIARDO
+    }
+
+    fn params(&self) -> &[f32] {
+        &self.params
+    }
+
+    fn params_mut(&mut self) -> &mut [f32] {
+        &mut self.params
+    }
+
+    fn build(&self, setup: &Setup) -> Box<dyn Module> {
+        Box::new(Baiardo {
+            patterns: self.patterns.clone(),
+            states: self.lines.clone(),
+            playing: 0,
+            voices: Voices::new(&self.params, setup.fs),
+        })
+    }
+
+    fn pattern(&self, index: u8) -> Option<Pattern> {
+        Some(Pattern::Baiardo(self.patterns[usize::from(index)].clone()))
+    }
+
+    fn lines(&self) -> &'static [Line] {
+        &LINES
+    }
+
+    /// A noise line has six knobs, an osc line seven.
+    fn param_line(&self, index: usize) -> Option<usize> {
+        (index < KNOBS).then(|| knob_at(index).0)
+    }
+
+    fn line_states(&self) -> &[LineState] {
+        &self.lines
+    }
+
+    fn set_line_states(&mut self, states: &[LineState]) -> Box<dyn Any + Send> {
+        self.lines.copy_from_slice(states);
+        Box::new(self.lines.clone())
+    }
+
+    fn set_pattern(&mut self, index: u8, pattern: Pattern) -> Box<dyn Any + Send> {
+        let Pattern::Baiardo(hits) = pattern else {
+            unreachable!("ModuleState::set_pattern checks the type")
+        };
+        self.patterns[usize::from(index)] = hits.clone();
+        Box::new((index, hits))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::PatternHits;
+    use crate::test_events::{BLOCK, note, process_stereo, step};
     use cleo_dsp::test_util::{RATES, period_frequency, response, rms_db, silent_from};
     use cleo_dsp::{ATTACK_END, time};
 
@@ -479,7 +786,7 @@ mod tests {
         [left, right]
     }
 
-    fn gains(line: &mut Line, len: usize) -> Vec<f32> {
+    fn gains(line: &mut Voice, len: usize) -> Vec<f32> {
         (0..len).map(|_| line.tick_gains().0).collect()
     }
 
@@ -492,6 +799,122 @@ mod tests {
 
     fn within(value: f64, stated: f64, tolerance: f64) -> bool {
         (value / stated - 1.0).abs() < tolerance
+    }
+
+    const NORMAL: [LineState; 8] = [LineState::Normal; 8];
+
+    fn baiardo(hits: Hits<BaiardoKit>, states: &[LineState]) -> Baiardo {
+        let state = BaiardoState::default();
+        Baiardo {
+            patterns: vec![hits],
+            states: states.to_vec(),
+            playing: 0,
+            voices: Voices::new(&state.params, 44100.0),
+        }
+    }
+
+    /// The lines sounding, each with its peak gain.
+    fn sounding(machine: &Baiardo) -> Vec<(usize, f32)> {
+        (machine.voices.lines.iter().enumerate())
+            .filter(|(_, voice)| !voice.envelope.is_idle())
+            .map(|(line, voice)| (line, voice.velocity))
+            .collect()
+    }
+
+    #[test]
+    fn param_ids_name_their_line_and_knob() {
+        let id = |knob: Knob| match knob {
+            Knob::Level => "level",
+            Knob::Pan => "pan",
+            Knob::Attack => "attack",
+            Knob::Decay => "decay",
+            Knob::Cutoff => "cutoff",
+            Knob::Resonance => "resonance",
+            Knob::ModAttack => "mod-attack",
+            Knob::ModDecay => "mod-decay",
+            Knob::Amount => "amount",
+            Knob::Pitch => "pitch",
+        };
+        for (index, desc) in PARAMS.iter().enumerate() {
+            let (line, slot, knob) = knob_at(index);
+            assert_eq!(desc.id, format!("{}-{}", LINES[line].id, id(knob)));
+            assert_eq!(desc.name, format!("baiardo-{}", id(knob)));
+            assert_eq!(BaiardoKit::values(line)[slot].id, desc.id);
+        }
+    }
+
+    #[test]
+    fn each_key_hits_its_line_and_a_muted_one_is_silent() {
+        for (index, line) in LINES.iter().enumerate() {
+            let mut machine = baiardo(Hits::default(), &NORMAL);
+            process_stereo(&mut machine, 10, BLOCK, &[(0, note(line.key, 127))]);
+            assert_eq!(sounding(&machine), [(index, 127.0 / 120.0)], "{}", line.id);
+            let mut muted = NORMAL;
+            muted[index] = LineState::Muted;
+            let mut machine = baiardo(Hits::default(), &muted);
+            process_stereo(&mut machine, 10, BLOCK, &[(0, note(line.key, 127))]);
+            assert_eq!(sounding(&machine), [], "{} muted", line.id);
+        }
+        let mut machine = baiardo(Hits::default(), &NORMAL);
+        process_stereo(&mut machine, 10, BLOCK, &[(0, note(60, 127))]);
+        assert_eq!(sounding(&machine), [], "a key of no line");
+    }
+
+    #[test]
+    fn steps_hit_at_their_levels_velocities() {
+        let mut hits = Hits::<BaiardoKit>::default();
+        for level in 1..=4 {
+            hits.set_level(0, usize::from(level), level);
+        }
+        let sequence = EventKind::Step {
+            bar: 0,
+            sixteenth: 0,
+            sequence: true,
+        };
+        let mut machine = baiardo(hits.clone(), &NORMAL);
+        process_stereo(&mut machine, 10, BLOCK, &[(0, sequence)]);
+        assert_eq!(sounding(&machine), [], "a sequence bar plays no hit");
+        let mut machine = baiardo(hits, &NORMAL);
+        process_stereo(&mut machine, 10, BLOCK, &[(0, step(0))]);
+        assert_eq!(
+            sounding(&machine),
+            [(1, 0.125), (2, 0.25), (3, 0.5), (4, 1.0)]
+        );
+    }
+
+    #[test]
+    fn a_steps_value_reaches_a_sounding_hits_knob_and_stays() {
+        const PITCH: usize = 6;
+        let pitch = index(OSC, Knob::Pitch);
+        let mut hits = Hits::<BaiardoKit>::default();
+        hits.set_level(0, OSC, 4);
+        PatternHits::set_value(&mut hits, 1, OSC, PITCH, 127);
+        let mut machine = baiardo(hits, &NORMAL);
+        process_stereo(&mut machine, 100, BLOCK, &[(0, step(0)), (50, step(1))]);
+        let voice = &machine.voices.lines[OSC];
+        assert_eq!(voice.at(Knob::Pitch), 127.0);
+        assert!(
+            matches!(&voice.source, Source::Osc { pitch, .. } if pitch.is_moving()),
+            "gliding on the sounding hit"
+        );
+        process_stereo(&mut machine, 10, BLOCK, &[(0, step(2))]);
+        assert_eq!(machine.voices.lines[OSC].at(Knob::Pitch), 127.0, "kept");
+        let param = EventKind::Param {
+            index: pitch as u16,
+            value: 3.0,
+        };
+        process_stereo(&mut machine, 10, BLOCK, &[(0, param)]);
+        assert_eq!(
+            machine.voices.lines[OSC].at(Knob::Pitch),
+            3.0,
+            "a Param event"
+        );
+        process_stereo(&mut machine, 10, BLOCK, &[(0, step(1))]);
+        assert_eq!(
+            machine.voices.lines[OSC].at(Knob::Pitch),
+            127.0,
+            "recorded again"
+        );
     }
 
     #[test]
@@ -699,7 +1122,7 @@ mod tests {
     }
 
     /// The osc line's frequency each sample from its hit: its phase's steps.
-    fn frequencies(line: &mut Line, fs: f64, len: usize) -> Vec<f64> {
+    fn frequencies(line: &mut Voice, fs: f64, len: usize) -> Vec<f64> {
         let mut last = 0.0;
         (0..len)
             .map(|_| {
@@ -877,7 +1300,7 @@ mod tests {
                     |signal: &[f32]| signal.iter().fold(0.0_f32, |peak, &x| peak.max(x.abs()));
                 // the lines share one noise, so their sum is the eight hit together
                 let mut sum = [vec![0.0; len], vec![0.0; len]];
-                for line in 0..LINES {
+                for line in 0..LINES.len() {
                     let mut alone = Voices::new(&positions, fs);
                     alone.hit(line, 127.0 / 120.0);
                     for (side, total) in run(&mut alone, len).iter().zip(&mut sum) {

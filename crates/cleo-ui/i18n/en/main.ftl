@@ -842,6 +842,26 @@ brigliadoro-ride-bell = Ride bell
 brigliadoro-flat-ride = Flat ride
 brigliadoro-crash-sizzle = Crash sizzle
 brigliadoro-flat-ride-crash = Flat ride crash
+module-baiardo = Baiardo
+module-baiardo-tooltip = A synthesised drum machine: four lines of noise through a resonant band-pass and four sines with a rising pitch envelope
+baiardo-noise-1 = Noise 1
+baiardo-noise-2 = Noise 2
+baiardo-noise-3 = Noise 3
+baiardo-noise-4 = Noise 4
+baiardo-osc-1 = Osc 1
+baiardo-osc-2 = Osc 2
+baiardo-osc-3 = Osc 3
+baiardo-osc-4 = Osc 4
+baiardo-level = Level
+baiardo-pan = Pan
+baiardo-attack = Attack
+baiardo-decay = Decay
+baiardo-cutoff = Cutoff
+baiardo-resonance = Resonance
+baiardo-mod-attack = Mod attack
+baiardo-mod-decay = Mod decay
+baiardo-amount = Mod amount
+baiardo-pitch = Pitch
 
 ## Modules for the tests
 

@@ -13,8 +13,6 @@ mod astolfo;
 #[rustfmt::skip]
 mod astolfo_waves;
 mod astolfo_presets;
-// shortcut: compiled only for its tests until Baiardo's module plays it (step 7b)
-#[cfg(test)]
 mod baiardo;
 mod brigliadoro;
 mod ferrau;
@@ -33,6 +31,7 @@ pub use angelica::{
 };
 pub use armida::{ArmidaChord, ArmidaPattern, ArmidaState, ChordMode};
 pub use astolfo::AstolfoState;
+pub use baiardo::{BaiardoKit, BaiardoState};
 pub use brigliadoro::{BrigliadoroKit, BrigliadoroState};
 pub use drum_line::Hits;
 pub use ferrau::{FerrauPattern, FerrauState};
@@ -110,6 +109,7 @@ pub static MODULE_TYPES: &[&ModuleType] = &[
     &margutte::MARGUTTE,
     &marfisa::MARFISA,
     &brigliadoro::BRIGLIADORO,
+    &baiardo::BAIARDO,
     #[cfg(any(test, feature = "test-module"))]
     &probe::PROBE,
     #[cfg(any(test, feature = "test-module"))]
@@ -131,6 +131,7 @@ pub enum ModuleState {
     Margutte(margutte::MargutteState),
     Marfisa(marfisa::MarfisaState),
     Brigliadoro(brigliadoro::BrigliadoroState),
+    Baiardo(baiardo::BaiardoState),
     #[cfg(any(test, feature = "test-module"))]
     Probe(probe::ProbeState),
     #[cfg(any(test, feature = "test-module"))]
@@ -150,6 +151,7 @@ pub enum Pattern {
     Margutte(margutte::MarguttePattern),
     Marfisa(drum_line::Hits<marfisa::MarfisaKit>),
     Brigliadoro(drum_line::Hits<brigliadoro::BrigliadoroKit>),
+    Baiardo(drum_line::Hits<baiardo::BaiardoKit>),
     #[cfg(any(test, feature = "test-module"))]
     Probe([Option<u8>; probe::STEPS]),
     #[cfg(any(test, feature = "test-module"))]
@@ -171,6 +173,7 @@ impl Pattern {
             Self::Margutte(ref pattern) => pattern,
             Self::Marfisa(ref hits) => hits,
             Self::Brigliadoro(ref hits) => hits,
+            Self::Baiardo(ref hits) => hits,
         }
     }
 
@@ -188,6 +191,7 @@ impl Pattern {
             Self::Margutte(ref mut pattern) => pattern,
             Self::Marfisa(ref mut hits) => hits,
             Self::Brigliadoro(ref mut hits) => hits,
+            Self::Baiardo(ref mut hits) => hits,
         }
     }
 
@@ -198,6 +202,7 @@ impl Pattern {
             Self::ProbeDrums(ref hits) => Some(hits),
             Self::Marfisa(ref hits) => Some(hits),
             Self::Brigliadoro(ref hits) => Some(hits),
+            Self::Baiardo(ref hits) => Some(hits),
             #[cfg(any(test, feature = "test-module"))]
             Self::Probe(_) => None,
             Self::Rodomonte(_)
@@ -215,6 +220,7 @@ impl Pattern {
             Self::ProbeDrums(ref mut hits) => Some(hits),
             Self::Marfisa(ref mut hits) => Some(hits),
             Self::Brigliadoro(ref mut hits) => Some(hits),
+            Self::Baiardo(ref mut hits) => Some(hits),
             #[cfg(any(test, feature = "test-module"))]
             Self::Probe(_) => None,
             Self::Rodomonte(_)
@@ -486,6 +492,13 @@ trait State {
         &[]
     }
 
+    /// A drum machine's line whose own control is the parameter at `index`: Pitch and Decay,
+    /// two a line in line order.
+    fn param_line(&self, index: usize) -> Option<usize> {
+        let line = index / 2;
+        (line < self.lines().len()).then_some(line)
+    }
+
     /// A drum machine's, one a line of its patterns' `PatternHits::lines`.
     fn line_states(&self) -> &[LineState] {
         &[]
@@ -514,6 +527,7 @@ impl ModuleState {
             "margutte" => Some(Self::Margutte(margutte::MargutteState::default())),
             "marfisa" => Some(Self::Marfisa(marfisa::MarfisaState::default())),
             "brigliadoro" => Some(Self::Brigliadoro(brigliadoro::BrigliadoroState::default())),
+            "baiardo" => Some(Self::Baiardo(baiardo::BaiardoState::default())),
             #[cfg(any(test, feature = "test-module"))]
             "probe" => Some(Self::Probe(probe::ProbeState::default())),
             #[cfg(any(test, feature = "test-module"))]
@@ -543,6 +557,7 @@ impl ModuleState {
             "margutte" => Some(Self::Margutte(Deserialize::deserialize(deserializer)?)),
             "marfisa" => Some(Self::Marfisa(Deserialize::deserialize(deserializer)?)),
             "brigliadoro" => Some(Self::Brigliadoro(Deserialize::deserialize(deserializer)?)),
+            "baiardo" => Some(Self::Baiardo(Deserialize::deserialize(deserializer)?)),
             #[cfg(any(test, feature = "test-module"))]
             "probe" => Some(Self::Probe(Deserialize::deserialize(deserializer)?)),
             #[cfg(any(test, feature = "test-module"))]
@@ -622,6 +637,7 @@ impl ModuleState {
             Self::Margutte(_) => Some(Pattern::Margutte(margutte::MarguttePattern::default())),
             Self::Marfisa(_) => Some(Pattern::Marfisa(drum_line::Hits::default())),
             Self::Brigliadoro(_) => Some(Pattern::Brigliadoro(drum_line::Hits::default())),
+            Self::Baiardo(_) => Some(Pattern::Baiardo(drum_line::Hits::default())),
             #[cfg(any(test, feature = "test-module"))]
             Self::Probe(_) => Some(Pattern::Probe([None; probe::STEPS])),
             #[cfg(any(test, feature = "test-module"))]
@@ -649,11 +665,10 @@ impl ModuleState {
         self.state().lines()
     }
 
-    /// The line whose own control is the parameter at `index`: a drum machine's Pitch and Decay,
-    /// two a line in line order. `None` for any other parameter.
+    /// The drum machine's line whose own control is the parameter at `index`, `None` for any
+    /// other parameter.
     pub fn param_line(&self, index: usize) -> Option<usize> {
-        let line = index / 2;
-        (line < self.lines().len()).then_some(line)
+        self.state().param_line(index)
     }
 
     /// A drum machine's line states, one a line of its patterns' `PatternHits::lines`; empty
@@ -683,6 +698,7 @@ impl ModuleState {
             Self::Margutte(ref state) => state,
             Self::Marfisa(ref state) => state,
             Self::Brigliadoro(ref state) => state,
+            Self::Baiardo(ref state) => state,
             #[cfg(any(test, feature = "test-module"))]
             Self::Probe(ref state) => state,
             #[cfg(any(test, feature = "test-module"))]
@@ -702,6 +718,7 @@ impl ModuleState {
             Self::Margutte(ref mut state) => state,
             Self::Marfisa(ref mut state) => state,
             Self::Brigliadoro(ref mut state) => state,
+            Self::Baiardo(ref mut state) => state,
             #[cfg(any(test, feature = "test-module"))]
             Self::Probe(ref mut state) => state,
             #[cfg(any(test, feature = "test-module"))]
