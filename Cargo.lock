@@ -833,6 +833,7 @@ name = "cleo-modules"
 version = "0.1.0"
 dependencies = [
  "cleo-dsp",
+ "cleo-engine",
  "cleo-module",
  "realfft",
  "serde",

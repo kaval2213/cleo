@@ -17,7 +17,7 @@ use std::sync::Arc;
 /// A drum pattern's steps: one bar of sixteenths.
 pub const STEPS: u16 = 16;
 /// A retrigger's and a choke's fade.
-const FADE_S: f64 = 0.001;
+pub(crate) const FADE_S: f64 = 0.001;
 /// The decay curve's steepness: a quarter of the knob reaches 30 ms.
 const DECAY_CURVE: f64 = 2.148e9;
 
@@ -502,6 +502,14 @@ impl Drums {
     }
 }
 
+/// A sound's gain `faded` samples into its raised-cosine fade of `fade_len`, 1 while it sounds
+/// whole.
+pub(crate) fn fade_gain(faded: Option<u32>, fade_len: u32) -> f64 {
+    faded.map_or(1.0, |faded| {
+        0.5 + 0.5 * (PI * f64::from(faded) / f64::from(fade_len)).cos()
+    })
+}
+
 /// Starts the fade of every sound not yet fading.
 fn fade(sounds: &mut [Option<Sound>; 2]) {
     for sound in sounds.iter_mut().flatten() {
@@ -528,10 +536,7 @@ fn play<S: Copy + Into<f32>>(
         if (sound.position >> 32) >= frames {
             return true;
         }
-        let fade = sound.faded.map_or(1.0, |faded| {
-            (0.5 + 0.5 * (PI * f64::from(faded) / f64::from(fade_len)).cos()) as f32
-        });
-        let gain = scale * sound.gain * sound.envelope * fade;
+        let gain = scale * sound.gain * sound.envelope * fade_gain(sound.faded, fade_len) as f32;
         *left += gain * sound.kernel.read(first, sound.position);
         *right += gain * sound.kernel.read(second, sound.position);
         sound.position += sound.increment;
@@ -559,14 +564,106 @@ pub(crate) fn plays(states: &[LineState], line: usize) -> bool {
     }
 }
 
-/// A drum machine playing its patterns' hits and MIDI notes on `Drums`.
-pub(crate) struct DrumMachine<K: Kit> {
+/// A hit a machine's front asks for: its line, level 1–4 and the MIDI velocity that struck it, if
+/// one did, with the line's Pitch and Decay at the hit.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Strike {
+    pub line: usize,
+    pub level: u8,
+    pub velocity: Option<u8>,
+    pub pitch: f32,
+    pub decay: f32,
+}
+
+/// What every machine of Pitch-and-Decay lines plays from: its patterns, line states and the
+/// lines' own Pitch and Decay, which a step's recorded value overrides.
+pub(crate) struct Front<K: Kit> {
     patterns: Vec<Hits<K>>,
     /// One a line of `K::LINES`.
     states: Vec<LineState>,
-    /// Each line's Pitch and Decay, which a step's recorded value overrides.
+    /// Two a line: Pitch, then Decay.
     params: Vec<f32>,
     playing: u8,
+}
+
+impl<K: Kit> Front<K> {
+    pub(crate) fn new(patterns: Vec<Hits<K>>, states: &[LineState], params: &[f32]) -> Self {
+        Self {
+            patterns,
+            states: states.to_vec(),
+            params: params.to_vec(),
+            playing: 0,
+        }
+    }
+
+    /// Takes in a pattern step, a MIDI note on, a parameter or a pattern change, calling
+    /// `strike` for each hit it asks for.
+    pub(crate) fn event(&mut self, kind: EventKind, mut strike: impl FnMut(Strike)) {
+        match kind {
+            EventKind::Step {
+                sixteenth,
+                sequence: false,
+                ..
+            } => self.play_step(sixteenth, strike),
+            EventKind::Midi(Midi::NoteOn { key, velocity, .. }) => {
+                let Some(line) = K::LINES.iter().position(|line| line.key == key) else {
+                    return;
+                };
+                if plays(&self.states, line) {
+                    strike(Strike {
+                        line,
+                        level: velocity_level(velocity),
+                        velocity: Some(velocity),
+                        pitch: self.params[2 * line],
+                        decay: self.params[2 * line + 1],
+                    });
+                }
+            }
+            EventKind::Param { index, value } => self.params[usize::from(index)] = value,
+            EventKind::Pattern { index, .. } => self.playing = index,
+            _ => {}
+        }
+    }
+
+    fn play_step(&self, sixteenth: u8, mut strike: impl FnMut(Strike)) {
+        let step = u16::from(sixteenth) % STEPS;
+        let pattern = &self.patterns[usize::from(self.playing)];
+        for (line, level, values) in pattern.step_cells(step) {
+            if (level == 0) || !plays(&self.states, line) {
+                continue;
+            }
+            let own = &self.params[2 * line..2 * line + 2];
+            let value = |index: usize| {
+                let desc = &VALUES[index];
+                (values.as_ref()[index]).map_or(own[index], |value| desc.from_midi(value))
+            };
+            strike(Strike {
+                line,
+                level,
+                velocity: None,
+                pitch: value(0),
+                decay: value(1),
+            });
+        }
+    }
+
+    /// Swaps in the state's `(index, pattern)` or its line states' `Vec`; whether the edit was
+    /// one of them.
+    pub(crate) fn edit(&mut self, edit: &mut Box<dyn Any + Send>) -> bool {
+        if let Some((index, pattern)) = edit.downcast_mut::<(u8, Hits<K>)>() {
+            std::mem::swap(pattern, &mut self.patterns[usize::from(*index)]);
+        } else if let Some(states) = edit.downcast_mut::<Vec<LineState>>() {
+            std::mem::swap(states, &mut self.states);
+        } else {
+            return false;
+        }
+        true
+    }
+}
+
+/// A drum machine playing its patterns' hits and MIDI notes on `Drums`.
+pub(crate) struct DrumMachine<K: Kit> {
+    front: Front<K>,
     drums: Drums,
 }
 
@@ -580,49 +677,9 @@ impl<K: Kit> DrumMachine<K> {
         fs: f64,
     ) -> Self {
         Self {
-            patterns,
-            states: states.to_vec(),
-            params: params.to_vec(),
-            playing: 0,
+            front: Front::new(patterns, states, params),
             drums: Drums::new(lines, fs),
         }
-    }
-
-    fn play_step(&mut self, sixteenth: u8) {
-        let step = u16::from(sixteenth) % STEPS;
-        let pattern = &self.patterns[usize::from(self.playing)];
-        for (line, level, values) in pattern.step_cells(step) {
-            let Some(player) = self.drums.players.get(line) else {
-                continue;
-            };
-            if (level == 0) || !plays(&self.states, line) {
-                continue;
-            }
-            let gain = player.line.gains[usize::from(level - 1)];
-            let own = &self.params[2 * line..2 * line + 2];
-            let value = |index: usize| {
-                let desc = &VALUES[index];
-                (values.as_ref()[index]).map_or(own[index], |value| desc.from_midi(value))
-            };
-            self.drums.hit(line, level, gain, value(0), value(1));
-        }
-    }
-
-    /// Hits the key's line at the velocity's level and the gain `g_4 v / 127`.
-    fn note_on(&mut self, key: u8, velocity: u8) {
-        let Some(line) = K::LINES.iter().position(|line| line.key == key) else {
-            return;
-        };
-        let Some(player) = self.drums.players.get(line) else {
-            return;
-        };
-        if !plays(&self.states, line) {
-            return;
-        }
-        let gain = player.line.gains[3] * f32::from(velocity) / 127.0;
-        let level = velocity_level(velocity);
-        let (pitch, decay) = (self.params[2 * line], self.params[2 * line + 1]);
-        self.drums.hit(line, level, gain, pitch, decay);
     }
 }
 
@@ -633,31 +690,32 @@ impl<K: Kit> Module for DrumMachine<K> {
             let event = block.events()[i];
             self.drums.render(&mut block.outputs, start..event.frame);
             start = event.frame;
-            match event.kind {
-                EventKind::Step {
-                    sixteenth,
-                    sequence: false,
-                    ..
-                } => self.play_step(sixteenth),
-                EventKind::Midi(Midi::NoteOn { key, velocity, .. }) => self.note_on(key, velocity),
-                EventKind::Param { index, value } => self.params[usize::from(index)] = value,
-                EventKind::Pattern { index, .. } => self.playing = index,
-                EventKind::Play => self.drums.restart_turns(),
-                _ => {}
+            if event.kind == EventKind::Play {
+                self.drums.restart_turns();
             }
+            let drums = &mut self.drums;
+            self.front.event(event.kind, |strike| {
+                let Some(player) = drums.players.get(strike.line) else {
+                    return;
+                };
+                // A MIDI hit's gain is `g_4 v / 127`.
+                let gain = match strike.velocity {
+                    Some(velocity) => player.line.gains[3] * f32::from(velocity) / 127.0,
+                    None => player.line.gains[usize::from(strike.level - 1)],
+                };
+                drums.hit(strike.line, strike.level, gain, strike.pitch, strike.decay);
+            });
         }
         let frames = block.frames();
         self.drums.render(&mut block.outputs, start..frames);
     }
 
-    /// The edit is the state's `(index, pattern)`, its line states' `Vec` or the lines'
-    /// `Players`, which goes back holding what it replaced.
+    /// The edit is the front's or the lines' `Players`, which goes back holding what it
+    /// replaced.
     fn edit(&mut self, mut edit: Box<dyn Any + Send>) -> Option<Box<dyn Any + Send>> {
-        if let Some((index, pattern)) = edit.downcast_mut::<(u8, Hits<K>)>() {
-            std::mem::swap(pattern, &mut self.patterns[usize::from(*index)]);
-        } else if let Some(states) = edit.downcast_mut::<Vec<LineState>>() {
-            std::mem::swap(states, &mut self.states);
-        } else if let Some(Players(players)) = edit.downcast_mut::<Players>() {
+        if !self.front.edit(&mut edit)
+            && let Some(Players(players)) = edit.downcast_mut::<Players>()
+        {
             std::mem::swap(players, &mut self.drums.players);
         }
         Some(edit)

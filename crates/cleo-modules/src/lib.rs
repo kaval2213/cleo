@@ -1,5 +1,8 @@
 //! Cleo's modules: each one's descriptor, its saved state and the `Module` that plays it.
 
+// shortcut: a test-only module until Rabicano plays circuit lines; then compile it always.
+#[cfg(test)]
+mod circuit;
 mod drum_line;
 #[cfg(any(test, feature = "test-module"))]
 mod probe;

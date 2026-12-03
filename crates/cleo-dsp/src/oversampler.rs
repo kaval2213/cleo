@@ -31,6 +31,15 @@ impl Oversampler {
         1 << self.up.len()
     }
 
+    /// Back at rest, as built.
+    pub fn reset(&mut self) {
+        for stage in self.up.iter_mut().chain(&mut self.down) {
+            for all_pass in stage.direct.iter_mut().chain(&mut stage.delayed) {
+                (all_pass.x1, all_pass.y1) = (0.0, 0.0);
+            }
+        }
+    }
+
     /// Writes `factor()` samples at the high rate into `out`.
     pub fn up(&mut self, x: f32, out: &mut [f32]) {
         let mut low = [0.0; MAX_FACTOR];

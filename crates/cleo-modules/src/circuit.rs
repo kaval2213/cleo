@@ -1,0 +1,618 @@
+//! A drum machine of circuit lines: each hit a fresh circuit at rest, run at a multiple of the
+//! rate and decimated, its output in volts under the line's decay envelope and gain; a line's
+//! older sound fading out by a raised cosine, a choke group's higher ranks faded, each line a
+//! voice group of its own, the lines summed unclipped.
+
+use crate::LineState;
+use crate::drum_line::{Choke, FADE_S, Front, Hits, Kit, Strike, decay_tau_s, fade_gain};
+use cleo_dsp::{END_LEVEL, MAX_FACTOR, Oversampler, time};
+use cleo_module::{Block, Module, Setup, VoiceGroup};
+use std::any::Any;
+use std::ops::Range;
+
+/// A line's circuit, its states `f64`.
+pub(crate) trait Voice: Send {
+    /// Back at rest, for a hit whose accent input stands at `accent` volts, each step `dt`
+    /// seconds of the circuit's time.
+    fn start(&mut self, accent: f64, dt: f64);
+    /// The output in volts one step on.
+    fn tick(&mut self) -> f64;
+}
+
+/// A circuit line as its machine states it.
+pub(crate) struct CircuitLine {
+    pub voice: fn() -> Box<dyn Voice>,
+    /// The accent input's volts at levels 1–4.
+    pub accents: [f64; 4],
+    /// `G`, on the voice's volts.
+    pub gain: f64,
+    pub choke: Option<Choke>,
+    /// The circuit runs at `2^k fs`, `k` 1 to 3.
+    pub factor_log2: u32,
+}
+
+impl CircuitLine {
+    /// A step's accent its level's, a MIDI velocity's `E_1 + (E_4 − E_1)(v − 1) / 126`.
+    fn accent(&self, strike: &Strike) -> f64 {
+        let [first, .., full] = self.accents;
+        match strike.velocity {
+            Some(velocity) => {
+                first + (full - first) * f64::from(velocity.saturating_sub(1)) / 126.0
+            }
+            None => self.accents[usize::from(strike.level - 1)],
+        }
+    }
+}
+
+struct Sound {
+    voice: Box<dyn Voice>,
+    sounding: bool,
+    envelope: f64,
+    decay: f64,
+    /// Circuit steps of its fade gone, `None` while it sounds whole.
+    faded: Option<u32>,
+}
+
+impl Sound {
+    /// One circuit step's output times the gain, the envelope and the fade; ends the sound at the
+    /// envelope's end or the fade's.
+    fn tick(&mut self, gain: f64, fade_len: u32) -> f64 {
+        let y = self.voice.tick() * gain * self.envelope * fade_gain(self.faded, fade_len);
+        self.envelope *= self.decay;
+        if self.envelope < f64::from(END_LEVEL) {
+            self.sounding = false;
+        }
+        if let Some(faded) = &mut self.faded {
+            *faded += 1;
+            if *faded >= fade_len {
+                self.sounding = false;
+            }
+        }
+        y
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Cue {
+    Hit { accent: f64, rho: f64, decay: f32 },
+    Fade,
+}
+
+/// A line's sounds, the one sounding and the one fading out, rendering the block's cues into
+/// its mono bus.
+struct Group {
+    line: CircuitLine,
+    sounds: [Sound; 2],
+    oversampler: Oversampler,
+    /// The circuit's rate.
+    rate: f64,
+    fade_len: u32,
+    /// The block's hits and choke fades at their frames, in order; at most a block's frames.
+    cues: Vec<(usize, Cue)>,
+    bus: Vec<f32>,
+}
+
+impl Group {
+    fn new(line: CircuitLine, fs: f64, max_block: usize) -> Self {
+        let oversampler = Oversampler::new(line.factor_log2, fs);
+        let rate = fs * oversampler.factor() as f64;
+        let sound = || Sound {
+            voice: (line.voice)(),
+            sounding: false,
+            envelope: 0.0,
+            decay: 0.0,
+            faded: None,
+        };
+        Self {
+            sounds: [sound(), sound()],
+            oversampler,
+            rate,
+            fade_len: time::samples(FADE_S, rate) as u32,
+            cues: Vec::with_capacity(max_block),
+            bus: vec![0.0; max_block],
+            line,
+        }
+    }
+
+    /// A cue past a block's frames' count is dropped.
+    fn cue(&mut self, frame: usize, cue: Cue) {
+        if self.cues.len() < self.cues.capacity() {
+            self.cues.push((frame, cue));
+        }
+    }
+
+    fn silent(&self) -> bool {
+        self.sounds.iter().all(|sound| !sound.sounding)
+    }
+
+    fn fade(&mut self) {
+        for sound in self.sounds.iter_mut().filter(|sound| sound.sounding) {
+            sound.faded.get_or_insert(0);
+        }
+    }
+
+    /// A fresh circuit in the free slot, else in the older fading sound's.
+    fn hit(&mut self, accent: f64, rho: f64, decay: f32) {
+        if self.silent() {
+            self.oversampler.reset();
+        }
+        self.fade();
+        let slot = match &self.sounds {
+            [first, _] if !first.sounding => 0,
+            [_, second] if !second.sounding => 1,
+            [first, second] => usize::from(first.faded < second.faded),
+        };
+        let sound = &mut self.sounds[slot];
+        sound.voice.start(accent, rho / self.rate);
+        sound.sounding = true;
+        sound.envelope = 1.0;
+        sound.decay = time::decay_multiplier(decay_tau_s(decay), self.rate);
+        sound.faded = None;
+    }
+
+    fn run(&mut self, frames: Range<usize>) {
+        let factor = self.oversampler.factor();
+        for frame in frames {
+            if self.silent() {
+                self.bus[frame] = 0.0;
+                continue;
+            }
+            let mut high = [0.0; MAX_FACTOR];
+            for x in &mut high[..factor] {
+                let mut sum = 0.0;
+                for sound in self.sounds.iter_mut().filter(|sound| sound.sounding) {
+                    sum += sound.tick(self.line.gain, self.fade_len);
+                }
+                *x = sum as f32;
+            }
+            self.bus[frame] = self.oversampler.down(&high[..factor]);
+        }
+    }
+}
+
+impl VoiceGroup for Group {
+    fn render(&mut self, frames: usize) {
+        let mut start = 0;
+        for index in 0..self.cues.len() {
+            let (frame, cue) = self.cues[index];
+            self.run(start..frame);
+            start = frame;
+            match cue {
+                Cue::Hit { accent, rho, decay } => self.hit(accent, rho, decay),
+                Cue::Fade => self.fade(),
+            }
+        }
+        self.cues.clear();
+        self.run(start..frames);
+    }
+}
+
+fn group_mut(group: &mut Box<dyn VoiceGroup>) -> &mut Group {
+    (group.as_mut() as &mut dyn Any)
+        .downcast_mut()
+        .expect("a circuit machine's own groups")
+}
+
+/// A drum machine playing its patterns' hits and MIDI notes on circuit lines, a voice group a
+/// line.
+pub(crate) struct CircuitMachine<K: Kit> {
+    front: Front<K>,
+    /// A `Group` a line of `K::LINES`.
+    groups: Vec<Box<dyn VoiceGroup>>,
+    chokes: Vec<Option<Choke>>,
+}
+
+impl<K: Kit> CircuitMachine<K> {
+    pub(crate) fn new(
+        patterns: Vec<Hits<K>>,
+        states: &[LineState],
+        params: &[f32],
+        lines: Vec<CircuitLine>,
+        setup: &Setup,
+    ) -> Self {
+        let chokes = lines.iter().map(|line| line.choke).collect();
+        let groups = (lines.into_iter())
+            .map(|line| {
+                Box::new(Group::new(line, setup.fs, setup.max_block)) as Box<dyn VoiceGroup>
+            })
+            .collect();
+        Self {
+            front: Front::new(patterns, states, params),
+            groups,
+            chokes,
+        }
+    }
+}
+
+impl<K: Kit> Module for CircuitMachine<K> {
+    fn process(&mut self, block: &mut Block<'_>) {
+        self.begin(block);
+        for group in &mut self.groups {
+            group.render(block.frames());
+        }
+        self.end(block);
+    }
+
+    /// The edit is the front's.
+    fn edit(&mut self, mut edit: Box<dyn Any + Send>) -> Option<Box<dyn Any + Send>> {
+        self.front.edit(&mut edit);
+        Some(edit)
+    }
+
+    fn stop(&mut self) {
+        for group in &mut self.groups {
+            let group = group_mut(group);
+            group.cues.clear();
+            for sound in &mut group.sounds {
+                sound.sounding = false;
+            }
+        }
+    }
+
+    fn groups(&mut self) -> &mut [Box<dyn VoiceGroup>] {
+        &mut self.groups
+    }
+
+    /// Hands each line its hits and choke fades at their frames.
+    fn begin(&mut self, block: &mut Block<'_>) {
+        for i in 0..block.events().len() {
+            let event = block.events()[i];
+            let (groups, chokes) = (&mut self.groups, &self.chokes);
+            self.front.event(event.kind, |strike| {
+                let Some(group) = groups.get_mut(strike.line) else {
+                    return;
+                };
+                let group = group_mut(group);
+                let cue = Cue::Hit {
+                    accent: group.line.accent(&strike),
+                    rho: (f64::from(strike.pitch) / 12.0).exp2(),
+                    decay: strike.decay,
+                };
+                group.cue(event.frame, cue);
+                let Some(choke) = chokes[strike.line] else {
+                    return;
+                };
+                for (other, own) in groups.iter_mut().zip(chokes) {
+                    if own.is_some_and(|own| (own.group == choke.group) && (own.rank > choke.rank))
+                    {
+                        group_mut(other).cue(event.frame, Cue::Fade);
+                    }
+                }
+            });
+        }
+    }
+
+    /// The lines' buses summed onto both outputs.
+    fn end(&mut self, block: &mut Block<'_>) {
+        let frames = block.frames();
+        for output in &mut block.outputs {
+            output.fill(0.0);
+        }
+        for group in &self.groups {
+            let group = (group.as_ref() as &dyn Any)
+                .downcast_ref::<Group>()
+                .expect("a circuit machine's own groups");
+            for output in &mut block.outputs {
+                for (y, x) in output.iter_mut().zip(&group.bus[..frames]) {
+                    *y += x;
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::drum_line::{DECAY, PITCH};
+    use crate::probe_drums::{PROBE_DRUMS, ProbeKit};
+    use crate::test_events::{BLOCK, note, process, step};
+    use crate::{PATTERNS, PatternHits};
+    use cleo_dsp::test_util::{RATES, period_frequency, silent_from};
+    use cleo_engine::{Command, Engine, EngineSetup, NodeId};
+    use cleo_module::EventKind;
+    use std::f64::consts::TAU;
+    use std::time::Instant;
+
+    const SINE_HZ: f64 = 1000.0;
+    const ACCENTS: [f64; 4] = [1.0, 2.0, 3.0, 4.0];
+    /// `ProbeKit`'s lines: a sine, then constants; the last four a choke group ranked 0, 1, 1, 2.
+    const SINE: usize = 0;
+    const DC: usize = 1;
+    const DC_KEY: u8 = 37;
+
+    /// A sine of `SINE_HZ` (or a constant) at its accent's volts, its phase 0 at the start.
+    struct Probe {
+        hz: f64,
+        accent: f64,
+        phase: f64,
+        step: f64,
+    }
+
+    impl Voice for Probe {
+        fn start(&mut self, accent: f64, dt: f64) {
+            (self.accent, self.phase, self.step) = (accent, 0.0, self.hz * dt);
+        }
+
+        fn tick(&mut self) -> f64 {
+            self.phase += self.step;
+            if self.hz == 0.0 {
+                return self.accent;
+            }
+            self.accent * (TAU * self.phase).sin()
+        }
+    }
+
+    fn sine() -> Box<dyn Voice> {
+        Box::new(Probe {
+            hz: SINE_HZ,
+            accent: 0.0,
+            phase: 0.0,
+            step: 0.0,
+        })
+    }
+
+    fn dc() -> Box<dyn Voice> {
+        Box::new(Probe {
+            hz: 0.0,
+            accent: 0.0,
+            phase: 0.0,
+            step: 0.0,
+        })
+    }
+
+    fn lines() -> Vec<CircuitLine> {
+        let line = |voice, choke| CircuitLine {
+            voice,
+            accents: ACCENTS,
+            gain: 1.0,
+            choke,
+            factor_log2: 2,
+        };
+        let mut lines = vec![line(sine, None), line(dc, None), line(dc, None)];
+        for rank in [0, 1, 1, 2] {
+            lines.push(line(dc, Some(Choke { group: 0, rank })));
+        }
+        lines
+    }
+
+    fn machine(hits: Hits<ProbeKit>, fs: f64) -> CircuitMachine<ProbeKit> {
+        let params: Vec<f32> = PROBE_DRUMS.params.iter().map(|desc| desc.default).collect();
+        let setup = Setup {
+            fs,
+            max_block: BLOCK,
+            samples: Vec::new(),
+        };
+        let patterns = vec![hits; usize::from(PATTERNS)];
+        let states = [LineState::Normal; 7];
+        CircuitMachine::new(patterns, &states, &params, lines(), &setup)
+    }
+
+    /// `line`'s Pitch and Decay at frame 0, before any hit.
+    fn values(line: usize, pitch: f32, decay: f32) -> [(usize, EventKind); 2] {
+        let param = |index: usize, value| EventKind::Param {
+            index: index as u16,
+            value,
+        };
+        [(0, param(2 * line, pitch)), (0, param(2 * line + 1, decay))]
+    }
+
+    fn near(heard: f32, expected: f64, tolerance: f64) -> bool {
+        (f64::from(heard) / expected - 1.0).abs() < tolerance
+    }
+
+    /// Whether the mean of `frame` and the next, against the decimator's ringing at Nyquist
+    /// after a step, is `accent` volts under Decay 127's envelope from `onset`, within 0.2 %.
+    fn holds(heard: &[f32], frame: usize, onset: usize, accent: f64) -> bool {
+        let mean = f32::midpoint(heard[frame], heard[frame + 1]);
+        let t = (frame - onset) as f64 + 0.5;
+        let envelope = (-t / (44100.0 * decay_tau_s(DECAY.max))).exp();
+        near(mean, accent * envelope, 0.002)
+    }
+
+    #[test]
+    fn a_hit_sounds_first_at_its_frame() {
+        let heard = process(
+            &mut machine(Hits::default(), 44100.0),
+            1000,
+            BLOCK,
+            &[(300, note(DC_KEY, 127))],
+        );
+        assert!(heard[..300].iter().all(|&x| x == 0.0));
+        assert!(heard[300] != 0.0);
+    }
+
+    #[test]
+    fn pitch_scales_the_circuits_time() {
+        for fs in RATES {
+            for position in [0, 64, 127] {
+                let pitch = PITCH.from_midi(position);
+                let rho = (f64::from(pitch) / 12.0).exp2();
+                let [pitch, decay] = values(SINE, pitch, DECAY.max);
+                let heard = process(
+                    &mut machine(Hits::default(), fs),
+                    20000,
+                    BLOCK,
+                    &[pitch, decay, (0, note(36, 127))],
+                );
+                let frequency = period_frequency(&heard[200..], fs).unwrap();
+                let cents = 1200.0 * (frequency / (rho * SINE_HZ)).log2();
+                assert!(cents.abs() < 1.0, "{position} at {fs} Hz: {cents} cents");
+            }
+        }
+    }
+
+    #[test]
+    fn decay_follows_its_time_constant() {
+        for fs in RATES {
+            for position in [0.0, 32.0, 64.0] {
+                let tau = decay_tau_s(position);
+                let [pitch, decay] = values(DC, 0.0, position);
+                let len = (10.0 * tau * fs) as usize;
+                let heard = process(
+                    &mut machine(Hits::default(), fs),
+                    len,
+                    BLOCK,
+                    &[pitch, decay, (0, note(DC_KEY, 127))],
+                );
+                // Past the decimator's ringing after the step, each a mean of two frames.
+                let from = (fs / 441.0) as usize;
+                let to = from + (tau * fs).round() as usize;
+                let mean = |frame: usize| f64::from(heard[frame] + heard[frame + 1]);
+                let measured = (to - from) as f64 / fs / (mean(from) / mean(to)).ln();
+                assert!(
+                    (measured / tau - 1.0).abs() < 0.01,
+                    "{position} at {fs} Hz: {measured} s against {tau} s"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn levels_and_velocities_give_their_accents() {
+        let [pitch, decay] = values(DC, 0.0, DECAY.max);
+        for level in 1..=4 {
+            let mut hits = Hits::<ProbeKit>::default();
+            hits.set_level(0, DC, level);
+            let heard = process(
+                &mut machine(hits, 44100.0),
+                100,
+                BLOCK,
+                &[pitch, decay, (0, step(0))],
+            );
+            let accent = ACCENTS[usize::from(level - 1)];
+            assert!(holds(&heard, 50, 0, accent), "level {level}");
+        }
+        for (velocity, accent) in [(1, 1.0), (64, 2.5), (127, 4.0)] {
+            let heard = process(
+                &mut machine(Hits::default(), 44100.0),
+                100,
+                BLOCK,
+                &[pitch, decay, (0, note(DC_KEY, velocity))],
+            );
+            assert!(holds(&heard, 50, 0, accent), "velocity {velocity}");
+        }
+    }
+
+    #[test]
+    fn a_retrigger_fades_the_old_sound_and_a_third_hit_drops_the_older_fade() {
+        let [pitch, decay] = values(DC, 0.0, DECAY.max);
+        let fade_len = time::samples(FADE_S, 44100.0) as usize;
+        let hits = [
+            (0, note(DC_KEY, 127)),
+            (1000, note(DC_KEY, 1)),
+            (1010, note(DC_KEY, 43)),
+        ];
+        let heard = process(
+            &mut machine(Hits::default(), 44100.0),
+            2000,
+            BLOCK,
+            &[pitch, decay, hits[0], hits[1]],
+        );
+        assert!(holds(&heard, 990, 0, 4.0), "the first hit");
+        assert!(
+            holds(&heard, 1000 + 2 * fade_len, 1000, 1.0),
+            "the second alone"
+        );
+
+        let heard = process(
+            &mut machine(Hits::default(), 44100.0),
+            2000,
+            BLOCK,
+            &[pitch, decay, hits[0], hits[1], hits[2]],
+        );
+        // The second hit fading from frame 1010 beside the third, the first gone.
+        let fade = |k| fade_gain(Some(k), fade_len as u32);
+        let expected = f64::midpoint(fade(5), fade(6)) + 2.0;
+        let mean = f32::midpoint(heard[1015], heard[1016]);
+        assert!(near(mean, expected, 0.03), "{mean} against {expected}");
+        assert!(
+            holds(&heard, 1010 + 2 * fade_len, 1010, 2.0),
+            "the third alone"
+        );
+    }
+
+    #[test]
+    fn a_choke_fades_the_groups_higher_ranks() {
+        let [pitch, decay] = values(6, 0.0, DECAY.max);
+        let [own_pitch, own_decay] = values(3, 0.0, DECAY.max);
+        let fade_len = time::samples(FADE_S, 44100.0) as usize;
+        let heard = process(
+            &mut machine(Hits::default(), 44100.0),
+            2000,
+            BLOCK,
+            &[
+                pitch,
+                decay,
+                own_pitch,
+                own_decay,
+                (0, note(46, 127)),
+                (1000, note(42, 1)),
+            ],
+        );
+        assert!(holds(&heard, 990, 0, 4.0), "rank 2 alone");
+        assert!(
+            holds(&heard, 1000 + 2 * fade_len, 1000, 1.0),
+            "rank 0 alone"
+        );
+    }
+
+    #[test]
+    fn the_tail_reaches_exactly_zero() {
+        let heard = process(
+            &mut machine(Hits::default(), 44100.0),
+            44100,
+            BLOCK,
+            &[(0, note(DC_KEY, 127))],
+        );
+        let end = silent_from(&heard).unwrap();
+        assert!((1..heard.len()).contains(&end), "{end}");
+    }
+
+    static PROBE_CIRCUIT: cleo_module::ModuleType = cleo_module::ModuleType {
+        id: "probe-circuit",
+        ..PROBE_DRUMS
+    };
+
+    /// The master of `blocks` blocks of a machine playing a hit on every line each step.
+    fn render(workers: usize, blocks: usize) -> Vec<f32> {
+        let (mut engine, mut remote) = Engine::new(EngineSetup {
+            fs: 48000.0,
+            max_block: BLOCK,
+            driver_inputs: 0,
+            driver_outputs: 2,
+            workers,
+            realtime: false,
+        });
+        let mut hits = Hits::<ProbeKit>::default();
+        for step in 0..16 {
+            for line in 0..7 {
+                hits.set_level(step, line, 1 + (step as u8 + line as u8) % 4);
+            }
+        }
+        remote.add_node(NodeId(0), &PROBE_CIRCUIT, Box::new(machine(hits, 48000.0)));
+        remote.send(Command::Play);
+        let mut master = Vec::new();
+        for _ in 0..blocks {
+            let mut block = vec![vec![0.0; BLOCK]; 2];
+            let mut slices: Vec<&mut [f32]> = block.iter_mut().map(Vec::as_mut_slice).collect();
+            engine.process(&[], &mut slices, BLOCK, Instant::now());
+            master.extend(block.concat());
+        }
+        master
+    }
+
+    #[test]
+    fn lines_render_alike_on_any_worker_count() {
+        let alone = render(0, 100);
+        assert!(alone.iter().any(|&x| x != 0.0));
+        let pooled = render(3, 100);
+        assert!(
+            alone
+                .iter()
+                .zip(&pooled)
+                .all(|(a, b)| a.to_bits() == b.to_bits()),
+            "3 workers: the same bits as the callback's thread alone"
+        );
+    }
+}
