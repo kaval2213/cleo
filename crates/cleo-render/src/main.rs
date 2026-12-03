@@ -13,10 +13,13 @@
 //! preset = 3      # a factory preset's index, its values from the start; none by default
 //! param = [{ at = 0.0, id = "cutoff", value = 64.0 }]
 //! note = [{ at = 0.0, key = 36, velocity = 100, length = 0.2 }]
+//! hit = [{ step = 4, line = "conga-1", level = 3, pitch = 0, decay = 127 }]
 //! ```
 //!
 //! A parameter at time 0 is the module's value from its start, over the preset's; a later one
-//! moves it as the panel would.
+//! moves it as the panel would. A hit goes into a drum machine's pattern 0 (its line by id,
+//! `pitch` and `decay` 0–127, each optional); with any hit the transport plays from the start,
+//! a step every sixteenth at the case's tempo.
 //!
 //! `cleo-render presets <module>` lists the module's factory presets, `index<TAB>group<TAB>name`
 //! a line.
@@ -41,6 +44,8 @@ struct Case {
     param: Vec<ParamChange>,
     #[serde(default)]
     note: Vec<Note>,
+    #[serde(default)]
+    hit: Vec<Hit>,
 }
 
 fn default_tempo() -> f64 {
@@ -60,6 +65,15 @@ struct Note {
     key: u8,
     velocity: u8,
     length: f64,
+}
+
+#[derive(Debug, Deserialize)]
+struct Hit {
+    step: u16,
+    line: String,
+    level: u8,
+    pitch: Option<u8>,
+    decay: Option<u8>,
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
@@ -111,7 +125,8 @@ fn render(case: &Case, resources: &Path) -> Result<Vec<f32>, String> {
         }
     }
 
-    // By frame, a note off before a note on of the same frame, so a repeated key restarts.
+    // By frame, a note off before a note on of the same frame, so a repeated key restarts; with
+    // hits, Play first and a step after the frame's parameters, as the engine sends them.
     let mut events: Vec<(usize, bool, EventKind)> = Vec::new();
     for change in &case.param {
         let index = (module_type.params.iter())
@@ -142,6 +157,10 @@ fn render(case: &Case, resources: &Path) -> Result<Vec<f32>, String> {
         events.push((frame(note.at), true, EventKind::Midi(on)));
         events.push((frame(note.at + note.length), false, EventKind::Midi(off)));
     }
+    if !case.hit.is_empty() {
+        write_hits(&mut state, &case.hit)?;
+        events.extend(steps(case));
+    }
     events.sort_by_key(|&(frame, later, _)| (frame, later));
 
     let mut module = state.build(&Setup {
@@ -158,6 +177,7 @@ fn render(case: &Case, resources: &Path) -> Result<Vec<f32>, String> {
     }
     let transport = Transport {
         tempo_bpm: case.tempo,
+        playing: !case.hit.is_empty(),
         ..Transport::default()
     };
     let frames = frame(case.seconds);
@@ -187,6 +207,45 @@ fn render(case: &Case, resources: &Path) -> Result<Vec<f32>, String> {
         out.extend(left.iter().zip(&right).flat_map(|(&l, &r)| [l, r]));
     }
     Ok(out)
+}
+
+/// Play at frame 0, then a step every sixteenth of the case.
+fn steps(case: &Case) -> impl Iterator<Item = (usize, bool, EventKind)> {
+    let sixteenth = 15.0 / case.tempo;
+    let fs = f64::from(case.rate);
+    let play = (0, false, EventKind::Play);
+    let steps = (0..(case.seconds / sixteenth).ceil() as u32).map(move |n| {
+        let step = EventKind::Step {
+            bar: (n / 16) as u16,
+            sixteenth: (n % 16) as u8,
+            sequence: false,
+        };
+        ((f64::from(n) * sixteenth * fs).round() as usize, true, step)
+    });
+    std::iter::once(play).chain(steps)
+}
+
+/// The hits into the drum machine's pattern 0.
+fn write_hits(state: &mut ModuleState, case_hits: &[Hit]) -> Result<(), String> {
+    let mut pattern = state.pattern(0).ok_or("hits need a pattern module")?;
+    let hits =
+        (pattern.hits_mut()).ok_or_else(|| format!("{} plays no hits", state.module_type().id))?;
+    for hit in case_hits {
+        let line = (hits.lines().iter())
+            .position(|line| line.id == hit.line)
+            .ok_or_else(|| format!("{} has no line {}", state.module_type().id, hit.line))?;
+        if (hit.step >= hits.steps()) || (hit.level > 4) || (hit.pitch.max(hit.decay) > Some(127)) {
+            return Err(format!("hit {hit:?} out of range"));
+        }
+        hits.set_level(hit.step, line, hit.level);
+        for (index, value) in [hit.pitch, hit.decay].into_iter().enumerate() {
+            if let Some(value) = value {
+                hits.set_value(hit.step, line, index, value);
+            }
+        }
+    }
+    state.set_pattern(0, pattern);
+    Ok(())
 }
 
 fn write(path: &Path, rate: u32, samples: &[f32]) -> Result<(), hound::Error> {
@@ -242,6 +301,18 @@ mod tests {
         assert_eq!(out.len(), 2 * 24000);
         let first = out.iter().position(|&x| x != 0.0).expect("the note sounds");
         assert_eq!(first / 2, 4800, "from its frame");
+    }
+
+    #[test]
+    fn a_hit_sounds_from_its_step() {
+        let case: Case = toml::from_str(
+            "module = \"probe-drums\"\nrate = 48000\nseconds = 1.0\n\
+             hit = [{ step = 4, line = \"sine\", level = 4, pitch = 127 }]",
+        )
+        .expect("a case");
+        let out = render(&case, Path::new("")).expect("rendered");
+        let first = out.iter().position(|&x| x != 0.0).expect("the hit sounds");
+        assert_eq!(first / 2, 4 * 6000, "a sixteenth at 120 BPM is 6000 frames");
     }
 
     #[test]

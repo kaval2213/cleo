@@ -15,5 +15,8 @@ hound.workspace = true
 serde.workspace = true
 toml.workspace = true
 
+[dev-dependencies]
+cleo-modules = { path = "../cleo-modules", features = ["test-module"] }
+
 [lints]
 workspace = true
