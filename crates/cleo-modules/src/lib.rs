@@ -13,6 +13,7 @@ mod astolfo;
 #[rustfmt::skip]
 mod astolfo_waves;
 mod astolfo_presets;
+mod brigliadoro;
 mod ferrau;
 mod marfisa;
 mod margutte;
@@ -29,6 +30,7 @@ pub use angelica::{
 };
 pub use armida::{ArmidaChord, ArmidaPattern, ArmidaState, ChordMode};
 pub use astolfo::AstolfoState;
+pub use brigliadoro::{BrigliadoroKit, BrigliadoroState};
 pub use drum_line::Hits;
 pub use ferrau::{FerrauPattern, FerrauState};
 pub use marfisa::{MarfisaKit, MarfisaState};
@@ -104,6 +106,7 @@ pub static MODULE_TYPES: &[&ModuleType] = &[
     &armida::ARMIDA,
     &margutte::MARGUTTE,
     &marfisa::MARFISA,
+    &brigliadoro::BRIGLIADORO,
     #[cfg(any(test, feature = "test-module"))]
     &probe::PROBE,
     #[cfg(any(test, feature = "test-module"))]
@@ -124,6 +127,7 @@ pub enum ModuleState {
     Armida(armida::ArmidaState),
     Margutte(margutte::MargutteState),
     Marfisa(marfisa::MarfisaState),
+    Brigliadoro(brigliadoro::BrigliadoroState),
     #[cfg(any(test, feature = "test-module"))]
     Probe(probe::ProbeState),
     #[cfg(any(test, feature = "test-module"))]
@@ -142,6 +146,7 @@ pub enum Pattern {
     Armida(armida::ArmidaPattern),
     Margutte(margutte::MarguttePattern),
     Marfisa(drum_line::Hits<marfisa::MarfisaKit>),
+    Brigliadoro(drum_line::Hits<brigliadoro::BrigliadoroKit>),
     #[cfg(any(test, feature = "test-module"))]
     Probe([Option<u8>; probe::STEPS]),
     #[cfg(any(test, feature = "test-module"))]
@@ -162,6 +167,7 @@ impl Pattern {
             Self::Armida(ref pattern) => pattern,
             Self::Margutte(ref pattern) => pattern,
             Self::Marfisa(ref hits) => hits,
+            Self::Brigliadoro(ref hits) => hits,
         }
     }
 
@@ -178,6 +184,7 @@ impl Pattern {
             Self::Armida(ref mut pattern) => pattern,
             Self::Margutte(ref mut pattern) => pattern,
             Self::Marfisa(ref mut hits) => hits,
+            Self::Brigliadoro(ref mut hits) => hits,
         }
     }
 
@@ -187,6 +194,7 @@ impl Pattern {
             #[cfg(any(test, feature = "test-module"))]
             Self::ProbeDrums(ref hits) => Some(hits),
             Self::Marfisa(ref hits) => Some(hits),
+            Self::Brigliadoro(ref hits) => Some(hits),
             #[cfg(any(test, feature = "test-module"))]
             Self::Probe(_) => None,
             Self::Rodomonte(_)
@@ -203,6 +211,7 @@ impl Pattern {
             #[cfg(any(test, feature = "test-module"))]
             Self::ProbeDrums(ref mut hits) => Some(hits),
             Self::Marfisa(ref mut hits) => Some(hits),
+            Self::Brigliadoro(ref mut hits) => Some(hits),
             #[cfg(any(test, feature = "test-module"))]
             Self::Probe(_) => None,
             Self::Rodomonte(_)
@@ -501,6 +510,7 @@ impl ModuleState {
             "armida" => Some(Self::Armida(armida::ArmidaState::default())),
             "margutte" => Some(Self::Margutte(margutte::MargutteState::default())),
             "marfisa" => Some(Self::Marfisa(marfisa::MarfisaState::default())),
+            "brigliadoro" => Some(Self::Brigliadoro(brigliadoro::BrigliadoroState::default())),
             #[cfg(any(test, feature = "test-module"))]
             "probe" => Some(Self::Probe(probe::ProbeState::default())),
             #[cfg(any(test, feature = "test-module"))]
@@ -529,6 +539,7 @@ impl ModuleState {
             "armida" => Some(Self::Armida(Deserialize::deserialize(deserializer)?)),
             "margutte" => Some(Self::Margutte(Deserialize::deserialize(deserializer)?)),
             "marfisa" => Some(Self::Marfisa(Deserialize::deserialize(deserializer)?)),
+            "brigliadoro" => Some(Self::Brigliadoro(Deserialize::deserialize(deserializer)?)),
             #[cfg(any(test, feature = "test-module"))]
             "probe" => Some(Self::Probe(Deserialize::deserialize(deserializer)?)),
             #[cfg(any(test, feature = "test-module"))]
@@ -607,6 +618,7 @@ impl ModuleState {
             Self::Armida(_) => Some(Pattern::Armida(armida::ArmidaPattern::default())),
             Self::Margutte(_) => Some(Pattern::Margutte(margutte::MarguttePattern::default())),
             Self::Marfisa(_) => Some(Pattern::Marfisa(drum_line::Hits::default())),
+            Self::Brigliadoro(_) => Some(Pattern::Brigliadoro(drum_line::Hits::default())),
             #[cfg(any(test, feature = "test-module"))]
             Self::Probe(_) => Some(Pattern::Probe([None; probe::STEPS])),
             #[cfg(any(test, feature = "test-module"))]
@@ -667,6 +679,7 @@ impl ModuleState {
             Self::Armida(ref state) => state,
             Self::Margutte(ref state) => state,
             Self::Marfisa(ref state) => state,
+            Self::Brigliadoro(ref state) => state,
             #[cfg(any(test, feature = "test-module"))]
             Self::Probe(ref state) => state,
             #[cfg(any(test, feature = "test-module"))]
@@ -685,6 +698,7 @@ impl ModuleState {
             Self::Armida(ref mut state) => state,
             Self::Margutte(ref mut state) => state,
             Self::Marfisa(ref mut state) => state,
+            Self::Brigliadoro(ref mut state) => state,
             #[cfg(any(test, feature = "test-module"))]
             Self::Probe(ref mut state) => state,
             #[cfg(any(test, feature = "test-module"))]

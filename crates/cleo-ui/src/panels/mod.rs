@@ -4,6 +4,7 @@
 mod angelica;
 mod armida;
 mod astolfo;
+mod brigliadoro;
 mod ferrau;
 mod marfisa;
 mod margutte;
@@ -68,6 +69,7 @@ pub(crate) fn panel(
             "armida" => armida::panel,
             "margutte" => margutte::panel,
             "marfisa" => marfisa::panel,
+            "brigliadoro" => brigliadoro::panel,
             _ => return false,
         };
     // Its own scope, so that the editors' ids differ between two modules' panels.
@@ -364,9 +366,10 @@ mod tests {
         let mut engine = None;
         let mut harness = harness(&mut engine, 1800.0);
         let marfisa = MODULE_TYPES.iter().find(|t| t.id == "marfisa").unwrap();
-        // Marfisa is the one drum machine with a panel.
-        let grid = harness
-            .get_by_role_and_label(Role::Grid, "Drum grid")
+        // Marfisa's track comes first, as in `MODULE_TYPES`.
+        let grid = (harness.get_all_by_role_and_label(Role::Grid, "Drum grid"))
+            .next()
+            .unwrap()
             .rect();
         let edge = pos2(grid.center().x, grid.bottom() + 2.0);
         drag(&mut harness, edge, edge + vec2(0.0, 61.0 * 14.0));

@@ -2,8 +2,8 @@
 //! Community Sample Library, each line's layers soft to loud and their takes in turn.
 
 use crate::drum_line::{
-    Choke, DrumLine, DrumMachine, Hits, Kit, Players, level_gains, line_names, line_param_ids,
-    line_params, recorded_gains,
+    Choke, DrumLine, DrumMachine, Hits, Kit, Players, line_names, line_param_ids, line_params,
+    sample_lines,
 };
 use crate::{Line, LineState, PATTERNS, Pattern, State, Takes};
 use cleo_module::{Kind, Module, ModuleType, ParamDesc, Setup};
@@ -169,24 +169,7 @@ impl Default for MarfisaState {
 
 /// The lines playing `takes`; a line missing from them is silent.
 fn lines(takes: &Takes) -> Vec<DrumLine> {
-    (LINE_GAINS.iter())
-        .map(|&(line, gain_db, _)| {
-            let g = 10.0_f32.powf(gain_db / 20.0);
-            let choke = choke(line.id);
-            match takes.get(line.id) {
-                Some(recorded) => DrumLine {
-                    layers: recorded.layers.clone(),
-                    gains: recorded_gains(g, &recorded.loudness),
-                    choke,
-                },
-                None => DrumLine {
-                    layers: Vec::new(),
-                    gains: level_gains(g),
-                    choke,
-                },
-            }
-        })
-        .collect()
+    sample_lines(&LINE_GAINS, choke, takes)
 }
 
 impl State for MarfisaState {

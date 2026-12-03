@@ -2,7 +2,7 @@
 //! for its level read at its own rate, decaying, the line's older sound fading out by a raised
 //! cosine, a choke group's higher ranks faded, the lines summed unclipped.
 
-use crate::{Line, LineState, PatternHits, PatternNote, PatternNotes};
+use crate::{Line, LineState, PatternHits, PatternNote, PatternNotes, Takes};
 use cleo_dsp::{END_LEVEL, Interpolator, Kernel, fixed_point, time};
 use cleo_module::{Block, EventKind, Midi, Module, ParamDesc, SampleData, Samples, Steps, Unit};
 use serde::{Deserialize, Deserializer, Serialize};
@@ -295,6 +295,33 @@ pub(crate) fn recorded_gains(g: f32, loudness: &[f32]) -> [f32; 4] {
         let layer = layer_at(index as u8 + 1, loudness.len());
         gains[index] * loudest / loudness[layer]
     })
+}
+
+/// A sample machine's lines playing `takes`, `table` each line with its level 4 gain `G` in dB
+/// on its takes' scale; a line missing from `takes` is silent.
+pub(crate) fn sample_lines<P>(
+    table: &[(Line, f32, P)],
+    choke: fn(&str) -> Option<Choke>,
+    takes: &Takes,
+) -> Vec<DrumLine> {
+    (table.iter())
+        .map(|&(line, gain_db, _)| {
+            let g = 10.0_f32.powf(gain_db / 20.0);
+            let choke = choke(line.id);
+            match takes.get(line.id) {
+                Some(recorded) => DrumLine {
+                    layers: recorded.layers.clone(),
+                    gains: recorded_gains(g, &recorded.loudness),
+                    choke,
+                },
+                None => DrumLine {
+                    layers: Vec::new(),
+                    gains: level_gains(g),
+                    choke,
+                },
+            }
+        })
+        .collect()
 }
 
 /// The layer of `layers` that level 1–4 plays, `round((ℓ − 1)(n − 1) / 3)`.
