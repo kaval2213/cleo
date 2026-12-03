@@ -2414,6 +2414,35 @@ mod tests {
     }
 
     #[test]
+    fn recorded_knob_move_shows_at_once() {
+        const SIXTEENTH: usize = BAR / 16;
+        let mut song = Song::new(120);
+        let uid = song.add(ModuleState::new("baiardo").unwrap(), "Drums");
+        let params = song.track(uid).module.module_type().params;
+        let index = (params.iter())
+            .position(|desc| desc.id == "noise-3-cutoff")
+            .unwrap();
+        let control = Control::Param(index as u16);
+        let (mut model, mut engine) = Model::new(song, setup());
+        record(&mut model);
+        run(&mut model, &mut engine, 5 * SIXTEENTH + SIXTEENTH / 2);
+        model.touch(StripId::Node(uid), control, true);
+        model.set_param(uid, index, 0.9);
+        run(&mut model, &mut engine, SIXTEENTH);
+        model.drain_recorded();
+        let lanes = &model.song().track(uid).lanes;
+        let (_, lane) = (lanes.iter())
+            .find(|(held, _)| *held == control)
+            .expect("the knob's lane");
+        assert_eq!(lane[5], None, "before the move");
+        assert_eq!(
+            lane[6],
+            Some(params[index].to_midi(0.9)),
+            "the move's sixteenth",
+        );
+    }
+
+    #[test]
     fn a_recorded_selection_lands_in_the_score_and_plays_next_time() {
         let (song, uid) = song(100);
         let (mut model, mut engine) = Model::new(song, setup());
