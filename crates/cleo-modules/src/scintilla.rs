@@ -6,7 +6,9 @@
 
 use crate::circuit::{CircuitLine, CircuitMachine, Voice};
 use crate::drum_line::{Choke, Hits, Kit, line_names, line_param_ids, line_params};
-use crate::metal::{BETA_R, METAL_ACCENTS, Oscillators, PERIODS};
+use crate::metal::{
+    BETA_R, Cymbal, CymbalSettings, Hat, HatSettings, METAL_ACCENTS, Oscillators, PERIODS,
+};
 use crate::rabicano::{
     Analog, BETA_F, BridgedT, DIODE_IS, DIODE_N, Section, VT, rc_highpass, sallen_key_lowpass,
 };
@@ -110,23 +112,15 @@ fn circuit_line(id: &str) -> CircuitLine {
         "rim" => line(|| Box::new(Rim::new(Sw11::RimShot)), RIM_ACCENTS, -7.3),
         "claves" => line(|| Box::new(Rim::new(Sw11::Claves)), ACCENTS, -3.1),
         "cowbell" => line(|| Box::new(Cowbell::new()), METAL_ACCENTS, -2.7),
-        // shortcut: the other lines are silent until their voices are written.
-        _ => line(|| Box::new(Silent), ACCENTS, 0.0),
+        "closed-hat" => line(|| Box::new(Hat::new(&CLOSED_HAT)), METAL_ACCENTS, 0.1),
+        "open-hat" => line(|| Box::new(Hat::new(&OPEN_HAT)), METAL_ACCENTS, -8.0),
+        "ride" => line(|| Box::new(Cymbal::new(&RIDE)), METAL_ACCENTS, -9.3),
+        _ => unreachable!("{id} is not a Scintilla line"),
     }
 }
 
 fn lines() -> Vec<CircuitLine> {
     LINES.iter().map(|line| circuit_line(line.id)).collect()
-}
-
-struct Silent;
-
-impl Voice for Silent {
-    fn start(&mut self, _accent: f64, _dt: f64) {}
-
-    fn tick(&mut self, _noise: f64) -> f64 {
-        0.0
-    }
 }
 
 /// The common trigger per level 1–4: the machine's least to full accent.
@@ -1190,7 +1184,7 @@ impl Voice for Rim {
 
 /// The metal oscillators with TM2 and TM1 trimmed to the recording's cowbell, 846.6 and
 /// 570.5 Hz: the cowbell's, the hats' and the ride's.
-const METAL_PERIODS: [f64; 6] = [
+pub(crate) const METAL_PERIODS: [f64; 6] = [
     PERIODS[0],
     PERIODS[1],
     PERIODS[2],
@@ -1198,6 +1192,29 @@ const METAL_PERIODS: [f64; 6] = [
     1.0 / 846.6,
     1.0 / 570.5,
 ];
+
+/// Fitted to the recording at the circuit's own time scale: the hats' level knobs (VR8, VR7) and
+/// the open hat's Decay (VR3); the ride's Decay (VR2) at its shortest, its Tone (VR4) and Level
+/// (VR6).
+pub(crate) static CLOSED_HAT: HatSettings = HatSettings {
+    tune: 1.0,
+    level: 100e3,
+    open: None,
+    periods: METAL_PERIODS,
+};
+pub(crate) static OPEN_HAT: HatSettings = HatSettings {
+    tune: 1.0,
+    level: 100e3,
+    open: Some(1.3e6),
+    periods: METAL_PERIODS,
+};
+pub(crate) static RIDE: CymbalSettings = CymbalSettings {
+    tune: 1.0,
+    decay: 0.0,
+    tone: 0.925,
+    level: 100e3,
+    periods: METAL_PERIODS,
+};
 /// At rest R30 (R32) 470k saturates Q15 (Q14), which passes no collector current: its base
 /// `V_T ln(I_B / (I_S (1 / β_F + 1 / (1 + β_R))))` at `I_B` from 0.6 V under the supply; C32
 /// (C33) holds R62 (R64) 33k and R63 (R65) 2.2k's divider of the square's top less R30's current
@@ -1451,15 +1468,11 @@ mod tests {
     use crate::circuit::factor_log2;
     use crate::drum_line::{DECAY, PITCH};
     use crate::rabicano::BJT_IS;
-    use crate::test_events::{BLOCK, process, step};
+    use crate::test_events::{BLOCK, note, process, step};
     use cleo_dsp::Noise;
     use cleo_dsp::test_util::{LEFT_SEED, RATES, period_frequency, silent_from};
     use cleo_module::EventKind;
     use std::f64::consts::TAU;
-
-    /// shortcut: the lines past the Cowbell are silent until their voices are written; the tests
-    /// over every line take these.
-    const VOICED: usize = 7;
 
     /// The rate a circuit runs at for `fs`.
     fn circuit_rate(fs: f64) -> f64 {
@@ -1951,24 +1964,6 @@ mod tests {
     }
 
     #[test]
-    fn the_cowbells_oscillators_are_trimmed() {
-        for fs in RATES {
-            let rate = circuit_rate(fs);
-            let mut oscillators = Oscillators::new(METAL_PERIODS);
-            oscillators.start(1.0 / rate);
-            let squares: Vec<[f64; 6]> = (0..rate as usize).map(|_| oscillators.tick()).collect();
-            for (k, stated) in [(4, 846.6), (5, 570.5)] {
-                let square: Vec<f32> = squares.iter().map(|s| s[k] as f32).collect();
-                let cents = 1200.0 * (period_frequency(&square, rate).unwrap() / stated).log2();
-                assert!(
-                    cents.abs() < 0.1,
-                    "oscillator {k} at {fs} Hz: {cents} cents"
-                );
-            }
-        }
-    }
-
-    #[test]
     fn the_cowbells_rest_is_as_stated() {
         let saturated = 1.0 / BETA_F + 1.0 / (BETA_R + 1.0);
         let base = VT * ((SUPPLY_V - 0.6) / 470e3 / (BJT_IS * saturated)).ln();
@@ -2059,6 +2054,9 @@ mod tests {
             (4, 13.5),
             (5, 10.1),
             (6, 7.1),
+            (7, 5.6),
+            (8, 6.3),
+            (9, 7.2),
         ] {
             for fs in RATES {
                 let heard = |level| {
@@ -2079,8 +2077,34 @@ mod tests {
     }
 
     #[test]
+    fn a_closed_hat_fades_a_sounding_open_hat_in_1_ms() {
+        let (open, closed) = (LINES[8].key, LINES[7].key);
+        for fs in RATES {
+            let at = (0.05 * fs) as usize;
+            let len = at + (0.01 * fs) as usize;
+            let heard = |events: &[(usize, EventKind)]| {
+                let state = ModuleState::new("scintilla").unwrap();
+                process(&mut *state.build(&setup(fs)), len, BLOCK, events)
+            };
+            let both = heard(&[(0, note(open, 127)), (at, note(closed, 127))]);
+            let closed_alone = heard(&[(at, note(closed, 127))]);
+            let open_hat: Vec<f32> = both.iter().zip(&closed_alone).map(|(a, b)| a - b).collect();
+            assert!(
+                open_hat[at - 10..at].iter().any(|&x| x != 0.0),
+                "at {fs} Hz"
+            );
+            let faded = at + (0.001 * fs).ceil() as usize + 1;
+            assert!(
+                open_hat[faded..].iter().all(|&x| x == 0.0),
+                "at {fs} Hz: {:?}",
+                silent_from(&open_hat)
+            );
+        }
+    }
+
+    #[test]
     fn the_tail_reaches_exactly_zero() {
-        for line in 0..VOICED {
+        for line in 0..LINES.len() {
             let heard = render(44100.0, &[line], 4, PITCH.default, DECAY.default, 66150);
             let end = silent_from(&heard).unwrap();
             assert!((1..heard.len()).contains(&end), "line {line}: {end}");
@@ -2090,24 +2114,54 @@ mod tests {
     #[test]
     fn every_level_and_extreme_stays_finite_and_within_30_dbfs() {
         let bound = 10.0_f32.powf(30.0 / 20.0);
-        for line in 0..VOICED {
+        // A thread a line: the metal lines' renders are long.
+        std::thread::scope(|scope| {
+            for line in 0..LINES.len() {
+                scope.spawn(move || {
+                    for (fs, level) in RATES.into_iter().flat_map(|fs| (1..=4).map(move |level| (fs, level))) {
+                        for (pitch, decay) in [
+                            (PITCH.min, DECAY.min),
+                            (PITCH.min, DECAY.max),
+                            (PITCH.max, DECAY.min),
+                            (PITCH.max, DECAY.max),
+                        ] {
+                            let heard = render(fs, &[line], level, pitch, decay, (0.5 * fs) as usize);
+                            let peak = heard.iter().fold(0.0_f32, |peak, &x| peak.max(x.abs()));
+                            assert!(
+                                heard.iter().all(|x| x.is_finite()) && (peak > 0.0) && (peak <= bound),
+                                "line {line}, level {level}, Pitch {pitch}, Decay {decay} at {fs} Hz: {peak}"
+                            );
+                        }
+                    }
+                });
+            }
+        });
+    }
+
+    #[test]
+    fn every_line_together_stays_finite_and_within_36_dbfs() {
+        let bound = 10.0_f32.powf(36.0 / 20.0);
+        let every: Vec<usize> = (0..LINES.len()).collect();
+        // A thread a rate and extreme: the metal lines' renders are long.
+        std::thread::scope(|scope| {
             for fs in RATES {
-                for level in 1..=4 {
-                    for (pitch, decay) in [
-                        (PITCH.min, DECAY.min),
-                        (PITCH.min, DECAY.max),
-                        (PITCH.max, DECAY.min),
-                        (PITCH.max, DECAY.max),
-                    ] {
-                        let heard = render(fs, &[line], level, pitch, decay, (0.5 * fs) as usize);
+                for (pitch, decay) in [
+                    (PITCH.min, DECAY.min),
+                    (PITCH.min, DECAY.max),
+                    (PITCH.max, DECAY.min),
+                    (PITCH.max, DECAY.max),
+                ] {
+                    let every = &every;
+                    scope.spawn(move || {
+                        let heard = render(fs, every, 4, pitch, decay, (0.5 * fs) as usize);
                         let peak = heard.iter().fold(0.0_f32, |peak, &x| peak.max(x.abs()));
                         assert!(
-                            heard.iter().all(|x| x.is_finite()) && (peak > 0.0) && (peak <= bound),
-                            "line {line}, level {level}, Pitch {pitch}, Decay {decay} at {fs} Hz: {peak}"
+                            heard.iter().all(|x| x.is_finite()) && (peak <= bound),
+                            "Pitch {pitch}, Decay {decay} at {fs} Hz: {peak}"
                         );
-                    }
+                    });
                 }
             }
-        }
+        });
     }
 }

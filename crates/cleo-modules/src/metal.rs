@@ -613,25 +613,33 @@ mod tests {
     use super::*;
     use crate::circuit::factor_log2;
     use crate::rabicano::{CLOSED_HAT, CRASH, OPEN_HAT, RIDE};
+    use crate::scintilla;
     use cleo_dsp::test_util::{RATES, period_frequency};
 
     fn circuit_rate(fs: f64) -> f64 {
         fs * f64::from(1 << factor_log2(fs))
     }
 
-    const TUNES: [f64; 4] = [CLOSED_HAT.tune, OPEN_HAT.tune, CRASH.tune, RIDE.tune];
+    /// Each bank's periods with each of its lines' time scales.
+    const BANKS: [([f64; 6], f64); 5] = [
+        (PERIODS, CLOSED_HAT.tune),
+        (PERIODS, OPEN_HAT.tune),
+        (PERIODS, CRASH.tune),
+        (PERIODS, RIDE.tune),
+        (scintilla::METAL_PERIODS, 1.0),
+    ];
 
     #[test]
     fn each_oscillator_runs_at_its_tuned_frequency_and_duty() {
-        for (fs, tune) in RATES
+        for (fs, (periods, tune)) in RATES
             .into_iter()
-            .flat_map(|fs| TUNES.map(|tune| (fs, tune)))
+            .flat_map(|fs| BANKS.map(|bank| (fs, bank)))
         {
             let rate = circuit_rate(fs);
-            let mut oscillators = Oscillators::new(PERIODS);
+            let mut oscillators = Oscillators::new(periods);
             oscillators.start(tune / rate);
             let squares: Vec<[f64; 6]> = (0..rate as usize).map(|_| oscillators.tick()).collect();
-            for (k, period) in PERIODS.iter().enumerate() {
+            for (k, period) in periods.iter().enumerate() {
                 let hz = tune / period;
                 let square: Vec<f32> = squares.iter().map(|s| s[k] as f32).collect();
                 let cents = 1200.0 * (period_frequency(&square, rate).unwrap() / hz).log2();
@@ -676,24 +684,36 @@ mod tests {
 
     #[test]
     fn the_band_passes_and_high_passes_meet_their_nodal_responses() {
-        for tune in TUNES {
-            assert_meets_nodal_response("bank", &mut Bank::new(PERIODS).net, 1, 2, tune);
+        for (periods, tune) in BANKS {
+            assert_meets_nodal_response("bank", &mut Bank::new(periods).net, 1, 2, tune);
         }
-        for (name, settings) in [("closed hat", &CLOSED_HAT), ("open hat", &OPEN_HAT)] {
+        for (name, settings) in [
+            ("closed hat", &CLOSED_HAT),
+            ("open hat", &OPEN_HAT),
+            ("scintilla closed hat", &scintilla::CLOSED_HAT),
+            ("scintilla open hat", &scintilla::OPEN_HAT),
+        ] {
             assert_meets_nodal_response(name, &mut hat_output(settings), 1, 1, settings.tune);
         }
-        for (name, s) in [("crash", &CRASH), ("ride", &RIDE)] {
+        for (name, s) in [
+            ("crash", &CRASH),
+            ("ride", &RIDE),
+            ("scintilla ride", &scintilla::RIDE),
+        ] {
             assert_meets_nodal_response(name, &mut cymbal_output(s.tone, s.level), 3, 1, s.tune);
         }
     }
 
     #[test]
     fn the_open_hat_rings_until_c60_reaches_0_6_v() {
-        let tau = 10e-6 * (100e3 + OPEN_HAT.open.unwrap());
-        let ring = (TRIGGER_S + tau * (15.0_f64 / (15.0 - 0.6)).ln()) / OPEN_HAT.tune;
-        for fs in RATES {
+        for (fs, settings) in RATES
+            .into_iter()
+            .flat_map(|fs| [(fs, &OPEN_HAT), (fs, &scintilla::OPEN_HAT)])
+        {
+            let tau = 10e-6 * (100e3 + settings.open.unwrap());
+            let ring = (TRIGGER_S + tau * (15.0_f64 / (15.0 - 0.6)).ln()) / settings.tune;
             let rate = circuit_rate(fs);
-            let mut hat = Hat::new(&OPEN_HAT);
+            let mut hat = Hat::new(settings);
             hat.start(METAL_ACCENTS[3], 1.0 / rate);
             let steps = (0..(1.5 * ring * rate) as usize)
                 .position(|_| {
