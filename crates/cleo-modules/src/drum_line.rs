@@ -1254,9 +1254,9 @@ mod tests {
     fn levels_rise_in_loudness() {
         for (mut state, lines) in drum_machines() {
             for line in 0..lines {
-                // shortcut: Scintilla's lines past the Clap are silent until their voices are
+                // shortcut: Scintilla's lines past the Claves are silent until their voices are
                 // written.
-                if (state.module_type().id == "scintilla") && (line > 3) {
+                if (state.module_type().id == "scintilla") && (line > 5) {
                     continue;
                 }
                 let loudness: Vec<f64> = (1..=4)

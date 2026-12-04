@@ -980,15 +980,18 @@ impl Voice for Clap {
 /// The op amps' rails.
 const RAIL_V: f64 = 13.5;
 
-/// An op amp with a bridged T in its feedback (`c` from the output to the T's middle and from
-/// the middle to the inverting input, `r_ground` from the middle to ground, `r_feedback` across),
-/// driven at its non-inverting input, by the trapezoidal rule, which keeps the ring's decay; its
-/// output clips at the rails, and then the inverting input leaves the virtual short.
-struct BridgedT {
-    /// `2 c / dt`.
-    a: f64,
+/// An op amp with a bridged T in its feedback (`c_out` from the output to the T's middle and
+/// `c_in` from the middle to the inverting input, `r_ground` from the middle to ground,
+/// `r_feedback` across, `r_back` from the output's inverse to the middle), driven at its
+/// non-inverting input, by the trapezoidal rule, which keeps the ring's decay; its output clips
+/// at the rails, and then the inverting input leaves the virtual short.
+pub(crate) struct BridgedT {
+    /// `2 c_out / dt` and `2 c_in / dt`.
+    a_out: f64,
+    a_in: f64,
     g: f64,
     f: f64,
+    g_back: f64,
     /// The capacitors' voltages, output to middle and middle to input, and their currents.
     v_out: f64,
     v_in: f64,
@@ -997,11 +1000,19 @@ struct BridgedT {
 }
 
 impl BridgedT {
-    fn new(c: f64, r_ground: f64, r_feedback: f64, dt: f64) -> Self {
+    pub(crate) fn new(
+        [c_out, c_in]: [f64; 2],
+        r_ground: f64,
+        r_feedback: f64,
+        r_back: f64,
+        dt: f64,
+    ) -> Self {
         Self {
-            a: 2.0 * c / dt,
+            a_out: 2.0 * c_out / dt,
+            a_in: 2.0 * c_in / dt,
             g: 1.0 / r_ground,
             f: 1.0 / r_feedback,
+            g_back: 1.0 / r_back,
             v_out: 0.0,
             v_in: 0.0,
             i_out: 0.0,
@@ -1009,13 +1020,14 @@ impl BridgedT {
         }
     }
 
-    fn step(&mut self, u: f64) -> f64 {
-        let (a, g, f) = (self.a, self.g, self.f);
+    pub(crate) fn step(&mut self, u: f64) -> f64 {
+        let (a_out, a_in, g, f, g_back) = (self.a_out, self.a_in, self.g, self.f, self.g_back);
         let (h_out, h_in) = (self.i_out, self.i_in);
+        let m11 = a_out + a_in + g + g_back;
         // The middle node and the output, the inverting input at `u`.
-        let (m11, m12, m21, m22) = (2.0 * a + g, -a, -a, -f);
-        let r1 = -a * self.v_out + a * (u + self.v_in) + h_out + h_in;
-        let r2 = -a * (u + self.v_in) - f * u - h_in;
+        let (m12, m21, m22) = (g_back - a_out, -a_in, -f);
+        let r1 = -a_out * self.v_out + a_in * (u + self.v_in) + h_out + h_in;
+        let r2 = -a_in * (u + self.v_in) - f * u - h_in;
         let determinant = m11 * m22 - m12 * m21;
         let mut middle = (r1 * m22 - m12 * r2) / determinant;
         let mut y = (m11 * r2 - m21 * r1) / determinant;
@@ -1023,15 +1035,15 @@ impl BridgedT {
         if y.abs() > RAIL_V {
             // The middle node and the inverting input, the output at the rail.
             y = RAIL_V.copysign(y);
-            let (m11, m12, m21, m22) = (2.0 * a + g, -a, -a, a + f);
-            let r1 = a * (y - self.v_out) + a * self.v_in + h_out + h_in;
-            let r2 = f * y - a * self.v_in - h_in;
+            let (m12, m21, m22) = (-a_in, -a_in, a_in + f);
+            let r1 = a_out * (y - self.v_out) + a_in * self.v_in - g_back * y + h_out + h_in;
+            let r2 = f * y - a_in * self.v_in - h_in;
             let determinant = m11 * m22 - m12 * m21;
             middle = (r1 * m22 - m12 * r2) / determinant;
             input = (m11 * r2 - m21 * r1) / determinant;
         }
-        self.i_out = a * (middle - y + self.v_out) - h_out;
-        self.i_in = a * (middle - input - self.v_in) - h_in;
+        self.i_out = a_out * (middle - y + self.v_out) - h_out;
+        self.i_in = a_in * (middle - input - self.v_in) - h_in;
         (self.v_out, self.v_in) = (y - middle, middle - input);
         y
     }
@@ -1090,8 +1102,9 @@ impl RimShot {
             accent,
             dt,
             steps: 0,
-            resonators: RIM_RESONATORS
-                .map(|[c, r_ground, r_feedback]| BridgedT::new(c, r_ground, r_feedback, dt)),
+            resonators: RIM_RESONATORS.map(|[c, r_ground, r_feedback]| {
+                BridgedT::new([c, c], r_ground, r_feedback, f64::INFINITY, dt)
+            }),
             lowpass: Section::new(RIM_LOWPASS, dt),
             highpass: Section::new(RIM_HIGHPASS, dt),
             c119: 0.0,
@@ -1648,7 +1661,8 @@ mod tests {
             for fs in RATES {
                 let rate = circuit_rate(fs);
                 // An impulse well below the rails.
-                let mut resonator = BridgedT::new(c, r_ground, r_feedback, 1.0 / rate);
+                let mut resonator =
+                    BridgedT::new([c, c], r_ground, r_feedback, f64::INFINITY, 1.0 / rate);
                 let ring: Vec<f64> = (0..(10.0 * tau * rate) as usize)
                     .map(|k| resonator.step(if k == 0 { 1e-3 } else { 0.0 }))
                     .collect();

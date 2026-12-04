@@ -8,7 +8,7 @@ use crate::circuit::{CircuitLine, CircuitMachine, Voice};
 use crate::drum_line::{Choke, Hits, Kit, line_names, line_param_ids, line_params};
 use crate::metal::BETA_R;
 use crate::rabicano::{
-    Analog, BETA_F, DIODE_IS, DIODE_N, Section, VT, rc_highpass, sallen_key_lowpass,
+    Analog, BETA_F, BridgedT, DIODE_IS, DIODE_N, Section, VT, rc_highpass, sallen_key_lowpass,
 };
 use crate::{Line, LineState, PATTERNS, Pattern, State};
 use cleo_dsp::dk::{Dk, Element};
@@ -107,6 +107,8 @@ fn circuit_line(id: &str) -> CircuitLine {
             level_gains_db: CLAP_LEVEL_GAINS_DB,
             ..line(|| Box::new(Clap::new()), ACCENTS, -14.8)
         },
+        "rim" => line(|| Box::new(Rim::new(Sw11::RimShot)), RIM_ACCENTS, -7.3),
+        "claves" => line(|| Box::new(Rim::new(Sw11::Claves)), ACCENTS, -3.1),
         // shortcut: the other lines are silent until their voices are written.
         _ => line(|| Box::new(Silent), ACCENTS, 0.0),
     }
@@ -927,6 +929,264 @@ impl Voice for Clap {
     }
 }
 
+/// Fitted to the recordings: Q74's pinch-off voltage (how long IC19 passes a hit, from the
+/// claves' end), R313 (the claves' decay; the printed 390k oscillates) and R324 (unprinted: the
+/// rim shot's level and low cut); per line the circuit's time scale.
+const RIM_PINCH_V: f64 = -1.645;
+const RIM_R313: f64 = 544e3;
+const RIM_R324: f64 = 84e3;
+const RIM_SHOT_TUNE: f64 = 0.9705;
+const CLAVES_TUNE: f64 = 0.9725;
+/// The rim shot's common trigger per level 1–4: the fit to full accent.
+const RIM_ACCENTS: [f64; 4] = [4.25, 7.5, 10.75, 14.0];
+/// At rest R321 2.2M saturates Q62, which passes no collector current, and R323 22k draws
+/// 0.65 mA through Q63: Q62's base `V_T ln(I_B / (I_S (1 / β_F + 1 / (1 + β_R))))` and Q63's
+/// emitter `−V_T ln(I_E / I_S)`, which C120, C121 and C122 hold.
+const RIM_B62_REST_V: f64 = 0.586_052_053_424_289_8;
+const RIM_E63_REST_V: f64 = -0.643_712_567_443_123_6;
+/// Q74's 2SK30A-Y (`I_DSS` 1.2–3 mA).
+const Q74_IDSS: f64 = 2e-3;
+
+/// Q74's channel near 0 V drain to source, `V_p² / (2 I_DSS (V_gs − V_p))`, open below the
+/// pinch-off.
+fn q74_ohms(gate: f64) -> f64 {
+    if gate > RIM_PINCH_V {
+        RIM_PINCH_V * RIM_PINCH_V / (2.0 * Q74_IDSS * (gate - RIM_PINCH_V))
+    } else {
+        1e9
+    }
+}
+
+// The trigger's nodes.
+const RT_P: Terminal = 0;
+const RT_H: Terminal = 1;
+const RT_I: Terminal = 2;
+const RT_P21: Terminal = 3;
+const RT_J: Terminal = 4;
+const RT_K: Terminal = 5;
+const RT_P20: Terminal = 6;
+const RT_B61: Terminal = 7;
+const RT_GATE: Terminal = 8;
+const RT_ACCENT: Terminal = 9;
+const RT_NEGATIVE: Terminal = 10;
+
+/// Q59 and Q60 pass the common trigger to P (R300 22k to ground); C111 0.01µ (R307 100k), D62
+/// and R301 47k into IC21's non-inverting input (R302 10k); C114 1n (R306 22k), D64 and R310
+/// 33k into `IC20a`'s (R311 10k); C112 0.022µ into Q61's base (R304 47k to −15 V), which pulls
+/// C113 0.047µ (R305 1M, R327 470k) to −15 V: Q74's gate. Read at P, both non-inverting inputs
+/// and the gate. Inputs: the common trigger, −15 V.
+fn rim_trigger() -> Dk<4> {
+    use Element::{Capacitor as C, Resistor as R};
+    Dk::new(
+        &[
+            Element::Source(RT_ACCENT),
+            Element::Source(RT_NEGATIVE),
+            Element::Switch {
+                a: RT_ACCENT,
+                b: RT_P,
+                closed: 10.0,
+                open: 1e9,
+            },
+            R(RT_P, GROUND, 22e3),
+            C(RT_P, RT_H, 0.01e-6),
+            R(RT_H, GROUND, 100e3),
+            diode(RT_H, RT_I),
+            R(RT_I, RT_P21, 47e3),
+            R(RT_P21, GROUND, 10e3),
+            C(RT_P, RT_J, 0.001e-6),
+            R(RT_J, GROUND, 22e3),
+            diode(RT_J, RT_K),
+            R(RT_K, RT_P20, 33e3),
+            R(RT_P20, GROUND, 10e3),
+            C(RT_P, RT_B61, 0.022e-6),
+            R(RT_B61, RT_NEGATIVE, 47e3),
+            npn(RT_B61, RT_GATE, RT_NEGATIVE, BETA_R),
+            C(RT_GATE, GROUND, 0.047e-6),
+            R(RT_GATE, GROUND, 1e6),
+            R(RT_GATE, GROUND, 470e3),
+        ],
+        &[RT_P, RT_P21, RT_P20, RT_GATE],
+    )
+}
+
+// The rim shot's nodes.
+const RS_A: Terminal = 0;
+const RS_E: Terminal = 1;
+const RS_F: Terminal = 2;
+const RS_Q: Terminal = 3;
+const RS_S: Terminal = 4;
+const RS_B62: Terminal = 5;
+const RS_R: Terminal = 6;
+const RS_B63: Terminal = 7;
+const RS_E63: Terminal = 8;
+const RS_U: Terminal = 9;
+const RS_W: Terminal = 10;
+const RS_IC20B: Terminal = 11;
+const RS_P: Terminal = 12;
+const RS_IC21: Terminal = 13;
+const RS_SUPPLY: Terminal = 14;
+const RS_NEGATIVE: Terminal = 15;
+
+/// At RS: the envelope (D61, R107 1k, C24 0.47µ charged from P during the trigger, R108 10k,
+/// D63) into Q62's collector; `IC20b`'s output through R320 22k and IC21's through R318 220k into
+/// R317 10k and through C120 10µ to Q62's base (R321 2.2M from +15 V); the Sallen–Key high pass
+/// (C121, C122 4.7n, R322 10k, R325 330k) on Q62's collector into Q63, a follower with R323 22k
+/// to −15 V; R324, C125 0.01µ and R326 10k into IC19's virtual ground. Read at R326. Inputs:
+/// `IC20b`, P, IC21, +15 V, −15 V.
+fn rim_shot_network() -> Dk<6> {
+    use Element::{Capacitor as C, Resistor as R};
+    Dk::new(
+        &[
+            Element::Source(RS_IC20B),
+            Element::Source(RS_P),
+            Element::Source(RS_IC21),
+            Element::Source(RS_SUPPLY),
+            Element::Source(RS_NEGATIVE),
+            diode(RS_P, RS_A),
+            R(RS_A, RS_E, 1e3),
+            C(RS_E, GROUND, 0.47e-6),
+            R(RS_E, RS_F, 10e3),
+            diode(RS_F, RS_Q),
+            R(RS_IC21, RS_S, 220e3),
+            R(RS_IC20B, RS_S, 22e3),
+            R(RS_S, GROUND, 10e3),
+            C(RS_S, RS_B62, 10e-6),
+            R(RS_SUPPLY, RS_B62, 2.2e6),
+            npn(RS_B62, RS_Q, GROUND, BETA_R),
+            C(RS_Q, RS_R, 4.7e-9),
+            R(RS_R, RS_E63, 10e3),
+            C(RS_R, RS_B63, 4.7e-9),
+            R(RS_B63, GROUND, 330e3),
+            npn(RS_B63, RS_SUPPLY, RS_E63, BETA_R),
+            R(RS_E63, RS_NEGATIVE, 22e3),
+            R(RS_E63, RS_U, RIM_R324),
+            C(RS_U, RS_W, 0.01e-6),
+            R(RS_W, GROUND, 10e3),
+        ],
+        &[RS_W],
+    )
+}
+
+/// SW11's two positions.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Sw11 {
+    RimShot,
+    Claves,
+}
+
+/// IC21: C116, C115 0.0047µ, R315 5.6k, R316 1M.
+fn ic21(dt: f64) -> BridgedT {
+    BridgedT::new([0.0047e-6; 2], 5.6e3, 1e6, f64::INFINITY, dt)
+}
+
+/// `IC20a`: C119, C117 0.0022µ, R312 1k, R308 820k; at RS C118 0.0022µ beside C117, at CL R313
+/// from `IC20b`, which inverts `IC20a` (R314, R309 33k).
+fn ic20(at: Sw11, dt: f64) -> BridgedT {
+    match at {
+        Sw11::RimShot => BridgedT::new([0.0044e-6, 0.0022e-6], 1e3, 820e3, f64::INFINITY, dt),
+        Sw11::Claves => BridgedT::new([0.0022e-6; 2], 1e3, 820e3, RIM_R313, dt),
+    }
+}
+
+/// The rim shot or claves (main board, p. 9, SW11 at RS or CL; their description p. 6), at
+/// IC19's output in volts: the trigger, the pulses and Q61 one network; the bridged T's by
+/// the trapezoidal rule with their rails; at RS Q62 with its envelope, the high pass and Q63 one
+/// network, at CL `IC20b` through R319 220k; IC19 with Q74's channel across RS/CL LEVEL a step at a
+/// time, its inverting input a virtual ground that decouples it.
+struct Rim {
+    at: Sw11,
+    trigger: Dk<4>,
+    ic21: BridgedT,
+    ic20: BridgedT,
+    shot: Dk<6>,
+    accent: f64,
+    dt: f64,
+    step: u32,
+    /// C125 at CL.
+    c125: f64,
+    /// IC19's output, which C153 holds, and C126's far side.
+    out: f64,
+    level: f64,
+}
+
+impl Rim {
+    fn new(at: Sw11) -> Self {
+        Self {
+            at,
+            trigger: rim_trigger(),
+            ic21: ic21(1.0),
+            ic20: ic20(at, 1.0),
+            shot: rim_shot_network(),
+            accent: 0.0,
+            dt: 0.0,
+            step: 0,
+            c125: 0.0,
+            out: 0.0,
+            level: 0.0,
+        }
+    }
+}
+
+impl Voice for Rim {
+    fn start(&mut self, accent: f64, dt: f64) {
+        let dt = dt
+            * match self.at {
+                Sw11::RimShot => RIM_SHOT_TUNE,
+                Sw11::Claves => CLAVES_TUNE,
+            };
+        self.trigger.start_at(dt, &[(RT_B61, -SUPPLY_V)]);
+        self.ic21 = ic21(dt);
+        self.ic20 = ic20(self.at, dt);
+        self.shot.start_at(
+            dt,
+            &[
+                (RS_B62, RIM_B62_REST_V),
+                (RS_E63, RIM_E63_REST_V),
+                (RS_R, RIM_E63_REST_V),
+            ],
+        );
+        self.accent = accent;
+        self.dt = dt;
+        self.step = 0;
+        (self.c125, self.out, self.level) = (0.0, 0.0, 0.0);
+    }
+
+    fn tick(&mut self, _noise: f64) -> f64 {
+        let dt = self.dt;
+        let closed = f64::from(self.step) * dt < TRIGGER_S;
+        self.step = self.step.saturating_add(1);
+        let mut nodes = [0.0; 4];
+        self.trigger
+            .tick(&[self.accent, -SUPPLY_V], usize::from(closed), &mut nodes);
+        let [p, p21, p20, gate] = nodes;
+        let ic20b = -self.ic20.step(p20);
+        let into_ic19 = match self.at {
+            Sw11::RimShot => {
+                let ic21 = self.ic21.step(p21);
+                let mut r326 = [0.0];
+                self.shot
+                    .tick(&[ic20b, p, ic21, SUPPLY_V, -SUPPLY_V], 0, &mut r326);
+                r326[0] / 10e3
+            }
+            Sw11::Claves => {
+                // R319, C125 and R326 in series.
+                let a = dt / (230e3 * 0.01e-6);
+                self.c125 = (self.c125 + a * ic20b) / (1.0 + a);
+                (ic20b - self.c125) / 230e3
+            }
+        };
+        // IC19: R330 470k and C153 22p from the output, C126 33µ to RS/CL LEVEL (VR16, 100k, at
+        // full) with Q74 across it back to the output.
+        let (c153, c126) = (22e-12 / dt, 33e-6 / dt);
+        let level = 1.0 / 100e3 + 1.0 / q74_ohms(gate);
+        let series = level * c126 / (level + c126);
+        self.out =
+            (c153 * self.out + series * self.level - into_ic19) / (1.0 / 470e3 + c153 + series);
+        self.level = (c126 * self.level + level * self.out) / (c126 + level);
+        self.out
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ScintillaKit;
 
@@ -1014,15 +1274,16 @@ mod tests {
     use crate::ModuleState;
     use crate::circuit::factor_log2;
     use crate::drum_line::{DECAY, PITCH};
+    use crate::rabicano::BJT_IS;
     use crate::test_events::{BLOCK, process, step};
     use cleo_dsp::Noise;
     use cleo_dsp::test_util::{LEFT_SEED, RATES, period_frequency, silent_from};
     use cleo_module::EventKind;
     use std::f64::consts::TAU;
 
-    /// shortcut: the lines past the Clap are silent until their voices are written; the tests
+    /// shortcut: the lines past the Claves are silent until their voices are written; the tests
     /// over every line take these.
-    const VOICED: usize = 4;
+    const VOICED: usize = 6;
 
     /// The rate a circuit runs at for `fs`.
     fn circuit_rate(fs: f64) -> f64 {
@@ -1365,6 +1626,109 @@ mod tests {
     }
 
     #[test]
+    fn the_rim_shots_rest_is_as_stated() {
+        let saturated = 1.0 / BETA_F + 1.0 / (BETA_R + 1.0);
+        let base = VT * ((SUPPLY_V - 0.585) / 2.2e6 / (BJT_IS * saturated)).ln();
+        let emitter = -VT * (14.36 / 22e3 / BJT_IS).ln();
+        assert!(
+            ((base - RIM_B62_REST_V).abs() < 1e-12) && ((emitter - RIM_E63_REST_V).abs() < 1e-12),
+            "{base} V, {emitter} V"
+        );
+    }
+
+    /// Each bridged T's poles, the roots of `a₂ s² + a₁ s + a₀` with `a₂ = c_in c_out R_f`,
+    /// `a₁ = c_in + c_out − c_in R_f / R_b` and `a₀ = 1 / R_g + 1 / R_b`: their centre and Q as
+    /// stated, the T's free ring at their damped frequency, decaying at their rate, unscaled
+    /// (`tune` 1).
+    #[test]
+    fn the_rims_bridged_ts_ring_as_their_transfer_functions() {
+        // The T (IC21, or `IC20a` at SW11's position), its `c_out`, `c_in`, `R_g`, `R_f`, `R_b`,
+        // and its stated centre and Q.
+        let ts = [
+            (
+                "IC21",
+                None,
+                [0.0047e-6, 0.0047e-6, 5.6e3, 1e6, f64::INFINITY],
+                [452.0, 6.7],
+            ),
+            (
+                "IC20a at RS",
+                Some(Sw11::RimShot),
+                [0.0044e-6, 0.0022e-6, 1e3, 820e3, f64::INFINITY],
+                [1786.0, 13.5],
+            ),
+            (
+                "IC20a at CL",
+                Some(Sw11::Claves),
+                [0.0022e-6, 0.0022e-6, 1e3, 820e3, RIM_R313],
+                [2526.0, 58.0],
+            ),
+        ];
+        for (name, at, [c_out, c_in, r_ground, r_feedback, r_back], [hz, q]) in ts {
+            let a2 = c_in * c_out * r_feedback;
+            let a1 = c_in + c_out - c_in * r_feedback / r_back;
+            let a0 = 1.0 / r_ground + 1.0 / r_back;
+            let (omega, quality) = ((a0 / a2).sqrt(), (a0 * a2).sqrt() / a1);
+            assert!(
+                ((omega / TAU / hz - 1.0).abs() < 0.01) && ((quality / q - 1.0).abs() < 0.01),
+                "{name}: {} Hz, Q {quality}",
+                omega / TAU
+            );
+            let damped = omega * (1.0 - 1.0 / (4.0 * quality * quality)).sqrt() / TAU;
+            let tau = 2.0 * quality / omega;
+            for fs in RATES {
+                let rate = circuit_rate(fs);
+                // An impulse well below the rails.
+                let mut t = at.map_or_else(|| ic21(1.0 / rate), |at| ic20(at, 1.0 / rate));
+                let y: Vec<f64> = (0..(4.0 * tau * rate) as usize)
+                    .map(|k| t.step(if k == 0 { 1e-3 } else { 0.0 }))
+                    .collect();
+                // Each cycle from a rising zero crossing, so its peak lies at the same phase.
+                let rises: Vec<usize> = (1..y.len())
+                    .filter(|&k| (y[k - 1] < 0.0) && (y[k] >= 0.0))
+                    .collect();
+                let (first, last) = (rises[0], rises[rises.len() - 1]);
+                let heard = (rises.len() - 1) as f64 * rate / (last - first) as f64;
+                let cycle_peak = |i: usize| {
+                    y[rises[i]..rises[i + 1]]
+                        .iter()
+                        .fold(0.0_f64, |peak, x| peak.max(x.abs()))
+                };
+                let cycles = rises.len() - 2;
+                let decay = (rises[cycles] - first) as f64
+                    / rate
+                    / (cycle_peak(0) / cycle_peak(cycles)).ln();
+                assert!(
+                    ((heard / damped - 1.0).abs() < 0.01) && ((decay / tau - 1.0).abs() < 0.01),
+                    "{name} at {fs} Hz: {heard} Hz against {damped}, {decay} s against {tau}"
+                );
+            }
+        }
+    }
+
+    /// Q61 holds Q74's gate under its pinch-off, so IC19 passes the claves, for 34 ms heard.
+    #[test]
+    fn ic19_passes_the_claves_for_34_ms() {
+        for fs in RATES {
+            let rate = circuit_rate(fs);
+            let dt = CLAVES_TUNE / rate;
+            let mut trigger = rim_trigger();
+            trigger.start_at(dt, &[(RT_B61, -SUPPLY_V)]);
+            let mut nodes = [0.0; 4];
+            let muted: Vec<bool> = (0..(0.1 * rate) as usize)
+                .map(|step| {
+                    let closed = step as f64 * dt < TRIGGER_S;
+                    trigger.tick(&[ACCENTS[0], -SUPPLY_V], usize::from(closed), &mut nodes);
+                    nodes[3] > RIM_PINCH_V
+                })
+                .collect();
+            let passing = muted.iter().rposition(|&muted| !muted);
+            let ms = (passing.unwrap() + 1) as f64 / rate * 1e3;
+            assert!((ms - 34.0).abs() < 0.5, "at {fs} Hz: {ms} ms");
+        }
+    }
+
+    #[test]
     fn the_noise_is_as_stated() {
         let (b, a) = PINK;
         assert_eq!(b, [0.0, 0.0, 1.0]);
@@ -1415,7 +1779,14 @@ mod tests {
     /// Heard as the machine plays them, the snare's noise included.
     #[test]
     fn level_4_is_over_level_1_as_stated() {
-        for (line, stated) in [(0, 8.5), (1, 9.1), (2, 14.5), (3, 7.0)] {
+        for (line, stated) in [
+            (0, 8.5),
+            (1, 9.1),
+            (2, 14.5),
+            (3, 7.0),
+            (4, 13.5),
+            (5, 10.1),
+        ] {
             for fs in RATES {
                 let heard = |level| {
                     let y = render(
