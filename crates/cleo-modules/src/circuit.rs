@@ -1,11 +1,12 @@
 //! A drum machine of circuit lines: each hit a fresh circuit at rest, run at a multiple of the
 //! rate and decimated, its output in volts under the line's decay envelope and gain; a line's
 //! older sound fading out by a raised cosine, a choke group's higher ranks faded, each line a
-//! voice group of its own, the lines summed unclipped.
+//! voice group of its own, the lines summed unclipped. The machine's one noise generator feeds
+//! every line.
 
 use crate::LineState;
 use crate::drum_line::{Choke, FADE_S, Front, Hits, Kit, Strike, decay_tau_s, fade_gain};
-use cleo_dsp::{END_LEVEL, MAX_FACTOR, Oversampler, time};
+use cleo_dsp::{END_LEVEL, MAX_FACTOR, Noise, Oversampler, time};
 use cleo_module::{Block, Module, Setup, VoiceGroup};
 use std::any::Any;
 use std::ops::Range;
@@ -15,12 +16,14 @@ pub(crate) trait Voice: Send {
     /// Back at rest, for a hit whose accent input stands at `accent` volts, each step `dt`
     /// seconds of the circuit's time.
     fn start(&mut self, accent: f64, dt: f64);
-    /// The output in volts one step on.
-    fn tick(&mut self) -> f64;
+    /// The output in volts one step on, the machine's noise generator at `noise` (uniform in ±1 at
+    /// the fitted rate, the same step for every line).
+    fn tick(&mut self, noise: f64) -> f64;
 }
 
 /// The rate the circuits' settings were fitted at.
 pub(crate) const FITTED_RATE: f64 = 8.0 * 44100.0;
+const NOISE_SEED: u32 = 2463534242;
 
 /// A circuit runs at `2^k fs`, the lowest at or above `FITTED_RATE`, so it sounds as fitted: 8
 /// times at 44100 and 48000 Hz, 4 at 96000 Hz.
@@ -30,8 +33,7 @@ pub(crate) fn factor_log2(fs: f64) -> u32 {
 
 /// A circuit line as its machine states it.
 pub(crate) struct CircuitLine {
-    /// A voice for a circuit at the given rate.
-    pub voice: fn(f64) -> Box<dyn Voice>,
+    pub voice: fn() -> Box<dyn Voice>,
     /// The accent input's volts at levels 1–4.
     pub accents: [f64; 4],
     /// `G`, on the voice's volts.
@@ -64,8 +66,8 @@ struct Sound {
 impl Sound {
     /// One circuit step's output times the gain, the envelope and the fade; ends the sound at the
     /// envelope's end or the fade's.
-    fn tick(&mut self, gain: f64, fade_len: u32) -> f64 {
-        let y = self.voice.tick() * gain * self.envelope * fade_gain(self.faded, fade_len);
+    fn tick(&mut self, noise: f64, gain: f64, fade_len: u32) -> f64 {
+        let y = self.voice.tick(noise) * gain * self.envelope * fade_gain(self.faded, fade_len);
         self.envelope *= self.decay;
         if self.envelope < f64::from(END_LEVEL) {
             self.sounding = false;
@@ -97,6 +99,8 @@ struct Group {
     fade_len: u32,
     /// The block's hits and choke fades at their frames, in order; at most a block's frames.
     cues: Vec<(usize, Cue)>,
+    /// The machine's noise for the block, a value a circuit step.
+    noise: Vec<f32>,
     bus: Vec<f32>,
 }
 
@@ -105,7 +109,7 @@ impl Group {
         let oversampler = Oversampler::new(factor_log2(fs), fs);
         let rate = fs * oversampler.factor() as f64;
         let sound = || Sound {
-            voice: (line.voice)(rate),
+            voice: (line.voice)(),
             sounding: false,
             envelope: 0.0,
             decay: 0.0,
@@ -113,6 +117,7 @@ impl Group {
         };
         Self {
             sounds: [sound(), sound()],
+            noise: vec![0.0; max_block * oversampler.factor()],
             oversampler,
             rate,
             fade_len: time::samples(FADE_S, rate) as u32,
@@ -166,10 +171,11 @@ impl Group {
                 continue;
             }
             let mut high = [0.0; MAX_FACTOR];
-            for x in &mut high[..factor] {
+            let noise = &self.noise[frame * factor..][..factor];
+            for (x, &noise) in high[..factor].iter_mut().zip(noise) {
                 let mut sum = 0.0;
                 for sound in self.sounds.iter_mut().filter(|sound| sound.sounding) {
-                    sum += sound.tick(self.line.gain, self.fade_len);
+                    sum += sound.tick(f64::from(noise), self.line.gain, self.fade_len);
                 }
                 *x = sum as f32;
             }
@@ -208,6 +214,9 @@ pub(crate) struct CircuitMachine<K: Kit> {
     /// A `Group` a line of `K::LINES`.
     groups: Vec<Box<dyn VoiceGroup>>,
     chokes: Vec<Option<Choke>>,
+    noise: Noise,
+    /// White at the circuit's rate, so its level in the audio band is the fitted rate's.
+    noise_scale: f32,
 }
 
 impl<K: Kit> CircuitMachine<K> {
@@ -224,10 +233,13 @@ impl<K: Kit> CircuitMachine<K> {
                 Box::new(Group::new(line, setup.fs, setup.max_block)) as Box<dyn VoiceGroup>
             })
             .collect();
+        let factor = f64::from(1_u32 << factor_log2(setup.fs));
         Self {
             front: Front::new(patterns, states, params),
             groups,
             chokes,
+            noise: Noise::new(NOISE_SEED),
+            noise_scale: (setup.fs * factor / FITTED_RATE).sqrt() as f32,
         }
     }
 }
@@ -261,8 +273,17 @@ impl<K: Kit> Module for CircuitMachine<K> {
         &mut self.groups
     }
 
-    /// Hands each line its hits and choke fades at their frames.
+    /// Hands each line the block's noise and its hits and choke fades at their frames.
     fn begin(&mut self, block: &mut Block<'_>) {
+        let mut groups = self.groups.iter_mut().map(group_mut);
+        let first = groups.next().expect("a line");
+        let steps = block.frames() * first.oversampler.factor();
+        for x in &mut first.noise[..steps] {
+            *x = self.noise_scale * self.noise.next().expect("endless");
+        }
+        for group in groups {
+            group.noise[..steps].copy_from_slice(&first.noise[..steps]);
+        }
         for i in 0..block.events().len() {
             let event = block.events()[i];
             let (groups, chokes) = (&mut self.groups, &self.chokes);
@@ -342,7 +363,7 @@ mod tests {
             (self.accent, self.phase, self.step) = (accent, 0.0, self.hz * dt);
         }
 
-        fn tick(&mut self) -> f64 {
+        fn tick(&mut self, _noise: f64) -> f64 {
             self.phase += self.step;
             if self.hz == 0.0 {
                 return self.accent;
@@ -351,7 +372,7 @@ mod tests {
         }
     }
 
-    fn sine(_rate: f64) -> Box<dyn Voice> {
+    fn sine() -> Box<dyn Voice> {
         Box::new(Probe {
             hz: SINE_HZ,
             accent: 0.0,
@@ -360,7 +381,7 @@ mod tests {
         })
     }
 
-    fn dc(_rate: f64) -> Box<dyn Voice> {
+    fn dc() -> Box<dyn Voice> {
         Box::new(Probe {
             hz: 0.0,
             accent: 0.0,

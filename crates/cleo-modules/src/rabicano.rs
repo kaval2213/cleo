@@ -1,15 +1,16 @@
 //! Rabicano: a drum machine of ten circuit lines, each a model of an analog drum machine's voice
 //! from its service notes' voicing board: diodes by Shockley's law and transistors by
-//! Ebers–Moll, each solved by Newton's method per step, capacitors by implicit Euler.
+//! Ebers–Moll, each solved by Newton's method per step, capacitors by implicit Euler, the
+//! linear filters on the noise by the trapezoidal rule.
 
-use crate::circuit::{CircuitLine, CircuitMachine, FITTED_RATE, Voice};
+use crate::circuit::{CircuitLine, CircuitMachine, Voice};
 use crate::drum_line::{Choke, Hits, Kit, line_names, line_param_ids, line_params};
 use crate::{Line, LineState, PATTERNS, Pattern, State};
-use cleo_dsp::Noise;
 use cleo_dsp::math::exp;
 use cleo_module::{Kind, Module, ModuleType, ParamDesc, Setup};
 use serde::{Deserialize, Serialize};
 use std::any::Any;
+use std::f64::consts::LN_2;
 
 pub(crate) static RABICANO: ModuleType = ModuleType {
     id: "rabicano",
@@ -84,16 +85,19 @@ fn choke(id: &str) -> Option<Choke> {
 /// The line's voice with its accent volts at levels 1–4 and its gain `G` in dB on the voice's
 /// volts.
 fn circuit_line(id: &str) -> CircuitLine {
-    let line = |voice: fn(f64) -> Box<dyn Voice>, accents, gain_db: f64| CircuitLine {
+    let line = |voice: fn() -> Box<dyn Voice>, accents, gain_db: f64| CircuitLine {
         voice,
         accents,
         gain: 10.0_f64.powf(gain_db / 20.0),
         choke: choke(id),
     };
     match id {
-        "bass" => line(|rate| Box::new(Bass::new(rate)), BASS_ACCENTS, -5.7),
-        // shortcut: the lines but the Bass are silent until their voices' steps.
-        _ => line(|_| Box::new(Silent), BASS_ACCENTS, 0.0),
+        "bass" => line(|| Box::new(Bass::new()), BASS_ACCENTS, -4.9),
+        "snare" => line(|| Box::new(Snare::new()), BASS_ACCENTS, -26.7),
+        "tom-low" => line(|| Box::new(Tom::new(&TOM_LOW)), BASS_ACCENTS, -22.0),
+        "tom-high" => line(|| Box::new(Tom::new(&TOM_HIGH)), BASS_ACCENTS, -13.5),
+        // shortcut: the clap, rim shot, hats and cymbals are silent until their voices' steps.
+        _ => line(|| Box::new(Silent), BASS_ACCENTS, 0.0),
     }
 }
 
@@ -106,7 +110,7 @@ struct Silent;
 impl Voice for Silent {
     fn start(&mut self, _accent: f64, _dt: f64) {}
 
-    fn tick(&mut self) -> f64 {
+    fn tick(&mut self, _noise: f64) -> f64 {
         0.0
     }
 }
@@ -118,6 +122,12 @@ const DIODE_N: f64 = 1.752;
 /// The 2SC2603 at hFE class F.
 const BJT_IS: f64 = 1e-14;
 const BETA_F: f64 = 400.0;
+/// Unsettled by the scan, fitted on the Bass and taken by every voice: the VCA transistors'
+/// reverse beta, the VCOs' turning threshold.
+const BETA_R: f64 = 32.7;
+const THRESHOLD: f64 = 4.53;
+/// The CPU's TRIG pulse.
+const TRIGGER_S: f64 = 2e-3;
 
 /// The root of `f` (its value and slope) from `x`, each step at most `max_step`, until a step
 /// is under `tolerance` or after 60.
@@ -140,16 +150,26 @@ fn diode(v: f64) -> (f64, f64) {
 }
 
 /// The current through a diode in series with `r` for a drop `v` across both, and its slope.
+/// Solved on the diode's voltage from above the root, where the diode alone would carry `v / r`:
+/// the residual is convex and rising there, so Newton falls onto the root without overshooting.
 fn diode_resistor(v: f64, r: f64) -> (f64, f64) {
     if v <= 0.0 {
         return diode(v);
     }
-    let i = newton((v / r).min(1e-2) * 0.5, 1e-15, f64::INFINITY, |i| {
-        let (d, slope) = diode(v - i * r);
-        (i - d, 1.0 + slope * r)
-    });
-    let slope = diode(v - i * r).1;
-    (i, slope / (1.0 + slope * r))
+    // ln(1 + v / (r I_S)) bounded above by its binary exponent's bits: no libm, the same bits
+    // everywhere.
+    let octaves = ((1.0 + v / (r * DIODE_IS)).to_bits() >> 52) as f64 - 1022.0;
+    let mut vd = v.min(DIODE_N * VT * LN_2 * octaves);
+    for _ in 0..60 {
+        let (d, slope) = diode(vd);
+        let step = (d - (v - vd) / r) / (slope + 1.0 / r);
+        vd -= step;
+        if step < 1e-13 {
+            break;
+        }
+    }
+    let slope = diode(vd).1;
+    ((v - vd) / r, slope / (1.0 + slope * r))
 }
 
 /// A capacitor at `vc` one step `dt` on, charged from `source` through a diode and `r`,
@@ -173,50 +193,160 @@ fn antiparallel_clamp(v_in: f64, r_in: f64, r_load: f64, v_last: f64) -> f64 {
     })
 }
 
-/// The 909's VCA transistor: its base fed from `v_envelope` through 470k, its emitter on a 47 Ω
-/// node carrying the signal (millivolts), its collector at an op amp's virtual ground, so `V_ce`
-/// is about 0 and the collector current about `−I_b (1 + β_R v / V_T)`: the signal times the
-/// envelope, plus the envelope itself. The collector current and the base's volts.
-fn saturated_vca(v_envelope: f64, v_emitter: f64, vb_last: f64, beta_r: f64) -> (f64, f64) {
-    const R_BASE: f64 = 470e3;
+/// The 909's VCA transistor: its base fed from `v_envelope` through `r_base`, its emitter on a
+/// 47 Ω node carrying the signal (millivolts), its collector at an op amp's virtual ground, so
+/// `V_ce` is about 0 and the collector current about `−I_b (1 + β_R v / V_T)`: the signal times
+/// the envelope, plus the envelope itself. The collector current and the base's volts.
+fn saturated_vca(v_envelope: f64, v_emitter: f64, vb_last: f64, r_base: f64) -> (f64, f64) {
     // An exponential junction: steps damped to 4 V_T.
     let vb = newton(vb_last, 1e-12, 4.0 * VT, |vb| {
         let forward = exp(((vb - v_emitter) / VT).min(80.0));
         let reverse = exp((vb / VT).min(80.0));
-        let ib = BJT_IS * ((forward - 1.0) / BETA_F + (reverse - 1.0) / beta_r);
-        let slope = BJT_IS * (forward / BETA_F + reverse / beta_r) / VT;
-        (ib - (v_envelope - vb) / R_BASE, slope + 1.0 / R_BASE)
+        let ib = BJT_IS * ((forward - 1.0) / BETA_F + (reverse - 1.0) / BETA_R);
+        let slope = BJT_IS * (forward / BETA_F + reverse / BETA_R) / VT;
+        (ib - (v_envelope - vb) / r_base, slope + 1.0 / r_base)
     });
     let forward = exp((vb - v_emitter) / VT);
     let reverse = exp(vb / VT);
-    let ic = BJT_IS * (forward - reverse) - BJT_IS / beta_r * (reverse - 1.0);
+    let ic = BJT_IS * (forward - reverse) - BJT_IS / BETA_R * (reverse - 1.0);
     (ic, vb)
+}
+
+/// A capacitor at `vc` one step `dt` on, charged from `source` through a diode and `r_source`,
+/// discharged through `loads` (each a conductance and its far end's volts); Newton only while
+/// the diode conducts.
+fn envelope(vc: f64, source: f64, c: f64, dt: f64, r_source: f64, loads: &[(f64, f64)]) -> f64 {
+    let g: f64 = loads.iter().map(|load| load.0).sum();
+    let far: f64 = loads.iter().map(|load| load.0 * load.1).sum();
+    if source - vc > 0.3 {
+        return charge(vc, source, r_source, c, dt, |v| (g * v - far, g));
+    }
+    (c * vc / dt + far) / (c / dt + g)
+}
+
+/// The envelopes' usual charging resistance, the diode's own.
+const R_DIODE: f64 = 100.0;
+
+/// An analog section `b(s) / a(s)` (coefficients of `s²`, `s`, 1) by the bilinear transform at
+/// a step, the trapezoidal rule on its capacitors.
+struct Section {
+    b: [f64; 3],
+    a: [f64; 3],
+    x: [f64; 2],
+    y: [f64; 2],
+}
+
+/// An analog section's numerator and denominator.
+type Analog = ([f64; 3], [f64; 3]);
+
+impl Section {
+    fn new((b, a): Analog, dt: f64) -> Self {
+        let k = 2.0 / dt;
+        let z = |c: [f64; 3]| {
+            [
+                c[0] * k * k + c[1] * k + c[2],
+                2.0 * (c[2] - c[0] * k * k),
+                c[0] * k * k - c[1] * k + c[2],
+            ]
+        };
+        Self {
+            b: z(b),
+            a: z(a),
+            x: [0.0; 2],
+            y: [0.0; 2],
+        }
+    }
+
+    fn tick(&mut self, x: f64) -> f64 {
+        let [b, a] = [self.b, self.a];
+        let y =
+            (b[0] * x + b[1] * self.x[0] + b[2] * self.x[1] - a[1] * self.y[0] - a[2] * self.y[1])
+                / a[0];
+        (self.x, self.y) = ([x, self.x[0]], [y, self.y[0]]);
+        y
+    }
+}
+
+/// A unity-gain Sallen–Key low pass of `r1`, `r2`, the capacitor to the output and the one to
+/// ground.
+const fn sallen_key_lowpass(r1: f64, r2: f64, c_feedback: f64, c_ground: f64) -> Analog {
+    (
+        [0.0, 0.0, 1.0],
+        [r1 * r2 * c_feedback * c_ground, c_ground * (r1 + r2), 1.0],
+    )
+}
+
+/// A unity-gain Sallen–Key high pass of `c1`, `c2`, the resistor to the output and the one to
+/// ground.
+const fn sallen_key_highpass(r_feedback: f64, r_ground: f64, c1: f64, c2: f64) -> Analog {
+    (
+        [1.0, 0.0, 0.0],
+        [
+            1.0,
+            (c1 + c2) / (c1 * c2 * r_ground),
+            1.0 / (c1 * c2 * r_feedback * r_ground),
+        ],
+    )
+}
+
+const fn rc_highpass(rc: f64) -> Analog {
+    ([0.0, rc, 0.0], [0.0, rc, 1.0])
+}
+
+const fn rc_lowpass(rc: f64) -> Analog {
+    ([0.0, 0.0, 1.0], [0.0, rc, 1.0])
+}
+
+/// The snare's and toms' VCO: a comparator with hysteresis, a 4069 inverter powered from VDD and
+/// VSS, an integrator of 47k and `c`. The triangle falls at `VDD / (47k c)` and rises at
+/// `|VSS| / (47k c)` between ±the threshold; held at 0, falling, while TRIG resets it.
+struct Vco {
+    c: f64,
+    triangle: f64,
+    direction: f64,
+}
+
+impl Vco {
+    const fn new(c: f64) -> Self {
+        Self {
+            c,
+            triangle: 0.0,
+            direction: -1.0,
+        }
+    }
+
+    fn step(&mut self, vdd: f64, vss: f64, dt: f64, reset: bool) -> f64 {
+        if reset {
+            (self.triangle, self.direction) = (0.0, -1.0);
+            return 0.0;
+        }
+        let supply = if self.direction < 0.0 { vdd } else { -vss };
+        let rate = supply / (47e3 * self.c);
+        self.triangle += self.direction * rate * dt;
+        if self.triangle > THRESHOLD {
+            (self.triangle, self.direction) = (2.0 * THRESHOLD - self.triangle, -1.0);
+        } else if self.triangle < -THRESHOLD {
+            (self.triangle, self.direction) = (-2.0 * THRESHOLD - self.triangle, 1.0);
+        }
+        self.triangle
+    }
 }
 
 /// Node E per level 1–4: the manual's unaccented third of the amplitude to the fit.
 const BASS_ACCENTS: [f64; 4] = [8.0, 10.2167, 12.4333, 14.65];
-/// The CPU's TRIG pulse.
-const TRIGGER_S: f64 = 2e-3;
 /// The panel's Tune (VR2), Decay (VR5) and Attack (VR3) as fitted to the reference sample.
-const BASS_TUNE: f64 = 100e3;
-const BASS_DECAY: f64 = 350e3;
-const BASS_ATTACK: f64 = 337.5;
-/// Unsettled by the scan, fitted: Q12's and Q6's reverse beta, ENV1's and ENV2's sources as
-/// shares of E, `IC13b`'s turning threshold.
-const BASS_BETA_R: f64 = 32.7;
-const BASS_ENV1: f64 = 0.2;
-const BASS_ENV2: f64 = 0.148;
-const BASS_THRESHOLD: f64 = 4.53;
-const BASS_SEED: u32 = 2463534242;
-/// The noise generator's swing at the fitted rate.
+const BASS_TUNE: f64 = 98e3;
+const BASS_DECAY: f64 = 363.6e3;
+const BASS_ATTACK: f64 = 497.1;
+/// Unsettled by the scan, fitted: ENV1's and ENV2's sources as shares of E.
+const BASS_ENV1: f64 = 0.188;
+const BASS_ENV2: f64 = 0.218;
+/// The noise generator's swing at this voice.
 const BASS_NOISE_V: f64 = 2.1;
 
 /// The TR-909's bass drum (Roland, TR-909 service notes, 1984, the voicing board, p. 11), at
 /// `IC11a`'s output in volts with Level (VR4) at 100k.
 struct Bass {
-    /// The noise's swing, white at the circuit's rate, so its level in the audio band is the
-    /// fitted rate's.
-    noise_volts: f64,
     tune: f64,
     accent: f64,
     dt: f64,
@@ -238,13 +368,11 @@ struct Bass {
     shaped: f64,
     vb12: f64,
     vb6: f64,
-    noise: Noise,
 }
 
 impl Bass {
-    fn new(rate: f64) -> Self {
+    fn new() -> Self {
         Self {
-            noise_volts: BASS_NOISE_V * (rate / FITTED_RATE).sqrt(),
             tune: BASS_TUNE,
             accent: 0.0,
             dt: 0.0,
@@ -265,7 +393,6 @@ impl Bass {
             shaped: 0.0,
             vb12: 0.0,
             vb6: 0.0,
-            noise: Noise::new(BASS_SEED),
         }
     }
 }
@@ -275,13 +402,12 @@ impl Voice for Bass {
         *self = Self {
             accent,
             dt,
-            noise_volts: self.noise_volts,
             tune: self.tune,
-            ..Self::new(FITTED_RATE)
+            ..Self::new()
         };
     }
 
-    fn tick(&mut self) -> f64 {
+    fn tick(&mut self, noise: f64) -> f64 {
         let dt = self.dt;
         // Node E, Q2's emitter, during TRIG (p. 5).
         let e = if f64::from(self.steps) * dt < TRIGGER_S {
@@ -324,10 +450,10 @@ impl Voice for Bass {
         // integrates it into R59 47k and C14 33n, IC13b turns at the threshold.
         let control = 150.0 / 330.0 * self.c9 + 1.5;
         self.triangle += self.direction * control / (47e3 * 0.033e-6) * dt;
-        if self.triangle > BASS_THRESHOLD {
-            (self.triangle, self.direction) = (2.0 * BASS_THRESHOLD - self.triangle, -1.0);
-        } else if self.triangle < -BASS_THRESHOLD {
-            (self.triangle, self.direction) = (-2.0 * BASS_THRESHOLD - self.triangle, 1.0);
+        if self.triangle > THRESHOLD {
+            (self.triangle, self.direction) = (2.0 * THRESHOLD - self.triangle, -1.0);
+        } else if self.triangle < -THRESHOLD {
+            (self.triangle, self.direction) = (-2.0 * THRESHOLD - self.triangle, 1.0);
         }
         // The sine shaper: R52 10k into D10, D11; R53 2.2k and R43 47 to Q12's emitter.
         self.shaped = antiparallel_clamp(self.triangle, 10e3, 2247.0, self.shaped);
@@ -348,7 +474,7 @@ impl Voice for Bass {
         self.y = (self.p - 0.6).max(0.0);
         // The noise: the shift registers (white here) through C15, R46 4.7k, C13 0.1µ, R45 4.7k
         // into node N.
-        let noise = self.noise_volts * f64::from(self.noise.next().expect("endless"));
+        let noise = BASS_NOISE_V * noise;
         self.c13 += dt * ((noise - self.c13) / 4.7e3 - self.c13 / (4.7e3 + 330.0)) / 0.1e-6;
         // Node N: the pulse through C11 0.47µ and R44 22k, the noise, R56 330 to ground; Attack
         // and R55 47 to Q6's emitter.
@@ -356,12 +482,357 @@ impl Voice for Bass {
         self.c11 += dt * i11 / 0.47e-6;
         let n = (i11 + self.c13 / 4.7e3) / (1.0 / 330.0 + 1.0 / (BASS_ATTACK + 47.0) + 1.0 / 4.7e3);
         let emitter12 = self.shaped * 47.0 / 2247.0;
-        let (ic12, vb12) = saturated_vca(self.c8, emitter12, self.vb12, BASS_BETA_R);
+        let (ic12, vb12) = saturated_vca(self.c8, emitter12, self.vb12, 470e3);
         let emitter6 = n * 47.0 / (BASS_ATTACK + 47.0);
-        let (ic6, vb6) = saturated_vca(self.c12, emitter6, self.vb6, BASS_BETA_R);
+        let (ic6, vb6) = saturated_vca(self.c12, emitter6, self.vb6, 470e3);
         (self.vb12, self.vb6) = (vb12, vb6);
         // IC11a with Level (VR4) at 100k.
         100e3 * (ic12 + ic6)
+    }
+}
+
+/// The panel's Tune (VR6) as the volts it gives IC35 at rest, Tone (VR7) and Snappy (VR9) as
+/// resistances, fitted to the reference sample.
+const SNARE_TUNE: f64 = 1.966;
+const SNARE_TONE: f64 = 291e3;
+const SNARE_SNAPPY: f64 = 7.18e3;
+/// Unsettled by the scan, fitted: node G's fall after TRIG, the noise's swing at this voice.
+const SNARE_GATE_S: f64 = 31.9e-3;
+const SNARE_NOISE_V: f64 = 11.32;
+/// VCO-1's and VCO-2's capacitors, C69 and C71.
+const SNARE_VCOS: [f64; 2] = [0.01e-6, 0.0068e-6];
+/// The noise's filters: C85 0.015µ into R286 10k + R302 220k (with R285 3.3k), `IC40a`'s low pass
+/// (R301, R300 22k, C81 3.3n, C84 220p), `IC39a`'s high pass to the snappy (C76, C75 2.2n, R276
+/// 6.8k, R277 47k), C80 0.022µ into R299 4.7k + R298 47 to the tone.
+const SNARE_INPUT: Analog = rc_highpass(222e3 * 0.015e-6);
+const SNARE_LOWPASS: Analog = sallen_key_lowpass(22e3, 22e3, 3.3e-9, 220e-12);
+const SNARE_HIGHPASS: Analog = sallen_key_highpass(6.8e3, 47e3, 2.2e-9, 2.2e-9);
+const SNARE_TONE_INPUT: Analog = rc_highpass(4747.0 * 0.022e-6);
+
+/// The TR-909's snare drum (Roland, TR-909 service notes, 1984, the voicing board, p. 11; its
+/// description p. 6), at `IC40b`'s output in volts with Level (VR8) at 50k.
+struct Snare {
+    accent: f64,
+    dt: f64,
+    steps: u32,
+    input: Section,
+    lowpass: Section,
+    highpass: Section,
+    tone_input: Section,
+    vcos: [Vco; 2],
+    c66: f64,
+    c67: f64,
+    c73: f64,
+    c82: f64,
+    c83: f64,
+    x70: f64,
+    x79: f64,
+    shaped: [f64; 2],
+    vb47: f64,
+    vb48: f64,
+    vb50: f64,
+    vb51: f64,
+}
+
+impl Snare {
+    fn new() -> Self {
+        Self::at_rest(0.0, 1.0)
+    }
+
+    fn at_rest(accent: f64, dt: f64) -> Self {
+        Self {
+            accent,
+            dt,
+            steps: 0,
+            input: Section::new(SNARE_INPUT, dt),
+            lowpass: Section::new(SNARE_LOWPASS, dt),
+            highpass: Section::new(SNARE_HIGHPASS, dt),
+            tone_input: Section::new(SNARE_TONE_INPUT, dt),
+            vcos: SNARE_VCOS.map(Vco::new),
+            c66: 0.0,
+            c67: 0.0,
+            c73: 0.0,
+            c82: 0.0,
+            c83: 0.0,
+            x70: 0.0,
+            x79: 0.0,
+            shaped: [0.0; 2],
+            vb47: 0.0,
+            vb48: 0.0,
+            vb50: 0.0,
+            vb51: 0.0,
+        }
+    }
+}
+
+impl Voice for Snare {
+    fn start(&mut self, accent: f64, dt: f64) {
+        *self = Self::at_rest(accent, dt);
+    }
+
+    fn tick(&mut self, noise: f64) -> f64 {
+        let dt = self.dt;
+        let time = f64::from(self.steps) * dt;
+        let trigger = time < TRIGGER_S;
+        self.steps = self.steps.saturating_add(1);
+        // Node G, Q41's emitter: the accent gated by TRIG (IC34b's ×3.13), held by C68 after it.
+        let g = if trigger {
+            self.accent - 0.6
+        } else {
+            (self.accent - 0.6) * exp(-(time - TRIGGER_S) / SNARE_GATE_S)
+        };
+        let noise = self.input.tick(SNARE_NOISE_V * noise * 3.3 / 13.3);
+        let low = self.lowpass.tick(noise);
+        let snappy_in = self.highpass.tick(low) * 47.0 / 2247.0;
+        let tone_in = self.tone_input.tick(low) * 47.0 / 4747.0;
+        // ENV1, the VCOs' supply: Q40's pulse through D56 and R247 47k into C66 0.01µ; IC35a reads
+        // R249 100k from Tune and R248 470k from C66, IC35b mirrors it: VDD, VSS = −VDD.
+        let source = if trigger { 14.4 } else { 0.0 };
+        let supply_load = [(1.0 / 570e3, SNARE_TUNE)];
+        self.c66 = envelope(self.c66, source, 0.01e-6, dt, 47e3, &supply_load);
+        let vdd = (SNARE_TUNE / 100e3 + self.c66 / 470e3) / (1.0 / 100e3 + 1.0 / 470e3);
+        // The VCOs and their shapers: R283 10k, D65, D66, R288 1.5k, R289 47; R305 10k, D69,
+        // D70, R304 2.2k, R303 47.
+        let triangle = self.vcos[0].step(vdd, -vdd, dt, trigger);
+        self.shaped[0] = antiparallel_clamp(triangle, 10e3, 1547.0, self.shaped[0]);
+        let triangle = self.vcos[1].step(vdd, -vdd, dt, trigger);
+        self.shaped[1] = antiparallel_clamp(triangle, 10e3, 2247.0, self.shaped[1]);
+        // ENV3: D68 into C83 0.1µ, R291 220k into C70 4.7n (Q46 clamps it during TRIG), R290
+        // 22k into Q50's base.
+        self.c83 = envelope(self.c83, g, 0.1e-6, dt, R_DIODE, &[(1.0 / 220e3, self.x70)]);
+        self.x70 = if trigger {
+            0.0
+        } else {
+            (4.7e-9 * self.x70 / dt + self.c83 / 220e3 + self.vb50 / 22e3)
+                / (4.7e-9 / dt + 1.0 / 220e3 + 1.0 / 22e3)
+        };
+        // ENV2: D67 into C82 0.047µ, R295 220k into C79 0.01µ (Q49 clamps it), R293 220k into
+        // Q51's base.
+        self.c82 = envelope(
+            self.c82,
+            g,
+            0.047e-6,
+            dt,
+            R_DIODE,
+            &[(1.0 / 220e3, self.x79)],
+        );
+        self.x79 = if trigger {
+            0.0
+        } else {
+            (0.01e-6 * self.x79 / dt + self.c82 / 220e3 + self.vb51 / 220e3)
+                / (0.01e-6 / dt + 2.0 / 220e3)
+        };
+        // ENV5, the snappy: D64 into C73 470p (Q43 clamps it), R280 220k into Q47's base.
+        self.c73 = if trigger {
+            0.0
+        } else {
+            envelope(
+                self.c73,
+                g,
+                470e-12,
+                dt,
+                R_DIODE,
+                &[(1.0 / 220e3, self.vb47)],
+            )
+        };
+        // ENV4, the tone: Q42 and D60 pass the accent into C67 0.47µ while G is high; out
+        // through Tone and R254 100k to IC34a and R297 220k into Q48's base.
+        let tone_loads = [(1.0 / (100e3 + SNARE_TONE), 0.0), (1.0 / 220e3, self.vb48)];
+        self.c67 = envelope(self.c67, g - 0.6, 0.47e-6, dt, R_DIODE, &tone_loads);
+        let emitter50 = self.shaped[0] * 47.0 / 1547.0;
+        let (ic50, vb50) = saturated_vca(self.x70, emitter50, self.vb50, 22e3);
+        let emitter51 = self.shaped[1] * 47.0 / 2247.0;
+        let (ic51, vb51) = saturated_vca(self.x79, emitter51, self.vb51, 220e3);
+        let (ic47, vb47) = saturated_vca(self.c73, snappy_in, self.vb47, 220e3);
+        let (ic48, vb48) = saturated_vca(self.c67, tone_in, self.vb48, 220e3);
+        (self.vb47, self.vb48, self.vb50, self.vb51) = (vb47, vb48, vb50, vb51);
+        // IC39b turns Q47's current into volts across Snappy, R294 47k brings them to IC40b.
+        50e3 * (ic48 + ic50 + ic51 - SNARE_SNAPPY * ic47 / 47e3)
+    }
+}
+
+/// A tom's parts and its panel as fitted to its reference sample.
+struct TomParts {
+    /// VCO-1's, VCO-2's and VCO-3's capacitors.
+    vcos: [f64; 3],
+    /// ENV1's capacitor, ENV2's two, ENV3's.
+    env1: f64,
+    env2: [f64; 2],
+    env3: f64,
+    /// Tune as the volts `IC14a` gives VDD, Decay as a resistance.
+    tune: f64,
+    decay: f64,
+    /// Unsettled by the scan, fitted: the toms' gated accent line as a share of E, the noise's
+    /// swing at this tom.
+    share: f64,
+    noise: f64,
+}
+
+/// C18, C19, C20; C22; C21, C23; C25.
+const TOM_LOW: TomParts = TomParts {
+    vcos: [0.022e-6, 0.033e-6, 0.012e-6],
+    env1: 0.22e-6,
+    env2: [0.68e-6, 0.68e-6],
+    env3: 0.056e-6,
+    tune: 1.7,
+    decay: 89.2e3,
+    share: 0.648,
+    noise: 8.0,
+};
+
+/// C97, C102, C103; C99; C98, C100; C106.
+const TOM_HIGH: TomParts = TomParts {
+    vcos: [0.015e-6, 0.022e-6, 0.0082e-6],
+    env1: 0.15e-6,
+    env2: [0.47e-6, 0.47e-6],
+    env3: 0.047e-6,
+    tune: 2.196,
+    decay: 482.5e3,
+    share: 0.37,
+    noise: 9.17,
+};
+
+/// The tom noise: R190 22k and C161 4.7n, `IC27b`'s high pass (C51, C52 4.7n, R191 10k, R192
+/// 220k); C53 0.047µ into R195 1k + R199 47 to Q33's emitter.
+const TOM_INPUT: Analog = rc_lowpass(22e3 * 4.7e-9);
+const TOM_HIGHPASS: Analog = sallen_key_highpass(10e3, 220e3, 4.7e-9, 4.7e-9);
+const TOM_NOISE_INPUT: Analog = rc_highpass(1047.0 * 0.047e-6);
+
+/// The TR-909's low or high tom with its tom noise (Roland, TR-909 service notes, 1984, the
+/// voicing board, p. 11), at `IC18a`'s (`IC45a`'s) output in volts with Level (VR12, VR18) at 50k.
+struct Tom {
+    parts: &'static TomParts,
+    accent: f64,
+    dt: f64,
+    steps: u32,
+    input: Section,
+    highpass: Section,
+    noise_input: Section,
+    vcos: [Vco; 3],
+    c16: f64,
+    c17: f64,
+    c21: f64,
+    c22: f64,
+    c23: f64,
+    c25: f64,
+    c54: f64,
+    shaped: [f64; 3],
+    vb19: f64,
+    vb20: f64,
+    vb21: f64,
+    vb33: f64,
+}
+
+impl Tom {
+    fn new(parts: &'static TomParts) -> Self {
+        Self::at_rest(parts, 0.0, 1.0)
+    }
+
+    fn at_rest(parts: &'static TomParts, accent: f64, dt: f64) -> Self {
+        Self {
+            parts,
+            accent,
+            dt,
+            steps: 0,
+            input: Section::new(TOM_INPUT, dt),
+            highpass: Section::new(TOM_HIGHPASS, dt),
+            noise_input: Section::new(TOM_NOISE_INPUT, dt),
+            vcos: parts.vcos.map(Vco::new),
+            c16: 0.0,
+            c17: 0.0,
+            c21: 0.0,
+            c22: 0.0,
+            c23: 0.0,
+            c25: 0.0,
+            c54: 0.0,
+            shaped: [0.0; 3],
+            vb19: 0.0,
+            vb20: 0.0,
+            vb21: 0.0,
+            vb33: 0.0,
+        }
+    }
+}
+
+impl Voice for Tom {
+    fn start(&mut self, accent: f64, dt: f64) {
+        *self = Self::at_rest(self.parts, accent, dt);
+    }
+
+    fn tick(&mut self, noise: f64) -> f64 {
+        let (parts, dt) = (self.parts, self.dt);
+        let trigger = f64::from(self.steps) * dt < TRIGGER_S;
+        self.steps = self.steps.saturating_add(1);
+        // The toms' gated accent line (Q16, Q17).
+        let e = if trigger {
+            parts.share * self.accent
+        } else {
+            0.0
+        };
+        // The pitch: C16 0.1µ through R60 2.2M and C17 0.047µ through R61 470k into IC14b with
+        // R66 100k from VDD and R64 100k: VDD = Tune, VSS = −(VDD + C16 / 22 + C17 / 4.7).
+        self.c16 = envelope(self.c16, e, 0.1e-6, dt, R_DIODE, &[(1.0 / 2.2e6, 0.0)]);
+        self.c17 = envelope(self.c17, e, 0.047e-6, dt, R_DIODE, &[(1.0 / 470e3, 0.0)]);
+        let vss = -(parts.tune + self.c16 * 100.0 / 2200.0 + self.c17 * 100.0 / 470.0);
+        // The tom noise's VCA: D26 into C54 0.0047µ (R198 100k to Q34 during TRIG), R200 100k
+        // into Q33's base; R194 100k past Q33 into IC27a (R193 22k).
+        let noise = self.highpass.tick(self.input.tick(parts.noise * noise));
+        let noise_in = self.noise_input.tick(noise) * 47.0 / 1047.0;
+        let base = (1.0 / 100e3, self.vb33);
+        let held: &[(f64, f64)] = if trigger {
+            &[base, (1.0 / 100e3, 0.0)]
+        } else {
+            &[base]
+        };
+        self.c54 = envelope(self.c54, e, 0.0047e-6, dt, R_DIODE, held);
+        let (ic33, vb33) = saturated_vca(self.c54, noise_in, self.vb33, 100e3);
+        self.vb33 = vb33;
+        let tom_noise = 22e3 * ic33 - 0.22 * noise;
+        // The VCOs and their shapers (10k, two diodes, 2.2k, 47); VCO-3's emitter node also
+        // takes the tom noise through R114 22k.
+        for (vco, shaped) in self.vcos.iter_mut().zip(&mut self.shaped) {
+            let triangle = vco.step(parts.tune, vss, dt, trigger);
+            *shaped = antiparallel_clamp(triangle, 10e3, 2247.0, *shaped);
+        }
+        let emitter21 =
+            (self.shaped[2] / 2200.0 + tom_noise / 22e3) / (1.0 / 2200.0 + 1.0 / 22e3 + 1.0 / 47.0);
+        // ENV1: D24 into C22, R107 470k into Q19's base. ENV2: D19 into C21, out through Decay
+        // and R111 56k, and R100 100k into C23, which feeds Q20's base (R109 220k) and Q19's
+        // (R108 220k). ENV3: D25 into C25, R110 470k into Q21's base.
+        self.c22 = envelope(
+            self.c22,
+            e,
+            parts.env1,
+            dt,
+            R_DIODE,
+            &[(1.0 / 470e3, self.vb19)],
+        );
+        let env2_loads = [(1.0 / (parts.decay + 56e3), 0.0), (1.0 / 100e3, self.c23)];
+        self.c21 = envelope(self.c21, e, parts.env2[0], dt, R_DIODE, &env2_loads);
+        let swell_loads = [
+            (1.0 / 100e3, self.c21),
+            (1.0 / 220e3, self.vb20),
+            (1.0 / 220e3, self.vb19),
+        ];
+        self.c23 = envelope(self.c23, 0.0, parts.env2[1], dt, R_DIODE, &swell_loads);
+        self.c25 = envelope(
+            self.c25,
+            e,
+            parts.env3,
+            dt,
+            R_DIODE,
+            &[(1.0 / 470e3, self.vb21)],
+        );
+        // Q19's base sees C22 through R107 and C23 through R108: their Thévenin source.
+        let r19 = 1.0 / (1.0 / 470e3 + 1.0 / 220e3);
+        let env19 = (self.c22 / 470e3 + self.c23 / 220e3) / (1.0 / 470e3 + 1.0 / 220e3);
+        let emitter19 = self.shaped[0] * 47.0 / 2247.0;
+        let (ic19, vb19) = saturated_vca(env19, emitter19, self.vb19, r19);
+        let emitter20 = self.shaped[1] * 47.0 / 2247.0;
+        let (ic20, vb20) = saturated_vca(self.c23, emitter20, self.vb20, 220e3);
+        let (ic21, vb21) = saturated_vca(self.c25, emitter21, self.vb21, 470e3);
+        (self.vb19, self.vb20, self.vb21) = (vb19, vb20, vb21);
+        50e3 * (ic19 + ic20 + ic21)
     }
 }
 
@@ -448,27 +919,48 @@ impl State for RabicanoState {
 mod tests {
     use super::*;
     use crate::ModuleState;
-    use crate::circuit::factor_log2;
+    use crate::circuit::{FITTED_RATE, factor_log2};
     use crate::drum_line::{DECAY, PITCH};
     use crate::test_events::{BLOCK, process, step};
-    use cleo_dsp::test_util::{RATES, period_frequency, silent_from};
+    use cleo_dsp::Noise;
+    use cleo_dsp::test_util::{LEFT_SEED, RATES, period_frequency, silent_from};
     use cleo_module::EventKind;
+    use std::f64::consts::TAU;
 
     /// The rate a circuit runs at for `fs`.
     fn circuit_rate(fs: f64) -> f64 {
         fs * f64::from(1 << factor_log2(fs))
     }
 
-    /// The Bass at `fs`'s circuit rate, transposed by `rho`, for `len` steps: each step's
-    /// output, triangle and C9.
-    fn bass(fs: f64, accent: f64, rho: f64, tune: f64, len: usize) -> Vec<[f64; 3]> {
+    /// `voice` hit at `accent` at `fs`'s circuit rate, transposed by `rho`, for `seconds` of
+    /// steps fed the machine's noise: `read` of the voice and its output after each step.
+    fn run<V: Voice + ?Sized, T>(
+        voice: &mut V,
+        fs: f64,
+        accent: f64,
+        rho: f64,
+        seconds: f64,
+        mut read: impl FnMut(&V, f64) -> T,
+    ) -> Vec<T> {
         let rate = circuit_rate(fs);
-        let mut bass = Bass::new(rate);
-        bass.tune = tune;
-        bass.start(accent, rho / rate);
-        (0..len)
-            .map(|_| [bass.tick(), bass.triangle, bass.c9])
+        let scale = (rate / FITTED_RATE).sqrt();
+        let mut noise = Noise::new(LEFT_SEED);
+        voice.start(accent, rho / rate);
+        (0..(seconds * rate) as usize)
+            .map(|_| {
+                let y = voice.tick(scale * f64::from(noise.next().unwrap()));
+                read(voice, y)
+            })
             .collect()
+    }
+
+    /// The Bass at `fs`'s circuit rate, transposed by `rho`: each step's output, triangle and C9.
+    fn bass(fs: f64, accent: f64, rho: f64, tune: f64, seconds: f64) -> Vec<[f64; 3]> {
+        let mut bass = Bass::new();
+        bass.tune = tune;
+        run(&mut bass, fs, accent, rho, seconds, |bass, y| {
+            [y, bass.triangle, bass.c9]
+        })
     }
 
     /// The highest RMS over 50 ms.
@@ -506,12 +998,11 @@ mod tests {
 
     #[test]
     fn the_bass_rests_at_its_vcos_pitch() {
-        let rest_hz = 1.5 / (4.0 * 47e3 * 33e-9 * BASS_THRESHOLD);
+        let rest_hz = 1.5 / (4.0 * 47e3 * 33e-9 * THRESHOLD);
         for fs in RATES {
             let rate = circuit_rate(fs);
             for rho in [0.5, 1.0, 2.0] {
-                let len = (1.2 * rate) as usize;
-                let triangle: Vec<f32> = (bass(fs, BASS_ACCENTS[3], rho, BASS_TUNE, len).iter())
+                let triangle: Vec<f32> = (bass(fs, BASS_ACCENTS[3], rho, BASS_TUNE, 1.2).iter())
                     .skip((0.7 * rate) as usize)
                     .map(|step| step[1] as f32)
                     .collect();
@@ -529,7 +1020,7 @@ mod tests {
             for tune in [0.0, 100e3] {
                 let r = 1.0 / (1.0 / (22e3 + tune) + 1.0 / 330e3);
                 let tau = 0.33e-6 * r;
-                let steps = bass(fs, BASS_ACCENTS[3], 1.0, tune, (0.1 * rate) as usize);
+                let steps = bass(fs, BASS_ACCENTS[3], 1.0, tune, 0.1);
                 let from = (0.01 * rate) as usize;
                 let to = from + (tau * rate).round() as usize;
                 let measured = (to - from) as f64 / rate / (steps[from][2] / steps[to][2]).ln();
@@ -542,16 +1033,163 @@ mod tests {
     }
 
     #[test]
-    fn the_bass_at_level_4_is_9_2_db_over_level_1() {
+    fn the_bass_at_level_4_is_9_5_db_over_level_1() {
         for fs in RATES {
             let rate = circuit_rate(fs);
             let heard = |accent| {
-                let steps = bass(fs, accent, 1.0, BASS_TUNE, (0.3 * rate) as usize);
+                let steps = bass(fs, accent, 1.0, BASS_TUNE, 0.3);
                 let y: Vec<f64> = steps.iter().map(|step| step[0]).collect();
                 loudness(&y, rate)
             };
             let db = 20.0 * (heard(BASS_ACCENTS[3]) / heard(BASS_ACCENTS[0])).log10();
-            assert!((db - 9.2).abs() < 0.1, "{db} dB at {fs} Hz");
+            assert!((db - 9.5).abs() < 0.1, "{db} dB at {fs} Hz");
+        }
+    }
+
+    /// Each VCO of `voice` at level 4 from `settled` seconds for 0.5 s at `VDD / (4 · 47k · C ·
+    /// V_th)` within 1 cent.
+    fn assert_rest_pitch<V: Voice, const N: usize>(
+        name: &str,
+        mut voice: V,
+        capacitors: [f64; N],
+        vdd: f64,
+        settled: f64,
+        triangles: impl Fn(&V) -> [f64; N],
+    ) {
+        for fs in RATES {
+            let rate = circuit_rate(fs);
+            let steps = run(
+                &mut voice,
+                fs,
+                BASS_ACCENTS[3],
+                1.0,
+                settled + 0.5,
+                |voice, _| triangles(voice),
+            );
+            for (index, c) in capacitors.iter().enumerate() {
+                let triangle: Vec<f32> = (steps[(settled * rate) as usize..].iter())
+                    .map(|triangles| triangles[index] as f32)
+                    .collect();
+                let frequency = period_frequency(&triangle, rate).unwrap();
+                let rest_hz = vdd / (4.0 * 47e3 * c * THRESHOLD);
+                let cents = 1200.0 * (frequency / rest_hz).log2();
+                assert!(
+                    cents.abs() < 1.0,
+                    "{name} VCO-{} at {fs} Hz: {cents} cents",
+                    index + 1
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_snare_and_toms_rest_at_their_vcos_pitch() {
+        let snare = Snare::new();
+        assert_rest_pitch("snare", snare, SNARE_VCOS, SNARE_TUNE, 0.1, |snare| {
+            snare.vcos.each_ref().map(|vco| vco.triangle)
+        });
+        // C16 falls with 220 ms: 1.5 s leaves VSS 0.02 % off Tune.
+        for (name, parts) in [("low tom", &TOM_LOW), ("high tom", &TOM_HIGH)] {
+            assert_rest_pitch(name, Tom::new(parts), parts.vcos, parts.tune, 1.5, |tom| {
+                tom.vcos.each_ref().map(|vco| vco.triangle)
+            });
+        }
+    }
+
+    #[test]
+    fn the_snares_vco_supply_falls_in_5_7_ms() {
+        let tau = 0.01e-6 * 570e3;
+        for fs in RATES {
+            let rate = circuit_rate(fs);
+            let over_rest = run(
+                &mut Snare::new(),
+                fs,
+                BASS_ACCENTS[3],
+                1.0,
+                0.03,
+                |snare, _| snare.c66 - SNARE_TUNE,
+            );
+            let from = (0.005 * rate) as usize;
+            let to = from + (tau * rate).round() as usize;
+            let measured = (to - from) as f64 / rate / (over_rest[from] / over_rest[to]).ln();
+            assert!(
+                (measured / tau - 1.0).abs() < 0.01,
+                "{measured} s at {fs} Hz"
+            );
+        }
+    }
+
+    /// The toms' noise burst moves their levels' ratio by up to 0.5 dB with the noise's sequence:
+    /// heard as the machine plays them, the model's noise and decimated. At 96 kHz the burst is
+    /// another noise's, heard up to 48 kHz.
+    #[test]
+    fn the_snare_and_toms_level_4_over_level_1() {
+        for (line, wanted) in [(1, 6.5), (2, 10.9), (3, 9.7)] {
+            for fs in RATES {
+                let heard = |level| {
+                    let y = render(
+                        fs,
+                        line,
+                        level,
+                        PITCH.default,
+                        DECAY.max,
+                        (0.5 * fs) as usize,
+                    );
+                    loudness(&y.iter().map(|&x| f64::from(x)).collect::<Vec<_>>(), fs)
+                };
+                let db = 20.0 * (heard(4) / heard(1)).log10();
+                let tolerance = if fs > 48000.0 { 0.2 } else { 0.1 };
+                assert!(
+                    (db - wanted).abs() < tolerance,
+                    "line {line}: {db} dB at {fs} Hz"
+                );
+            }
+        }
+    }
+
+    /// `section`'s response at `hz` for `rate`.
+    fn response(section: &Section, hz: f64, rate: f64) -> (f64, f64) {
+        let w = TAU * hz / rate;
+        let at = |c: [f64; 3]| {
+            (
+                c[0] + c[1] * w.cos() + c[2] * (2.0 * w).cos(),
+                -(c[1] * w.sin() + c[2] * (2.0 * w).sin()),
+            )
+        };
+        let ((br, bi), (ar, ai)) = (at(section.b), at(section.a));
+        let norm = ar * ar + ai * ai;
+        ((br * ar + bi * ai) / norm, (bi * ar - br * ai) / norm)
+    }
+
+    #[test]
+    fn the_noise_filters_sit_at_their_corner_and_q() {
+        let filters = [
+            ("snare low pass", SNARE_LOWPASS, 8.5e3, 1.94),
+            ("snare high pass", SNARE_HIGHPASS, 4.05e3, 1.31),
+            ("tom high pass", TOM_HIGHPASS, 722.0, 2.35),
+        ];
+        for (name, analog, hz, q) in filters {
+            for fs in RATES {
+                let rate = circuit_rate(fs);
+                let section = Section::new(analog, 1.0 / rate);
+                // A two-pole low or high pass is 90° from its passband at its corner, its gain Q.
+                let (mut low, mut high) = (hz / 2.0, 2.0 * hz);
+                let below = response(&section, low, rate).0 < 0.0;
+                for _ in 0..60 {
+                    let middle = (low * high).sqrt();
+                    if (response(&section, middle, rate).0 < 0.0) == below {
+                        low = middle;
+                    } else {
+                        high = middle;
+                    }
+                }
+                let (re, im) = response(&section, low, rate);
+                let gain = re.hypot(im);
+                assert!(
+                    ((low / hz - 1.0).abs() < 0.01) && ((gain / q - 1.0).abs() < 0.01),
+                    "{name} at {fs} Hz: {low} Hz, Q {gain}"
+                );
+            }
         }
     }
 
@@ -581,31 +1219,36 @@ mod tests {
         process(&mut *state.build(&setup(fs)), len, BLOCK, &events)
     }
 
+    /// The lines with a voice: Bass, Snare, Low tom, High tom.
+    const VOICED: std::ops::Range<usize> = 0..4;
+
     #[test]
     fn the_tail_reaches_exactly_zero() {
-        let heard = render(44100.0, 0, 4, PITCH.default, DECAY.default, 66150);
-        let end = silent_from(&heard).unwrap();
-        assert!((1..heard.len()).contains(&end), "{end}");
+        for line in VOICED {
+            let heard = render(44100.0, line, 4, PITCH.default, DECAY.default, 66150);
+            let end = silent_from(&heard).unwrap();
+            assert!((1..heard.len()).contains(&end), "line {line}: {end}");
+        }
     }
 
     #[test]
-    fn every_level_and_extreme_stays_finite_and_within_24_dbfs() {
-        let bound = 10.0_f32.powf(24.0 / 20.0);
-        for fs in RATES {
-            for level in 1..=4 {
-                for (pitch, decay) in [
-                    (PITCH.min, DECAY.min),
-                    (PITCH.min, DECAY.max),
-                    (PITCH.max, DECAY.min),
-                    (PITCH.max, DECAY.max),
-                ] {
-                    let heard = render(fs, 0, level, pitch, decay, (0.5 * fs) as usize);
-                    let peak = heard.iter().fold(0.0_f32, |peak, &x| peak.max(x.abs()));
-                    assert!(
-                        heard.iter().all(|x| x.is_finite()) && (peak > 0.0) && (peak <= bound),
-                        "level {level}, Pitch {pitch}, Decay {decay} at {fs} Hz: {peak}"
-                    );
-                }
+    fn every_level_and_extreme_stays_finite_and_within_30_dbfs() {
+        let bound = 10.0_f32.powf(30.0 / 20.0);
+        for (line, fs, level) in (VOICED.flat_map(|line| RATES.map(|fs| (line, fs))))
+            .flat_map(|(line, fs)| (1..=4).map(move |level| (line, fs, level)))
+        {
+            for (pitch, decay) in [
+                (PITCH.min, DECAY.min),
+                (PITCH.min, DECAY.max),
+                (PITCH.max, DECAY.min),
+                (PITCH.max, DECAY.max),
+            ] {
+                let heard = render(fs, line, level, pitch, decay, (0.5 * fs) as usize);
+                let peak = heard.iter().fold(0.0_f32, |peak, &x| peak.max(x.abs()));
+                assert!(
+                    heard.iter().all(|x| x.is_finite()) && (peak > 0.0) && (peak <= bound),
+                    "line {line}, level {level}, Pitch {pitch}, Decay {decay} at {fs} Hz: {peak}"
+                );
             }
         }
     }
