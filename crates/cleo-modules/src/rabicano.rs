@@ -6,7 +6,7 @@
 use crate::circuit::{CircuitLine, CircuitMachine, Voice};
 use crate::drum_line::{Choke, Hits, Kit, line_names, line_param_ids, line_params};
 use crate::{Line, LineState, PATTERNS, Pattern, State};
-use cleo_dsp::math::exp;
+use cleo_dsp::math::{exp, tanh};
 use cleo_module::{Kind, Module, ModuleType, ParamDesc, Setup};
 use serde::{Deserialize, Serialize};
 use std::any::Any;
@@ -89,6 +89,7 @@ fn circuit_line(id: &str) -> CircuitLine {
         voice,
         accents,
         gain: 10.0_f64.powf(gain_db / 20.0),
+        level_gains_db: [0.0; 4],
         choke: choke(id),
     };
     match id {
@@ -96,7 +97,15 @@ fn circuit_line(id: &str) -> CircuitLine {
         "snare" => line(|| Box::new(Snare::new()), BASS_ACCENTS, -26.7),
         "tom-low" => line(|| Box::new(Tom::new(&TOM_LOW)), BASS_ACCENTS, -22.0),
         "tom-high" => line(|| Box::new(Tom::new(&TOM_HIGH)), BASS_ACCENTS, -13.5),
-        // shortcut: the clap, rim shot, hats and cymbals are silent until their voices' steps.
+        "clap" => CircuitLine {
+            level_gains_db: CLAP_LEVEL_GAINS_DB,
+            ..line(|| Box::new(Clap::new()), BASS_ACCENTS, 7.4)
+        },
+        "rim" => CircuitLine {
+            level_gains_db: RIM_LEVEL_GAINS_DB,
+            ..line(|| Box::new(RimShot::new()), BASS_ACCENTS, -34.4)
+        },
+        // shortcut: the hats and cymbals are silent until their voice's step.
         _ => line(|| Box::new(Silent), BASS_ACCENTS, 0.0),
     }
 }
@@ -836,6 +845,294 @@ impl Voice for Tom {
     }
 }
 
+/// Fitted to the reference sample: the sawtooth's top as a share of the accent, its period and
+/// fall, how long it repeats, Q38's divider and TM's offset, the noise's swing at this voice, the
+/// tail's source as a share of the gated accent.
+const CLAP_TOP: f64 = 0.787;
+const CLAP_PERIOD_S: f64 = 10.72e-3;
+const CLAP_FALL_S: f64 = 23e-3;
+const CLAP_WINDOW_S: f64 = 45e-3;
+const CLAP_SENSE: f64 = 0.03;
+const CLAP_OFFSET: f64 = 0.046;
+const CLAP_NOISE_V: f64 = 9.09;
+const CLAP_TAIL: f64 = 0.343;
+/// On top of the accent, which the circuit hardly hears, so level 1 is 7 dB under level 4.
+const CLAP_LEVEL_GAINS_DB: [f64; 4] = [-9.4, -6.1, -3.0, 0.0];
+/// The noise through R208 47k into `IC26b`'s multiple-feedback band pass (R209 10k, R207 150k,
+/// C42, C43 4.7n); to the strikes C56 0.022µ, R202 39k and R201 1k; to the tail C55 and R204 1k
+/// into C57 0.47µ loaded by R205 3.3k.
+const CLAP_BAND: Analog = multiple_feedback_bandpass(47e3, 10e3, 150e3, 4.7e-9);
+const CLAP_STRIKE_INPUT: Analog = rc_highpass(40e3 * 0.022e-6);
+const CLAP_TAIL_INPUT: Analog = rc_lowpass(1e3 * 3.3e3 / 4.3e3 * 0.47e-6);
+
+/// An inverting multiple-feedback band pass of the input resistor, the one to ground, the
+/// feedback resistor and its two equal capacitors.
+const fn multiple_feedback_bandpass(r_in: f64, r_ground: f64, r_feedback: f64, c: f64) -> Analog {
+    let r_parallel = r_in * r_ground / (r_in + r_ground);
+    (
+        [0.0, -1.0 / (r_in * c), 0.0],
+        [
+            1.0,
+            2.0 / (r_feedback * c),
+            1.0 / (r_parallel * r_feedback * c * c),
+        ],
+    )
+}
+
+/// The TR-909's hand clap (Roland, TR-909 service notes, 1984, the voicing board, p. 11), at
+/// `IC28a`'s output in volts with Level (VR20) at 50k.
+struct Clap {
+    accent: f64,
+    dt: f64,
+    steps: u32,
+    band: Section,
+    strike_input: Section,
+    tail_input: Section,
+    /// The sawtooth's top, the share of it that recharges, its fall a step.
+    top: f64,
+    ratio: f64,
+    fall: f64,
+    c59: f64,
+    c61: f64,
+    c65: f64,
+    i58: f64,
+    v_ota: f64,
+    vb37: f64,
+}
+
+impl Clap {
+    fn new() -> Self {
+        Self::at_rest(0.0, 1.0)
+    }
+
+    fn at_rest(accent: f64, dt: f64) -> Self {
+        let top = CLAP_TOP * accent;
+        Self {
+            accent,
+            dt,
+            steps: 0,
+            band: Section::new(CLAP_BAND, dt),
+            strike_input: Section::new(CLAP_STRIKE_INPUT, dt),
+            tail_input: Section::new(CLAP_TAIL_INPUT, dt),
+            top,
+            ratio: exp(-CLAP_PERIOD_S / CLAP_FALL_S),
+            fall: exp(-dt / CLAP_FALL_S),
+            c59: 0.0,
+            c61: 0.0,
+            c65: top,
+            i58: 0.0,
+            v_ota: 0.0,
+            vb37: 0.0,
+        }
+    }
+}
+
+impl Voice for Clap {
+    fn start(&mut self, accent: f64, dt: f64) {
+        *self = Self::at_rest(accent, dt);
+    }
+
+    fn tick(&mut self, noise: f64) -> f64 {
+        let dt = self.dt;
+        let time = f64::from(self.steps) * dt;
+        self.steps = self.steps.saturating_add(1);
+        let band = self.band.tick(CLAP_NOISE_V * noise);
+        let strike_in = self.strike_input.tick(band) / 40.0;
+        let tail_in = self.tail_input.tick(band) * 3.3 / 4.3 * 47.0 / 3347.0;
+        // ENV1, C65: charged to the top, it falls; while C62's window is open, each fall to
+        // `ratio` of the top charges it again: the strikes.
+        self.c65 *= self.fall;
+        if (time < CLAP_WINDOW_S) && (self.c65 < self.ratio * self.top) {
+            self.c65 = self.top;
+        }
+        // Q38's pair takes R224 470k and R238 15k of ENV1 against TM and steers R235's current
+        // into the BA662, whose output current flows into R237 82k, then C58 1n into `IC28a`.
+        let drive = CLAP_SENSE * (self.c65 - self.top) + CLAP_OFFSET;
+        let i_abc = 1e-3 / (1.0 + exp(-drive / VT));
+        let v_ota = 82e3 * i_abc * tanh(strike_in / (2.0 * VT));
+        self.i58 = (self.i58 + 1e-9 * (v_ota - self.v_ota) / dt) / (1.0 + 82e3 * 1e-9 / dt);
+        self.v_ota = v_ota;
+        // The tail: C59 0.1µ charged during TRIG through R213 and R218 (44k) and D52 from the
+        // gated accent; R233 470k into C61 0.1µ (D53 holds it above 0), R234 470k into Q37's
+        // base.
+        let source = if time < TRIGGER_S {
+            CLAP_TAIL * (self.accent - 0.6)
+        } else {
+            0.0
+        };
+        self.c59 = envelope(
+            self.c59,
+            source,
+            0.1e-6,
+            dt,
+            44e3,
+            &[(1.0 / 470e3, self.c61)],
+        );
+        let swell_loads = [(1.0 / 470e3, self.c59), (1.0 / 470e3, self.vb37)];
+        self.c61 = envelope(self.c61, 0.0, 0.1e-6, dt, R_DIODE, &swell_loads).max(0.0);
+        let (ic37, vb37) = saturated_vca(self.c61, tail_in, self.vb37, 470e3);
+        self.vb37 = vb37;
+        -50e3 * (self.i58 + ic37)
+    }
+}
+
+/// The op amps' rails.
+const RAIL_V: f64 = 13.5;
+
+/// An op amp with a bridged T in its feedback (`c` from the output to the T's middle and from
+/// the middle to the inverting input, `r_ground` from the middle to ground, `r_feedback` across),
+/// driven at its non-inverting input, by the trapezoidal rule, which keeps the ring's decay; its
+/// output clips at the rails, and then the inverting input leaves the virtual short.
+struct BridgedT {
+    /// `2 c / dt`.
+    a: f64,
+    g: f64,
+    f: f64,
+    /// The capacitors' voltages, output to middle and middle to input, and their currents.
+    v_out: f64,
+    v_in: f64,
+    i_out: f64,
+    i_in: f64,
+}
+
+impl BridgedT {
+    fn new(c: f64, r_ground: f64, r_feedback: f64, dt: f64) -> Self {
+        Self {
+            a: 2.0 * c / dt,
+            g: 1.0 / r_ground,
+            f: 1.0 / r_feedback,
+            v_out: 0.0,
+            v_in: 0.0,
+            i_out: 0.0,
+            i_in: 0.0,
+        }
+    }
+
+    fn step(&mut self, u: f64) -> f64 {
+        let (a, g, f) = (self.a, self.g, self.f);
+        let (h_out, h_in) = (self.i_out, self.i_in);
+        // The middle node and the output, the inverting input at `u`.
+        let (m11, m12, m21, m22) = (2.0 * a + g, -a, -a, -f);
+        let r1 = -a * self.v_out + a * (u + self.v_in) + h_out + h_in;
+        let r2 = -a * (u + self.v_in) - f * u - h_in;
+        let determinant = m11 * m22 - m12 * m21;
+        let mut middle = (r1 * m22 - m12 * r2) / determinant;
+        let mut y = (m11 * r2 - m21 * r1) / determinant;
+        let mut input = u;
+        if y.abs() > RAIL_V {
+            // The middle node and the inverting input, the output at the rail.
+            y = RAIL_V.copysign(y);
+            let (m11, m12, m21, m22) = (2.0 * a + g, -a, -a, a + f);
+            let r1 = a * (y - self.v_out) + a * self.v_in + h_out + h_in;
+            let r2 = f * y - a * self.v_in - h_in;
+            let determinant = m11 * m22 - m12 * m21;
+            middle = (r1 * m22 - m12 * r2) / determinant;
+            input = (m11 * r2 - m21 * r1) / determinant;
+        }
+        self.i_out = a * (middle - y + self.v_out) - h_out;
+        self.i_in = a * (middle - input - self.v_in) - h_in;
+        (self.v_out, self.v_in) = (y - middle, middle - input);
+        y
+    }
+}
+
+/// Fitted to the reference sample: how long Q63 passes the hit, the accent's share at Q64, the
+/// fall of Q65's base drive.
+const RIM_WIDTH_S: f64 = 0.1e-3;
+const RIM_SHARE: f64 = 0.53;
+const RIM_FALL_S: f64 = 19.5e-3;
+/// On top of the accent, which the clipping resonators hardly hear, so level 1 is 7 dB under
+/// level 4.
+const RIM_LEVEL_GAINS_DB: [f64; 4] = [-7.2, -4.8, -2.4, 0.0];
+/// F1 `IC48a` (C112, C113 0.01µ, R394 2.2k, R407 470k), F2 `IC49a` (C115, C116 0.027µ, R411
+/// 2.2k, R414 330k), F3 `IC49b` (C117, C118 0.0047µ, R404 2.2k, R416 470k): each capacitor,
+/// resistor to ground and feedback resistor.
+const RIM_RESONATORS: [[f64; 3]; 3] = [
+    [0.01e-6, 2.2e3, 470e3],
+    [0.027e-6, 2.2e3, 330e3],
+    [0.0047e-6, 2.2e3, 470e3],
+];
+/// R408, R415 and R417 summing F1, F2 and F3.
+const RIM_MIX: [f64; 3] = [1.0 / 12e3, 1.0 / 12e3, 1.0 / 3.3e3];
+/// `IC50a`'s C120 220p with Level (VR19) at 100k; `IC50b`'s Sallen–Key high pass (C121, C122
+/// 0.01µ, R422 22k, R420 220k), its gain of 2 (R421, R419 4.7k) after it.
+const RIM_LOWPASS: Analog = rc_lowpass(100e3 * 220e-12);
+const RIM_HIGHPASS: Analog = {
+    let (r1, r2, c) = (22e3, 220e3, 0.01e-6);
+    (
+        [r1 * r2 * c * c, 0.0, 0.0],
+        [r1 * r2 * c * c, 2.0 * r1 * c, 1.0],
+    )
+};
+
+/// The TR-909's rim shot (Roland, TR-909 service notes, 1984, the voicing board, p. 11, with
+/// the change information's R417 3.3k), at `IC50b`'s output in volts.
+struct RimShot {
+    accent: f64,
+    dt: f64,
+    steps: u32,
+    resonators: [BridgedT; 3],
+    lowpass: Section,
+    highpass: Section,
+    c119: f64,
+    clamp: f64,
+    vb65: f64,
+}
+
+impl RimShot {
+    fn new() -> Self {
+        Self::at_rest(0.0, 1.0)
+    }
+
+    fn at_rest(accent: f64, dt: f64) -> Self {
+        Self {
+            accent,
+            dt,
+            steps: 0,
+            resonators: RIM_RESONATORS
+                .map(|[c, r_ground, r_feedback]| BridgedT::new(c, r_ground, r_feedback, dt)),
+            lowpass: Section::new(RIM_LOWPASS, dt),
+            highpass: Section::new(RIM_HIGHPASS, dt),
+            c119: 0.0,
+            clamp: 0.0,
+            vb65: 0.0,
+        }
+    }
+}
+
+impl Voice for RimShot {
+    fn start(&mut self, accent: f64, dt: f64) {
+        *self = Self::at_rest(accent, dt);
+    }
+
+    fn tick(&mut self, _noise: f64) -> f64 {
+        let dt = self.dt;
+        let time = f64::from(self.steps) * dt;
+        self.steps = self.steps.saturating_add(1);
+        // ENV, C119 0.047µ: R401 2.7k from Q64 (`IC48b`'s ×3.13 of the accent) while Q63 passes
+        // the hit, R395 22k to ground.
+        let (source, load) = if time < RIM_WIDTH_S {
+            (RIM_SHARE * (self.accent - 0.6) / 2.7e3, 1.0 / 2.7e3)
+        } else {
+            (0.0, 0.0)
+        };
+        self.c119 = (0.047e-6 * self.c119 / dt + source) / (0.047e-6 / dt + load + 1.0 / 22e3);
+        let mut sum = 0.0;
+        for (g, resonator) in RIM_MIX.iter().zip(&mut self.resonators) {
+            sum += g * resonator.step(self.c119);
+        }
+        let mix: f64 = RIM_MIX.iter().sum();
+        // D91, D92 clamp the sum; R423 12k and R418 680 bring it to Q65's emitter, whose base
+        // drive falls from +15 V through R403 1M.
+        self.clamp = antiparallel_clamp(sum / mix, 1.0 / mix, 12680.0, self.clamp);
+        let drive = 15.0 * exp(-time / RIM_FALL_S);
+        let (ic65, vb65) = saturated_vca(drive, self.clamp * 680.0 / 12680.0, self.vb65, 1e6);
+        self.vb65 = vb65;
+        let level = self.lowpass.tick(-100e3 * ic65);
+        2.0 * self.highpass.tick(level)
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct RabicanoKit;
 
@@ -1147,6 +1444,47 @@ mod tests {
         }
     }
 
+    #[test]
+    fn the_clap_and_rim_shot_level_4_is_7_db_over_level_1() {
+        for line in [4, 5] {
+            for fs in RATES {
+                let heard = |level| {
+                    let len = (0.5 * fs) as usize;
+                    let y = render(fs, line, level, PITCH.default, DECAY.max, len);
+                    loudness(&y.iter().map(|&x| f64::from(x)).collect::<Vec<_>>(), fs)
+                };
+                let db = 20.0 * (heard(4) / heard(1)).log10();
+                assert!((db - 7.0).abs() < 0.1, "line {line}: {db} dB at {fs} Hz");
+            }
+        }
+    }
+
+    #[test]
+    fn the_clap_strikes_five_times_a_period_apart() {
+        for fs in RATES {
+            let rate = circuit_rate(fs);
+            let sawtooth = run(
+                &mut Clap::new(),
+                fs,
+                BASS_ACCENTS[3],
+                1.0,
+                0.1,
+                |clap, _| clap.c65,
+            );
+            let strikes: Vec<usize> = std::iter::once(0)
+                .chain((1..sawtooth.len()).filter(|&k| sawtooth[k] > sawtooth[k - 1]))
+                .collect();
+            assert_eq!(strikes.len(), 5, "at {fs} Hz: {strikes:?}");
+            for pair in strikes.windows(2) {
+                let period = (pair[1] - pair[0]) as f64 / rate;
+                assert!(
+                    (period / CLAP_PERIOD_S - 1.0).abs() < 0.01,
+                    "at {fs} Hz: {period} s"
+                );
+            }
+        }
+    }
+
     /// `section`'s response at `hz` for `rate`.
     fn response(section: &Section, hz: f64, rate: f64) -> (f64, f64) {
         let w = TAU * hz / rate;
@@ -1193,6 +1531,78 @@ mod tests {
         }
     }
 
+    #[test]
+    fn the_clap_band_pass_sits_at_963_hz_and_q_2_13() {
+        for fs in RATES {
+            let rate = circuit_rate(fs);
+            let section = Section::new(CLAP_BAND, 1.0 / rate);
+            // Inverting: 90° behind below its centre, real and negative at it.
+            let (mut low, mut high) = (500.0, 2000.0);
+            for _ in 0..60 {
+                let middle = f64::midpoint(low, high);
+                if response(&section, middle, rate).1 < 0.0 {
+                    low = middle;
+                } else {
+                    high = middle;
+                }
+            }
+            let centre = low;
+            let peak = response(&section, centre, rate).0.abs();
+            // The half-power points on either side.
+            let edge = |mut inside: f64, mut outside: f64| {
+                for _ in 0..60 {
+                    let middle = (inside * outside).sqrt();
+                    let (re, im) = response(&section, middle, rate);
+                    if re.hypot(im) > peak / 2.0_f64.sqrt() {
+                        inside = middle;
+                    } else {
+                        outside = middle;
+                    }
+                }
+                inside
+            };
+            let q = centre / (edge(centre, 4.0 * centre) - edge(centre, centre / 4.0));
+            assert!(
+                ((centre / 963.0 - 1.0).abs() < 0.01) && ((q / 2.13 - 1.0).abs() < 0.01),
+                "at {fs} Hz: {centre} Hz, Q {q}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_rim_shots_resonators_ring_at_their_frequency_and_decay() {
+        for [c, r_ground, r_feedback] in RIM_RESONATORS {
+            let hz = 1.0 / (TAU * c * (r_feedback * r_ground).sqrt());
+            let tau = r_feedback * c;
+            for fs in RATES {
+                let rate = circuit_rate(fs);
+                // An impulse well below the rails.
+                let mut resonator = BridgedT::new(c, r_ground, r_feedback, 1.0 / rate);
+                let ring: Vec<f64> = (0..(10.0 * tau * rate) as usize)
+                    .map(|k| resonator.step(if k == 0 { 1e-3 } else { 0.0 }))
+                    .collect();
+                let rises: Vec<usize> = (1..ring.len())
+                    .filter(|&k| (ring[k - 1] <= 0.0) && (ring[k] > 0.0))
+                    .collect();
+                let (first, last) = (rises[1], rises[rises.len() - 2]);
+                let periods = (rises.len() - 3) as f64;
+                let frequency = periods * rate / (last - first) as f64;
+                // The ring falls as e^(−t / τ) between peaks a period apart.
+                let peak = |from: usize| {
+                    ring[from..from + (rate / hz) as usize]
+                        .iter()
+                        .fold(0.0_f64, |peak, x| peak.max(x.abs()))
+                };
+                let measured = (last - first) as f64 / rate / (peak(first) / peak(last)).ln();
+                // A damped ring sounds `√(1 − 1 / 4Q²)` under its resonance: 0.5 % at Q 6.1.
+                assert!(
+                    ((frequency / hz - 1.0).abs() < 0.01) && ((measured / tau - 1.0).abs() < 0.01),
+                    "{hz} Hz at {fs} Hz: {frequency} Hz, {measured} s against {tau} s"
+                );
+            }
+        }
+    }
+
     fn setup(fs: f64) -> Setup {
         Setup {
             fs,
@@ -1219,8 +1629,8 @@ mod tests {
         process(&mut *state.build(&setup(fs)), len, BLOCK, &events)
     }
 
-    /// The lines with a voice: Bass, Snare, Low tom, High tom.
-    const VOICED: std::ops::Range<usize> = 0..4;
+    /// The lines with a voice: Bass, Snare, Low tom, High tom, Clap, Rim shot.
+    const VOICED: std::ops::Range<usize> = 0..6;
 
     #[test]
     fn the_tail_reaches_exactly_zero() {

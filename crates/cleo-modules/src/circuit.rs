@@ -6,9 +6,11 @@
 
 use crate::LineState;
 use crate::drum_line::{Choke, FADE_S, Front, Hits, Kit, Strike, decay_tau_s, fade_gain};
+use cleo_dsp::math::exp;
 use cleo_dsp::{END_LEVEL, MAX_FACTOR, Noise, Oversampler, time};
 use cleo_module::{Block, Module, Setup, VoiceGroup};
 use std::any::Any;
+use std::f64::consts::LN_10;
 use std::ops::Range;
 
 /// A line's circuit, its states `f64`.
@@ -38,25 +40,33 @@ pub(crate) struct CircuitLine {
     pub accents: [f64; 4],
     /// `G`, on the voice's volts.
     pub gain: f64,
+    /// The level gain in dB at levels 1–4 on top of `G`, for a circuit that hardly hears its
+    /// accent; 0 dB for the others.
+    pub level_gains_db: [f64; 4],
     pub choke: Option<Choke>,
 }
 
 impl CircuitLine {
-    /// A step's accent its level's, a MIDI velocity's `E_1 + (E_4 − E_1)(v − 1) / 126`.
-    fn accent(&self, strike: &Strike) -> f64 {
-        let [first, .., full] = self.accents;
-        match strike.velocity {
+    /// A hit's accent volts and gain: a step's its level's, a MIDI velocity's
+    /// `E_1 + (E_4 − E_1)(v − 1) / 126`, its level gain likewise in dB.
+    fn accent_and_gain(&self, strike: &Strike) -> (f64, f64) {
+        let at = |levels: [f64; 4]| match strike.velocity {
             Some(velocity) => {
-                first + (full - first) * f64::from(velocity.saturating_sub(1)) / 126.0
+                let share = f64::from(velocity.saturating_sub(1)) / 126.0;
+                levels[0] + (levels[3] - levels[0]) * share
             }
-            None => self.accents[usize::from(strike.level - 1)],
-        }
+            None => levels[usize::from(strike.level - 1)],
+        };
+        let db = at(self.level_gains_db);
+        (at(self.accents), self.gain * exp(db * LN_10 / 20.0))
     }
 }
 
 struct Sound {
     voice: Box<dyn Voice>,
     sounding: bool,
+    /// Its hit's `G` and level gain.
+    gain: f64,
     envelope: f64,
     decay: f64,
     /// Circuit steps of its fade gone, `None` while it sounds whole.
@@ -66,8 +76,9 @@ struct Sound {
 impl Sound {
     /// One circuit step's output times the gain, the envelope and the fade; ends the sound at the
     /// envelope's end or the fade's.
-    fn tick(&mut self, noise: f64, gain: f64, fade_len: u32) -> f64 {
-        let y = self.voice.tick(noise) * gain * self.envelope * fade_gain(self.faded, fade_len);
+    fn tick(&mut self, noise: f64, fade_len: u32) -> f64 {
+        let y =
+            self.voice.tick(noise) * self.gain * self.envelope * fade_gain(self.faded, fade_len);
         self.envelope *= self.decay;
         if self.envelope < f64::from(END_LEVEL) {
             self.sounding = false;
@@ -84,7 +95,12 @@ impl Sound {
 
 #[derive(Clone, Copy)]
 enum Cue {
-    Hit { accent: f64, rho: f64, decay: f32 },
+    Hit {
+        accent: f64,
+        gain: f64,
+        rho: f64,
+        decay: f32,
+    },
     Fade,
 }
 
@@ -111,6 +127,7 @@ impl Group {
         let sound = || Sound {
             voice: (line.voice)(),
             sounding: false,
+            gain: 0.0,
             envelope: 0.0,
             decay: 0.0,
             faded: None,
@@ -145,7 +162,7 @@ impl Group {
     }
 
     /// A fresh circuit in the free slot, else in the older fading sound's.
-    fn hit(&mut self, accent: f64, rho: f64, decay: f32) {
+    fn hit(&mut self, accent: f64, gain: f64, rho: f64, decay: f32) {
         if self.silent() {
             self.oversampler.reset();
         }
@@ -158,6 +175,7 @@ impl Group {
         let sound = &mut self.sounds[slot];
         sound.voice.start(accent, rho / self.rate);
         sound.sounding = true;
+        sound.gain = gain;
         sound.envelope = 1.0;
         sound.decay = time::decay_multiplier(decay_tau_s(decay), self.rate);
         sound.faded = None;
@@ -175,7 +193,7 @@ impl Group {
             for (x, &noise) in high[..factor].iter_mut().zip(noise) {
                 let mut sum = 0.0;
                 for sound in self.sounds.iter_mut().filter(|sound| sound.sounding) {
-                    sum += sound.tick(f64::from(noise), self.line.gain, self.fade_len);
+                    sum += sound.tick(f64::from(noise), self.fade_len);
                 }
                 *x = sum as f32;
             }
@@ -192,7 +210,12 @@ impl VoiceGroup for Group {
             self.run(start..frame);
             start = frame;
             match cue {
-                Cue::Hit { accent, rho, decay } => self.hit(accent, rho, decay),
+                Cue::Hit {
+                    accent,
+                    gain,
+                    rho,
+                    decay,
+                } => self.hit(accent, gain, rho, decay),
                 Cue::Fade => self.fade(),
             }
         }
@@ -292,8 +315,10 @@ impl<K: Kit> Module for CircuitMachine<K> {
                     return;
                 };
                 let group = group_mut(group);
+                let (accent, gain) = group.line.accent_and_gain(&strike);
                 let cue = Cue::Hit {
-                    accent: group.line.accent(&strike),
+                    accent,
+                    gain,
                     rho: (f64::from(strike.pitch) / 12.0).exp2(),
                     decay: strike.decay,
                 };
@@ -349,6 +374,10 @@ mod tests {
     const SINE: usize = 0;
     const DC: usize = 1;
     const DC_KEY: u8 = 37;
+    /// A constant with `LEVEL_GAINS_DB` on top of its accents.
+    const GAINED: usize = 2;
+    const GAINED_KEY: u8 = 38;
+    const LEVEL_GAINS_DB: [f64; 4] = [-12.0, -8.0, -4.0, 0.0];
 
     /// A sine of `SINE_HZ` (or a constant) at its accent's volts, its phase 0 at the start.
     struct Probe {
@@ -395,9 +424,14 @@ mod tests {
             voice,
             accents: ACCENTS,
             gain: 1.0,
+            level_gains_db: [0.0; 4],
             choke,
         };
-        let mut lines = vec![line(sine, None), line(dc, None), line(dc, None)];
+        let gained = CircuitLine {
+            level_gains_db: LEVEL_GAINS_DB,
+            ..line(dc, None)
+        };
+        let mut lines = vec![line(sine, None), line(dc, None), gained];
         for rank in [0, 1, 1, 2] {
             lines.push(line(dc, Some(Choke { group: 0, rank })));
         }
@@ -533,6 +567,34 @@ mod tests {
                 &[pitch, decay, (0, note(DC_KEY, velocity))],
             );
             assert!(holds(&heard, 50, 0, accent), "velocity {velocity}");
+        }
+    }
+
+    #[test]
+    fn level_gains_scale_levels_and_velocities_in_db() {
+        let [pitch, decay] = values(GAINED, 0.0, DECAY.max);
+        let gain = |db: f64| 10.0_f64.powf(db / 20.0);
+        for level in 1..=4 {
+            let mut hits = Hits::<ProbeKit>::default();
+            hits.set_level(0, GAINED, level);
+            let heard = process(
+                &mut machine(hits, 44100.0),
+                100,
+                BLOCK,
+                &[pitch, decay, (0, step(0))],
+            );
+            let index = usize::from(level - 1);
+            let expected = ACCENTS[index] * gain(LEVEL_GAINS_DB[index]);
+            assert!(holds(&heard, 50, 0, expected), "level {level}");
+        }
+        for (velocity, expected) in [(1, gain(-12.0)), (64, 2.5 * gain(-6.0)), (127, 4.0)] {
+            let heard = process(
+                &mut machine(Hits::default(), 44100.0),
+                100,
+                BLOCK,
+                &[pitch, decay, (0, note(GAINED_KEY, velocity))],
+            );
+            assert!(holds(&heard, 50, 0, expected), "velocity {velocity}");
         }
     }
 
