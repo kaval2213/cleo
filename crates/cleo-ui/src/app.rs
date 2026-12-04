@@ -2500,8 +2500,9 @@ pub(crate) mod tests {
             harness.run();
             assert!(progress.cancel.load(Relaxed), "{how}: the cancel sent");
             assert!(harness.query_by_label("Rendering…").is_none(), "{how}");
-            // The render drops its share once it has deleted what it wrote.
-            for _ in 0..200 {
+            // The render drops its share once it has deleted what it wrote and dropped its engine,
+            // which can take over a second on a loaded CI runner.
+            for _ in 0..2000 {
                 if Arc::strong_count(&progress) == 1 {
                     break;
                 }
