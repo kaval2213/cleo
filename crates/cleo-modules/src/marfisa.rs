@@ -335,7 +335,7 @@ mod tests {
     fn line_ids_are_the_resource_tables() {
         let toml = include_str!("../../../resources/resources.toml");
         let table = toml
-            .split_once("[marfisa.loudness]\n")
+            .split_once("[marfisa.loudness]")
             .and_then(|(_, rest)| rest.split("\n[").next())
             .expect("resources.toml has Marfisa's loudness");
         let resources: BTreeSet<&str> = (table.lines())
