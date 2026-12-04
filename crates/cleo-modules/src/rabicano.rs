@@ -1455,7 +1455,7 @@ mod tests {
                 let heard = |level| {
                     let y = render(
                         fs,
-                        line,
+                        &[line],
                         level,
                         PITCH.default,
                         DECAY.max,
@@ -1479,7 +1479,7 @@ mod tests {
             for fs in RATES {
                 let heard = |level| {
                     let len = (0.5 * fs) as usize;
-                    let y = render(fs, line, level, PITCH.default, DECAY.max, len);
+                    let y = render(fs, &[line], level, PITCH.default, DECAY.max, len);
                     loudness(&y.iter().map(|&x| f64::from(x)).collect::<Vec<_>>(), fs)
                 };
                 let db = 20.0 * (heard(4) / heard(1)).log10();
@@ -1495,7 +1495,7 @@ mod tests {
             for fs in RATES {
                 let heard = |level| {
                     let len = (seconds * fs) as usize;
-                    let y = render(fs, line, level, PITCH.default, DECAY.max, len);
+                    let y = render(fs, &[line], level, PITCH.default, DECAY.max, len);
                     loudness(&y.iter().map(|&x| f64::from(x)).collect::<Vec<_>>(), fs)
                 };
                 let db = 20.0 * (heard(4) / heard(1)).log10();
@@ -1682,28 +1682,33 @@ mod tests {
         }
     }
 
-    /// `len` frames of `line` hit at `level` on step 0 with its Pitch and Decay.
-    fn render(fs: f64, line: usize, level: u8, pitch: f32, decay: f32, len: usize) -> Vec<f32> {
+    /// `len` frames of `lines` hit at `level` on step 0, each with this Pitch and Decay.
+    fn render(fs: f64, lines: &[usize], level: u8, pitch: f32, decay: f32, len: usize) -> Vec<f32> {
         let mut state = ModuleState::new("rabicano").unwrap();
         let mut pattern = state.cleared_pattern().unwrap();
-        pattern.hits_mut().unwrap().set_level(0, line, level);
-        state.set_pattern(0, pattern);
-        let param = |index: usize, value| EventKind::Param {
-            index: index as u16,
-            value,
+        let param = |index: usize, value| {
+            (
+                0,
+                EventKind::Param {
+                    index: index as u16,
+                    value,
+                },
+            )
         };
-        let events = [
-            (0, param(2 * line, pitch)),
-            (0, param(2 * line + 1, decay)),
-            (0, step(0)),
-        ];
+        let mut events = Vec::new();
+        for &line in lines {
+            pattern.hits_mut().unwrap().set_level(0, line, level);
+            events.extend([param(2 * line, pitch), param(2 * line + 1, decay)]);
+        }
+        state.set_pattern(0, pattern);
+        events.push((0, step(0)));
         process(&mut *state.build(&setup(fs)), len, BLOCK, &events)
     }
 
     #[test]
     fn the_tail_reaches_exactly_zero() {
         for line in 0..LINES.len() {
-            let heard = render(44100.0, line, 4, PITCH.default, DECAY.default, 66150);
+            let heard = render(44100.0, &[line], 4, PITCH.default, DECAY.default, 66150);
             let end = silent_from(&heard).unwrap();
             assert!((1..heard.len()).contains(&end), "line {line}: {end}");
         }
@@ -1723,7 +1728,7 @@ mod tests {
                             (PITCH.max, DECAY.min),
                             (PITCH.max, DECAY.max),
                         ] {
-                            let heard = render(fs, line, level, pitch, decay, (0.5 * fs) as usize);
+                            let heard = render(fs, &[line], level, pitch, decay, (0.5 * fs) as usize);
                             let peak = heard.iter().fold(0.0_f32, |peak, &x| peak.max(x.abs()));
                             assert!(
                                 heard.iter().all(|x| x.is_finite()) && (peak > 0.0) && (peak <= bound),
@@ -1732,6 +1737,33 @@ mod tests {
                         }
                     }
                 });
+            }
+        });
+    }
+
+    #[test]
+    fn every_line_together_stays_finite_and_within_36_dbfs() {
+        let bound = 10.0_f32.powf(36.0 / 20.0);
+        let every: Vec<usize> = (0..LINES.len()).collect();
+        // A thread a rate and extreme: the metal lines' renders are long.
+        std::thread::scope(|scope| {
+            for fs in RATES {
+                for (pitch, decay) in [
+                    (PITCH.min, DECAY.min),
+                    (PITCH.min, DECAY.max),
+                    (PITCH.max, DECAY.min),
+                    (PITCH.max, DECAY.max),
+                ] {
+                    let every = &every;
+                    scope.spawn(move || {
+                        let heard = render(fs, every, 4, pitch, decay, (0.5 * fs) as usize);
+                        let peak = heard.iter().fold(0.0_f32, |peak, &x| peak.max(x.abs()));
+                        assert!(
+                            heard.iter().all(|x| x.is_finite()) && (peak <= bound),
+                            "Pitch {pitch}, Decay {decay} at {fs} Hz: {peak}"
+                        );
+                    });
+                }
             }
         });
     }
