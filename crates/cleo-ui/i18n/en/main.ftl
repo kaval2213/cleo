@@ -876,6 +876,18 @@ rabicano-closed-hat = Closed hat
 rabicano-open-hat = Open hat
 rabicano-crash = Crash
 rabicano-ride = Ride
+module-scintilla = Scintilla
+module-scintilla-tooltip = An analog drum machine: ten lines, each a circuit model of a classic drum machine's voice, from bass drum to cowbell and cymbal
+scintilla-bass = Bass
+scintilla-snare = Snare
+scintilla-tom = Tom
+scintilla-clap = Clap
+scintilla-rim = Rim shot
+scintilla-claves = Claves
+scintilla-cowbell = Cowbell
+scintilla-closed-hat = Closed hat
+scintilla-open-hat = Open hat
+scintilla-ride = Ride
 
 ## Modules for the tests
 

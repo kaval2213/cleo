@@ -16,8 +16,8 @@ use cleo_dsp::nodal::{GROUND, Terminal, dense_newton};
 pub(crate) const METAL_ACCENTS: [f64; 4] = [7.0, 9.3333, 11.6667, 14.0];
 /// How long Q6, Q7 or Q8 passes the trigger: the cymbal's, taken for the hats.
 const TRIGGER_S: f64 = 1e-3;
-/// The VCA transistors' reverse beta, which the notes do not give.
-const BETA_R: f64 = 10.0;
+/// The analog machine's transistors' reverse beta, which the notes do not give.
+pub(crate) const BETA_R: f64 = 10.0;
 
 /// The HD14584's period over `RC` and its duty, by its typical thresholds.
 const PERIOD_RC: f64 = 0.4831;

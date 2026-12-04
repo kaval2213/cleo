@@ -3,6 +3,7 @@
 mod attack_decay;
 mod blep;
 mod denormal;
+pub mod dk;
 mod glide;
 mod interpolator;
 mod level;

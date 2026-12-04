@@ -25,6 +25,7 @@ mod metal;
 mod note_block;
 mod rabicano;
 mod rodomonte;
+mod scintilla;
 #[cfg(test)]
 mod test_events;
 
@@ -47,6 +48,7 @@ pub use probe::{ProbeEffectState, ProbeState};
 pub use probe_drums::{ProbeDrumsState, ProbeKit};
 pub use rabicano::{RabicanoKit, RabicanoState};
 pub use rodomonte::{RodomontePattern, RodomonteState, width as rodomonte_width};
+pub use scintilla::{ScintillaKit, ScintillaState};
 
 use cleo_module::{Module, ModuleType, ParamDesc, SampleData, Setup};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -115,6 +117,7 @@ pub static MODULE_TYPES: &[&ModuleType] = &[
     &brigliadoro::BRIGLIADORO,
     &baiardo::BAIARDO,
     &rabicano::RABICANO,
+    &scintilla::SCINTILLA,
     #[cfg(any(test, feature = "test-module"))]
     &probe::PROBE,
     #[cfg(any(test, feature = "test-module"))]
@@ -138,6 +141,7 @@ pub enum ModuleState {
     Brigliadoro(brigliadoro::BrigliadoroState),
     Baiardo(baiardo::BaiardoState),
     Rabicano(rabicano::RabicanoState),
+    Scintilla(scintilla::ScintillaState),
     #[cfg(any(test, feature = "test-module"))]
     Probe(probe::ProbeState),
     #[cfg(any(test, feature = "test-module"))]
@@ -159,6 +163,7 @@ pub enum Pattern {
     Brigliadoro(drum_line::Hits<brigliadoro::BrigliadoroKit>),
     Baiardo(drum_line::Hits<baiardo::BaiardoKit>),
     Rabicano(drum_line::Hits<rabicano::RabicanoKit>),
+    Scintilla(drum_line::Hits<scintilla::ScintillaKit>),
     #[cfg(any(test, feature = "test-module"))]
     Probe([Option<u8>; probe::STEPS]),
     #[cfg(any(test, feature = "test-module"))]
@@ -182,6 +187,7 @@ impl Pattern {
             Self::Brigliadoro(ref hits) => hits,
             Self::Baiardo(ref hits) => hits,
             Self::Rabicano(ref hits) => hits,
+            Self::Scintilla(ref hits) => hits,
         }
     }
 
@@ -201,6 +207,7 @@ impl Pattern {
             Self::Brigliadoro(ref mut hits) => hits,
             Self::Baiardo(ref mut hits) => hits,
             Self::Rabicano(ref mut hits) => hits,
+            Self::Scintilla(ref mut hits) => hits,
         }
     }
 
@@ -213,6 +220,7 @@ impl Pattern {
             Self::Brigliadoro(ref hits) => Some(hits),
             Self::Baiardo(ref hits) => Some(hits),
             Self::Rabicano(ref hits) => Some(hits),
+            Self::Scintilla(ref hits) => Some(hits),
             #[cfg(any(test, feature = "test-module"))]
             Self::Probe(_) => None,
             Self::Rodomonte(_)
@@ -232,6 +240,7 @@ impl Pattern {
             Self::Brigliadoro(ref mut hits) => Some(hits),
             Self::Baiardo(ref mut hits) => Some(hits),
             Self::Rabicano(ref mut hits) => Some(hits),
+            Self::Scintilla(ref mut hits) => Some(hits),
             #[cfg(any(test, feature = "test-module"))]
             Self::Probe(_) => None,
             Self::Rodomonte(_)
@@ -540,6 +549,7 @@ impl ModuleState {
             "brigliadoro" => Some(Self::Brigliadoro(brigliadoro::BrigliadoroState::default())),
             "baiardo" => Some(Self::Baiardo(baiardo::BaiardoState::default())),
             "rabicano" => Some(Self::Rabicano(rabicano::RabicanoState::default())),
+            "scintilla" => Some(Self::Scintilla(scintilla::ScintillaState::default())),
             #[cfg(any(test, feature = "test-module"))]
             "probe" => Some(Self::Probe(probe::ProbeState::default())),
             #[cfg(any(test, feature = "test-module"))]
@@ -571,6 +581,7 @@ impl ModuleState {
             "brigliadoro" => Some(Self::Brigliadoro(Deserialize::deserialize(deserializer)?)),
             "baiardo" => Some(Self::Baiardo(Deserialize::deserialize(deserializer)?)),
             "rabicano" => Some(Self::Rabicano(Deserialize::deserialize(deserializer)?)),
+            "scintilla" => Some(Self::Scintilla(Deserialize::deserialize(deserializer)?)),
             #[cfg(any(test, feature = "test-module"))]
             "probe" => Some(Self::Probe(Deserialize::deserialize(deserializer)?)),
             #[cfg(any(test, feature = "test-module"))]
@@ -652,6 +663,7 @@ impl ModuleState {
             Self::Brigliadoro(_) => Some(Pattern::Brigliadoro(drum_line::Hits::default())),
             Self::Baiardo(_) => Some(Pattern::Baiardo(drum_line::Hits::default())),
             Self::Rabicano(_) => Some(Pattern::Rabicano(drum_line::Hits::default())),
+            Self::Scintilla(_) => Some(Pattern::Scintilla(drum_line::Hits::default())),
             #[cfg(any(test, feature = "test-module"))]
             Self::Probe(_) => Some(Pattern::Probe([None; probe::STEPS])),
             #[cfg(any(test, feature = "test-module"))]
@@ -714,6 +726,7 @@ impl ModuleState {
             Self::Brigliadoro(ref state) => state,
             Self::Baiardo(ref state) => state,
             Self::Rabicano(ref state) => state,
+            Self::Scintilla(ref state) => state,
             #[cfg(any(test, feature = "test-module"))]
             Self::Probe(ref state) => state,
             #[cfg(any(test, feature = "test-module"))]
@@ -735,6 +748,7 @@ impl ModuleState {
             Self::Brigliadoro(ref mut state) => state,
             Self::Baiardo(ref mut state) => state,
             Self::Rabicano(ref mut state) => state,
+            Self::Scintilla(ref mut state) => state,
             #[cfg(any(test, feature = "test-module"))]
             Self::Probe(ref mut state) => state,
             #[cfg(any(test, feature = "test-module"))]

@@ -10,18 +10,18 @@ use crate::math::exp;
 pub const VT: f64 = 0.02585;
 /// A small-signal transistor's saturation current, in amperes.
 pub const BJT_IS: f64 = 1e-14;
-const BETA_F: f64 = 400.0;
+pub(crate) const BETA_F: f64 = 400.0;
 /// Above this forward voltage a junction's voltage rises at most `JUNCTION_STEP` in one Newton
 /// step, so its exponential converges; a junction going off moves freely.
-const KNEE: f64 = 0.6;
-const JUNCTION_STEP: f64 = 0.1;
+pub(crate) const KNEE: f64 = 0.6;
+pub(crate) const JUNCTION_STEP: f64 = 0.1;
 /// Newton stops after a step under this, in volts: its error is then about the step's square over
 /// `V_T`, 4e-11 V.
-const TOLERANCE: f64 = 1e-6;
+pub(crate) const TOLERANCE: f64 = 1e-6;
 /// A junction's exponent beyond which its exponential goes on as its tangent: a held voltage's
 /// jump would otherwise leave Newton a step of `n V_T` an iteration.
 const EXP_LIMIT: f64 = 40.0;
-const ITERATIONS: usize = 80;
+pub(crate) const ITERATIONS: usize = 80;
 
 /// A terminal: a free node below the network's `N`, a held one from `N`, or the ground.
 pub type Terminal = u8;
@@ -58,7 +58,7 @@ pub struct Network<const N: usize, const M: usize> {
 }
 
 /// e^x and its derivative, e^x continued by its tangent above `EXP_LIMIT`.
-fn junction_exp(x: f64) -> (f64, f64) {
+pub(crate) fn junction_exp(x: f64) -> (f64, f64) {
     let e = exp(x.min(EXP_LIMIT));
     (e * (1.0 + (x - EXP_LIMIT).max(0.0)), e)
 }

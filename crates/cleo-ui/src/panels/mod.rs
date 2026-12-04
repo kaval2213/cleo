@@ -11,6 +11,7 @@ mod marfisa;
 mod margutte;
 mod rabicano;
 mod rodomonte;
+mod scintilla;
 
 use crate::dialogs::note_name;
 use crate::editors::chord_steps::ChordSteps;
@@ -76,6 +77,7 @@ pub(crate) fn panel(
             "brigliadoro" => brigliadoro::panel,
             "baiardo" => baiardo::panel,
             "rabicano" => rabicano::panel,
+            "scintilla" => scintilla::panel,
             _ => return false,
         };
     // Its own scope, so that the editors' ids differ between two modules' panels.

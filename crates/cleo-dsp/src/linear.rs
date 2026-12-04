@@ -46,7 +46,7 @@ fn index(terminal: Terminal) -> Option<usize> {
 
 /// Solves the first `rows` columns of the row-major `system` of `width` columns into the
 /// identity by Gauss–Jordan elimination with partial pivoting, leaving the solutions on the right.
-fn eliminate(system: &mut [f64], rows: usize, width: usize) {
+pub(crate) fn eliminate(system: &mut [f64], rows: usize, width: usize) {
     for column in 0..rows {
         let pivot = (column..rows)
             .max_by(|&i, &j| {

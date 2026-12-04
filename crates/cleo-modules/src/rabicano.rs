@@ -120,8 +120,8 @@ fn lines() -> Vec<CircuitLine> {
 
 pub(crate) const VT: f64 = 0.02585;
 /// The 1SS133, taken as a 1N4148.
-const DIODE_IS: f64 = 2.52e-9;
-const DIODE_N: f64 = 1.752;
+pub(crate) const DIODE_IS: f64 = 2.52e-9;
+pub(crate) const DIODE_N: f64 = 1.752;
 /// The 2SC2603 at hFE class F.
 pub(crate) const BJT_IS: f64 = 1e-14;
 pub(crate) const BETA_F: f64 = 400.0;
