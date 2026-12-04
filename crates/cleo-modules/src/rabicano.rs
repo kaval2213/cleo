@@ -239,7 +239,7 @@ pub(crate) const R_DIODE: f64 = 100.0;
 
 /// An analog section `b(s) / a(s)` (coefficients of `s²`, `s`, 1) by the bilinear transform at
 /// a step, the trapezoidal rule on its capacitors.
-struct Section {
+pub(crate) struct Section {
     b: [f64; 3],
     a: [f64; 3],
     x: [f64; 2],
@@ -247,10 +247,10 @@ struct Section {
 }
 
 /// An analog section's numerator and denominator.
-type Analog = ([f64; 3], [f64; 3]);
+pub(crate) type Analog = ([f64; 3], [f64; 3]);
 
 impl Section {
-    fn new((b, a): Analog, dt: f64) -> Self {
+    pub(crate) fn new((b, a): Analog, dt: f64) -> Self {
         let k = 2.0 / dt;
         let z = |c: [f64; 3]| {
             [
@@ -267,7 +267,7 @@ impl Section {
         }
     }
 
-    fn tick(&mut self, x: f64) -> f64 {
+    pub(crate) fn tick(&mut self, x: f64) -> f64 {
         let [b, a] = [self.b, self.a];
         let y =
             (b[0] * x + b[1] * self.x[0] + b[2] * self.x[1] - a[1] * self.y[0] - a[2] * self.y[1])
@@ -279,7 +279,7 @@ impl Section {
 
 /// A unity-gain Sallen–Key low pass of `r1`, `r2`, the capacitor to the output and the one to
 /// ground.
-const fn sallen_key_lowpass(r1: f64, r2: f64, c_feedback: f64, c_ground: f64) -> Analog {
+pub(crate) const fn sallen_key_lowpass(r1: f64, r2: f64, c_feedback: f64, c_ground: f64) -> Analog {
     (
         [0.0, 0.0, 1.0],
         [r1 * r2 * c_feedback * c_ground, c_ground * (r1 + r2), 1.0],
