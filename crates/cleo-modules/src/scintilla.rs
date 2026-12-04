@@ -6,7 +6,7 @@
 
 use crate::circuit::{CircuitLine, CircuitMachine, Voice};
 use crate::drum_line::{Choke, Hits, Kit, line_names, line_param_ids, line_params};
-use crate::metal::BETA_R;
+use crate::metal::{BETA_R, METAL_ACCENTS, Oscillators, PERIODS};
 use crate::rabicano::{
     Analog, BETA_F, BridgedT, DIODE_IS, DIODE_N, Section, VT, rc_highpass, sallen_key_lowpass,
 };
@@ -109,6 +109,7 @@ fn circuit_line(id: &str) -> CircuitLine {
         },
         "rim" => line(|| Box::new(Rim::new(Sw11::RimShot)), RIM_ACCENTS, -7.3),
         "claves" => line(|| Box::new(Rim::new(Sw11::Claves)), ACCENTS, -3.1),
+        "cowbell" => line(|| Box::new(Cowbell::new()), METAL_ACCENTS, -2.7),
         // shortcut: the other lines are silent until their voices are written.
         _ => line(|| Box::new(Silent), ACCENTS, 0.0),
     }
@@ -1187,6 +1188,181 @@ impl Voice for Rim {
     }
 }
 
+/// The metal oscillators with TM2 and TM1 trimmed to the recording's cowbell, 846.6 and
+/// 570.5 Hz: the cowbell's, the hats' and the ride's.
+const METAL_PERIODS: [f64; 6] = [
+    PERIODS[0],
+    PERIODS[1],
+    PERIODS[2],
+    PERIODS[3],
+    1.0 / 846.6,
+    1.0 / 570.5,
+];
+/// At rest R30 (R32) 470k saturates Q15 (Q14), which passes no collector current: its base
+/// `V_T ln(I_B / (I_S (1 / β_F + 1 / (1 + β_R))))` at `I_B` from 0.6 V under the supply; C32
+/// (C33) holds R62 (R64) 33k and R63 (R65) 2.2k's divider of the square's top less R30's current
+/// through them in parallel, where the base conducts only on the square's top.
+const COWBELL_BASE_REST_V: f64 = 0.625_924_096_924_750_9;
+const COWBELL_DIVIDER_REST_V: f64 = 0.249_422_273_297_675_1;
+/// A collector that only junctions meet leaks to ground, so the condensing solve sees it; 1 TΩ
+/// moves the voice by 1e-7 of its peak, and a larger one by the solve's rounding.
+const COLLECTOR_LEAK_OHMS: f64 = 1e12;
+
+// The cowbell's nodes.
+const CB_Q5: Terminal = 0;
+const CB_D2: Terminal = 1;
+const CB_ENV: Terminal = 2;
+const CB_C34: Terminal = 3;
+const CB_D15: Terminal = 4;
+const CB_B15: Terminal = 5;
+const CB_K15: Terminal = 6;
+const CB_E15: Terminal = 7;
+const CB_N15: Terminal = 8;
+const CB_I15: Terminal = 9;
+const CB_D14: Terminal = 10;
+const CB_B14: Terminal = 11;
+const CB_K14: Terminal = 12;
+const CB_E14: Terminal = 13;
+const CB_N14: Terminal = 14;
+const CB_I14: Terminal = 15;
+const CB_X: Terminal = 16;
+const CB_M: Terminal = 17;
+const CB_O: Terminal = 18;
+const CB_A: Terminal = 19;
+const CB_W: Terminal = 20;
+const CB_OUT: Terminal = 21;
+const CB_ACCENT: Terminal = 22;
+const CB_SUPPLY: Terminal = 23;
+const CB_TM1: Terminal = 24;
+const CB_TM2: Terminal = 25;
+
+/// Q5 passes IC2's common trigger through R122 1k and D2 into C9 0.47µ; R82 33k into C34 1µ, the
+/// attack's fast fall. Each oscillator through R62 (R64) 33k, R63 (R65) 2.2k to ground and C32
+/// (C33) 10µ to Q15's (Q14's) base, R30 (R32) 470k from +15 V, R31 (R33) 100 at the emitter; R28
+/// (R29) 100k from C9 pulled down through D3 (D4) by the collector, and through R26 (R27) 10k and
+/// C30 (C31) 2.2n into IC2's multiple-feedback band pass (R24 2.2k to ground, C28 0.01µ, C29 3.3n,
+/// R25 470k); C75 1µ, R116 8.2k, CB LEVEL (VR5, 5k, at full), C76 0.022µ and R117 22k into IC6, a
+/// follower. Read at C9, C34 and IC6's input. Inputs: the common trigger, +15 V, TM1's and TM2's
+/// oscillators.
+fn cowbell_network() -> Dk<7> {
+    use Element::{Capacitor as C, OpAmp, Resistor as R};
+    let vca = |osc, d, b, k, e, n, i| {
+        [
+            R(osc, d, 33e3),
+            R(d, GROUND, 2.2e3),
+            C(d, b, 10e-6),
+            R(CB_SUPPLY, b, 470e3),
+            npn(b, k, e, BETA_R),
+            R(k, GROUND, COLLECTOR_LEAK_OHMS),
+            R(e, GROUND, 100.0),
+            R(CB_ENV, n, 100e3),
+            diode(n, k),
+            R(n, i, 10e3),
+            C(i, CB_X, 2.2e-9),
+        ]
+    };
+    let front = [
+        Element::Source(CB_ACCENT),
+        Element::Source(CB_SUPPLY),
+        Element::Source(CB_TM1),
+        Element::Source(CB_TM2),
+        Element::Switch {
+            a: CB_ACCENT,
+            b: CB_Q5,
+            closed: 10.0,
+            open: 1e9,
+        },
+        R(CB_Q5, CB_D2, 1e3),
+        diode(CB_D2, CB_ENV),
+        C(CB_ENV, GROUND, 0.47e-6),
+        R(CB_ENV, CB_C34, 33e3),
+        C(CB_C34, GROUND, 1e-6),
+    ];
+    let q15 = vca(CB_TM1, CB_D15, CB_B15, CB_K15, CB_E15, CB_N15, CB_I15);
+    let q14 = vca(CB_TM2, CB_D14, CB_B14, CB_K14, CB_E14, CB_N14, CB_I14);
+    let back = [
+        R(CB_X, GROUND, 2.2e3),
+        C(CB_X, CB_M, 0.01e-6),
+        C(CB_X, CB_O, 0.0033e-6),
+        R(CB_M, CB_O, 470e3),
+        OpAmp {
+            plus: GROUND,
+            minus: CB_M,
+            out: CB_O,
+        },
+        C(CB_O, CB_A, 1e-6),
+        R(CB_A, CB_W, 8.2e3),
+        R(CB_W, GROUND, 5e3),
+        C(CB_W, CB_OUT, 0.022e-6),
+        R(CB_OUT, GROUND, 22e3),
+    ];
+    Dk::new(
+        &[&front[..], &q15[..], &q14[..], &back[..]].concat(),
+        &[CB_ENV, CB_C34, CB_OUT],
+    )
+}
+
+/// The cowbell (voicing board, p. 13; its description p. 6), with the notes' changed values, at
+/// IC6's output in volts: the trigger, the envelope, both swing VCAs and the band pass with the
+/// output one network, TM1's and TM2's oscillators its held inputs.
+struct Cowbell {
+    oscillators: Oscillators,
+    network: Dk<7>,
+    accent: f64,
+    dt: f64,
+    step: u32,
+}
+
+impl Cowbell {
+    fn new() -> Self {
+        Self {
+            oscillators: Oscillators::new(METAL_PERIODS),
+            network: cowbell_network(),
+            accent: 0.0,
+            dt: 0.0,
+            step: 0,
+        }
+    }
+
+    /// C9's, C34's and IC6's volts at this step with TM1's and TM2's oscillators at these volts,
+    /// then one step on.
+    fn step(&mut self, tm1: f64, tm2: f64) -> [f64; 3] {
+        let closed = f64::from(self.step) * self.dt < TRIGGER_S;
+        self.step = self.step.saturating_add(1);
+        let mut nodes = [0.0; 3];
+        self.network.tick(
+            &[self.accent, SUPPLY_V, tm1, tm2],
+            usize::from(closed),
+            &mut nodes,
+        );
+        nodes
+    }
+}
+
+impl Voice for Cowbell {
+    fn start(&mut self, accent: f64, dt: f64) {
+        self.oscillators.start(dt);
+        let (base, divider) = (COWBELL_BASE_REST_V, COWBELL_DIVIDER_REST_V);
+        self.network.start_at(
+            dt,
+            &[
+                (CB_B15, base),
+                (CB_B14, base),
+                (CB_D15, divider),
+                (CB_D14, divider),
+            ],
+        );
+        self.accent = accent;
+        self.dt = dt;
+        self.step = 0;
+    }
+
+    fn tick(&mut self, _noise: f64) -> f64 {
+        let squares = self.oscillators.tick();
+        self.step(squares[5], squares[4])[2]
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ScintillaKit;
 
@@ -1281,9 +1457,9 @@ mod tests {
     use cleo_module::EventKind;
     use std::f64::consts::TAU;
 
-    /// shortcut: the lines past the Claves are silent until their voices are written; the tests
+    /// shortcut: the lines past the Cowbell are silent until their voices are written; the tests
     /// over every line take these.
-    const VOICED: usize = 6;
+    const VOICED: usize = 7;
 
     /// The rate a circuit runs at for `fs`.
     fn circuit_rate(fs: f64) -> f64 {
@@ -1323,14 +1499,13 @@ mod tests {
         assert_eq!(LINES.len(), keys.len());
     }
 
-    /// The frequency in 20–500 Hz of the highest gain of the network of `parts` from its first
-    /// input to its first output, `out`.
-    fn peak(parts: &[linear::Element], out: Terminal) -> f64 {
+    /// The frequency in `low` to `high` Hz of the highest gain of the network of `parts` from
+    /// its first input to its first output, `out`.
+    fn peak(parts: &[linear::Element], out: Terminal, [mut low, mut high]: [f64; 2]) -> f64 {
         let mut t = Linear::new(parts, &[out]);
         t.start(1e-6);
         let gain = |hz: f64| t.gains(0, 0, hz)[1];
         // Golden-section search, the gain having one peak there.
-        let (mut low, mut high) = (20.0_f64, 500.0_f64);
         let ratio = (5.0_f64.sqrt() - 1.0) / 2.0;
         for _ in 0..100 {
             let (a, b) = (high - ratio * (high - low), low + ratio * (high - low));
@@ -1372,6 +1547,7 @@ mod tests {
                 },
             ],
             out,
+            [20.0, 500.0],
         )
     }
 
@@ -1511,6 +1687,7 @@ mod tests {
                 },
             ],
             out,
+            [20.0, 500.0],
         );
         for fs in RATES {
             let mut tom = Tom::with_germanium(1e-30);
@@ -1728,6 +1905,101 @@ mod tests {
         }
     }
 
+    /// IC2's band pass from one chopped envelope, the other's R27 and C31 to ground: its peak and
+    /// its Q by the half-power points.
+    #[test]
+    fn the_cowbells_band_pass_is_as_stated() {
+        use linear::Element::{Capacitor as C, OpAmp, Resistor as R, Source};
+        let (input, i, x, m, out, j) = (0, 1, 2, 3, 4, 5);
+        let parts = [
+            Source(input),
+            R(input, i, 10e3),
+            C(i, x, 2.2e-9),
+            R(x, j, 10e3),
+            C(j, GROUND, 2.2e-9),
+            R(x, GROUND, 2.2e3),
+            C(x, m, 0.01e-6),
+            C(x, out, 0.0033e-6),
+            R(m, out, 470e3),
+            OpAmp {
+                plus: GROUND,
+                minus: m,
+                out,
+            },
+        ];
+        let centre = peak(&parts, out, [300.0, 3000.0]);
+        let mut t = Linear::new(&parts, &[out]);
+        t.start(1e-6);
+        let gain = |hz: f64| t.gains(0, 0, hz)[1];
+        let half = gain(centre) / std::f64::consts::SQRT_2;
+        let edge = |mut inside: f64, mut outside: f64| {
+            for _ in 0..100 {
+                let middle = f64::midpoint(inside, outside);
+                if gain(middle) > half {
+                    inside = middle;
+                } else {
+                    outside = middle;
+                }
+            }
+            inside
+        };
+        let q = centre / (edge(centre, 3000.0) - edge(centre, 300.0));
+        assert!(
+            ((centre / 874.0 - 1.0).abs() < 0.01) && ((q / 4.5 - 1.0).abs() < 0.01),
+            "{centre} Hz, Q {q}"
+        );
+    }
+
+    #[test]
+    fn the_cowbells_oscillators_are_trimmed() {
+        for fs in RATES {
+            let rate = circuit_rate(fs);
+            let mut oscillators = Oscillators::new(METAL_PERIODS);
+            oscillators.start(1.0 / rate);
+            let squares: Vec<[f64; 6]> = (0..rate as usize).map(|_| oscillators.tick()).collect();
+            for (k, stated) in [(4, 846.6), (5, 570.5)] {
+                let square: Vec<f32> = squares.iter().map(|s| s[k] as f32).collect();
+                let cents = 1200.0 * (period_frequency(&square, rate).unwrap() / stated).log2();
+                assert!(
+                    cents.abs() < 0.1,
+                    "oscillator {k} at {fs} Hz: {cents} cents"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_cowbells_rest_is_as_stated() {
+        let saturated = 1.0 / BETA_F + 1.0 / (BETA_R + 1.0);
+        let base = VT * ((SUPPLY_V - 0.6) / 470e3 / (BJT_IS * saturated)).ln();
+        let divider = 5.0 * 2.2 / 35.2 - (SUPPLY_V - base) / 470e3 * (33e3 * 2.2e3 / 35.2e3);
+        assert!(
+            ((base - COWBELL_BASE_REST_V).abs() < 1e-12)
+                && ((divider - COWBELL_DIVIDER_REST_V).abs() < 1e-12),
+            "{base} V, {divider} V"
+        );
+    }
+
+    /// With the oscillators held at −15 V, so neither VCA's base conducts nor loads C9 (at 0 V
+    /// C32 charges until it does), C9 empties into C34 through R82 at `R82 C9 C34 / (C9 + C34)`.
+    #[test]
+    fn the_cowbells_envelope_falls_fast_at_10_6_ms() {
+        for fs in RATES {
+            let rate = circuit_rate(fs);
+            let mut cowbell = Cowbell::new();
+            cowbell.start(METAL_ACCENTS[3], 1.0 / rate);
+            let across: Vec<f64> = (0..(0.03 * rate) as usize)
+                .map(|_| {
+                    let [c9, c34, _] = cowbell.step(-SUPPLY_V, -SUPPLY_V);
+                    c9 - c34
+                })
+                .collect();
+            let (from, to) = ((0.005 * rate) as usize, (0.025 * rate) as usize);
+            let tau = (to - from) as f64 / rate / (across[from] / across[to]).ln();
+            assert!((tau / 10.6e-3 - 1.0).abs() < 0.01, "at {fs} Hz: {tau} s");
+        }
+    }
+
     #[test]
     fn the_noise_is_as_stated() {
         let (b, a) = PINK;
@@ -1786,6 +2058,7 @@ mod tests {
             (3, 7.0),
             (4, 13.5),
             (5, 10.1),
+            (6, 7.1),
         ] {
             for fs in RATES {
                 let heard = |level| {

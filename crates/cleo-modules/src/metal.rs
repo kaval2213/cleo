@@ -50,13 +50,49 @@ fn high_time(x: f64) -> f64 {
     x.floor() * DUTY + (x - x.floor()).min(DUTY)
 }
 
-/// The six oscillators and IC3's two band passes.
-struct Bank {
+/// The six oscillators, each a square from 0 to `OSCILLATOR_V`.
+pub(crate) struct Oscillators {
     periods: [f64; 6],
     dt: f64,
     steps: u32,
     /// Each oscillator's time high up to this step, in periods.
     high: [f64; 6],
+}
+
+impl Oscillators {
+    pub(crate) const fn new(periods: [f64; 6]) -> Self {
+        Self {
+            periods,
+            dt: 1.0,
+            steps: 0,
+            high: [0.0; 6],
+        }
+    }
+
+    pub(crate) fn start(&mut self, dt: f64) {
+        self.dt = dt;
+        self.steps = 0;
+        self.high = PHASES.map(high_time);
+    }
+
+    /// Each oscillator's mean volts over the next step: its square averaged exactly, so nothing
+    /// above the circuit's rate aliases.
+    pub(crate) fn tick(&mut self) -> [f64; 6] {
+        self.steps = self.steps.saturating_add(1);
+        let t = f64::from(self.steps) * self.dt;
+        std::array::from_fn(|k| {
+            let f = 1.0 / self.periods[k];
+            let high = high_time(f * t + PHASES[k]);
+            let mean = OSCILLATOR_V * (high - self.high[k]) / (f * self.dt);
+            self.high[k] = high;
+            mean
+        })
+    }
+}
+
+/// The six oscillators and IC3's two band passes.
+struct Bank {
+    oscillators: Oscillators,
     net: Linear,
 }
 
@@ -90,38 +126,19 @@ impl Bank {
         let low = band(2, 3.3e-9, 33e3, 6.8e-9, 560.0, 82e3);
         let high = band(6, 1e-9, 22e3, 3.3e-9, 560.0, 82e3);
         Self {
-            periods,
-            dt: 1.0,
-            steps: 0,
-            high: [0.0; 6],
+            oscillators: Oscillators::new(periods),
             net: Linear::new(&[&parts[..], &low[..], &high[..]].concat(), &[5, 9]),
         }
     }
 
     fn start(&mut self, dt: f64) {
-        self.dt = dt;
-        self.steps = 0;
-        self.high = PHASES.map(high_time);
+        self.oscillators.start(dt);
         self.net.start(dt);
-    }
-
-    /// Each oscillator's mean volts over the next step: its square averaged exactly, so nothing
-    /// above the circuit's rate aliases.
-    fn squares(&mut self) -> [f64; 6] {
-        self.steps = self.steps.saturating_add(1);
-        let t = f64::from(self.steps) * self.dt;
-        std::array::from_fn(|k| {
-            let f = 1.0 / self.periods[k];
-            let high = high_time(f * t + PHASES[k]);
-            let mean = OSCILLATOR_V * (high - self.high[k]) / (f * self.dt);
-            self.high[k] = high;
-            mean
-        })
     }
 
     /// The low and high bands' volts one step on.
     fn tick(&mut self) -> [f64; 2] {
-        let squares = self.squares();
+        let squares = self.oscillators.tick();
         let mut bands = [0.0; 2];
         self.net
             .tick(&[squares.iter().sum::<f64>() / 6.0], &mut bands);
@@ -611,9 +628,9 @@ mod tests {
             .flat_map(|fs| TUNES.map(|tune| (fs, tune)))
         {
             let rate = circuit_rate(fs);
-            let mut bank = Bank::new(PERIODS);
-            bank.start(tune / rate);
-            let squares: Vec<[f64; 6]> = (0..rate as usize).map(|_| bank.squares()).collect();
+            let mut oscillators = Oscillators::new(PERIODS);
+            oscillators.start(tune / rate);
+            let squares: Vec<[f64; 6]> = (0..rate as usize).map(|_| oscillators.tick()).collect();
             for (k, period) in PERIODS.iter().enumerate() {
                 let hz = tune / period;
                 let square: Vec<f32> = squares.iter().map(|s| s[k] as f32).collect();
