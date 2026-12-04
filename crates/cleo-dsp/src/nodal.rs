@@ -258,6 +258,32 @@ pub fn gauss<const N: usize>(a: &mut [[f64; N]; N], b: &mut [f64; N]) {
     }
 }
 
+/// Newton's method over `N` unknowns from `x`: `f` gives the residuals at `x` and their
+/// Jacobian. Each step is shortened so no unknown moves more than its `limits` entry (an
+/// exponential junction's voltage), until every unknown's whole step is under `tolerance` or
+/// after `iterations`.
+pub fn dense_newton<const N: usize>(
+    x: &mut [f64; N],
+    limits: &[f64; N],
+    tolerance: f64,
+    iterations: usize,
+    mut f: impl FnMut(&[f64; N]) -> ([f64; N], [[f64; N]; N]),
+) {
+    for _ in 0..iterations {
+        let (residuals, mut jacobian) = f(x);
+        let mut step = residuals.map(|r| -r);
+        gauss(&mut jacobian, &mut step);
+        let scale =
+            (step.iter().zip(limits)).fold(1.0_f64, |scale, (s, limit)| scale.min(limit / s.abs()));
+        for (x, s) in x.iter_mut().zip(step) {
+            *x += scale * s;
+        }
+        if step.iter().all(|s| s.abs() < tolerance) {
+            break;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -314,5 +340,26 @@ mod tests {
             network.v[0]
         );
         assert!((network.current_into(1, 0) - ie).abs() < 1e-12);
+    }
+
+    #[test]
+    fn dense_newton_finds_a_root_in_limited_steps() {
+        // x² + y² = 4 and x = y, from far off: the first steps are cut to 0.5 in x.
+        let mut x = [10.0, 0.0];
+        let mut visited = Vec::new();
+        dense_newton(&mut x, &[0.5, f64::INFINITY], 1e-12, 60, |&[a, b]| {
+            visited.push(a);
+            (
+                [a * a + b * b - 4.0, a - b],
+                [[2.0 * a, 2.0 * b], [1.0, -1.0]],
+            )
+        });
+        let root = 2.0_f64.sqrt();
+        assert!(
+            ((x[0] - root).abs() < 1e-12) && ((x[1] - root).abs() < 1e-12),
+            "{x:?}"
+        );
+        assert_eq!(visited[1], 9.5);
+        assert!(visited.windows(2).all(|w| (w[0] - w[1]).abs() <= 0.5));
     }
 }

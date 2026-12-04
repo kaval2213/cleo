@@ -21,6 +21,7 @@ mod marfisa;
 mod margutte;
 mod margutte_control;
 mod margutte_vcf;
+mod metal;
 mod note_block;
 mod rabicano;
 mod rodomonte;

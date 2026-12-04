@@ -7,6 +7,7 @@ mod glide;
 mod interpolator;
 mod level;
 mod lfo;
+pub mod linear;
 pub mod math;
 pub mod nodal;
 mod noise;

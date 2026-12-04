@@ -1,10 +1,11 @@
 //! Rabicano: a drum machine of ten circuit lines, each a model of an analog drum machine's voice
 //! from its service notes' voicing board: diodes by Shockley's law and transistors by
 //! Ebers–Moll, each solved by Newton's method per step, capacitors by implicit Euler, the
-//! linear filters on the noise by the trapezoidal rule.
+//! linear filters and high-Q resonators by the trapezoidal rule.
 
 use crate::circuit::{CircuitLine, CircuitMachine, Voice};
 use crate::drum_line::{Choke, Hits, Kit, line_names, line_param_ids, line_params};
+use crate::metal::{Cymbal, CymbalSettings, Hat, HatSettings, METAL_ACCENTS, PERIODS};
 use crate::{Line, LineState, PATTERNS, Pattern, State};
 use cleo_dsp::math::{exp, tanh};
 use cleo_module::{Kind, Module, ModuleType, ParamDesc, Setup};
@@ -105,8 +106,11 @@ fn circuit_line(id: &str) -> CircuitLine {
             level_gains_db: RIM_LEVEL_GAINS_DB,
             ..line(|| Box::new(RimShot::new()), BASS_ACCENTS, -34.4)
         },
-        // shortcut: the hats and cymbals are silent until their voice's step.
-        _ => line(|| Box::new(Silent), BASS_ACCENTS, 0.0),
+        "closed-hat" => line(|| Box::new(Hat::new(&CLOSED_HAT)), METAL_ACCENTS, -1.5),
+        "open-hat" => line(|| Box::new(Hat::new(&OPEN_HAT)), METAL_ACCENTS, -2.9),
+        "crash" => line(|| Box::new(Cymbal::new(&CRASH)), METAL_ACCENTS, 5.3),
+        "ride" => line(|| Box::new(Cymbal::new(&RIDE)), METAL_ACCENTS, -4.1),
+        _ => unreachable!("{id} is not a Rabicano line"),
     }
 }
 
@@ -114,23 +118,13 @@ fn lines() -> Vec<CircuitLine> {
     LINES.iter().map(|line| circuit_line(line.id)).collect()
 }
 
-struct Silent;
-
-impl Voice for Silent {
-    fn start(&mut self, _accent: f64, _dt: f64) {}
-
-    fn tick(&mut self, _noise: f64) -> f64 {
-        0.0
-    }
-}
-
-const VT: f64 = 0.02585;
+pub(crate) const VT: f64 = 0.02585;
 /// The 1SS133, taken as a 1N4148.
 const DIODE_IS: f64 = 2.52e-9;
 const DIODE_N: f64 = 1.752;
 /// The 2SC2603 at hFE class F.
-const BJT_IS: f64 = 1e-14;
-const BETA_F: f64 = 400.0;
+pub(crate) const BJT_IS: f64 = 1e-14;
+pub(crate) const BETA_F: f64 = 400.0;
 /// Unsettled by the scan, fitted on the Bass and taken by every voice: the VCA transistors'
 /// reverse beta, the VCOs' turning threshold.
 const BETA_R: f64 = 32.7;
@@ -153,7 +147,7 @@ fn newton(mut x: f64, tolerance: f64, max_step: f64, f: impl Fn(f64) -> (f64, f6
 }
 
 /// A diode's current at `v` and its slope.
-fn diode(v: f64) -> (f64, f64) {
+pub(crate) fn diode(v: f64) -> (f64, f64) {
     let e = exp((v / (DIODE_N * VT)).min(40.0));
     (DIODE_IS * (e - 1.0), DIODE_IS * e / (DIODE_N * VT))
 }
@@ -224,7 +218,14 @@ fn saturated_vca(v_envelope: f64, v_emitter: f64, vb_last: f64, r_base: f64) -> 
 /// A capacitor at `vc` one step `dt` on, charged from `source` through a diode and `r_source`,
 /// discharged through `loads` (each a conductance and its far end's volts); Newton only while
 /// the diode conducts.
-fn envelope(vc: f64, source: f64, c: f64, dt: f64, r_source: f64, loads: &[(f64, f64)]) -> f64 {
+pub(crate) fn envelope(
+    vc: f64,
+    source: f64,
+    c: f64,
+    dt: f64,
+    r_source: f64,
+    loads: &[(f64, f64)],
+) -> f64 {
     let g: f64 = loads.iter().map(|load| load.0).sum();
     let far: f64 = loads.iter().map(|load| load.0 * load.1).sum();
     if source - vc > 0.3 {
@@ -234,7 +235,7 @@ fn envelope(vc: f64, source: f64, c: f64, dt: f64, r_source: f64, loads: &[(f64,
 }
 
 /// The envelopes' usual charging resistance, the diode's own.
-const R_DIODE: f64 = 100.0;
+pub(crate) const R_DIODE: f64 = 100.0;
 
 /// An analog section `b(s) / a(s)` (coefficients of `s²`, `s`, 1) by the bilinear transform at
 /// a step, the trapezoidal rule on its capacitors.
@@ -1133,6 +1134,34 @@ impl Voice for RimShot {
     }
 }
 
+/// Fitted to the reference samples: each metal line's time scale, its Decay, Tone and Level.
+pub(crate) static CLOSED_HAT: HatSettings = HatSettings {
+    tune: 0.567,
+    level: 100e3,
+    open: None,
+    periods: PERIODS,
+};
+pub(crate) static OPEN_HAT: HatSettings = HatSettings {
+    tune: 0.721,
+    level: 33.7e3,
+    open: Some(430e3),
+    periods: PERIODS,
+};
+pub(crate) static CRASH: CymbalSettings = CymbalSettings {
+    tune: 0.661,
+    decay: 14.7e3,
+    tone: 0.0185,
+    level: 27.1e3,
+    periods: PERIODS,
+};
+pub(crate) static RIDE: CymbalSettings = CymbalSettings {
+    tune: 0.770,
+    decay: 79.4e3,
+    tone: 0.222,
+    level: 100e3,
+    periods: PERIODS,
+};
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct RabicanoKit;
 
@@ -1218,7 +1247,7 @@ mod tests {
     use crate::ModuleState;
     use crate::circuit::{FITTED_RATE, factor_log2};
     use crate::drum_line::{DECAY, PITCH};
-    use crate::test_events::{BLOCK, process, step};
+    use crate::test_events::{BLOCK, note, process, step};
     use cleo_dsp::Noise;
     use cleo_dsp::test_util::{LEFT_SEED, RATES, period_frequency, silent_from};
     use cleo_module::EventKind;
@@ -1460,6 +1489,48 @@ mod tests {
     }
 
     #[test]
+    fn the_metal_lines_level_4_over_level_1() {
+        for (line, wanted, seconds) in [(6, 5.4, 0.6), (7, 6.3, 0.6), (8, 7.7, 1.0), (9, 7.4, 1.0)]
+        {
+            for fs in RATES {
+                let heard = |level| {
+                    let len = (seconds * fs) as usize;
+                    let y = render(fs, line, level, PITCH.default, DECAY.max, len);
+                    loudness(&y.iter().map(|&x| f64::from(x)).collect::<Vec<_>>(), fs)
+                };
+                let db = 20.0 * (heard(4) / heard(1)).log10();
+                assert!((db - wanted).abs() < 0.1, "line {line}: {db} dB at {fs} Hz");
+            }
+        }
+    }
+
+    #[test]
+    fn a_closed_hat_fades_a_sounding_open_hat_in_1_ms() {
+        let (open, closed) = (LINES[7].key, LINES[6].key);
+        for fs in RATES {
+            let at = (0.05 * fs) as usize;
+            let len = at + (0.01 * fs) as usize;
+            let heard = |events: &[(usize, EventKind)]| {
+                let state = ModuleState::new("rabicano").unwrap();
+                process(&mut *state.build(&setup(fs)), len, BLOCK, events)
+            };
+            let both = heard(&[(0, note(open, 127)), (at, note(closed, 127))]);
+            let closed_alone = heard(&[(at, note(closed, 127))]);
+            let open_hat: Vec<f32> = both.iter().zip(&closed_alone).map(|(a, b)| a - b).collect();
+            assert!(
+                open_hat[at - 10..at].iter().any(|&x| x != 0.0),
+                "at {fs} Hz"
+            );
+            let faded = at + (0.001 * fs).ceil() as usize + 1;
+            assert!(
+                open_hat[faded..].iter().all(|&x| x == 0.0),
+                "at {fs} Hz: {:?}",
+                silent_from(&open_hat)
+            );
+        }
+    }
+
+    #[test]
     fn the_clap_strikes_five_times_a_period_apart() {
         for fs in RATES {
             let rate = circuit_rate(fs);
@@ -1629,12 +1700,9 @@ mod tests {
         process(&mut *state.build(&setup(fs)), len, BLOCK, &events)
     }
 
-    /// The lines with a voice: Bass, Snare, Low tom, High tom, Clap, Rim shot.
-    const VOICED: std::ops::Range<usize> = 0..6;
-
     #[test]
     fn the_tail_reaches_exactly_zero() {
-        for line in VOICED {
+        for line in 0..LINES.len() {
             let heard = render(44100.0, line, 4, PITCH.default, DECAY.default, 66150);
             let end = silent_from(&heard).unwrap();
             assert!((1..heard.len()).contains(&end), "line {line}: {end}");
@@ -1644,22 +1712,27 @@ mod tests {
     #[test]
     fn every_level_and_extreme_stays_finite_and_within_30_dbfs() {
         let bound = 10.0_f32.powf(30.0 / 20.0);
-        for (line, fs, level) in (VOICED.flat_map(|line| RATES.map(|fs| (line, fs))))
-            .flat_map(|(line, fs)| (1..=4).map(move |level| (line, fs, level)))
-        {
-            for (pitch, decay) in [
-                (PITCH.min, DECAY.min),
-                (PITCH.min, DECAY.max),
-                (PITCH.max, DECAY.min),
-                (PITCH.max, DECAY.max),
-            ] {
-                let heard = render(fs, line, level, pitch, decay, (0.5 * fs) as usize);
-                let peak = heard.iter().fold(0.0_f32, |peak, &x| peak.max(x.abs()));
-                assert!(
-                    heard.iter().all(|x| x.is_finite()) && (peak > 0.0) && (peak <= bound),
-                    "line {line}, level {level}, Pitch {pitch}, Decay {decay} at {fs} Hz: {peak}"
-                );
+        // A thread a line: the metal lines' renders are long.
+        std::thread::scope(|scope| {
+            for line in 0..LINES.len() {
+                scope.spawn(move || {
+                    for (fs, level) in RATES.into_iter().flat_map(|fs| (1..=4).map(move |level| (fs, level))) {
+                        for (pitch, decay) in [
+                            (PITCH.min, DECAY.min),
+                            (PITCH.min, DECAY.max),
+                            (PITCH.max, DECAY.min),
+                            (PITCH.max, DECAY.max),
+                        ] {
+                            let heard = render(fs, line, level, pitch, decay, (0.5 * fs) as usize);
+                            let peak = heard.iter().fold(0.0_f32, |peak, &x| peak.max(x.abs()));
+                            assert!(
+                                heard.iter().all(|x| x.is_finite()) && (peak > 0.0) && (peak <= bound),
+                                "line {line}, level {level}, Pitch {pitch}, Decay {decay} at {fs} Hz: {peak}"
+                            );
+                        }
+                    }
+                });
             }
-        }
+        });
     }
 }

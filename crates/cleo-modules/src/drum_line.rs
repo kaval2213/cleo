@@ -1254,10 +1254,6 @@ mod tests {
     fn levels_rise_in_loudness() {
         for (mut state, lines) in drum_machines() {
             for line in 0..lines {
-                // shortcut: Rabicano's hats and cymbals are silent until their voice's step.
-                if (state.module_type().id == "rabicano") && (line > 5) {
-                    continue;
-                }
                 let loudness: Vec<f64> = (1..=4)
                     .map(|level| {
                         let mut pattern = state.cleared_pattern().unwrap();
