@@ -7,10 +7,13 @@
 use crate::circuit::{CircuitLine, CircuitMachine, Voice};
 use crate::drum_line::{Choke, Hits, Kit, line_names, line_param_ids, line_params};
 use crate::metal::BETA_R;
-use crate::rabicano::{Analog, DIODE_IS, DIODE_N, Section, sallen_key_lowpass};
+use crate::rabicano::{
+    Analog, BETA_F, DIODE_IS, DIODE_N, Section, VT, rc_highpass, sallen_key_lowpass,
+};
 use crate::{Line, LineState, PATTERNS, Pattern, State};
 use cleo_dsp::dk::{Dk, Element};
 use cleo_dsp::linear::{self, Linear};
+use cleo_dsp::math::{exp, tanh};
 use cleo_dsp::nodal::{GROUND, Terminal};
 use cleo_module::{Kind, Module, ModuleType, ParamDesc, Setup};
 use serde::{Deserialize, Serialize};
@@ -100,6 +103,10 @@ fn circuit_line(id: &str) -> CircuitLine {
         "bass" => line(|| Box::new(Bass::new()), ACCENTS, -4.3),
         "snare" => line(|| Box::new(Snare::new()), SNARE_ACCENTS, -7.2),
         "tom" => line(|| Box::new(Tom::new()), ACCENTS, -16.2),
+        "clap" => CircuitLine {
+            level_gains_db: CLAP_LEVEL_GAINS_DB,
+            ..line(|| Box::new(Clap::new()), ACCENTS, -14.8)
+        },
         // shortcut: the other lines are silent until their voices are written.
         _ => line(|| Box::new(Silent), ACCENTS, 0.0),
     }
@@ -679,6 +686,247 @@ impl Voice for Tom {
     }
 }
 
+/// Fitted to the recording: the circuit's time scale, how long IC23 repeats the strikes (C140's
+/// window), TM3's wiper (C.P. OFFSET), W.N.'s RMS volts, C144 (the strikes' period).
+const CLAP_TUNE: f64 = 0.938;
+const CLAP_WINDOW_S: f64 = 33.75e-3;
+const CLAP_OFFSET_V: f64 = -9.7;
+const CLAP_NOISE_V: f64 = 1.578;
+const CLAP_C144: f64 = 0.341e-6;
+/// On top of the accent, which the circuit hears by 4 dB only, so level 1 is 7 dB under level 4.
+const CLAP_LEVEL_GAINS_DB: [f64; 4] = [-3.2, -2.6, -1.4, 0.0];
+/// W.N. through R332 27k with C127 1.8n across it into IC21's multiple-feedback band pass (R333
+/// 10k to ground, C128, C129 4.7n, R334 100k): 1253 Hz, Q 1.55, and through C127 a shelf above.
+const CLAP_BAND: Analog = {
+    let (g_in, g_ground, g_feedback, c127, c) =
+        (1.0 / 27e3, 1.0 / 10e3, 1.0 / 100e3, 1.8e-9, 4.7e-9);
+    (
+        [-c127 * c, -g_in * c, 0.0],
+        [
+            c * c,
+            g_feedback * (2.0 * c + c127),
+            g_feedback * (g_in + g_ground),
+        ],
+    )
+};
+/// To the BA662's pin 2: C136 0.022µ, R372 39k, R382 1k to ground.
+const CLAP_OTA_INPUT: Analog = rc_highpass(40e3 * 0.022e-6);
+/// IC23's pin 4 while pin 1 sinks: R354 5.6k, R355 2.7k from −15 V.
+const CLAP_PIN_4_V: f64 = -15.0 * 5.6 / (5.6 + 2.7);
+/// Q70's base, emitter, C138 and C139 at rest: R369 330 and R200 1k from −15 V, no base current.
+const CLAP_TAIL_REST_V: f64 = -15.0 * 330.0 / 1330.0;
+
+// The tail's nodes.
+const TAIL_Y: Terminal = 0;
+const TAIL_B70: Terminal = 1;
+const TAIL_E69: Terminal = 2;
+const TAIL_C139: Terminal = 3;
+const TAIL_C138: Terminal = 4;
+const TAIL_C70: Terminal = 5;
+const TAIL_E70: Terminal = 6;
+const TAIL_X: Terminal = 7;
+const TAIL_BAND: Terminal = 8;
+const TAIL_SOURCE: Terminal = 9;
+const TAIL_NEGATIVE: Terminal = 10;
+const TAIL_SUPPLY: Terminal = 11;
+
+/// Q70, the tail's VCA, with its envelope: the band through R342 15k (R346 680 to ground) and
+/// C137 0.033µ to its base; D69 charges C139 0.018µ from Q69's emitter during the trigger, R348
+/// 1M into C138 0.047µ, R349 1M into the base; R369 330 and R200 1k to −15 V at the emitter,
+/// R363 10k and C146 0.018µ at the collector, C152 4.7n and R376 47k into IC19's virtual ground.
+/// Read at the collector. Inputs: the band, the trigger less Q69's base, −15 V, the supply.
+fn clap_tail() -> Dk<3> {
+    use Element::{Capacitor as C, Resistor as R};
+    Dk::new(
+        &[
+            Element::Source(TAIL_BAND),
+            Element::Source(TAIL_SOURCE),
+            Element::Source(TAIL_NEGATIVE),
+            Element::Source(TAIL_SUPPLY),
+            R(TAIL_BAND, TAIL_Y, 15e3),
+            R(TAIL_Y, GROUND, 680.0),
+            C(TAIL_Y, TAIL_B70, 0.033e-6),
+            Element::Switch {
+                a: TAIL_SOURCE,
+                b: TAIL_E69,
+                closed: 10.0,
+                open: 1e9,
+            },
+            diode(TAIL_E69, TAIL_C139),
+            C(TAIL_C139, GROUND, 0.018e-6),
+            R(TAIL_C139, TAIL_C138, 1e6),
+            C(TAIL_C138, GROUND, 0.047e-6),
+            R(TAIL_C138, TAIL_B70, 1e6),
+            npn(TAIL_B70, TAIL_C70, TAIL_E70, BETA_R),
+            R(TAIL_E70, GROUND, 330.0),
+            R(TAIL_E70, TAIL_NEGATIVE, 1e3),
+            R(TAIL_SUPPLY, TAIL_C70, 10e3),
+            C(TAIL_C70, GROUND, 0.018e-6),
+            C(TAIL_C70, TAIL_X, 4.7e-9),
+            R(TAIL_X, GROUND, 47e3),
+        ],
+        &[TAIL_C70],
+    )
+}
+
+/// The BA662's buffer through C150 1n, R378 100k and Q70's collector less its supply through
+/// C152 4.7n, R376 47k into IC19; R375 470k, C149 220p and CP/MA LEVEL (VR17, 100k, at full) with
+/// C145 33µ back. Read at IC19.
+fn clap_output() -> Linear {
+    use linear::Element::{Capacitor as C, OpAmp, Resistor as R, Source};
+    let (ota, tail, p, x, sum, out, level) = (0, 1, 2, 3, 4, 5, 6);
+    Linear::new(
+        &[
+            Source(ota),
+            Source(tail),
+            C(ota, p, 1e-9),
+            R(p, sum, 100e3),
+            C(tail, x, 4.7e-9),
+            R(x, sum, 47e3),
+            OpAmp {
+                plus: GROUND,
+                minus: sum,
+                out,
+            },
+            R(sum, out, 470e3),
+            C(sum, out, 220e-12),
+            R(sum, level, 100e3),
+            C(level, out, 33e-6),
+        ],
+        &[out],
+    )
+}
+
+/// The hand clap (main board, p. 9; its description p. 6 with Fig. 13), with the notes' portion
+/// changed (R200 1k from Q70's emitter to −15 V), at IC19's output in volts: the band and the
+/// strikes' input as linear sections, IC23 with C141, C142, C144 and Q73 a step at a time with
+/// the comparators ideal, the PNP pair and the BA662 by their equations, the tail one network.
+struct Clap {
+    band: Section,
+    ota_input: Section,
+    tail: Dk<3>,
+    output: Linear,
+    accent: f64,
+    dt: f64,
+    step: u32,
+    /// C144, the strikes' sawtooth.
+    c144: f64,
+    /// C142's charge from pin 2 to pin 5.
+    c142: f64,
+    /// Q73's base side of C141.
+    c141: f64,
+    /// IC23's pin 2 and pin 1 at the last step.
+    pin_2: f64,
+    pin_1: f64,
+}
+
+impl Clap {
+    fn new() -> Self {
+        Self {
+            band: Section::new(CLAP_BAND, 1.0),
+            ota_input: Section::new(CLAP_OTA_INPUT, 1.0),
+            tail: clap_tail(),
+            output: clap_output(),
+            accent: 0.0,
+            dt: 0.0,
+            step: 0,
+            c144: 0.0,
+            c142: 0.0,
+            c141: 0.0,
+            pin_2: 0.0,
+            pin_1: 0.0,
+        }
+    }
+}
+
+impl Voice for Clap {
+    fn start(&mut self, accent: f64, dt: f64) {
+        let dt = dt * CLAP_TUNE;
+        self.band = Section::new(CLAP_BAND, dt);
+        self.ota_input = Section::new(CLAP_OTA_INPUT, dt);
+        let rest = CLAP_TAIL_REST_V;
+        self.tail.start_at(
+            dt,
+            &[
+                (TAIL_B70, rest),
+                (TAIL_E70, rest),
+                (TAIL_C138, rest),
+                (TAIL_C139, rest),
+                (TAIL_C70, SUPPLY_V),
+            ],
+        );
+        self.output.start(dt);
+        self.accent = accent;
+        self.dt = dt;
+        self.step = 0;
+        // At rest C142 holds pin 5 at C144 over pin 2, which sinks; C141's far side sits at
+        // Q73's base.
+        (self.c144, self.c142, self.c141, self.pin_2, self.pin_1) = (0.0, 15.0, -14.4, -15.0, 0.0);
+    }
+
+    fn tick(&mut self, noise: f64) -> f64 {
+        let dt = self.dt;
+        let time = f64::from(self.step) * dt;
+        let band = self.band.tick(CLAP_NOISE_V * 3.0_f64.sqrt() * noise);
+        let ota_in = self.ota_input.tick(band) / 40.0;
+        // IC23's pin 1 sinks, and pin 13 is open, while C140 rises through R350 1M: the window.
+        let window = time < CLAP_WINDOW_S;
+        let pin_1 = if window { -15.0 } else { 0.0 };
+        // C141 1n from pin 1, D70 holding its far side above −15.6 V, R357 68k into Q73's base.
+        if self.step > 0 {
+            let a = dt / (68e3 * 1e-9);
+            self.c141 = ((self.c141 + pin_1 - self.pin_1 - a * 14.4) / (1.0 + a)).max(-15.6);
+        }
+        self.pin_1 = pin_1;
+        // Pin 2 is open (R359 10k up, R358 68k into the base: −1.85 V) while pin 5 is above pin
+        // 4; C142 220p from pin 2 to pin 5, R356 1M from C144: the narrow pulses.
+        let pin_4 = if window { CLAP_PIN_4_V } else { 0.0 };
+        self.pin_2 = if self.pin_2 + self.c142 > pin_4 {
+            -1.85
+        } else {
+            -15.0
+        };
+        let a = dt / (1e6 * 220e-12);
+        self.c142 = (self.c142 + a * (self.c144 - self.pin_2)) / (1.0 + a);
+        // Q73 pulls C144 to −15 V through R367 330, as far as its base current allows; D71 and
+        // R365 82k from pin 13 while it is open, and R367, R368 470k, R371 15k, discharge it.
+        let base = ((self.pin_2 + 14.4).max(0.0) + (self.c141 + 14.4).max(0.0)) / 68e3;
+        let q73 = (BETA_F * base).min((self.c144 + 14.9).max(0.0) / 330.0);
+        let d71 = if window {
+            (-0.6 - self.c144).max(0.0) / 82e3
+        } else {
+            0.0
+        };
+        self.c144 += dt / CLAP_C144 * (d71 - self.c144 / 485e3 - q73);
+        // Q72 takes C144 through R368, R371 against Q71's base: TM3 through R370 47k and C143 1µ
+        // (charged by D68 from the trigger, out through R362 330k) over R364 2.2k; R366 15k from
+        // +15 V feeds the pair, whose collector current drives the BA662's output current into
+        // R383 82k.
+        let c143 = (self.accent - 1.2)
+            * if time < TRIGGER_S {
+                time / TRIGGER_S
+            } else {
+                exp(-(time - TRIGGER_S) / (1e-6 * 332e3))
+            };
+        let q71 = (CLAP_OFFSET_V / 47e3 + c143 / 330e3) / (1.0 / 47e3 + 1.0 / 330e3 + 1.0 / 2.2e3);
+        let q72 = (self.c144 - 330.0 * q73) * 15.0 / 485.0;
+        let tail_current = (14.4 - q72.max(q71)) / 15e3;
+        let control = tail_current / (1.0 + exp(((q72 - q71) / VT).min(80.0)));
+        let ota = -82e3 * control * tanh(ota_in / (2.0 * VT));
+        let closed = time < TRIGGER_S;
+        let mut collector = [0.0];
+        self.tail.tick(
+            &[band, self.accent - 0.6, -SUPPLY_V, SUPPLY_V],
+            usize::from(closed),
+            &mut collector,
+        );
+        let mut y = [0.0];
+        self.output.tick(&[ota, collector[0] - SUPPLY_V], &mut y);
+        self.step = self.step.saturating_add(1);
+        y[0]
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ScintillaKit;
 
@@ -766,16 +1014,15 @@ mod tests {
     use crate::ModuleState;
     use crate::circuit::factor_log2;
     use crate::drum_line::{DECAY, PITCH};
-    use crate::rabicano::VT;
     use crate::test_events::{BLOCK, process, step};
     use cleo_dsp::Noise;
     use cleo_dsp::test_util::{LEFT_SEED, RATES, period_frequency, silent_from};
     use cleo_module::EventKind;
     use std::f64::consts::TAU;
 
-    /// shortcut: the lines past the Tom are silent until their voices are written; the tests
+    /// shortcut: the lines past the Clap are silent until their voices are written; the tests
     /// over every line take these.
-    const VOICED: usize = 3;
+    const VOICED: usize = 4;
 
     /// The rate a circuit runs at for `fs`.
     fn circuit_rate(fs: f64) -> f64 {
@@ -1032,6 +1279,92 @@ mod tests {
     }
 
     #[test]
+    fn the_claps_band_is_as_stated() {
+        let (b, a) = CLAP_BAND;
+        let centre = (a[2] / a[0]).sqrt() / TAU;
+        let q = (a[0] * a[2]).sqrt() / a[1];
+        let shelf = -b[0] / a[0];
+        for (heard, stated, what) in [
+            (centre, 1253.0, "centre"),
+            (q, 1.55, "Q"),
+            (shelf, 0.38, "shelf"),
+        ] {
+            assert!((heard / stated - 1.0).abs() < 0.01, "{what}: {heard}");
+        }
+    }
+
+    /// Q73's base current starts a strike: four while the window is open, the last as it
+    /// closes, at every level.
+    #[test]
+    fn the_clap_strikes_five_times() {
+        let stated = [0.0, 10.58, 20.95, 31.32, 35.98];
+        for fs in RATES {
+            let rate = circuit_rate(fs);
+            for accent in ACCENTS {
+                let mut clap = Clap::new();
+                clap.start(accent, 1.0 / rate);
+                let mut striking = false;
+                let mut strikes = Vec::new();
+                for step in 0..(0.1 * rate) as usize {
+                    clap.tick(0.0);
+                    let now = (clap.pin_2 > -14.4) || (clap.c141 > -14.3);
+                    if now && !striking {
+                        strikes.push(step as f64 / rate * 1e3);
+                    }
+                    striking = now;
+                }
+                assert!(
+                    (strikes.len() == stated.len())
+                        && strikes
+                            .iter()
+                            .zip(stated)
+                            .all(|(heard, ms)| (heard - ms).abs() < 0.1),
+                    "at {fs} Hz, accent {accent}: {strikes:?} ms"
+                );
+            }
+        }
+    }
+
+    /// Untriggered, Q70 sits at its bias with its emitter's voltage on its base, so the band's
+    /// noise on its base leaves the collector at the supply.
+    #[test]
+    fn the_claps_tail_rests_passing_no_noise() {
+        assert!(
+            (CLAP_TAIL_REST_V + 3.72).abs() < 0.005,
+            "{CLAP_TAIL_REST_V} V"
+        );
+        let rate = circuit_rate(44100.0);
+        let rest = CLAP_TAIL_REST_V;
+        let mut tail = clap_tail();
+        tail.start_at(
+            1.0 / rate,
+            &[
+                (TAIL_B70, rest),
+                (TAIL_E70, rest),
+                (TAIL_C138, rest),
+                (TAIL_C139, rest),
+                (TAIL_C70, SUPPLY_V),
+            ],
+        );
+        let mut band = Section::new(CLAP_BAND, 1.0 / rate);
+        let mut noise = Noise::new(LEFT_SEED);
+        for step in 0..(0.1 * rate) as usize {
+            let white = CLAP_NOISE_V * 3.0_f64.sqrt() * f64::from(noise.next().unwrap());
+            let mut collector = [0.0];
+            tail.tick(
+                &[band.tick(white), 0.0, -SUPPLY_V, SUPPLY_V],
+                0,
+                &mut collector,
+            );
+            assert!(
+                (collector[0] - SUPPLY_V).abs() < 1e-6,
+                "step {step}: {} V",
+                collector[0]
+            );
+        }
+    }
+
+    #[test]
     fn the_noise_is_as_stated() {
         let (b, a) = PINK;
         assert_eq!(b, [0.0, 0.0, 1.0]);
@@ -1082,7 +1415,7 @@ mod tests {
     /// Heard as the machine plays them, the snare's noise included.
     #[test]
     fn level_4_is_over_level_1_as_stated() {
-        for (line, stated) in [(0, 8.5), (1, 9.1), (2, 14.5)] {
+        for (line, stated) in [(0, 8.5), (1, 9.1), (2, 14.5), (3, 7.0)] {
             for fs in RATES {
                 let heard = |level| {
                     let y = render(

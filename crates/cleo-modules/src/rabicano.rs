@@ -299,7 +299,7 @@ const fn sallen_key_highpass(r_feedback: f64, r_ground: f64, c1: f64, c2: f64) -
     )
 }
 
-const fn rc_highpass(rc: f64) -> Analog {
+pub(crate) const fn rc_highpass(rc: f64) -> Analog {
     ([0.0, rc, 0.0], [0.0, rc, 1.0])
 }
 

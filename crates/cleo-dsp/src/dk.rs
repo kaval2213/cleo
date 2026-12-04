@@ -252,6 +252,28 @@ impl<const K: usize> Dk<K> {
         self.junction_volts = [0.0; K];
     }
 
+    /// As `start`, but with the nodes of `rest` at their volts and every other at 0 V: the
+    /// capacitors charged across them, Newton's first start at their junction voltages. For a
+    /// network whose rest is not 0 V (a capacitor charged by a junction's bias).
+    pub fn start_at(&mut self, dt: f64, rest: &[(Terminal, f64)]) {
+        self.start(dt);
+        let volts = |terminal: Terminal| {
+            rest.iter()
+                .find(|&&(node, _)| node == terminal)
+                .map_or(0.0, |&(_, volts)| volts)
+        };
+        let capacitors = self.parts.iter().filter_map(|part| match *part {
+            Element::Capacitor(a, b, _) => Some((a, b)),
+            _ => None,
+        });
+        for (charge, (a, b)) in self.state.iter_mut().zip(capacitors) {
+            *charge = volts(a) - volts(b);
+        }
+        for (junction, &(a, b)) in self.junction_volts.iter_mut().zip(&self.junction_ends) {
+            *junction = volts(a) - volts(b);
+        }
+    }
+
     /// Solves the nodal equations `G v + Nᵀ i = H_c x + H_u u` (each capacitor a conductance
     /// `C / dt` and its history current, `N` the junction voltages' incidence) for `v` by the
     /// columns of the right side, and keeps the rows of the junction voltages, the capacitors'
@@ -433,6 +455,30 @@ mod tests {
         network.tick(&[5.0], 0, &mut v);
         let diode = 2.52e-9 * ((v[0] / (1.752 * VT)).exp() - 1.0);
         assert!((diode - (5.0 - v[0]) / 1e3).abs() < 1e-10, "{}", v[0]);
+    }
+
+    /// A capacitor started at 2 V empties through a resistor by implicit Euler, the reverse
+    /// diode beside it passing its saturation current.
+    #[test]
+    fn it_starts_from_the_given_rest() {
+        let mut network = Dk::<1>::new(
+            &[
+                Element::Capacitor(0, GROUND, 1e-6),
+                Element::Resistor(0, GROUND, 1e3),
+                Element::Diode {
+                    anode: GROUND,
+                    cathode: 0,
+                    saturation: 2.52e-9,
+                    emission: 1.752,
+                },
+            ],
+            &[0],
+        );
+        network.start_at(1e-5, &[(0, 2.0)]);
+        let mut v = [0.0];
+        network.tick(&[], 0, &mut v);
+        let stated = (2.0 * 0.1 - 2.52e-9) / (0.1 + 1e-3);
+        assert!((v[0] - stated).abs() < 1e-12, "{} against {stated}", v[0]);
     }
 
     /// An envelope of two transistors, a capacitor and a trigger switch, closed for 1 ms, solved
