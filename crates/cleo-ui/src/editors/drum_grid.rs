@@ -11,7 +11,7 @@ use crate::{Strings, keys};
 use cleo_engine::NodeId;
 use cleo_model::Model;
 use cleo_model::undo::{self, StepName};
-use cleo_modules::{Line, LineState, PatternHits};
+use cleo_modules::{Line, LineState, ModuleState, PatternHits};
 use egui::{
     Align2, Color32, ComboBox, CursorIcon, FontId, Pos2, Rect, Response, Role, Sense, Stroke, Ui,
     UiBuilder, Vec2, Visuals, WidgetInfo, pos2, vec2,
@@ -48,6 +48,9 @@ pub struct DrumGrid {
     editing: Editing,
     /// The line states the gesture edits, as they are now: taken at the press.
     states: Option<Vec<LineState>>,
+    /// Each line's own values (`own[line][value]`), which a step without a recorded value
+    /// shows: its parameters as `show` read them this frame.
+    own: Vec<Vec<u8>>,
 }
 
 impl Default for DrumGrid {
@@ -62,6 +65,7 @@ impl Default for DrumGrid {
             value: 0,
             editing: Editing::default(),
             states: None,
+            own: Vec::new(),
         }
     }
 }
@@ -112,12 +116,18 @@ pub fn show(ui: &mut Ui, strings: &Strings, grid: &mut DrumGrid, model: &mut Mod
     let values = hits.values(0);
     let has_controls = (module.param_line(0).is_some())
         && (0..lines.len()).all(|line| std::ptr::eq(hits.values(line), values));
+    grid.own = (0..lines.len())
+        .map(|line| {
+            (0..hits.values(line).len())
+                .map(|value| {
+                    let index = line_param(module, line, value);
+                    module.module_type().params[index].to_midi(module.params()[index])
+                })
+                .collect()
+        })
+        .collect();
     let mut slider = |ui: &mut Ui, line: usize, value: usize| {
-        let module = &model.song().track(uid).module;
-        let index = (0..module.module_type().params.len())
-            .filter(|&index| module.param_line(index) == Some(line))
-            .nth(value)
-            .expect("a parameter a line's value");
+        let index = line_param(&model.song().track(uid).module, line, value);
         let group = strings.get(lines[line].name);
         let param = Param::module(uid, index, Some(&group));
         widgets::slider(ui, model, strings, param, Axis::Horizontal, SLIDER);
@@ -139,6 +149,15 @@ pub fn show(ui: &mut Ui, strings: &Strings, grid: &mut DrumGrid, model: &mut Mod
     }
     grid.editing
         .end_step(model, uid, shown, name(undo::DRAW_HITS));
+}
+
+/// The index of line `line`'s parameter that is its own value `value`, an index in its
+/// `PatternHits::values`.
+fn line_param(module: &ModuleState, line: usize, value: usize) -> usize {
+    (0..module.module_type().params.len())
+        .filter(|&index| module.param_line(index) == Some(line))
+        .nth(value)
+        .expect("a parameter a line's value")
 }
 
 /// The drum grid over `hits` and its lines' `states`, edited by the pointer, the `playing`
@@ -263,6 +282,10 @@ fn value_lane(
     steps: u16,
 ) {
     let line = grid.selected;
+    let own = grid.own[line].clone();
+    let shown = |hits: &dyn PatternHits, step: u16, index: usize| {
+        (hits.value(step, line, index)).unwrap_or(own[index])
+    };
     let values = hits.values(line);
     let Some(last) = values.len().checked_sub(1) else {
         return;
@@ -291,7 +314,7 @@ fn value_lane(
     };
     if let Some((pos, _)) = pointer.pressed(&response) {
         let step = step_at(pos);
-        let from = (hits.value(step, line, index), pos.y);
+        let from = (shown(hits, step, index), pos.y);
         grid.editing.gesture = Some(Gesture::StepValue { step, index, from });
     }
     if let (Some(Gesture::StepValue { step, index, from }), Some(pos)) =
@@ -307,7 +330,7 @@ fn value_lane(
     let fill = palette(ui).accent;
     for step in 0..steps {
         let left = bars.left() + f32::from(step) * STEP;
-        let height = LANE * f32::from(hits.value(step, line, index)) / 127.0;
+        let height = LANE * f32::from(shown(hits, step, index)) / 127.0;
         let bar = Rect::from_x_y_ranges(
             left + 1.0..=left + STEP - 1.0,
             bars.bottom() - height..=bars.bottom(),
@@ -317,7 +340,7 @@ fn value_lane(
     let desc = &values[index];
     response.widget_info(|| WidgetInfo::labeled(Role::Group, true, strings.get(desc.name)));
     if let Some(pos) = response.hover_pos() {
-        let value = hits.value(step_at(pos), line, index);
+        let value = shown(hits, step_at(pos), index);
         response.on_hover_text_at_pointer(value_text(strings, desc, desc.from_midi(value)));
     }
 }
@@ -644,15 +667,20 @@ mod tests {
         automated: true,
     };
 
-    /// A level and a pitch a line and step; the first line has no pitch.
-    struct Hits(Vec<[u8; STEPS as usize]>, Vec<[u8; STEPS as usize]>);
+    /// A level and a recorded pitch a line and step; the first line has no pitch.
+    struct Hits(Vec<[u8; STEPS as usize]>, Vec<[Option<u8>; STEPS as usize]>);
 
     impl Default for Hits {
         fn default() -> Self {
-            let steps = vec![[0; STEPS as usize]; LINES.len()];
-            Self(steps.clone(), steps)
+            Self(
+                vec![[0; STEPS as usize]; LINES.len()],
+                vec![[None; STEPS as usize]; LINES.len()],
+            )
         }
     }
+
+    /// Every line's own pitch, −12 semitones.
+    const OWN: [u8; 1] = [0];
 
     impl PatternHits for Hits {
         fn lines(&self) -> &'static [Line] {
@@ -675,12 +703,12 @@ mod tests {
             if line == 0 { &[] } else { &[PITCH] }
         }
 
-        fn value(&self, step: u16, line: usize, _index: usize) -> u8 {
+        fn value(&self, step: u16, line: usize, _index: usize) -> Option<u8> {
             self.1[line][usize::from(step)]
         }
 
         fn set_value(&mut self, step: u16, line: usize, _index: usize, value: u8) {
-            self.1[line][usize::from(step)] = value;
+            self.1[line][usize::from(step)] = Some(value);
         }
     }
 
@@ -709,6 +737,7 @@ mod tests {
                         hits,
                         states,
                     } = bench;
+                    grid.own = vec![OWN.to_vec(); LINES.len()];
                     view(ui, strings, grid, hits, states, None, None);
                 },
                 bench,
@@ -773,7 +802,7 @@ mod tests {
     #[test]
     fn the_lanes_tooltip_shows_pitch_in_semitones() {
         let mut hits = Hits::default();
-        hits.1[1][3] = 127;
+        hits.1[1][3] = Some(127);
         let mut harness = harness(hits);
         assert!(
             harness
@@ -787,15 +816,22 @@ mod tests {
         harness.hover_at(pos);
         // The tooltip's delay asks no repaint, so `run` would stop before it shows.
         harness.run_steps(60);
-        let tooltip = (harness.get_all_by_role(Role::Label))
-            .find(|node| node.value().as_deref() == Some("+12 st"));
-        assert!(tooltip.is_some(), "the hovered step's pitch");
+        let tooltip = |harness: &Harness<'_, Bench>, text| {
+            (harness.get_all_by_role(Role::Label)).any(|node| node.value().as_deref() == Some(text))
+        };
+        assert!(tooltip(&harness, "+12 st"), "the hovered step's pitch");
+        harness.hover_at(lane_at(&harness, 4));
+        harness.run_steps(60);
+        assert!(
+            tooltip(&harness, "−12 st"),
+            "an unrecorded step's, its line's own"
+        );
     }
 
     #[test]
     fn a_lane_drag_moves_the_pressed_steps_value_one_a_point() {
         let mut hits = Hits::default();
-        hits.1[1][3] = 64;
+        hits.1[1][3] = Some(64);
         let mut harness = harness(hits);
         let snare = name(&harness, 1);
         drag(&mut harness, &[snare], PointerButton::Primary);
@@ -805,13 +841,13 @@ mod tests {
             &[from, from - vec2(0.0, 10.0), from + vec2(STEP, -20.0)],
             PointerButton::Primary,
         );
-        assert_eq!(harness.state().hits.1[1][3..5], [84, 0]);
+        assert_eq!(harness.state().hits.1[1][3..5], [Some(84), None]);
         drag(
             &mut harness,
             &[from, from - vec2(0.0, 200.0)],
             PointerButton::Primary,
         );
-        assert_eq!(harness.state().hits.1[1][3], 127, "held to 127");
+        assert_eq!(harness.state().hits.1[1][3], Some(127), "held to 127");
     }
 
     #[test]

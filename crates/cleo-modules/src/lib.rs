@@ -385,9 +385,10 @@ pub trait PatternHits {
         &[]
     }
 
-    /// The step's value 0–127 in `values(line)[index]`, as a lane entry.
-    fn value(&self, _step: u16, _line: usize, _index: usize) -> u8 {
-        0
+    /// The step's recorded value 0–127 in `values(line)[index]`, `None` where the step plays
+    /// the line's own.
+    fn value(&self, _step: u16, _line: usize, _index: usize) -> Option<u8> {
+        None
     }
 
     fn set_value(&mut self, _step: u16, _line: usize, _index: usize, _value: u8) {}

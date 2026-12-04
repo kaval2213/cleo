@@ -217,12 +217,8 @@ impl<K: Kit> PatternHits for Hits<K> {
         K::values(line)
     }
 
-    /// An unrecorded step reads as the descriptor's default.
-    fn value(&self, step: u16, line: usize, index: usize) -> u8 {
-        let desc = &K::values(line)[index];
-        (self.cell(step, line).values.as_ref()[index])
-            .unwrap_or_else(|| desc.to_midi(desc.default))
-            .min(127)
+    fn value(&self, step: u16, line: usize, index: usize) -> Option<u8> {
+        (self.cell(step, line).values.as_ref()[index]).map(|value| value.min(127))
     }
 
     fn set_value(&mut self, step: u16, line: usize, index: usize, value: u8) {
@@ -1064,11 +1060,7 @@ mod tests {
     fn an_unrecorded_step_plays_the_defaults() {
         let mut hits = Hits::<crate::ProbeKit>::default();
         hits.set_level(0, 0, 4);
-        assert_eq!(
-            PatternHits::value(&hits, 0, 0, 0),
-            64,
-            "Pitch 0 shown at its nearest entry"
-        );
+        assert_eq!(PatternHits::value(&hits, 0, 0, 0), None, "nothing recorded");
         let fs = 44100.0;
         let lines = crate::probe_drums::lines();
         let source_fs = lines[0].layers[0][0].fs();
