@@ -186,6 +186,8 @@ browser-stop = Stop
 sample-broken = { $sample } (broken)
 sample-unused = { $sample } (unused)
 sample-broken-tooltip = Broken
+sample-loading = loading…
+sample-gone = (no sample)
 sample-unused-tooltip = Unused
 sample-users-tooltip = Played by { $tracks }
 sample-properties = Properties…
@@ -911,6 +913,8 @@ memoria-punch-first = Punch first bar
 memoria-punch-last = Punch last bar
 memoria-input = Input
 memoria-take-view = Take view
+ruscello-cells = Cells
+ruscello-transpose = Transpose
 
 module-ruscello = Ruscello
 module-ruscello-tooltip = A sample sequencer of four rows: each cell plays a sample at its pitch, stretched to its length at the song's tempo

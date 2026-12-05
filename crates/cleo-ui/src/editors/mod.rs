@@ -11,6 +11,7 @@ mod gestures;
 pub mod note_roll;
 pub(crate) mod overviews;
 pub(crate) mod piano_roll;
+pub(crate) mod sample_grid;
 mod scroll_bar;
 pub(crate) mod step_roll;
 pub(crate) mod take_view;

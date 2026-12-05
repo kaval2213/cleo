@@ -12,6 +12,7 @@ mod margutte;
 mod memoria;
 mod rabicano;
 mod rodomonte;
+mod ruscello;
 mod scintilla;
 
 use crate::dialogs::note_name;
@@ -21,6 +22,7 @@ use crate::editors::drops::Drops;
 use crate::editors::drum_grid::{self, DrumGrid};
 use crate::editors::note_roll::NoteRoll;
 use crate::editors::overviews::Overviews;
+use crate::editors::sample_grid::SampleGrid;
 use crate::editors::step_roll::StepRoll;
 use crate::editors::take_view::TakeView;
 use crate::keys;
@@ -57,6 +59,7 @@ pub(crate) struct Panels {
     /// Baiardo's shown noise line and osc line.
     line_pages: HashMap<NodeId, [usize; 2]>,
     pub(crate) take_views: HashMap<NodeId, TakeView>,
+    sample_grids: HashMap<NodeId, SampleGrid>,
     pub(crate) drops: Drops,
     /// An editor in the panel drawn last took the clipboard on this frame's press.
     pub(crate) owner_taken: bool,
@@ -91,6 +94,7 @@ pub(crate) fn panel(
             "rabicano" => &rabicano::panel,
             "scintilla" => &scintilla::panel,
             "memoria" => &memoria,
+            "ruscello" => &ruscello::panel,
             _ => return false,
         };
     // Its own scope, so that the editors' ids differ between two modules' panels.
