@@ -21,7 +21,7 @@ pub(crate) struct Rack {
     offset: f32,
     /// Scrolled into view when next drawn.
     pub(crate) scroll_to: Option<NodeId>,
-    panels: Panels,
+    pub(crate) panels: Panels,
 }
 
 /// What the window does for the rack.
@@ -73,10 +73,13 @@ pub(crate) fn show(
                         asked.piano_roll = Some(uid);
                     }
                 });
+                let owner_taken = std::mem::take(&mut rack.panels.owner_taken);
                 let rect = frame.response.rect;
                 // The clip: a panel scrolled out lies under the other panels.
                 if ui.rect_contains_pointer(rect) {
-                    if pressed {
+                    if (pressed) && (owner_taken) {
+                        *selected = Some(uid);
+                    } else if pressed {
                         select(model, selected, uid);
                     }
                     if dragging {

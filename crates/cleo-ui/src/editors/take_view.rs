@@ -4,14 +4,16 @@
 use super::overviews::{self, Overviews};
 use super::scroll_bar::{self, Scroll};
 use super::{Zoom, ZoomWheel, draw_cursor, edge_scroll};
+use crate::shortcuts::Action;
 use crate::theme::palette;
 use crate::{Strings, keys};
 use cleo_engine::{BARS, NodeId};
+use cleo_model::clipboard::Owner;
 use cleo_model::{Model, Recording};
 use cleo_modules::{MemoriaEntry, MemoriaState, ModuleState};
 use egui::{
-    Align2, Color32, FontId, Painter, Rect, Response, Role, Sense, Shape, Stroke, Ui, WidgetInfo,
-    pos2, vec2,
+    Align2, Color32, Context, FontId, Painter, Rect, Response, Role, Sense, Shape, Stroke, Ui,
+    WidgetInfo, pos2, vec2,
 };
 use std::cmp::Ordering;
 use std::ops::Range;
@@ -80,6 +82,18 @@ impl TakeView {
         self.first = self.first.clamp(0.0, BARS as f32 - self.bars);
     }
 
+    /// Alt+wheel over `lanes` zooms by a bar a notch, anchored at the pointer.
+    fn zoom(&mut self, ui: &Ui, lanes: Rect) {
+        if let Some(Zoom::Time(steps)) = self.wheel.take(ui, lanes) {
+            let pointer = ui.input(|input| input.pointer.latest_pos());
+            let anchor = pointer.map_or(0.0, |pos| pos.x - lanes.left());
+            let at = self.first + anchor * self.bars / WIDTH;
+            self.bars = (self.bars - steps as f32).clamp(ZOOM.0, ZOOM.1);
+            self.first = at - anchor * self.bars / WIDTH;
+            self.clamp();
+        }
+    }
+
     /// Starts following when the transport starts or Rec is armed; while following and
     /// playing, a cursor at `position` (in bars) outside the view moves it to the cursor's page.
     fn follow(&mut self, playing: bool, armed: bool, position: f32) {
@@ -106,7 +120,19 @@ pub(crate) struct Takes<'a> {
     pub(crate) position: f32,
 }
 
-/// The take view of Memoria `uid`, following the transport.
+/// What the view asks of its caller.
+#[derive(Debug, Default, PartialEq)]
+pub(crate) struct Asked {
+    /// The punch, when a gesture changes it.
+    punch: Option<Punch>,
+    /// A press on the view, which makes it the clipboard's owner.
+    pressed: bool,
+    /// The right click menu's item.
+    edit: Option<Action>,
+}
+
+/// The take view of Memoria `uid`, following the transport; whether a press made it the
+/// clipboard's owner.
 pub(crate) fn show(
     ui: &mut Ui,
     strings: &Strings,
@@ -114,12 +140,12 @@ pub(crate) fn show(
     model: &mut Model,
     overviews: &Overviews,
     uid: NodeId,
-) {
+) -> bool {
     let transport = model.remote().transport();
     let (playing, position) = (transport.playing(), transport.position() as f32);
     let module = &model.song().track(uid).module;
     let ModuleState::Memoria(state) = module else {
-        return;
+        return false;
     };
     let params = module.params();
     view.follow(playing, params[MemoriaState::REC] >= 0.5, position);
@@ -134,13 +160,49 @@ pub(crate) fn show(
         ),
         position,
     };
-    let Some((on, first, last)) = draw(ui, strings, view, &takes) else {
+    let asked = draw(ui, strings, view, &takes);
+    if asked.pressed {
+        model.set_owner(Some(Owner::Takes(uid)));
+    }
+    if let Some(action) = asked.edit {
+        edit(ui.ctx(), strings, model, view, uid, action);
+    }
+    if let Some((on, first, last)) = asked.punch {
+        let index = MemoriaState::PUNCH;
+        model.set_param(uid, index, f32::from(u8::from(on)));
+        model.set_param(uid, index + 1, f32::from(first));
+        model.set_param(uid, index + 2, f32::from(last));
+    }
+    asked.pressed
+}
+
+/// Copy, Cut, Paste or Delete on Memoria `uid`'s selected steps, nothing without a selection;
+/// paste at its start selects the steps pasted, copy and cut give the system clipboard the
+/// steps' text.
+pub(crate) fn edit(
+    ctx: &Context,
+    strings: &Strings,
+    model: &mut Model,
+    view: &mut TakeView,
+    uid: NodeId,
+    action: Action,
+) {
+    let Some(selection) = view.selection.clone() else {
         return;
     };
-    let index = MemoriaState::PUNCH;
-    model.set_param(uid, index, f32::from(u8::from(on)));
-    model.set_param(uid, index + 1, f32::from(first));
-    model.set_param(uid, index + 2, f32::from(last));
+    match action {
+        Action::Copy => model.copy_steps(uid, selection),
+        Action::Cut => model.cut_steps(uid, selection),
+        Action::Paste => {
+            if let Some(pasted) = model.paste_steps(uid, selection.start) {
+                view.selection = Some(pasted);
+            }
+            return;
+        }
+        _ => return model.delete_steps(uid, selection),
+    }
+    let module = ("module", model.song().track(uid).name.clone().into());
+    ctx.copy_text(strings.format(keys::CLIPBOARD_STEPS, &[module]));
 }
 
 /// The bars between the bar boundary `fixed` and the one nearest `at`; dragged onto `fixed`,
@@ -300,14 +362,14 @@ fn take_part(
 }
 
 /// The view over `takes`: the wheel zooms, the scroll bar and a drag past an edge scroll and
-/// stop following, the presses set the punch and the selection. The punch asked, when it
-/// changes.
+/// stop following, the presses set the punch and the selection, the right click opens Copy,
+/// Cut, Paste and Delete.
 pub(crate) fn draw(
     ui: &mut Ui,
     strings: &Strings,
     view: &mut TakeView,
     takes: &Takes<'_>,
-) -> Option<Punch> {
+) -> Asked {
     let size = vec2(WIDTH, STRIP + 2.0 * LANE + SCROLL_BAR);
     let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
     let strip = Rect::from_min_size(rect.min, vec2(WIDTH, STRIP));
@@ -320,14 +382,7 @@ pub(crate) fn draw(
         Sense::click_and_drag(),
     );
     response.widget_info(|| WidgetInfo::labeled(Role::Canvas, true, &label));
-    if let Some(Zoom::Time(steps)) = view.wheel.take(ui, lanes) {
-        let pointer = ui.input(|input| input.pointer.latest_pos());
-        let anchor = pointer.map_or(0.0, |pos| pos.x - lanes.left());
-        let at = view.first + anchor * view.bars / WIDTH;
-        view.bars = (view.bars - steps as f32).clamp(ZOOM.0, ZOOM.1);
-        view.first = at - anchor * view.bars / WIDTH;
-        view.clamp();
-    }
+    view.zoom(ui, lanes);
     let latest = ui.input(|input| input.pointer.latest_pos());
     let dragged = latest.filter(|_| view.drag.is_some()).map(|pos| pos.x);
     let now = ui.input(|input| input.time);
@@ -340,7 +395,7 @@ pub(crate) fn draw(
         view.follow = false;
     }
     view.clamp();
-    let asked = gestures(ui, &response, view, lanes, takes.punch);
+    let punch_asked = gestures(ui, &response, view, lanes, takes.punch);
     let scroll = Scroll {
         offset: view.first,
         view: view.bars,
@@ -397,9 +452,32 @@ pub(crate) fn draw(
             visuals.weak_text_color(),
         );
     }
-    punch(ui, &painter, strip, view, asked.unwrap_or(takes.punch));
+    punch(
+        ui,
+        &painter,
+        strip,
+        view,
+        punch_asked.unwrap_or(takes.punch),
+    );
     draw_cursor(ui, strip.union(lanes), x(takes.position));
-    asked
+    Asked {
+        punch: punch_asked,
+        pressed: (response.contains_pointer()) && (ui.input(|input| input.pointer.any_pressed())),
+        edit: menu(&response, strings),
+    }
+}
+
+/// The right click's Copy, Cut, Paste and Delete; the item chosen.
+fn menu(response: &Response, strings: &Strings) -> Option<Action> {
+    let mut chosen = None;
+    response.context_menu(|ui| {
+        for action in [Action::Copy, Action::Cut, Action::Paste, Action::Delete] {
+            if ui.button(strings.get(action.name())).clicked() {
+                chosen = Some(action);
+            }
+        }
+    });
+    chosen
 }
 
 /// The punch's colour: the accent on, dimmed off.
@@ -454,6 +532,8 @@ mod tests {
         state: MemoriaState,
         overviews: Overviews,
         punch: Punch,
+        /// The menu's item chosen last.
+        edit: Option<Action>,
     }
 
     fn harness(punch: Punch) -> Harness<'static, Bench> {
@@ -462,6 +542,7 @@ mod tests {
             state: MemoriaState::default(),
             overviews: Overviews::default(),
             punch,
+            edit: None,
         };
         let strings = Strings::english();
         let mut harness = Harness::builder().with_step_dt(1.0 / 60.0).build_ui_state(
@@ -473,9 +554,11 @@ mod tests {
                     punch: bench.punch,
                     position: 0.0,
                 };
-                if let Some(punch) = draw(ui, &strings, &mut bench.view, &takes) {
+                let asked = draw(ui, &strings, &mut bench.view, &takes);
+                if let Some(punch) = asked.punch {
                     bench.punch = punch;
                 }
+                bench.edit = bench.edit.or(asked.edit);
             },
             bench,
         );
@@ -656,6 +739,28 @@ mod tests {
         let pointed = hold_past_the_right_edge(&mut harness, from);
         let last = pointed.round() as u16 - 1;
         assert_eq!(harness.state().punch, (true, 1, last), "the punch's end");
+    }
+
+    #[test]
+    fn right_click_opens_the_edit_menu() {
+        let mut harness = harness((false, 0, 0));
+        let pos = at(&harness, 1.0, false);
+        harness.hover_at(pos);
+        for pressed in [true, false] {
+            harness.event(Event::PointerButton {
+                pos,
+                button: PointerButton::Secondary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            });
+        }
+        harness.run();
+        for item in ["Copy", "Paste", "Delete"] {
+            harness.get_by_role_and_label(Role::Button, item);
+        }
+        harness.get_by_role_and_label(Role::Button, "Cut").click();
+        harness.run();
+        assert_eq!(harness.state().edit, Some(Action::Cut));
     }
 
     #[test]

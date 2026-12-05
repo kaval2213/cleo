@@ -1,6 +1,7 @@
 use crate::{Colour, Step};
 use cleo_engine::{BARS, Control, NodeId, SeqEvent, SeqKind, Sequence};
-use cleo_modules::Pattern;
+use cleo_modules::{MemoriaEntry, Pattern};
+use std::collections::BTreeMap;
 use std::ops::Range;
 
 /// What the clipboard holds: one item, inside the application only.
@@ -19,6 +20,11 @@ pub enum Item {
     Lane {
         values: Vec<Option<u16>>,
         max: u16,
+    },
+    /// Memoria's sixteenths from the first selected, and the steps of each take they name.
+    Steps {
+        entries: Vec<Option<MemoriaEntry>>,
+        takes: BTreeMap<u32, u32>,
     },
 }
 
@@ -66,6 +72,8 @@ pub enum Owner {
     Notes,
     /// The piano roll's control lane; its selection is the UI's.
     Lane,
+    /// Memoria's take view; its selection is passed to each call.
+    Takes(NodeId),
 }
 
 /// A row of the track view.

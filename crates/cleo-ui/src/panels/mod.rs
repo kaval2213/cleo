@@ -55,7 +55,9 @@ pub(crate) struct Panels {
     pad_pages: HashMap<NodeId, usize>,
     /// Baiardo's shown noise line and osc line.
     line_pages: HashMap<NodeId, [usize; 2]>,
-    take_views: HashMap<NodeId, TakeView>,
+    pub(crate) take_views: HashMap<NodeId, TakeView>,
+    /// An editor in the panel drawn last took the clipboard on this frame's press.
+    pub(crate) owner_taken: bool,
     /// The modules whose bottom row is folded, while the song is open.
     folded: HashSet<NodeId>,
 }

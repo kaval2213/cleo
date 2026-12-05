@@ -15,7 +15,7 @@ use cleo_engine::{
 };
 use cleo_module::{Depth, Midi, SampleData, Samples, Setup};
 use cleo_modules::{LineState, MemoriaState, ModuleState, PATTERNS, Pattern, TAKE_BLOCK, Takes};
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ops::{Range, RangeInclusive};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -690,7 +690,7 @@ impl Model {
     /// Empties the history: its steps may name the track. The track stops owning the
     /// clipboard.
     pub fn remove(&mut self, uid: NodeId) {
-        if self.owner == Some(Owner::Module(uid)) {
+        if (self.owner == Some(Owner::Module(uid))) || (self.owner == Some(Owner::Takes(uid))) {
             self.owner = None;
         }
         self.armed.retain(|&armed| armed != uid);
@@ -807,6 +807,24 @@ impl Model {
                 Edit::Harmony {
                     beatrice,
                     bar_lengths,
+                }
+            }
+            Edit::Steps {
+                uid,
+                start,
+                entries,
+                takes,
+            } => {
+                let ModuleState::Memoria(state) = &mut self.song.track_mut(uid).module else {
+                    unreachable!("only Memoria has steps");
+                };
+                let (entries, takes) = state.write_steps(start, &entries, &takes);
+                self.send_score(uid);
+                Edit::Steps {
+                    uid,
+                    start,
+                    entries,
+                    takes,
                 }
             }
             Edit::Several(edits) => {
@@ -976,7 +994,8 @@ impl Model {
             (Some(Item::Chords(_)), Some(Owner::Beatrice))
             | (Some(Item::Bars(_) | Item::Sequence(_)), Some(Owner::Bars))
             | (Some(Item::Notes(_)), Some(Owner::Notes))
-            | (Some(Item::Lane { .. }), Some(Owner::Lane)) => true,
+            | (Some(Item::Lane { .. }), Some(Owner::Lane))
+            | (Some(Item::Steps { .. }), Some(Owner::Takes(_))) => true,
             _ => false,
         }
     }
@@ -1054,7 +1073,11 @@ impl Model {
                     .collect();
                 (bars, copied)
             }
-            Item::Pattern(_) | Item::Chords(_) | Item::Notes(_) | Item::Lane { .. } => return None,
+            Item::Pattern(_)
+            | Item::Chords(_)
+            | Item::Notes(_)
+            | Item::Lane { .. }
+            | Item::Steps { .. } => return None,
         };
         let colours = pasted.rows.iter_mut().flat_map(|(_, row)| &mut row.colours);
         for bar in colours.filter(|bar| bar.is_none()) {
@@ -1300,16 +1323,76 @@ impl Model {
                 unreachable!("only Memoria records takes");
             };
             state.place_take(id, take.recording.start, take.recording.steps);
-            let state = state.clone();
-            let ids: Vec<u32> = state.takes.keys().copied().collect();
-            let edit = state.score_edit(&self.song.samples_of(&ids));
-            self.remote.send(Command::Edit { node: uid, edit });
+            self.send_score(uid);
             self.set_param(uid, MemoriaState::REC, 0.0);
             if pool_ran_out {
                 ran_out.push(uid);
             }
         }
         ran_out
+    }
+
+    /// Sends Memoria `uid` its takes and score.
+    fn send_score(&mut self, uid: NodeId) {
+        let module = &self.song.track(uid).module;
+        let ModuleState::Memoria(state) = module else {
+            unreachable!("only Memoria has a score");
+        };
+        let edit = state.score_edit(&self.song.samples_of(&module.sample_ids()));
+        self.remote.send(Command::Edit { node: uid, edit });
+    }
+
+    /// Copies Memoria `uid`'s song sixteenths `range`.
+    pub fn copy_steps(&mut self, uid: NodeId, range: Range<u32>) {
+        let ModuleState::Memoria(state) = &self.song.track(uid).module else {
+            unreachable!("only Memoria has steps");
+        };
+        let (entries, takes) = state.steps(range);
+        self.clipboard = Some(Item::Steps { entries, takes });
+    }
+
+    /// Copies Memoria `uid`'s song sixteenths `range` and clears them as one step.
+    pub fn cut_steps(&mut self, uid: NodeId, range: Range<u32>) {
+        self.copy_steps(uid, range.clone());
+        self.clear_steps(undo::CUT, uid, range);
+    }
+
+    /// Clears Memoria `uid`'s song sixteenths `range` as one step.
+    pub fn delete_steps(&mut self, uid: NodeId, range: Range<u32>) {
+        self.clear_steps(undo::DELETE_STEPS, uid, range);
+    }
+
+    fn clear_steps(&mut self, name: &'static str, uid: NodeId, range: Range<u32>) {
+        let entries = vec![None; range.len()];
+        let (start, takes) = (range.start, BTreeMap::new());
+        self.step(
+            name,
+            Edit::Steps {
+                uid,
+                start,
+                entries,
+                takes,
+            },
+        );
+    }
+
+    /// Pastes copied steps into Memoria `uid` from the song sixteenth `start` as one step,
+    /// those past the song's end dropped; the sixteenths pasted, `None` with nothing to paste.
+    pub fn paste_steps(&mut self, uid: NodeId, start: u32) -> Option<Range<u32>> {
+        let Some(Item::Steps { entries, takes }) = self.clipboard.clone() else {
+            return None;
+        };
+        let end = (start + entries.len() as u32).min((BARS * 16) as u32);
+        self.step(
+            undo::PASTE,
+            Edit::Steps {
+                uid,
+                start,
+                entries,
+                takes,
+            },
+        );
+        Some(start..end)
     }
 
     /// Starts static mode on `target`, or ends it with `None`; the UI keeps the target its
@@ -3865,5 +3948,52 @@ mod tests {
             *opened.samples[&id].data, recorded,
             "the saved WAV is float"
         );
+    }
+
+    #[test]
+    fn redo_of_cut_after_moving_selection_restores_its_steps() {
+        let mut song = Song::new(120);
+        let uid = song.add(ModuleState::new("memoria").unwrap(), "Memoria");
+        let (mut model, _engine) = Model::new(song, setup());
+        let ModuleState::Memoria(state) = &mut model.song.track_mut(uid).module else {
+            unreachable!("added above");
+        };
+        state.place_take(7, 0, 8);
+        let score = |model: &Model| {
+            let ModuleState::Memoria(state) = &model.song().track(uid).module else {
+                unreachable!("added above");
+            };
+            (state.steps(0..40).0, state.takes.clone())
+        };
+        let placed = score(&model);
+        model.set_owner(Some(Owner::Takes(uid)));
+        model.cut_steps(uid, 2..4);
+        let cut = score(&model);
+        assert_eq!(cut.0[2..4], [None, None]);
+        // The selection moves before the undo and redo: they act on the steps cut.
+        let pasted = model.paste_steps(uid, 30);
+        assert_eq!(pasted, Some(30..32));
+        let both = score(&model);
+        assert_eq!(both.0[30..32], placed.0[2..4], "pasted where asked");
+        model.delete_steps(uid, 0..8);
+        assert_eq!(score(&model).0[..8], [None; 8]);
+        assert_eq!(score(&model).1.len(), 1, "the pasted steps keep the take");
+        model.delete_steps(uid, 30..32);
+        assert!(
+            score(&model).1.is_empty(),
+            "a take no step names is forgotten"
+        );
+        model.undo();
+        model.undo();
+        assert_eq!(score(&model), both);
+        model.undo();
+        assert_eq!(score(&model), cut);
+        model.undo();
+        assert_eq!(score(&model), placed);
+        model.redo();
+        assert_eq!(score(&model), cut, "the cut's steps");
+        model.redo();
+        assert_eq!(score(&model), both, "the paste's steps");
+        assert_eq!(model.undo_name().map(|name| name.key), Some(undo::PASTE));
     }
 }

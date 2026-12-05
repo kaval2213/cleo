@@ -499,6 +499,7 @@ key-map-taken = { $key } is taken by { $action }.
 key-map-reset = Reset
 clipboard-pattern = { $module } pattern
 clipboard-lane = { $lane } values
+clipboard-steps = { $module } steps
 
 ## Undo steps
 
@@ -508,6 +509,7 @@ undo-clear-all-patterns = Clear all patterns
 undo-cut = Cut
 undo-paste = Paste
 undo-delete-bars = Delete bars
+undo-delete-steps = Delete steps
 undo-import-key = Set the imported key
 undo-import-romantext = Import RomanText
 undo-use-key = Beatrice: use { $key }

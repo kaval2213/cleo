@@ -12,6 +12,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 use std::any::Any;
 use std::collections::BTreeMap;
 use std::f64::consts::FRAC_PI_2;
+use std::ops::Range;
 use std::sync::Arc;
 
 /// The song's bars, each 16 sixteenths in the score whatever its length.
@@ -144,6 +145,51 @@ impl MemoriaState {
             let entries = self.score.entry(bar).or_insert([None; SIXTEENTHS]);
             entries[index as usize % SIXTEENTHS] = Some(Entry { take: id, step });
         }
+    }
+
+    /// The entries of the song sixteenths `range`, and the steps of the takes they name.
+    pub fn steps(&self, range: Range<u32>) -> (Vec<Option<Entry>>, BTreeMap<u32, u32>) {
+        let entries: Vec<Option<Entry>> = range.map(|index| self.entry(index)).collect();
+        let takes = self.named(&entries);
+        (entries, takes)
+    }
+
+    /// Writes `entries` from the song sixteenth `start`, those past the song's bars dropped,
+    /// with the steps of the takes they name; a take no entry names any more is forgotten.
+    /// Returns what the entries replaced, as `steps` gives it.
+    pub fn write_steps(
+        &mut self,
+        start: u32,
+        entries: &[Option<Entry>],
+        takes: &BTreeMap<u32, u32>,
+    ) -> (Vec<Option<Entry>>, BTreeMap<u32, u32>) {
+        let end = (start + entries.len() as u32).min(u32::from(BARS) * SIXTEENTHS as u32);
+        let replaced = self.steps(start..end.max(start));
+        for (index, &entry) in (start..end).zip(entries) {
+            let bar = (index / SIXTEENTHS as u32) as u16;
+            let held = self.score.entry(bar).or_insert([None; SIXTEENTHS]);
+            held[index as usize % SIXTEENTHS] = entry;
+            if held.iter().all(Option::is_none) {
+                self.score.remove(&bar);
+            }
+        }
+        self.takes.extend(takes);
+        let named: Vec<Option<Entry>> = self.score.values().flatten().copied().collect();
+        let named = self.named(&named);
+        self.takes.retain(|take, _| named.contains_key(take));
+        replaced
+    }
+
+    fn entry(&self, index: u32) -> Option<Entry> {
+        let bar = u16::try_from(index / SIXTEENTHS as u32).ok()?;
+        self.score.get(&bar)?[index as usize % SIXTEENTHS]
+    }
+
+    /// The steps of each take the entries name.
+    fn named(&self, entries: &[Option<Entry>]) -> BTreeMap<u32, u32> {
+        (entries.iter().flatten())
+            .filter_map(|entry| Some((entry.take, *self.takes.get(&entry.take)?)))
+            .collect()
     }
 
     /// The module's edit for these takes and this score, `samples` the takes' data in

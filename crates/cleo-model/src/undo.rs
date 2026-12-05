@@ -1,7 +1,8 @@
 use crate::Beatrice;
 use crate::clipboard::Bars;
 use cleo_engine::{BARS, NodeId, Sequence};
-use cleo_modules::{LineState, Pattern};
+use cleo_modules::{LineState, MemoriaEntry, Pattern};
+use std::collections::BTreeMap;
 
 /// The catalogue keys of the model's own steps.
 pub const CLEAR_PATTERN: &str = "undo-clear-pattern";
@@ -10,6 +11,8 @@ pub const CLEAR_ALL_PATTERNS: &str = "undo-clear-all-patterns";
 pub const CUT: &str = "undo-cut";
 pub const PASTE: &str = "undo-paste";
 pub const DELETE_BARS: &str = "undo-delete-bars";
+/// Memoria's take view's Delete.
+pub const DELETE_STEPS: &str = "undo-delete-steps";
 pub const IMPORT_KEY: &str = "undo-import-key";
 pub const IMPORT_ROMANTEXT: &str = "undo-import-romantext";
 /// Named with its `$key`.
@@ -61,6 +64,14 @@ pub enum Edit {
     Sequences {
         uid: NodeId,
         sequences: Vec<Sequence>,
+    },
+    /// Memoria's entries from the song sixteenth `start`, and the steps of each take they
+    /// name.
+    Steps {
+        uid: NodeId,
+        start: u32,
+        entries: Vec<Option<MemoriaEntry>>,
+        takes: BTreeMap<u32, u32>,
     },
     /// Edits applied in order.
     Several(Vec<Edit>),

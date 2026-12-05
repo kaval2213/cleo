@@ -4,6 +4,7 @@ use crate::dialogs::{self, Buttons, Kind, Notice, SkippedAnswer};
 use crate::editors::assistant::{self, AssistantWindow, At};
 use crate::editors::beatrice;
 use crate::editors::piano_roll::{self, PianoRoll, Target};
+use crate::editors::take_view;
 use crate::editors::track_view::{
     self, Asked, BarDialog, KeyStrip, Row, TrackSelection, TrackView,
 };
@@ -693,7 +694,9 @@ impl App {
             Action::Redo => self.model.redo(),
             Action::Cut | Action::Copy | Action::Paste => self.clipboard(ctx, action),
             Action::Delete
-                if (self.track_view_focused()) || (self.model.owner() == Some(Owner::Lane)) =>
+                if (self.track_view_focused())
+                    || (self.model.owner() == Some(Owner::Lane))
+                    || (matches!(self.model.owner(), Some(Owner::Takes(_)))) =>
             {
                 self.clipboard(ctx, action);
             }
@@ -761,7 +764,7 @@ impl App {
     }
 
     /// Cut, copy and paste on the internal clipboard, with the focused editor; Delete on the
-    /// track view.
+    /// track view, the control lane and the take view.
     fn clipboard(&mut self, ctx: &Context, action: Action) {
         let (pattern, owner) = match self.model.owner() {
             Some(Owner::Module(uid)) => {
@@ -776,6 +779,10 @@ impl App {
             Some(Owner::Bars) => return self.bars_clipboard(ctx, action),
             Some(Owner::Notes) => return self.notes_clipboard(ctx, action),
             Some(Owner::Lane) => return self.lane_clipboard(ctx, action),
+            Some(Owner::Takes(uid)) => {
+                let view = self.rack.panels.take_views.entry(uid).or_default();
+                return take_view::edit(ctx, &self.strings, &mut self.model, view, uid, action);
+            }
             None => return,
         };
         let copied = match action {
