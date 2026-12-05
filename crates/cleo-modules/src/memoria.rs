@@ -43,7 +43,7 @@ pub(crate) static MEMORIA: ModuleType = ModuleType {
 };
 
 /// A score entry: the song sample of a take and the take's step that plays there.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct Entry {
     pub take: u32,
     pub step: u32,

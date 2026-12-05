@@ -352,10 +352,17 @@ impl App {
         }
     }
 
-    /// The sample worker's results, for Listen, the song's samples and the drum machines' takes;
-    /// then the takes the song's tracks still need are asked for.
-    fn drain_samples(&mut self) {
+    /// The sample worker's results, for Listen, the song's samples, the takes' overviews and the
+    /// drum machines' takes; then the takes the song's tracks still need are asked for. True
+    /// while results are awaited that no event wakes the UI for.
+    fn drain_samples(&mut self) -> bool {
+        // First, so a decode's first frames find the overview they grow.
+        let overviews = (self.track_view.overviews).update(self.model.song(), &mut self.samples);
         for (job, done) in self.samples.drain() {
+            if let Done::Overview(overview) = done {
+                self.track_view.overviews.done(job, overview);
+                continue;
+            }
             if let Done::Resources(module, takes, errors) = done {
                 for error in &errors {
                     self.notices.push(Notice::failure(&self.strings, error));
@@ -406,8 +413,8 @@ impl App {
                         self.model.set_detected_tempo(id, bpm);
                     }
                 }
-                // shortcut: a decoding sample's growing overview is dropped until a view draws
-                // one (the sample modules' panels).
+                Done::Frames(frames) => self.track_view.overviews.grow(id, &frames),
+                // shortcut: a decode's progress is dropped until a view shows it.
                 _ => {}
             }
         }
@@ -420,6 +427,7 @@ impl App {
         for job in self.model.resource_jobs() {
             self.samples.submit(job);
         }
+        overviews || !self.imports.is_empty()
     }
 
     /// A search's result: an exact find taken at once, a case-only one kept for Use.
@@ -875,7 +883,7 @@ impl App {
                     self.listened = None;
                     self.imports = tempo_jobs.into_iter().collect();
                     self.reopen_scopes();
-                    self.track_view.forget_cells();
+                    self.track_view.forget_song();
                     self.track_selection = None;
                     self.piano_roll = PianoRoll::default();
                     self.key_strip = None;
@@ -1395,7 +1403,7 @@ impl eframe::App for App {
             self.close_requested(ctx);
         }
         self.poll_files(ctx);
-        self.drain_samples();
+        let awaiting = self.drain_samples();
         let title = title(&self.model, &self.strings);
         if title != self.title {
             ctx.send_viewport_cmd(ViewportCommand::Title(title.clone()));
@@ -1417,7 +1425,7 @@ impl eframe::App for App {
         let metering =
             self.connections && (0..inputs).any(|driver| remote.input_peak(driver) > SILENT);
         let transport = self.model.remote().transport();
-        if transport.playing() || transport.recording() || sounding || metering {
+        if transport.playing() || transport.recording() || sounding || metering || awaiting {
             ctx.request_repaint_after(FRAME);
         }
         ctx.input(|input| {

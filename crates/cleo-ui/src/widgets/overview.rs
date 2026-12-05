@@ -2,28 +2,27 @@
 //! from the overview's blocks, or from the frames themselves where a column covers fewer than
 //! a block; channels stacked, the same frame at the same x.
 
-use crate::theme;
 use cleo_model::{BLOCK, Overview};
 use cleo_module::{SampleData, Samples};
-use egui::{Pos2, Rect, Response, Sense, Stroke, Ui, Vec2};
+use egui::{Color32, Painter, Pos2, Rect, Stroke, Vec2};
 
-/// The overview's frames from `start`, `per_column` frames a pixel column; `frames` the decoded
-/// sample when it is there (not while an MP3 decodes), read where a column covers fewer than a
-/// block.
+/// Draws into `rect` the overview's frames from `start`, `per_column` frames a pixel column;
+/// `frames` the decoded sample when it is there (not while an MP3 decodes), read where a column
+/// covers fewer than a block.
 pub fn overview(
-    ui: &mut Ui,
-    size: Vec2,
+    painter: &Painter,
+    rect: Rect,
+    colour: Color32,
     overview: &Overview,
     frames: Option<&SampleData>,
     start: f64,
     per_column: f64,
-) -> Response {
-    let (rect, response) = ui.allocate_exact_size(size, Sense::hover());
-    if !ui.is_rect_visible(rect) || overview.channel_count() == 0 {
-        return response;
+) {
+    if !painter.clip_rect().intersects(rect) || overview.channel_count() == 0 {
+        return;
     }
-    let painter = ui.painter_at(rect);
-    let stroke = Stroke::new(1.0, theme::palette(ui).accent);
+    let painter = painter.with_clip_rect(rect.intersect(painter.clip_rect()));
+    let stroke = Stroke::new(1.0, colour);
     let width = rect.width().round() as usize;
     let height = rect.height() / overview.channel_count() as f32;
     for channel in 0..overview.channel_count() {
@@ -46,7 +45,6 @@ pub fn overview(
             painter.line_segment([Pos2::new(x, top), Pos2::new(x, bottom)], stroke);
         }
     }
-    response
 }
 
 /// Each column's minimum and maximum, full scale 1; `None` past the overview's frames.

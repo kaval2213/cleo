@@ -16,17 +16,18 @@ use cleo_engine::{
     StripSettings, TEMPO,
 };
 pub(crate) use cleo_model::clipboard::Row;
-use cleo_model::{Colour, ImportedKey, Loop, Model, Song};
-use cleo_module::Kind;
-use cleo_modules::PatternNote;
+use cleo_model::{Colour, ImportedKey, Job, JobId, Loop, Model, Overview, SampleWorker, Song};
+use cleo_module::{Kind, SampleData};
+use cleo_modules::{MemoriaEntry, MemoriaState, ModuleState, PatternNote};
 use egui::{
     Align, Align2, Button, Color32, ComboBox, Context, FontId, Id, Label, Layout, Painter,
     PointerButton, Pos2, Rect, Response, RichText, ScrollArea, Sense, Shape, Stroke, StrokeKind,
     Ui, UiBuilder, Vec2, WidgetInfo, accesskit::Role, pos2, vec2,
 };
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::ops::RangeInclusive;
+use std::sync::Arc;
 
 /// The track headers' width.
 pub(crate) const HEADER: f32 = 100.0;
@@ -193,11 +194,17 @@ pub(crate) enum Content<'s> {
     Sequence(&'s Sequence),
     /// The playing pattern's key range and its notes starting in the bar.
     Pattern(RangeInclusive<u8>, Vec<PatternNote>),
+    /// Memoria's takes, each one's steps, and the bar's entries.
+    Take(
+        &'s BTreeMap<u32, u32>,
+        &'s [Option<MemoriaEntry>; SIXTEENTHS],
+    ),
     /// The track's first lane with entries.
     Lane(&'s Lane),
 }
 
-/// The bar's cell by the precedence of a sequence, the pattern's notes, the first lane.
+/// The bar's cell by the precedence of a sequence, the pattern's notes, Memoria's takes, the
+/// first lane.
 pub(crate) fn cell(song: &Song, row: Row, bar: usize) -> Cell<'_> {
     let length = song.transport.timeline.bar_lengths[bar];
     match row {
@@ -215,11 +222,16 @@ pub(crate) fn cell(song: &Song, row: Row, bar: usize) -> Cell<'_> {
             };
             let muted = track.mute_score[bar];
             let pattern = (track.pattern_notes(bar)).filter(|(_, notes)| !notes.is_empty());
-            let content = match (muted, sequence, pattern, first_lane(&track.lanes)) {
-                (true, ..) | (false, None, None, None) => Content::Empty,
+            let take = match &track.module {
+                ModuleState::Memoria(state) => taken(state, bar),
+                _ => None,
+            };
+            let content = match (muted, sequence, pattern, take, first_lane(&track.lanes)) {
+                (true, ..) | (false, None, None, None, None) => Content::Empty,
                 (false, Some(sequence), ..) => Content::Sequence(sequence),
-                (false, None, Some((keys, notes)), _) => Content::Pattern(keys, notes),
-                (false, None, None, Some(lane)) => Content::Lane(lane),
+                (false, None, Some((keys, notes)), ..) => Content::Pattern(keys, notes),
+                (false, None, None, Some(take), _) => take,
+                (false, None, None, None, Some(lane)) => Content::Lane(lane),
             };
             Cell {
                 colour: track.colours[bar],
@@ -257,6 +269,13 @@ pub(crate) fn sequence_at(sequences: &[Sequence], bar: usize) -> Option<&Sequenc
     })
 }
 
+/// Memoria's bar; `None` where no entry names a take.
+fn taken(state: &MemoriaState, bar: usize) -> Option<Content<'_>> {
+    let entries = state.score.get(&u16::try_from(bar).ok()?)?;
+    let named = |entry: &MemoriaEntry| state.takes.contains_key(&entry.take);
+    (entries.iter().flatten().any(named)).then_some(Content::Take(&state.takes, entries))
+}
+
 /// The first lane with entries.
 fn first_lane<C>(lanes: &[(C, Box<Lane>)]) -> Option<&Lane> {
     lanes.first().map(|(_, lane)| &**lane)
@@ -285,12 +304,77 @@ fn signature(cell: &Cell, bar: usize) -> u64 {
                 .hash(&mut hasher);
         }
         Content::Pattern(ref keys, ref notes) => (keys, notes).hash(&mut hasher),
+        Content::Take(_, entries) => entries.hash(&mut hasher),
         Content::Lane(lane) => lane[bar * SIXTEENTHS..][..SIXTEENTHS].hash(&mut hasher),
     }
     hasher.finish()
 }
 
-/// The view's own state: the scroll, the zoom wheel, the cells seen.
+/// The waveform overview of each song sample a Memoria take names, with the data it was made
+/// of, kept up to date by [`update`](Self::update) on the sample worker.
+#[derive(Default)]
+pub(crate) struct Overviews {
+    held: BTreeMap<u32, (Arc<SampleData>, Overview)>,
+    /// The overview jobs under way: the sample and the data each reads.
+    asked: BTreeMap<JobId, (u32, Arc<SampleData>)>,
+}
+
+impl Overviews {
+    /// Asks for the overview of each named sample whose data it lacks, keeping the one before
+    /// drawn until it comes, and drops the others; true while jobs are under way.
+    pub(crate) fn update(&mut self, song: &Song, worker: &mut SampleWorker) -> bool {
+        let named: BTreeSet<u32> = (song.tracks.iter())
+            .filter_map(|track| match &track.module {
+                ModuleState::Memoria(state) => Some(state.takes.keys().copied()),
+                _ => None,
+            })
+            .flatten()
+            .collect();
+        let current = |id: &u32| song.samples.get(id).map(|sample| &sample.data);
+        self.held.retain(|id, _| named.contains(id));
+        self.asked.retain(|&job, (id, data)| {
+            let wanted =
+                named.contains(id) && current(id).is_some_and(|now| Arc::ptr_eq(now, data));
+            if !wanted {
+                worker.cancel(job);
+            }
+            wanted
+        });
+        for id in named {
+            let Some(data) = current(&id) else { continue };
+            let held = (self.held.get(&id)).is_some_and(|(held, _)| Arc::ptr_eq(held, data));
+            let asked = (self.asked.values()).any(|(_, asked)| Arc::ptr_eq(asked, data));
+            if held || asked {
+                continue;
+            }
+            if data.frames() == 0 {
+                // A decoding file's frames grow it.
+                self.held
+                    .insert(id, (Arc::clone(data), Overview::default()));
+            } else {
+                let job = worker.submit(Job::Overview(Arc::clone(data)));
+                self.asked.insert(job, (id, Arc::clone(data)));
+            }
+        }
+        !self.asked.is_empty()
+    }
+
+    /// An overview job's result; one no longer asked for is dropped.
+    pub(crate) fn done(&mut self, job: JobId, overview: Overview) {
+        if let Some((id, data)) = self.asked.remove(&job) {
+            self.held.insert(id, (data, overview));
+        }
+    }
+
+    /// The next frames of the sample's decoding file.
+    pub(crate) fn grow(&mut self, id: u32, frames: &[Vec<f32>]) {
+        if let Some((_, overview)) = self.held.get_mut(&id) {
+            overview.push(frames, |x| x);
+        }
+    }
+}
+
+/// The view's own state: the scroll, the zoom wheel, the cells seen, the takes' overviews.
 #[derive(Default)]
 pub(crate) struct TrackView {
     pub(crate) offset: Vec2,
@@ -302,12 +386,14 @@ pub(crate) struct TrackView {
     edge: Option<f64>,
     /// The view pages after the play position.
     pub(crate) follow: bool,
+    pub(crate) overviews: Overviews,
 }
 
 impl TrackView {
-    /// A new song's cells are not changes.
-    pub(crate) fn forget_cells(&mut self) {
+    /// A new song's cells are not changes, and the old song's overviews are not its.
+    pub(crate) fn forget_song(&mut self) {
         self.seen.clear();
+        self.overviews = Overviews::default();
     }
 
     /// The seconds the cell's outline still shows, when it changed lately.
@@ -461,14 +547,9 @@ pub(crate) fn show(
                         ui.ctx().request_repaint_after_secs(left as f32);
                     }
                     let shown = Rect::from_min_size(min, size);
-                    draw_cell(
-                        ui,
-                        &painter.with_clip_rect(shown.intersect(painter.clip_rect())),
-                        shown,
-                        &cell,
-                        bar,
-                        changed.is_some(),
-                    );
+                    let clipped = painter.with_clip_rect(shown.intersect(painter.clip_rect()));
+                    let changed = changed.is_some();
+                    draw_cell(ui, &clipped, shown, &cell, bar, changed, &view.overviews);
                 }
             }
             if let Some(ranges) = selection.and_then(|selection| selection.ranges(&rows)) {
@@ -1003,7 +1084,15 @@ fn cell_width(state: &UiState) -> f32 {
     10.0 * f32::from(state.track_zoom)
 }
 
-fn draw_cell(ui: &Ui, painter: &Painter, rect: Rect, cell: &Cell, bar: usize, changed: bool) {
+fn draw_cell(
+    ui: &Ui,
+    painter: &Painter,
+    rect: Rect,
+    cell: &Cell,
+    bar: usize,
+    changed: bool,
+    overviews: &Overviews,
+) {
     let visuals = ui.visuals();
     let palette = palette(ui);
     let fill = cell
@@ -1024,6 +1113,7 @@ fn draw_cell(ui: &Ui, painter: &Painter, rect: Rect, cell: &Cell, bar: usize, ch
             Content::Empty => {}
             &Content::Sequence(sequence) => notes(painter, inner, sequence, bar, ink),
             Content::Pattern(keys, notes) => pattern_notes(painter, inner, keys, notes, ink),
+            &Content::Take(takes, entries) => take(painter, inner, takes, entries, overviews, ink),
             &Content::Lane(lane) => curve(painter, inner, lane, bar, ink),
         }
     }
@@ -1097,6 +1187,41 @@ fn pattern_notes(
             vec2((right - left).max(MIN_WIDTH), key_height),
         );
         painter.rect_filled(note, 0.0, colour);
+    }
+}
+
+/// Each sixteenth's part of its take: the take's frames `τ` of its step to the next.
+fn take(
+    painter: &Painter,
+    rect: Rect,
+    takes: &BTreeMap<u32, u32>,
+    entries: &[Option<MemoriaEntry>; SIXTEENTHS],
+    overviews: &Overviews,
+    colour: Color32,
+) {
+    let width = rect.width() / SIXTEENTHS as f32;
+    for (sixteenth, entry) in entries.iter().enumerate() {
+        let Some(entry) = entry else { continue };
+        let (Some(&steps), Some((data, overview))) =
+            (takes.get(&entry.take), overviews.held.get(&entry.take))
+        else {
+            continue;
+        };
+        // As the module reads it: steps 0 read as 1.
+        let per_step = overview.frames() as f64 / f64::from(steps.max(1));
+        let left = rect.left() + width * sixteenth as f32;
+        let part = Rect::from_x_y_ranges(left..=left + width, rect.y_range());
+        let start = f64::from(entry.step) * per_step;
+        let per_column = per_step / f64::from(width);
+        widgets::overview(
+            painter,
+            part,
+            colour,
+            overview,
+            Some(data),
+            start,
+            per_column,
+        );
     }
 }
 
@@ -1482,7 +1607,7 @@ mod tests {
     use super::*;
     use crate::app::tests::{harness, harness_with};
     use cleo_model::clipboard::Owner;
-    use cleo_modules::ModuleState;
+    use cleo_module::Samples;
     use egui::{Event, Key, Modifiers, MouseWheelUnit, TouchPhase};
     use egui_kittest::kittest::{NodeT, Queryable};
 
@@ -1595,6 +1720,90 @@ mod tests {
             assert_eq!(content, Content::Pattern(0..=127, vec![note]), "bar {bar}");
         }
         assert_eq!(cell(&song, Row::Track(uid), 1).content, Content::Empty);
+    }
+
+    /// A Memoria track playing a take of 4 steps from bar 1's sixteenth 2.
+    fn memoria_song() -> (Song, NodeId, u32) {
+        let mut song = song();
+        let uid = song.add(ModuleState::new("memoria").unwrap(), "Memoria");
+        let channels = vec![vec![0.5_f32; 1000].into()];
+        let data = SampleData::new(
+            48000.0,
+            cleo_module::Depth::Float,
+            Samples::F32(channels.into()),
+        );
+        let take = song.create_sample("Take", data);
+        let ModuleState::Memoria(state) = &mut song.track_mut(uid).module else {
+            unreachable!("added above");
+        };
+        state.takes.insert(take, 4);
+        let entries = state.score.entry(1).or_default();
+        for step in 0..4 {
+            entries[2 + step as usize] = Some(MemoriaEntry { take, step });
+        }
+        (song, uid, take)
+    }
+
+    #[test]
+    fn a_memoria_cell_holds_its_takes_and_changes_with_the_score() {
+        let (mut song, uid, take) = memoria_song();
+        let Content::Take(takes, entries) = cell(&song, Row::Track(uid), 1).content else {
+            panic!("bar 1 plays the take");
+        };
+        assert_eq!(takes[&take], 4);
+        let expected: Vec<_> = (0..4)
+            .map(|step| Some(MemoriaEntry { take, step }))
+            .collect();
+        assert_eq!(entries[2..6], expected[..]);
+        assert!(
+            entries[..2]
+                .iter()
+                .chain(&entries[6..])
+                .all(Option::is_none)
+        );
+        assert_eq!(cell(&song, Row::Track(uid), 0).content, Content::Empty);
+        let before = signature(&cell(&song, Row::Track(uid), 1), 1);
+        let ModuleState::Memoria(state) = &mut song.track_mut(uid).module else {
+            unreachable!();
+        };
+        state.score.get_mut(&1).unwrap()[3] = Some(MemoriaEntry { take, step: 2 });
+        let after = signature(&cell(&song, Row::Track(uid), 1), 1);
+        assert_ne!(before, after, "a score change is a change of the cell");
+    }
+
+    #[test]
+    fn overviews_follow_the_takes_data() {
+        let (mut song, uid, take) = memoria_song();
+        let mut worker = SampleWorker::new();
+        let mut overviews = Overviews::default();
+        assert!(
+            overviews.update(&song, &mut worker),
+            "the take's overview asked for"
+        );
+        let (&job, _) = overviews.asked.first_key_value().unwrap();
+        overviews.done(job, Overview::default());
+        assert!(
+            !overviews.update(&song, &mut worker),
+            "held, not asked again"
+        );
+        let data = SampleData::new(
+            48000.0,
+            cleo_module::Depth::Float,
+            Samples::F32(Box::new([])),
+        );
+        song.samples.get_mut(&take).unwrap().data = Arc::new(data);
+        assert!(
+            !overviews.update(&song, &mut worker),
+            "empty data grows by its frames"
+        );
+        overviews.grow(take, &[vec![0.25; 300]]);
+        assert_eq!(overviews.held[&take].1.frames(), 300);
+        let ModuleState::Memoria(state) = &mut song.track_mut(uid).module else {
+            unreachable!();
+        };
+        state.takes.clear();
+        overviews.update(&song, &mut worker);
+        assert!(overviews.held.is_empty(), "dropped with its take");
     }
 
     #[test]
