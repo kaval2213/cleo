@@ -893,6 +893,17 @@ module-memoria-tooltip = An audio track: records its input in time with the song
 memoria-thru = Thru
 memoria-thru-off = Off
 memoria-thru-on = On
+memoria-rec = Rec
+memoria-rec-off = Off
+memoria-rec-on = On
+memoria-mode = Mode
+memoria-mode-mix = Mix
+memoria-mode-erase = Erase
+memoria-punch = Punch
+memoria-punch-off = Off
+memoria-punch-on = On
+memoria-punch-first = Punch first bar
+memoria-punch-last = Punch last bar
 
 ## Modules for the tests
 

@@ -42,7 +42,10 @@ pub use drum_line::Hits;
 pub use ferrau::{FerrauPattern, FerrauState};
 pub use marfisa::{MarfisaKit, MarfisaState};
 pub use margutte::{MarguttePattern, MargutteState, Step as MargutteStep};
-pub use memoria::{Entry as MemoriaEntry, MemoriaState};
+pub use memoria::{
+    Entry as MemoriaEntry, MemoriaState, Recorder, TAKE_BLOCK, TakeBlock, TakeMessage, TakeWriter,
+    recorder,
+};
 pub use note_block::{Note, NotePattern};
 #[cfg(any(test, feature = "test-module"))]
 pub use probe::{ProbeEffectState, ProbeState};

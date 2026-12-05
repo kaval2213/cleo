@@ -837,6 +837,7 @@ dependencies = [
  "cleo-module",
  "realfft",
  "ron",
+ "rtrb",
  "serde",
 ]
 

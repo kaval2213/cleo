@@ -15,6 +15,7 @@ test-module = []
 cleo-dsp = { path = "../cleo-dsp" }
 cleo-module = { path = "../cleo-module" }
 realfft.workspace = true
+rtrb.workspace = true
 serde.workspace = true
 
 [dev-dependencies]

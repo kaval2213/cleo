@@ -2,11 +2,12 @@
 //! take read at its own pitch and time-stretched to the song's tempo.
 
 use crate::State;
-use cleo_dsp::{Search, Smoother, Stretch};
+use cleo_dsp::{Search, Smoother, Stretch, written_buffer};
 use cleo_module::{
     Block, Event, EventKind, Kind, Module, ModuleType, ParamDesc, SampleData, Samples, Setup,
     Steps, Transport,
 };
+use rtrb::{Consumer, Producer, RingBuffer};
 use serde::{Deserialize, Deserializer, Serialize};
 use std::any::Any;
 use std::collections::BTreeMap;
@@ -16,6 +17,12 @@ use std::sync::Arc;
 /// The song's bars, each 16 sixteenths in the score whatever its length.
 const BARS: u16 = 400;
 const SIXTEENTHS: usize = 16;
+/// Stereo frames a block of a take.
+pub const TAKE_BLOCK: usize = 4096;
+/// The longest recording latency the delay ring holds; a longer one counts as this.
+const MAX_LATENCY_S: f64 = 1.0;
+/// Steps and Stops within the longest latency: 400 BPM plays 27 sixteenths a second.
+const DELAYED_EVENTS: usize = 64;
 
 const THRU: ParamDesc = ParamDesc {
     id: "thru",
@@ -30,11 +37,48 @@ const THRU: ParamDesc = ParamDesc {
     automated: false,
 };
 
+const REC: ParamDesc = ParamDesc {
+    id: "rec",
+    name: "memoria-rec",
+    steps: Steps::Labels(&["memoria-rec-off", "memoria-rec-on"]),
+    ..THRU
+};
+
+const MODE: ParamDesc = ParamDesc {
+    id: "mode",
+    name: "memoria-mode",
+    steps: Steps::Labels(&["memoria-mode-mix", "memoria-mode-erase"]),
+    ..THRU
+};
+
+const PUNCH: ParamDesc = ParamDesc {
+    id: "punch",
+    name: "memoria-punch",
+    steps: Steps::Labels(&["memoria-punch-off", "memoria-punch-on"]),
+    ..THRU
+};
+
+const PUNCH_FIRST: ParamDesc = ParamDesc {
+    id: "punch-first",
+    name: "memoria-punch-first",
+    max: (BARS - 1) as f32,
+    steps: Steps::Count(BARS),
+    ..THRU
+};
+
+const PUNCH_LAST: ParamDesc = ParamDesc {
+    id: "punch-last",
+    name: "memoria-punch-last",
+    ..PUNCH_FIRST
+};
+
+const PARAMS: [ParamDesc; 6] = [THRU, REC, MODE, PUNCH, PUNCH_FIRST, PUNCH_LAST];
+
 pub(crate) static MEMORIA: ModuleType = ModuleType {
     id: "memoria",
     kind: Kind::Instrument,
     inputs: 2,
-    params: &[THRU],
+    params: &PARAMS,
     indicators: &[],
     uses_patterns: false,
     follows: false,
@@ -53,7 +97,7 @@ pub struct Entry {
 #[serde(default)]
 pub struct MemoriaState {
     #[serde(skip)]
-    params: [f32; 1],
+    params: [f32; PARAMS.len()],
     /// Each take's steps by its song sample, fixed when the take is placed, so a later tempo
     /// change does not move it.
     pub takes: BTreeMap<u32, u32>,
@@ -65,7 +109,7 @@ pub struct MemoriaState {
 impl Default for MemoriaState {
     fn default() -> Self {
         Self {
-            params: [THRU.default],
+            params: PARAMS.map(|desc| desc.default),
             takes: BTreeMap::new(),
             score: BTreeMap::new(),
         }
@@ -119,6 +163,7 @@ impl State for MemoriaState {
             }
         }
         let fs = setup.fs;
+        let on = |index: usize| self.params[index] >= 0.5;
         Box::new(Memoria {
             fs,
             fade_len: (0.005 * fs).round() as u32,
@@ -129,6 +174,25 @@ impl State for MemoriaState {
             position: None,
             sixteenth: 0,
             thru: Smoother::new(self.params[0], THRU.smoothing_s(), fs),
+            clock: 0,
+            latency: 0,
+            max_latency: max_latency(fs),
+            delayed_events: [(0, Delayed::Stop); DELAYED_EVENTS],
+            delayed_read: 0,
+            delayed_len: 0,
+            delayed: None,
+            rec: if on(1) {
+                Rec::Armed { bar: None }
+            } else {
+                Rec::Off
+            },
+            erase: on(2),
+            erasing: false,
+            punch: on(3),
+            punch_first: self.params[4] as u16,
+            punch_last: self.params[5] as u16,
+            recorder: None,
+            block: None,
         })
     }
 
@@ -163,6 +227,72 @@ impl State for MemoriaState {
 struct SampleEdit {
     id: u32,
     data: Option<Arc<SampleData>>,
+}
+
+/// A piece of a take: its first `frames` frames are recorded.
+pub struct TakeBlock {
+    pub frames: usize,
+    pub left: Box<[f32]>,
+    pub right: Box<[f32]>,
+}
+
+/// What the module sends the writer: a take's blocks in order, then its end.
+pub enum TakeMessage {
+    Block(TakeBlock),
+    End {
+        /// The song sixteenth of the take's frame 0.
+        start: u32,
+        /// The sixteenths it recorded, the last one partly.
+        steps: u32,
+        /// The free blocks ran out, so the take ended early.
+        pool_ran_out: bool,
+    },
+}
+
+/// The module's end of a recording, sent to it as an edit (`Option<Recorder>`, the old one back
+/// out): the take's queue to the writer, the free blocks from it and the delay ring of mix mode.
+pub struct Recorder {
+    takes: Producer<TakeMessage>,
+    free: Consumer<TakeBlock>,
+    played: [Box<[f32]>; 2],
+}
+
+/// The writer's end: it takes the module's messages and gives the written blocks back.
+pub struct TakeWriter {
+    pub takes: Consumer<TakeMessage>,
+    pub free: Producer<TakeBlock>,
+}
+
+/// A recorder with `blocks` free blocks for a module at `fs`, everything written once.
+pub fn recorder(fs: f64, blocks: usize) -> (Recorder, TakeWriter) {
+    // Every block and the end fit, so the module's sends never find the queue full.
+    let (takes, take_queue) = RingBuffer::new(blocks + 1);
+    let (mut free_queue, free) = RingBuffer::new(blocks);
+    for _ in 0..blocks {
+        let block = TakeBlock {
+            frames: 0,
+            left: written_buffer(TAKE_BLOCK).into(),
+            right: written_buffer(TAKE_BLOCK).into(),
+        };
+        free_queue
+            .push(block)
+            .unwrap_or_else(|_| unreachable!("the free queue holds every block"));
+    }
+    let ring = max_latency(fs) + 1;
+    let recorder = Recorder {
+        takes,
+        free,
+        played: [written_buffer(ring).into(), written_buffer(ring).into()],
+    };
+    let writer = TakeWriter {
+        takes: take_queue,
+        free: free_queue,
+    };
+    (recorder, writer)
+}
+
+fn max_latency(fs: f64) -> usize {
+    (MAX_LATENCY_S * fs).round() as usize
 }
 
 struct Take {
@@ -224,6 +354,30 @@ impl Stream {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Rec {
+    Off,
+    /// Waiting for a bar start of the delayed transport other than `bar`'s.
+    Armed {
+        bar: Option<u16>,
+    },
+    /// `last` the delayed transport's sixteenth.
+    Recording {
+        start: u32,
+        last: u32,
+        erase: bool,
+    },
+    /// The recorder had its take; a new one arms again.
+    Spent,
+}
+
+/// The module's transport events, replayed by the delayed transport.
+#[derive(Clone, Copy, Debug)]
+enum Delayed {
+    Step(u32),
+    Stop,
+}
+
 struct Memoria {
     fs: f64,
     fade_len: u32,
@@ -238,14 +392,41 @@ struct Memoria {
     /// The sixteenth the score was last read at.
     sixteenth: u32,
     thru: Smoother,
+    /// Samples since the module was built.
+    clock: u64,
+    /// This block's recording latency in samples.
+    latency: usize,
+    max_latency: usize,
+    /// A ring of the events the delayed transport has yet to meet, each at its clock.
+    delayed_events: [(u64, Delayed); DELAYED_EVENTS],
+    delayed_read: usize,
+    delayed_len: usize,
+    /// The delayed transport's sixteenth while it plays.
+    delayed: Option<u32>,
+    rec: Rec,
+    erase: bool,
+    /// An erase take silences the playback while it records.
+    erasing: bool,
+    punch: bool,
+    punch_first: u16,
+    punch_last: u16,
+    recorder: Option<Recorder>,
+    /// The take's block being filled.
+    block: Option<TakeBlock>,
 }
 
 impl Memoria {
     fn event(&mut self, event: Event, transport: &Transport) {
         match event.kind {
             EventKind::Param { index: 0, value } => self.thru.set_target(value),
+            EventKind::Param { index: 1, value } => self.set_rec(value >= 0.5),
+            EventKind::Param { index: 2, value } => self.erase = value >= 0.5,
+            EventKind::Param { index: 3, value } => self.punch = value >= 0.5,
+            EventKind::Param { index: 4, value } => self.punch_first = value.round() as u16,
+            EventKind::Param { index: 5, value } => self.punch_last = value.round() as u16,
             EventKind::Step { bar, sixteenth, .. } => {
                 let index = u32::from(bar) * 16 + u32::from(sixteenth);
+                self.delay(Delayed::Step(index));
                 let starting = self.position.is_none();
                 if starting || (index != self.sixteenth) {
                     // After Play or a locate the first step comes at frame 0 whatever its tick.
@@ -275,6 +456,10 @@ impl Memoria {
     /// The score's entry at `index` continues the newest read, cuts to a new one or ends it.
     fn read_score(&mut self, index: u32) {
         self.sixteenth = index;
+        if self.erasing {
+            self.streams[self.current].fade_out(self.fade_len);
+            return;
+        }
         let position = self.position.expect("the score is read while playing");
         let entry = self.score.get(index as usize).copied().flatten();
         let entry = entry.filter(|&(take, _)| self.takes[take].data.is_some());
@@ -310,6 +495,163 @@ impl Memoria {
             fade,
         });
         self.current = new;
+    }
+
+    fn set_rec(&mut self, on: bool) {
+        match (on, self.rec) {
+            (true, Rec::Off) => {
+                self.rec = Rec::Armed {
+                    bar: self.delayed.map(|index| (index / 16) as u16),
+                };
+            }
+            (false, Rec::Recording { .. }) => self.end_take(false),
+            (false, Rec::Armed { .. }) => self.rec = Rec::Off,
+            _ => {}
+        }
+    }
+
+    /// `kind` reaches the delayed transport after this block's latency.
+    fn delay(&mut self, kind: Delayed) {
+        let at = (self.delayed_read + self.delayed_len) % DELAYED_EVENTS;
+        self.delayed_events[at] = (self.clock + self.latency as u64, kind);
+        self.delayed_len += 1;
+    }
+
+    fn delayed_event(&mut self, kind: Delayed) {
+        match kind {
+            Delayed::Step(index) => {
+                self.delayed = Some(index);
+                let bar = (index / 16) as u16;
+                let bar_start = index % 16 == 0;
+                if let Rec::Recording { last, .. } = &mut self.rec {
+                    let punch_ends = (self.punch) && (bar_start) && (bar == self.punch_last + 1);
+                    if (index != *last + 1) || punch_ends {
+                        self.end_take(false);
+                    } else {
+                        *last = index;
+                    }
+                }
+                if let Rec::Armed { bar: armed } = self.rec
+                    && (bar_start)
+                    && (self.recorder.is_some())
+                    && (if self.punch {
+                        bar == self.punch_first
+                    } else {
+                        Some(bar) != armed
+                    })
+                {
+                    self.start_take(index);
+                }
+            }
+            Delayed::Stop => {
+                self.delayed = None;
+                match self.rec {
+                    Rec::Recording { .. } => self.end_take(false),
+                    Rec::Armed { .. } => self.rec = Rec::Armed { bar: None },
+                    Rec::Off | Rec::Spent => {}
+                }
+            }
+        }
+    }
+
+    fn start_take(&mut self, index: u32) {
+        let recorder = self
+            .recorder
+            .as_mut()
+            .expect("a take starts with a recorder");
+        let mut block = (recorder.free.pop())
+            .unwrap_or_else(|_| unreachable!("a recorder before its take has every block free"));
+        block.frames = 0;
+        self.block = Some(block);
+        self.rec = Rec::Recording {
+            start: index,
+            last: index,
+            erase: self.erase,
+        };
+        if self.erase {
+            self.erasing = true;
+            for stream in &mut self.streams {
+                stream.fade_out(self.fade_len);
+            }
+        }
+    }
+
+    /// One sample of the take; a full block goes to the writer.
+    fn write_take(&mut self, (left, right): (f32, f32)) {
+        let block = self.block.as_mut().expect("a take records into a block");
+        block.left[block.frames] = left;
+        block.right[block.frames] = right;
+        block.frames += 1;
+        if block.frames < TAKE_BLOCK {
+            return;
+        }
+        let full = self.block.take().expect("the block is full");
+        self.send(TakeMessage::Block(full));
+        let recorder = self
+            .recorder
+            .as_mut()
+            .expect("a take records with a recorder");
+        match recorder.free.pop() {
+            Ok(mut block) => {
+                block.frames = 0;
+                self.block = Some(block);
+            }
+            Err(_) => self.end_take(true),
+        }
+    }
+
+    fn end_take(&mut self, pool_ran_out: bool) {
+        let Rec::Recording { start, last, erase } = self.rec else {
+            unreachable!("only a recording take ends");
+        };
+        if let Some(block) = self.block.take() {
+            self.send(TakeMessage::Block(block));
+        }
+        self.send(TakeMessage::End {
+            start,
+            steps: last - start + 1,
+            pool_ran_out,
+        });
+        self.rec = Rec::Spent;
+        if erase {
+            self.erasing = false;
+            if self.position.is_some() {
+                self.read_score(self.sixteenth);
+            }
+        }
+    }
+
+    fn send(&mut self, message: TakeMessage) {
+        let recorder = self
+            .recorder
+            .as_mut()
+            .expect("a take is sent with a recorder");
+        (recorder.takes.push(message))
+            .unwrap_or_else(|_| unreachable!("the queue holds a take's every block and its end"));
+    }
+
+    /// The delayed transport's events due now, then this sample of a recording take: the input,
+    /// in mix mode plus the playback from the latency back.
+    fn record(&mut self, played: (f32, f32), input: (f32, f32)) {
+        while (self.delayed_len > 0) && (self.delayed_events[self.delayed_read].0 <= self.clock) {
+            let (_, kind) = self.delayed_events[self.delayed_read];
+            self.delayed_read = (self.delayed_read + 1) % DELAYED_EVENTS;
+            self.delayed_len -= 1;
+            self.delayed_event(kind);
+        }
+        let Some(recorder) = &mut self.recorder else {
+            return;
+        };
+        let ring = recorder.played[0].len();
+        let now = (self.clock % ring as u64) as usize;
+        recorder.played[0][now] = played.0;
+        recorder.played[1][now] = played.1;
+        let back = (now + ring - self.latency) % ring;
+        let delayed = (recorder.played[0][back], recorder.played[1][back]);
+        if let Rec::Recording { erase, .. } = self.rec {
+            let mixed = if erase { (0.0, 0.0) } else { delayed };
+            self.write_take((mixed.0 + input.0, mixed.1 + input.1));
+        }
     }
 
     fn frames_a_step(&self, take: usize) -> f64 {
@@ -411,6 +753,7 @@ impl Module for Memoria {
         // shortcut: a bar tempo met inside the block moves the position from the next block,
         // up to a block late until the next even step; take the tempo from a step if it is heard.
         let speed = transport.tempo_bpm * 4.0 / 60.0 / self.fs;
+        self.latency = transport.input_latency_frames.min(self.max_latency);
         let mut next_event = 0;
         for frame in 0..block.frames() {
             while let Some(&event) = block.events().get(next_event)
@@ -426,6 +769,8 @@ impl Module for Memoria {
             let (in_left, in_right) = (input(0), input(1));
             block.outputs[0][frame] = left + thru * in_left;
             block.outputs[1][frame] = right + thru * in_right;
+            self.record((left, right), (in_left, in_right));
+            self.clock += 1;
         }
     }
 
@@ -434,12 +779,20 @@ impl Module for Memoria {
             && let Some(take) = self.takes.iter_mut().find(|take| take.id == *id)
         {
             std::mem::swap(data, &mut take.data);
+        } else if let Some(recorder) = edit.downcast_mut::<Option<Recorder>>() {
+            std::mem::swap(recorder, &mut self.recorder);
+            if self.rec == Rec::Spent {
+                self.rec = Rec::Off;
+            }
         }
         Some(edit)
     }
 
-    /// Every read fades out over 5 ms.
+    /// Every read fades out over 5 ms; the delayed transport stops after the latency.
     fn stop(&mut self) {
+        if self.position.is_some() {
+            self.delay(Delayed::Stop);
+        }
         for stream in &mut self.streams {
             stream.fade_out(self.fade_len);
         }
@@ -517,6 +870,7 @@ mod tests {
         stop: Option<usize>,
         events: Vec<(usize, EventKind)>,
         input: &'a [f32],
+        latency: usize,
     }
 
     impl Play<'_> {
@@ -528,6 +882,7 @@ mod tests {
                 stop: None,
                 events: Vec::new(),
                 input: &[],
+                latency: 0,
             }
         }
 
@@ -571,6 +926,7 @@ mod tests {
                     bar: (index / SIXTEENTHS) as u16,
                     sixteenth: (index % SIXTEENTHS) as u8,
                     position: position / 16.0,
+                    input_latency_frames: self.latency,
                     ..Transport::default()
                 };
                 let input: Vec<f32> = (start..end)
@@ -583,7 +939,7 @@ mod tests {
                     [&mut left, &mut right],
                     transport,
                     &mut block_events,
-                    &mut [None],
+                    &mut [None; PARAMS.len()],
                     &mut [],
                 ));
                 out[0].extend(left);
@@ -599,6 +955,63 @@ mod tests {
             sixteenth: (index % SIXTEENTHS) as u8,
             sequence: false,
         }
+    }
+
+    fn param(index: u16, value: f32) -> EventKind {
+        EventKind::Param { index, value }
+    }
+
+    /// A module given a recorder of `blocks` free blocks.
+    fn recording(
+        state: &MemoriaState,
+        fs: f64,
+        samples: Vec<Arc<SampleData>>,
+        blocks: usize,
+    ) -> (Box<dyn Module>, TakeWriter) {
+        let mut module = build(state, fs, samples);
+        let (recorder, writer) = recorder(fs, blocks);
+        let old = module
+            .edit(Box::new(Some(recorder)))
+            .expect("the edit comes back");
+        assert!(old.downcast_ref::<Option<Recorder>>().unwrap().is_none());
+        (module, writer)
+    }
+
+    /// The take the writer was sent, its blocks' lengths and its end's `(start, steps, ran out)`.
+    struct Written {
+        take: [Vec<f32>; 2],
+        blocks: Vec<usize>,
+        end: (u32, u32, bool),
+    }
+
+    fn written(writer: &mut TakeWriter) -> Written {
+        let mut take = [Vec::new(), Vec::new()];
+        let mut blocks = Vec::new();
+        loop {
+            match writer.takes.pop().expect("the take has ended") {
+                TakeMessage::Block(block) => {
+                    take[0].extend_from_slice(&block.left[..block.frames]);
+                    take[1].extend_from_slice(&block.right[..block.frames]);
+                    blocks.push(block.frames);
+                }
+                TakeMessage::End {
+                    start,
+                    steps,
+                    pool_ran_out,
+                } => {
+                    assert!(writer.takes.is_empty(), "one take a recorder");
+                    return Written {
+                        take,
+                        blocks,
+                        end: (start, steps, pool_ran_out),
+                    };
+                }
+            }
+        }
+    }
+
+    fn step_frame(index: usize, fs: f64) -> usize {
+        (index as f64 * sixteenth(fs)).round() as usize
     }
 
     fn peak(signal: &[f32]) -> f32 {
@@ -816,6 +1229,177 @@ mod tests {
                 take_alone + 0.5,
                 "{fs} Hz: unity on"
             );
+        }
+    }
+
+    #[test]
+    fn erase_take_is_the_input_from_the_bar_plus_the_latency() {
+        for fs in RATES {
+            let latency = (0.0123 * fs).round() as usize;
+            let stop = step_frame(27, fs) - step_frame(15, fs) - 100;
+            let len = stop + latency + BLOCK;
+            let input = noise(LEFT_SEED, len, 0.5);
+            let (mut module, mut writer) = recording(&MemoriaState::default(), fs, vec![], 64);
+            let mut play = Play::new(fs, len);
+            play.from = 15.0;
+            play.stop = Some(stop);
+            play.latency = latency;
+            play.input = &input;
+            play.events = vec![(0, param(2, 1.0)), (0, param(1, 1.0))];
+            play.render(module.as_mut());
+            let Written { take, blocks, end } = written(&mut writer);
+            let start = sixteenth(fs).round() as usize + latency;
+            assert_eq!(end, (16, 11, false), "{fs} Hz");
+            assert!(
+                blocks[..blocks.len() - 1]
+                    .iter()
+                    .all(|&frames| frames == TAKE_BLOCK)
+            );
+            assert_eq!(take[0], input[start..stop + latency], "{fs} Hz");
+            assert_eq!(take[1], take[0], "{fs} Hz");
+        }
+    }
+
+    #[test]
+    fn mix_take_is_the_delayed_playback_plus_the_input() {
+        for fs in RATES {
+            let latency = (0.0071 * fs).round() as usize;
+            let steps = 32;
+            let len = frames_for(1.0, steps, fs);
+            let data = take(fs, sine(fs, 440.0, len, 0.5), sine(fs, 660.0, len, 0.5));
+            let state = state(&[(1, steps)], &[(0, 1, 0, steps)]);
+            let (mut module, mut writer) = recording(&state, fs, vec![data], 128);
+            // +6 dBFS on its own, louder with the playback.
+            let input = noise(RIGHT_SEED, len, 2.0);
+            let stop = len - latency - BLOCK;
+            let mut play = Play::new(fs, len);
+            play.stop = Some(stop);
+            play.latency = latency;
+            play.input = &input;
+            // Armed while stopped, the take starts with Play at bar 0.
+            play.events = vec![(0, param(1, 1.0))];
+            let out = play.render(module.as_mut());
+            let Written { take, end, .. } = written(&mut writer);
+            let start = end.0;
+            assert_eq!(start, 0, "{fs} Hz");
+            assert_eq!(take[0].len(), stop, "{fs} Hz: to the delayed Stop");
+            for channel in 0..2 {
+                for (i, &x) in take[channel].iter().enumerate() {
+                    let expected = out[channel][i] + input[latency + i];
+                    assert!((x - expected).abs() <= 1e-7, "{fs} Hz: {x} at {i}");
+                }
+            }
+            assert!(peak(&take[0]) > 2.0, "{fs} Hz: unclipped");
+        }
+    }
+
+    #[test]
+    fn take_starts_and_ends_by_the_delayed_transport() {
+        let fs = 44100.0;
+        let latency = 1000;
+        let sixteenths = |n: f64| (n * sixteenth(fs)).round() as usize;
+        let len = sixteenths(80.0);
+        // Armed inside bar 0 of the delayed transport: from bar 1 to Stop.
+        let stopped = vec![(sixteenths(0.5), param(1, 1.0))];
+        // Under punch over bar 2: from bar 2 to bar 3's start.
+        let punched = vec![
+            (0, param(3, 1.0)),
+            (0, param(4, 2.0)),
+            (0, param(5, 2.0)),
+            (0, param(1, 1.0)),
+        ];
+        // A jump back inside sixteenth 19 ends the take there.
+        let jumped = vec![
+            (sixteenths(0.5), param(1, 1.0)),
+            (sixteenths(19.5), step_at(4)),
+        ];
+        // Rec off inside sixteenth 21.
+        let off = vec![
+            (sixteenths(0.5), param(1, 1.0)),
+            (sixteenths(21.5), param(1, 0.0)),
+        ];
+        for (events, stop, end, frames) in [
+            (
+                stopped,
+                Some(sixteenths(40.5)),
+                (16, 25, false),
+                sixteenths(24.5),
+            ),
+            (punched, None, (32, 16, false), sixteenths(16.0)),
+            (jumped, None, (16, 4, false), sixteenths(3.5)),
+            (off, None, (16, 6, false), sixteenths(5.5) - latency),
+        ] {
+            let (mut module, mut writer) = recording(&MemoriaState::default(), fs, vec![], 64);
+            let input = vec![0.5; len];
+            let mut play = Play::new(fs, len);
+            play.stop = stop;
+            play.latency = latency;
+            play.input = &input;
+            play.events = events;
+            play.render(module.as_mut());
+            let Written {
+                take,
+                end: written_end,
+                ..
+            } = written(&mut writer);
+            assert_eq!(written_end, end);
+            assert!(
+                take[0].len().abs_diff(frames) <= 1,
+                "{end:?}: {}",
+                take[0].len()
+            );
+        }
+    }
+
+    #[test]
+    fn erase_take_silences_the_playback_until_it_ends() {
+        let fs = 48000.0;
+        let steps = 64;
+        let len = frames_for(1.0, steps, fs);
+        let data = take(fs, vec![0.25; len], vec![0.25; len]);
+        let state = state(&[(1, steps)], &[(0, 1, 0, steps)]);
+        let (mut module, _writer) = recording(&state, fs, vec![data], 64);
+        let latency = 480;
+        let mut play = Play::new(fs, len);
+        play.latency = latency;
+        let off = step_frame(40, fs) + 100;
+        play.events = vec![
+            (0, param(2, 1.0)),
+            (1000, param(1, 1.0)),
+            (off, param(1, 0.0)),
+        ];
+        let out = play.render(module.as_mut());
+        let start = step_frame(16, fs) + latency;
+        let fade = (0.005 * fs).round() as usize;
+        assert!(out[0][start - 1] > 0.24, "playing before the take");
+        assert!(out[0][start + fade + 1..off].iter().all(|&x| x == 0.0));
+        assert!(out[0][off + fade + 10] > 0.24, "faded in again");
+    }
+
+    #[test]
+    fn full_take_queue_stops_recording_and_keeps_the_take() {
+        for fs in RATES {
+            let blocks = 3;
+            let len = (blocks + 2) * TAKE_BLOCK;
+            let input = noise(LEFT_SEED ^ 7, len, 0.5);
+            // The writer takes nothing until the render is done.
+            let (mut module, mut writer) = recording(&MemoriaState::default(), fs, vec![], blocks);
+            let mut play = Play::new(fs, len);
+            play.input = &input;
+            play.events = vec![(0, param(1, 1.0))];
+            play.render(module.as_mut());
+            let Written {
+                take,
+                blocks: sent,
+                end: (start, _, pool_ran_out),
+            } = written(&mut writer);
+            assert_eq!((start, pool_ran_out), (0, true), "{fs} Hz");
+            assert_eq!(
+                sent,
+                vec![TAKE_BLOCK; blocks],
+                "{fs} Hz: every block sent full"
+            );
+            assert_eq!(take[0], input[..blocks * TAKE_BLOCK], "{fs} Hz");
         }
     }
 
