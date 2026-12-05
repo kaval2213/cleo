@@ -211,11 +211,21 @@ impl Song {
         sample.data = Arc::clone(&loaded.data);
         sample.mp3 = loaded.mp3;
         sample.broken = None;
-        (self.tracks.iter_mut())
+        let mut edits: Vec<_> = (self.tracks.iter())
             .filter_map(|track| {
                 let edit = track.module.sample_loaded(id, Arc::clone(&loaded.data))?;
                 Some((track.uid, edit))
             })
+            .collect();
+        edits.extend(self.settings_edits(id));
+        edits
+    }
+
+    /// Each user's edit that plays the sample with its settings as they now stand.
+    pub(crate) fn settings_edits(&self, id: u32) -> Vec<(NodeId, Box<dyn Any + Send>)> {
+        let settings = self.settings_of(&[id])[0];
+        (self.tracks.iter())
+            .filter_map(|track| Some((track.uid, track.module.sample_settings(id, settings)?)))
             .collect()
     }
 
@@ -249,17 +259,18 @@ impl Song {
     }
 
     /// The tempo detected in the sample becomes the file's, with the steps it takes, unless a
-    /// tempo was set since the job was made.
-    pub fn set_detected_tempo(&mut self, id: u32, bpm: f32) {
+    /// tempo was set since the job was made; returns each user's edit that plays the settings.
+    pub fn set_detected_tempo(&mut self, id: u32, bpm: f32) -> Vec<(NodeId, Box<dyn Any + Send>)> {
         let Some(sample) = self.samples.get_mut(&id) else {
-            return;
+            return Vec::new();
         };
         if sample.settings.tempo_bpm.is_some() || sample.file_settings.tempo_bpm.is_some() {
-            return;
+            return Vec::new();
         }
         let seconds = sample.data.frames() as f64 / sample.data.fs();
         sample.file_settings.tempo_bpm = Some(bpm);
         sample.file_settings.steps = Some((f64::from(bpm) / 60.0 * seconds * 4.0) as f32);
+        self.settings_edits(id)
     }
 
     /// An embedded sample of recorded or rendered audio, named `name`, or `name_2`, `name_3`, …

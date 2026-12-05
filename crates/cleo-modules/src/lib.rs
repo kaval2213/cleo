@@ -60,7 +60,7 @@ pub use ruscello::{
 };
 pub use scintilla::{ScintillaKit, ScintillaState};
 
-use cleo_module::{Module, ModuleType, ParamDesc, SampleData, Setup};
+use cleo_module::{Module, ModuleType, ParamDesc, SampleData, SampleSettings, Setup};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use std::any::Any;
 use std::collections::BTreeMap;
@@ -529,6 +529,12 @@ trait State {
         None
     }
 
+    /// Returns the module's edit that plays the song sample with its changed settings, `None`
+    /// when the module does not use it or reads no settings.
+    fn sample_settings(&self, _id: u32, _settings: SampleSettings) -> Option<Box<dyn Any + Send>> {
+        None
+    }
+
     /// Its table in the resource folder's `resources.toml`, `None` for a module without takes.
     fn resources(&self) -> Option<&'static str> {
         None
@@ -664,6 +670,16 @@ impl ModuleState {
     /// use the sample.
     pub fn sample_loaded(&self, id: u32, data: Arc<SampleData>) -> Option<Box<dyn Any + Send>> {
         self.state().sample_loaded(id, data)
+    }
+
+    /// The edit that plays a song sample with its changed settings, `None` when the module does
+    /// not use the sample or reads no settings.
+    pub fn sample_settings(
+        &self,
+        id: u32,
+        settings: SampleSettings,
+    ) -> Option<Box<dyn Any + Send>> {
+        self.state().sample_settings(id, settings)
     }
 
     /// Its table in the resource folder's `resources.toml`, `None` for a module without takes.

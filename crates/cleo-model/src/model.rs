@@ -630,7 +630,9 @@ impl Model {
     /// A tempo job's result, by [`Song::set_detected_tempo`]. Not a modification: a load
     /// detects it again.
     pub fn set_detected_tempo(&mut self, id: u32, bpm: f32) {
-        self.song.set_detected_tempo(id, bpm);
+        for (node, edit) in self.song.set_detected_tempo(id, bpm) {
+            self.remote.send(Command::Edit { node, edit });
+        }
     }
 
     /// A new embedded sample of recorded or rendered audio.
@@ -675,12 +677,15 @@ impl Model {
     }
 
     /// The sample's name and its own settings, each `None` the file's, within the settings'
-    /// ranges (a tempo 1–999 BPM, a length of at least a sixteenth); not an undo step.
-    // shortcut: the users get nothing, until the first module that reads the settings.
+    /// ranges (a tempo 1–999 BPM, a length of at least a sixteenth), played at once by its
+    /// users; not an undo step.
     pub fn set_sample(&mut self, id: u32, name: &str, settings: Settings) {
         let sample = (self.song.samples.get_mut(&id)).expect("the UI names samples of the song");
         name.clone_into(&mut sample.name);
         sample.settings = settings.limited();
+        for (node, edit) in self.song.settings_edits(id) {
+            self.remote.send(Command::Edit { node, edit });
+        }
         self.edits += 1;
     }
 
@@ -2524,6 +2529,48 @@ mod tests {
         assert!((ratio - 0.25 / (64.0 / 127.0)).abs() < 1e-5, "{ratio}");
         model.delete_sample(id);
         assert_eq!(play(&mut model, &mut engine, StripId::Master), without);
+    }
+
+    #[test]
+    fn settings_change_reaches_ruscello_at_once() {
+        let sine = (0..44100)
+            .map(|n| ((n as f32 * 0.05).sin() * 16000.0) as i16)
+            .collect::<Vec<_>>();
+        let sample = SampleData::new(
+            44100.0,
+            Depth::Int(16),
+            Samples::I16 {
+                channels: [sine.into()].into(),
+                scale: 1.0 / 32768.0,
+            },
+        );
+        let mut song = Song::new(120);
+        let id = song.create_sample("Tone", sample);
+        let uid = song.add(ModuleState::new("ruscello").unwrap(), "Ruscello");
+        let mut pattern = cleo_modules::RuscelloPattern::default();
+        let cell = cleo_modules::RuscelloCell {
+            sample: id,
+            length: 0,
+            volume: cleo_modules::RuscelloCell::VOLUME,
+            transpose: 0,
+        };
+        pattern.set_cell(0, 0, Some(cell));
+        song.track_mut(uid)
+            .module
+            .set_pattern(0, Pattern::Ruscello(pattern));
+        let tuned = Settings {
+            fine_tune_cents: Some(50.0),
+            ..Settings::default()
+        };
+        let mut built_tuned = song.clone();
+        built_tuned.samples.get_mut(&id).unwrap().settings = tuned;
+        let (mut model, mut engine) = Model::new(song.clone(), setup());
+        let untuned = play(&mut model, &mut engine, StripId::Master);
+        assert!(untuned.iter().any(|&x| x.abs() > 0.1), "the cell sounds");
+        model.set_sample(id, "Tone", tuned);
+        let edited = play(&mut model, &mut engine, StripId::Master);
+        assert_eq!(edited, played(built_tuned, StripId::Master));
+        assert_ne!(edited, untuned);
     }
 
     #[test]

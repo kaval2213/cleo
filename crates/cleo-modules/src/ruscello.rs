@@ -229,12 +229,24 @@ impl State for RuscelloState {
                 }) as Box<dyn Any + Send>
             })
     }
+
+    fn sample_settings(&self, id: u32, settings: SampleSettings) -> Option<Box<dyn Any + Send>> {
+        (self.patterns.iter().flat_map(RuscelloPattern::samples))
+            .any(|sample| sample == id)
+            .then(|| Box::new(SettingsEdit { id, settings }) as Box<dyn Any + Send>)
+    }
 }
 
 /// A sample's data in, the old data back out in the same box.
 struct SampleEdit {
     id: u32,
     data: Option<Arc<SampleData>>,
+}
+
+/// A sample's settings in, the old ones back out in the same box.
+struct SettingsEdit {
+    id: u32,
+    settings: SampleSettings,
 }
 
 struct Slot {
@@ -524,6 +536,11 @@ impl Module for Ruscello {
             && let Some(slot) = self.slots.iter_mut().find(|slot| slot.id == *id)
         {
             std::mem::swap(data, &mut slot.data);
+        } else if let Some(SettingsEdit { id, settings }) = edit.downcast_mut()
+            && let Some(slot) = self.slots.iter_mut().find(|slot| slot.id == *id)
+        {
+            std::mem::swap(settings, &mut slot.settings);
+            self.reread_cells();
         } else if let Some((index, pattern)) = edit.downcast_mut::<(u8, RuscelloPattern)>() {
             std::mem::swap(pattern, &mut self.patterns[usize::from(*index)]);
             self.reread_cells();
