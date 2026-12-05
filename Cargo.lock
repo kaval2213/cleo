@@ -845,6 +845,7 @@ dependencies = [
 name = "cleo-render"
 version = "0.1.0"
 dependencies = [
+ "cleo-formats",
  "cleo-model",
  "cleo-module",
  "cleo-modules",

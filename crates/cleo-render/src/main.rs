@@ -14,6 +14,8 @@
 //! param = [{ at = 0.0, id = "cutoff", value = 64.0 }]
 //! note = [{ at = 0.0, key = 36, velocity = 100, length = 0.2 }]
 //! hit = [{ step = 4, line = "conga-1", level = 3, pitch = 0, decay = 127 }]
+//! take = { wav = "take.wav", steps = 128 }
+//! score = [{ sixteenth = 0, step = 0, steps = 32 }]
 //! ```
 //!
 //! A parameter at time 0 is the module's value from its start, over the preset's; a later one
@@ -22,15 +24,20 @@
 //! `cutoff` for `noise-1-cutoff`); with any hit the transport plays from the start, a step every
 //! sixteenth at the case's tempo.
 //!
+//! A take is Memoria's sample of that many steps, its path from the case file's folder; a run of
+//! the score plays its steps from `step` at the song sixteenths from `sixteenth`, and with a take
+//! the transport plays as with hits.
+//!
 //! `cleo-render presets <module>` lists the module's factory presets, `index<TAB>group<TAB>name`
 //! a line.
 
-use cleo_module::{Block, Event, EventKind, Midi, Setup, Transport};
-use cleo_modules::ModuleState;
+use cleo_module::{Block, Event, EventKind, Midi, SampleData, Setup, Transport};
+use cleo_modules::{MemoriaEntry, ModuleState};
 use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::error::Error;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 const BLOCK: usize = 1024;
 
@@ -48,6 +55,9 @@ struct Case {
     note: Vec<Note>,
     #[serde(default)]
     hit: Vec<Hit>,
+    take: Option<Take>,
+    #[serde(default)]
+    score: Vec<Run>,
 }
 
 fn default_tempo() -> f64 {
@@ -78,6 +88,19 @@ struct Hit {
     values: BTreeMap<String, u8>,
 }
 
+#[derive(Debug, Deserialize)]
+struct Take {
+    wav: PathBuf,
+    steps: u32,
+}
+
+#[derive(Debug, Deserialize)]
+struct Run {
+    sixteenth: u32,
+    step: u32,
+    steps: u32,
+}
+
 fn main() -> Result<(), Box<dyn Error>> {
     let mut args: Vec<String> = std::env::args().collect();
     let mut resources = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../resources");
@@ -95,14 +118,17 @@ fn main() -> Result<(), Box<dyn Error>> {
         }
         return Ok(());
     }
-    let [_, case, out] = &args[..] else {
+    let [_, case_path, out] = &args[..] else {
         return Err(
             "usage: cleo-render [--resources <dir>] <case.toml> <out.wav> | cleo-render presets \
              <module>"
                 .into(),
         );
     };
-    let case: Case = toml::from_str(&std::fs::read_to_string(case)?)?;
+    let mut case: Case = toml::from_str(&std::fs::read_to_string(case_path)?)?;
+    if let (Some(take), Some(folder)) = (&mut case.take, Path::new(case_path).parent()) {
+        take.wav = folder.join(&take.wav);
+    }
     write(Path::new(out), case.rate, &render(&case, &resources)?)?;
     Ok(())
 }
@@ -161,6 +187,12 @@ fn render(case: &Case, resources: &Path) -> Result<Vec<f32>, String> {
     }
     if !case.hit.is_empty() {
         write_hits(&mut state, &case.hit)?;
+    }
+    let samples: Vec<_> = (case.take.iter())
+        .map(|take| write_take(&mut state, take, &case.score))
+        .collect::<Result<_, _>>()?;
+    let playing = !case.hit.is_empty() || case.take.is_some();
+    if playing {
         events.extend(steps(case));
     }
     events.sort_by_key(|&(frame, later, _)| (frame, later));
@@ -168,7 +200,7 @@ fn render(case: &Case, resources: &Path) -> Result<Vec<f32>, String> {
     let mut module = state.build(&Setup {
         fs,
         max_block: BLOCK,
-        samples: Vec::new(),
+        samples,
     });
     if let Some(table) = state.resources() {
         let (takes, errors) = cleo_model::load_takes(resources, table);
@@ -179,7 +211,7 @@ fn render(case: &Case, resources: &Path) -> Result<Vec<f32>, String> {
     }
     let transport = Transport {
         tempo_bpm: case.tempo,
-        playing: !case.hit.is_empty(),
+        playing,
         ..Transport::default()
     };
     let frames = frame(case.seconds);
@@ -258,6 +290,28 @@ fn write_hits(state: &mut ModuleState, case_hits: &[Hit]) -> Result<(), String> 
     }
     state.set_pattern(0, pattern);
     Ok(())
+}
+
+/// The take as Memoria's song sample 1, playing at the score's runs; its data for the build.
+fn write_take(
+    state: &mut ModuleState,
+    take: &Take,
+    runs: &[Run],
+) -> Result<Arc<SampleData>, String> {
+    let ModuleState::Memoria(memoria) = state else {
+        return Err(format!("{} plays no take", state.module_type().id));
+    };
+    let data = cleo_formats::read_sample(&take.wav)
+        .map_err(|error| error.to_string())?
+        .data;
+    let takes = BTreeMap::from([(1, take.steps)]);
+    for run in runs {
+        let entries: Vec<Option<MemoriaEntry>> = (run.step..run.step + run.steps)
+            .map(|step| Some(MemoriaEntry { take: 1, step }))
+            .collect();
+        memoria.write_steps(run.sixteenth, &entries, &takes);
+    }
+    Ok(Arc::new(data))
 }
 
 fn write(path: &Path, rate: u32, samples: &[f32]) -> Result<(), hound::Error> {
@@ -343,6 +397,39 @@ mod tests {
             render_with(", pitch = 0").is_err(),
             "a noise line has no pitch"
         );
+    }
+
+    #[test]
+    fn a_take_plays_its_score_runs() {
+        // Four steps of 6000 frames, each its own level: (step + 1) / 10.
+        let path =
+            std::env::temp_dir().join(format!("cleo-render-take-{}.wav", std::process::id()));
+        let levels: Vec<f32> = (0..24000).map(|i| (i / 6000 + 1) as f32 / 10.0).collect();
+        write(
+            &path,
+            48000,
+            &levels.iter().flat_map(|&x| [x, x]).collect::<Vec<_>>(),
+        )
+        .expect("written");
+        let text = format!(
+            "module = \"memoria\"\nrate = 48000\nseconds = 0.5\n\
+             take = {{ wav = {path:?}, steps = 4 }}\n\
+             score = [{{ sixteenth = 0, step = 2, steps = 2 }}]"
+        );
+        let out = render(&toml::from_str(&text).expect("a case"), Path::new("")).expect("rendered");
+        std::fs::remove_file(&path).expect("removed");
+        let at = |frame: usize| out[2 * frame];
+        assert!(
+            (at(3000) - 0.3).abs() < 1e-3,
+            "step 2 at sixteenth 0: {}",
+            at(3000)
+        );
+        assert!(
+            (at(9000) - 0.4).abs() < 1e-3,
+            "step 3 at sixteenth 1: {}",
+            at(9000)
+        );
+        assert_eq!(at(20000), 0.0, "silent past the run");
     }
 
     #[test]

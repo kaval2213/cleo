@@ -8,6 +8,7 @@ description = "Renders one Cleo module offline from a case file, for listening c
 publish = false
 
 [dependencies]
+cleo-formats = { path = "../cleo-formats" }
 cleo-model = { path = "../cleo-model" }
 cleo-module = { path = "../cleo-module" }
 cleo-modules = { path = "../cleo-modules" }
