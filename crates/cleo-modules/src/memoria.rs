@@ -829,7 +829,7 @@ impl Memoria {
 }
 
 /// A mono take's channel twice; an empty one reads as silence.
-fn stereo<S>(channels: &[Box<[S]>]) -> (&[S], &[S]) {
+pub(crate) fn stereo<S>(channels: &[Box<[S]>]) -> (&[S], &[S]) {
     let left = channels.first().map_or(&[][..], |channel| &channel[..]);
     let right = channels.get(1).map_or(left, |channel| &channel[..]);
     (left, right)
@@ -965,6 +965,7 @@ mod tests {
             fs,
             max_block: BLOCK,
             samples,
+            settings: Vec::new(),
         })
     }
 

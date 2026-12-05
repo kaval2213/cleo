@@ -772,6 +772,7 @@ mod tests {
             fs: 44100.0,
             max_block: BLOCK,
             samples: Vec::new(),
+            settings: Vec::new(),
         }
     }
 
@@ -1272,9 +1273,10 @@ mod tests {
             for level in 1..=4 {
                 let mut pattern = state.cleared_pattern().unwrap();
                 pattern.hits_mut().unwrap().set_level(0, 0, level);
-                pattern.notes_mut().move_note((0, 0), (5, 0));
+                pattern.notes_mut().unwrap().move_note((0, 0), (5, 0));
                 pattern
                     .notes_mut()
+                    .unwrap()
                     .move_note((5, 0), (5, (lines - 1) as u8));
                 let hits = pattern.hits().unwrap();
                 assert_eq!(hits.level(0, 0), 0, "{id}");

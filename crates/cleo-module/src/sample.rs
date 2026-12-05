@@ -1,3 +1,12 @@
+/// What a module plays a song sample with beside its data: the song's settings over the file's.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct SampleSettings {
+    pub fine_tune_cents: f32,
+    pub gain_db: f32,
+    /// 0–11 from C; `None` without a key or with pitch shifting off.
+    pub key: Option<u8>,
+}
+
 /// A sample as its source holds it, planar at the source's rate, shared by `Arc` and never
 /// changed.
 #[derive(Debug, PartialEq)]

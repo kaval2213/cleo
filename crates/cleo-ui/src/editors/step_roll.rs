@@ -117,7 +117,7 @@ pub fn show(
         ui,
         strings,
         roll,
-        shown.pattern.notes_mut(),
+        (shown.pattern.notes_mut()).expect("a roll edits a pattern of notes"),
         shown.step,
         height,
     );
@@ -1186,7 +1186,7 @@ mod tests {
             for (index, notes) in notes.into_iter().enumerate() {
                 let mut pattern = module.cleared_pattern().unwrap();
                 for &note in notes {
-                    pattern.notes_mut().add(note);
+                    pattern.notes_mut().unwrap().add(note);
                 }
                 module.set_pattern(index as u8, pattern);
             }
@@ -1195,7 +1195,7 @@ mod tests {
 
     fn rodomonte_notes(harness: &Harness<'_, ShowBench>, index: u8) -> Vec<PatternNote> {
         let pattern = harness.state().model.song().tracks[1].module.pattern(index);
-        pattern.unwrap().notes().notes()
+        pattern.unwrap().notes().unwrap().notes()
     }
 
     #[test]

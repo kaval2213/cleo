@@ -31,7 +31,7 @@
 //! `cleo-render presets <module>` lists the module's factory presets, `index<TAB>group<TAB>name`
 //! a line.
 
-use cleo_module::{Block, Event, EventKind, Midi, SampleData, Setup, Transport};
+use cleo_module::{Block, Event, EventKind, Midi, SampleData, SampleSettings, Setup, Transport};
 use cleo_modules::{MemoriaEntry, ModuleState};
 use serde::Deserialize;
 use std::collections::BTreeMap;
@@ -135,6 +135,19 @@ fn main() -> Result<(), Box<dyn Error>> {
 
 /// The case's frames, left and right interleaved; a line whose takes fail to load is silent,
 /// its error printed.
+fn apply_preset(state: &mut ModuleState, index: usize) -> Result<(), String> {
+    let module_type = state.module_type();
+    let preset = (module_type.presets.get(index))
+        .ok_or_else(|| format!("{} has no preset {index}", module_type.id))?;
+    for &(id, value) in preset.values {
+        let index = (module_type.params.iter())
+            .position(|desc| desc.id == id)
+            .expect("a factory preset names its module's parameters");
+        state.set_param(index, value);
+    }
+    Ok(())
+}
+
 fn render(case: &Case, resources: &Path) -> Result<Vec<f32>, String> {
     let mut state =
         ModuleState::new(&case.module).ok_or_else(|| format!("no module {}", case.module))?;
@@ -143,14 +156,7 @@ fn render(case: &Case, resources: &Path) -> Result<Vec<f32>, String> {
     let frame = |seconds: f64| (seconds * fs).round().max(0.0) as usize;
 
     if let Some(index) = case.preset {
-        let preset = (module_type.presets.get(index))
-            .ok_or_else(|| format!("{} has no preset {index}", module_type.id))?;
-        for &(id, value) in preset.values {
-            let index = (module_type.params.iter())
-                .position(|desc| desc.id == id)
-                .expect("a factory preset names its module's parameters");
-            state.set_param(index, value);
-        }
+        apply_preset(&mut state, index)?;
     }
 
     // By frame, a note off before a note on of the same frame, so a repeated key restarts; with
@@ -200,6 +206,7 @@ fn render(case: &Case, resources: &Path) -> Result<Vec<f32>, String> {
     let mut module = state.build(&Setup {
         fs,
         max_block: BLOCK,
+        settings: vec![SampleSettings::default(); samples.len()],
         samples,
     });
     if let Some(table) = state.resources() {

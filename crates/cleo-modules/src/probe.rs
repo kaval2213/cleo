@@ -368,6 +368,7 @@ mod tests {
             fs: 48000.0,
             max_block: 16,
             samples: Vec::new(),
+            settings: Vec::new(),
         };
         let mut module = ProbeState::default().build(&setup);
         let mut events = [note(4, true), note(10, false)];

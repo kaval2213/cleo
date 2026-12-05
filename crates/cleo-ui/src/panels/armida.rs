@@ -71,7 +71,7 @@ fn bars(ui: &mut Ui, model: &mut Model, strings: &Strings, uid: NodeId) {
     let Some(mut pattern @ Pattern::Armida(_)) = track.module.pattern(index) else {
         return;
     };
-    let steps = pattern.notes().steps();
+    let steps = pattern.steps();
     let mut at = (BARS.iter())
         .position(|&bars| bars * STEPS_A_BAR >= steps)
         .unwrap_or(BARS.len() - 1);
@@ -82,7 +82,8 @@ fn bars(ui: &mut Ui, model: &mut Model, strings: &Strings, uid: NodeId) {
         })
         .text(strings.get(keys::NOTE_BARS));
     if (ui.add(slider).changed()) && (BARS[at] * STEPS_A_BAR != steps) {
-        pattern.notes_mut().set_steps(BARS[at] * STEPS_A_BAR);
+        (pattern.notes_mut().expect("Armida's pattern holds notes"))
+            .set_steps(BARS[at] * STEPS_A_BAR);
         model.set_pattern(uid, index, pattern);
     }
 }

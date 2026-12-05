@@ -5,7 +5,7 @@ use cleo_engine::NodeId;
 use cleo_formats::{
     Acid, Format, SampleFile, read_sample, read_sample_bytes, sniff, write_flac, write_wav,
 };
-use cleo_module::{Depth, SampleData, Samples};
+use cleo_module::{Depth, SampleData, SampleSettings, Samples};
 use serde::{Deserialize, Serialize};
 use std::any::Any;
 use std::collections::BTreeMap;
@@ -329,6 +329,25 @@ impl Song {
             .map(|id| match self.samples.get(id) {
                 Some(sample) => Arc::clone(&sample.data),
                 None => silence(),
+            })
+            .collect()
+    }
+
+    /// The settings each sample the module plays has, in its order; an id the song lacks has
+    /// none.
+    pub(crate) fn settings_of(&self, ids: &[u32]) -> Vec<SampleSettings> {
+        (ids.iter())
+            .map(|id| {
+                (self.samples.get(id)).map_or_else(SampleSettings::default, |sample| {
+                    let settings = sample.settings.over(sample.file_settings);
+                    SampleSettings {
+                        fine_tune_cents: settings.fine_tune_cents.unwrap_or(0.0),
+                        gain_db: settings.gain_db.unwrap_or(0.0),
+                        key: settings
+                            .key
+                            .filter(|_| settings.pitch_shift_off != Some(true)),
+                    }
+                })
             })
             .collect()
     }
@@ -913,6 +932,35 @@ pub(crate) mod tests {
         crate::save_song(&path, &mut song, mode).unwrap();
         let (opened, _) = crate::open_song(&path).unwrap();
         (entry_names(&path), song, opened)
+    }
+
+    #[test]
+    fn modules_get_the_song_settings_over_the_file_and_no_key_without_pitch_shift() {
+        let mut song = Song::new(120);
+        let id = song.create_sample("Loop", data(0.5, 100));
+        let sample = song.samples.get_mut(&id).unwrap();
+        sample.file_settings = Settings {
+            key: Some(4),
+            gain_db: Some(-3.0),
+            fine_tune_cents: Some(20.0),
+            ..Settings::default()
+        };
+        sample.settings.fine_tune_cents = Some(-10.0);
+        let played = SampleSettings {
+            fine_tune_cents: -10.0,
+            gain_db: -3.0,
+            key: Some(4),
+        };
+        assert_eq!(
+            song.settings_of(&[id, id + 1]),
+            [played, SampleSettings::default()]
+        );
+        song.samples.get_mut(&id).unwrap().settings.pitch_shift_off = Some(true);
+        let unkeyed = SampleSettings {
+            key: None,
+            ..played
+        };
+        assert_eq!(song.settings_of(&[id]), [unkeyed]);
     }
 
     #[test]

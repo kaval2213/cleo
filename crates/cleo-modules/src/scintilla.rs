@@ -2017,6 +2017,7 @@ mod tests {
             fs,
             max_block: BLOCK,
             samples: Vec::new(),
+            settings: Vec::new(),
         }
     }
 

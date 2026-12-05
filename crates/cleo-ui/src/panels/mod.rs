@@ -198,7 +198,7 @@ fn octave_switch(ui: &mut Ui, model: &mut Model, strings: &Strings, uid: NodeId)
             if let Some(at) = octave_mut(&mut pattern) {
                 *at = octave;
             }
-            let keys = pattern.notes().keys();
+            let keys = (pattern.notes().expect("an octave's pattern holds notes")).keys();
             let text = format!("{}–{}", note_name(*keys.start()), note_name(*keys.end()));
             let selected = now.min(OCTAVES - 1) == octave;
             if ui.selectable_label(selected, text).clicked() && !selected {

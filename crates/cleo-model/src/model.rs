@@ -2161,10 +2161,12 @@ fn lane_mut(lanes: &mut Vec<(Control, Box<Lane>)>, control: Control) -> &mut Box
 }
 
 fn add_node(remote: &mut Remote, setup: &EngineSetup, song: &Song, track: &Track) {
+    let ids = track.module.sample_ids();
     let module_setup = Setup {
         fs: setup.fs,
         max_block: setup.max_block,
-        samples: song.samples_of(&track.module.sample_ids()),
+        samples: song.samples_of(&ids),
+        settings: song.settings_of(&ids),
     };
     remote.add_node(
         track.uid,
@@ -2824,7 +2826,7 @@ mod tests {
         let uid = song.add(ModuleState::new("rodomonte").unwrap(), "Bass");
         let mut pattern = Pattern::Rodomonte(cleo_modules::RodomontePattern::default());
         for step in 0..16 {
-            pattern.notes_mut().add(cleo_modules::PatternNote {
+            pattern.notes_mut().unwrap().add(cleo_modules::PatternNote {
                 step,
                 key: 36,
                 length: 1,

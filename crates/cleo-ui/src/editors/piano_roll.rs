@@ -101,7 +101,7 @@ impl Target {
                 Some(Content::sequence(sequence(track(song, uid)?, first_bar)?))
             }
             Self::Pattern { uid, index } => Some(Content::pattern(
-                track(song, uid)?.module.pattern(index)?.notes(),
+                track(song, uid)?.module.pattern(index)?.notes()?,
             )),
             Self::Lane { .. } => self
                 .uid()
@@ -721,7 +721,8 @@ impl Commit {
                     return;
                 };
                 let mut pattern = held.clone();
-                write(pattern.notes_mut(), &self.before, &self.notes);
+                let notes = pattern.notes_mut().expect("a shown pattern holds notes");
+                write(notes, &self.before, &self.notes);
                 if pattern != held {
                     model.edit_pattern(uid, index, self.name, pattern);
                 }

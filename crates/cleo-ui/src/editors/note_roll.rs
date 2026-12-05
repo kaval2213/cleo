@@ -128,7 +128,7 @@ pub fn show(
         ui,
         strings,
         roll,
-        shown.pattern.notes_mut(),
+        (shown.pattern.notes_mut()).expect("a roll edits a pattern of notes"),
         shown.step,
         size,
     );

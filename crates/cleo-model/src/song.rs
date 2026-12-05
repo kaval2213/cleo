@@ -94,7 +94,7 @@ impl Track {
     pub fn pattern_at(&self, bar: usize) -> Option<(u8, u16)> {
         let (entry, index) = (self.pattern_score[..=bar].iter().enumerate().rev())
             .find_map(|(entry, index)| index.map(|index| (entry, index)))?;
-        let steps = self.module.pattern(index)?.notes().steps();
+        let steps = self.module.pattern(index)?.steps();
         let bars = usize::from(steps.div_ceil(16).max(1));
         Some((index, ((bar - entry) % bars) as u16))
     }
@@ -104,7 +104,7 @@ impl Track {
     pub fn pattern_notes(&self, bar: usize) -> Option<(RangeInclusive<u8>, Vec<PatternNote>)> {
         let (index, pattern_bar) = self.pattern_at(bar)?;
         let pattern = self.module.pattern(index)?;
-        let notes = pattern.notes();
+        let notes = pattern.notes()?;
         let first = pattern_bar * 16;
         let steps = first..first + 16;
         let in_bar = (notes.notes().into_iter())

@@ -444,6 +444,7 @@ mod tests {
             fs,
             max_block: BLOCK,
             samples: Vec::new(),
+            settings: Vec::new(),
         };
         let patterns = vec![hits; usize::from(PATTERNS)];
         let states = [LineState::Normal; 7];

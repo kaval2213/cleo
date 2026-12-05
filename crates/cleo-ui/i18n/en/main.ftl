@@ -912,6 +912,9 @@ memoria-punch-last = Punch last bar
 memoria-input = Input
 memoria-take-view = Take view
 
+module-ruscello = Ruscello
+module-ruscello-tooltip = A sample sequencer of four rows: each cell plays a sample at its pitch, stretched to its length at the song's tempo
+
 ## Modules for the tests
 
 module-probe = Probe

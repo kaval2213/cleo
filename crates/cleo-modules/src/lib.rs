@@ -26,6 +26,7 @@ mod metal;
 mod note_block;
 mod rabicano;
 mod rodomonte;
+mod ruscello;
 mod scintilla;
 #[cfg(test)]
 mod test_events;
@@ -53,6 +54,10 @@ pub use probe::{ProbeEffectState, ProbeState};
 pub use probe_drums::{ProbeDrumsState, ProbeKit};
 pub use rabicano::{RabicanoKit, RabicanoState};
 pub use rodomonte::{RodomontePattern, RodomonteState, width as rodomonte_width};
+pub use ruscello::{
+    Cell as RuscelloCell, ROWS as RUSCELLO_ROWS, RuscelloPattern, RuscelloState,
+    STEPS as RUSCELLO_STEPS,
+};
 pub use scintilla::{ScintillaKit, ScintillaState};
 
 use cleo_module::{Module, ModuleType, ParamDesc, SampleData, Setup};
@@ -124,6 +129,7 @@ pub static MODULE_TYPES: &[&ModuleType] = &[
     &rabicano::RABICANO,
     &scintilla::SCINTILLA,
     &memoria::MEMORIA,
+    &ruscello::RUSCELLO,
     #[cfg(any(test, feature = "test-module"))]
     &probe::PROBE,
     #[cfg(any(test, feature = "test-module"))]
@@ -149,6 +155,7 @@ pub enum ModuleState {
     Rabicano(rabicano::RabicanoState),
     Scintilla(scintilla::ScintillaState),
     Memoria(memoria::MemoriaState),
+    Ruscello(ruscello::RuscelloState),
     #[cfg(any(test, feature = "test-module"))]
     Probe(probe::ProbeState),
     #[cfg(any(test, feature = "test-module"))]
@@ -171,6 +178,7 @@ pub enum Pattern {
     Baiardo(drum_line::Hits<baiardo::BaiardoKit>),
     Rabicano(drum_line::Hits<rabicano::RabicanoKit>),
     Scintilla(drum_line::Hits<scintilla::ScintillaKit>),
+    Ruscello(ruscello::RuscelloPattern),
     #[cfg(any(test, feature = "test-module"))]
     Probe([Option<u8>; probe::STEPS]),
     #[cfg(any(test, feature = "test-module"))]
@@ -178,43 +186,57 @@ pub enum Pattern {
 }
 
 impl Pattern {
-    pub fn notes(&self) -> &dyn PatternNotes {
+    /// `None` for a pattern of cells.
+    pub fn notes(&self) -> Option<&dyn PatternNotes> {
         match *self {
             #[cfg(any(test, feature = "test-module"))]
-            Self::Probe(ref steps) => steps,
+            Self::Probe(ref steps) => Some(steps),
             #[cfg(any(test, feature = "test-module"))]
-            Self::ProbeDrums(ref hits) => hits,
-            Self::Rodomonte(ref pattern) => pattern,
-            Self::Ferrau(ref pattern) => pattern,
-            Self::Angelica(ref pattern) => pattern,
-            Self::Astolfo(ref pattern) => pattern,
-            Self::Armida(ref pattern) => pattern,
-            Self::Margutte(ref pattern) => pattern,
-            Self::Marfisa(ref hits) => hits,
-            Self::Brigliadoro(ref hits) => hits,
-            Self::Baiardo(ref hits) => hits,
-            Self::Rabicano(ref hits) => hits,
-            Self::Scintilla(ref hits) => hits,
+            Self::ProbeDrums(ref hits) => Some(hits),
+            Self::Rodomonte(ref pattern) => Some(pattern),
+            Self::Ferrau(ref pattern) => Some(pattern),
+            Self::Angelica(ref pattern) => Some(pattern),
+            Self::Astolfo(ref pattern) => Some(pattern),
+            Self::Armida(ref pattern) => Some(pattern),
+            Self::Margutte(ref pattern) => Some(pattern),
+            Self::Marfisa(ref hits) => Some(hits),
+            Self::Brigliadoro(ref hits) => Some(hits),
+            Self::Baiardo(ref hits) => Some(hits),
+            Self::Rabicano(ref hits) => Some(hits),
+            Self::Scintilla(ref hits) => Some(hits),
+            Self::Ruscello(_) => None,
         }
     }
 
-    pub fn notes_mut(&mut self) -> &mut dyn PatternNotes {
+    pub fn notes_mut(&mut self) -> Option<&mut dyn PatternNotes> {
         match *self {
             #[cfg(any(test, feature = "test-module"))]
-            Self::Probe(ref mut steps) => steps,
+            Self::Probe(ref mut steps) => Some(steps),
             #[cfg(any(test, feature = "test-module"))]
-            Self::ProbeDrums(ref mut hits) => hits,
-            Self::Rodomonte(ref mut pattern) => pattern,
-            Self::Ferrau(ref mut pattern) => pattern,
-            Self::Angelica(ref mut pattern) => pattern,
-            Self::Astolfo(ref mut pattern) => pattern,
-            Self::Armida(ref mut pattern) => pattern,
-            Self::Margutte(ref mut pattern) => pattern,
-            Self::Marfisa(ref mut hits) => hits,
-            Self::Brigliadoro(ref mut hits) => hits,
-            Self::Baiardo(ref mut hits) => hits,
-            Self::Rabicano(ref mut hits) => hits,
-            Self::Scintilla(ref mut hits) => hits,
+            Self::ProbeDrums(ref mut hits) => Some(hits),
+            Self::Rodomonte(ref mut pattern) => Some(pattern),
+            Self::Ferrau(ref mut pattern) => Some(pattern),
+            Self::Angelica(ref mut pattern) => Some(pattern),
+            Self::Astolfo(ref mut pattern) => Some(pattern),
+            Self::Armida(ref mut pattern) => Some(pattern),
+            Self::Margutte(ref mut pattern) => Some(pattern),
+            Self::Marfisa(ref mut hits) => Some(hits),
+            Self::Brigliadoro(ref mut hits) => Some(hits),
+            Self::Baiardo(ref mut hits) => Some(hits),
+            Self::Rabicano(ref mut hits) => Some(hits),
+            Self::Scintilla(ref mut hits) => Some(hits),
+            Self::Ruscello(_) => None,
+        }
+    }
+
+    /// Its length in sixteenths.
+    pub fn steps(&self) -> u16 {
+        match self {
+            Self::Ruscello(_) => ruscello::STEPS as u16,
+            _ => self
+                .notes()
+                .expect("every other pattern holds notes")
+                .steps(),
         }
     }
 
@@ -235,7 +257,8 @@ impl Pattern {
             | Self::Angelica(_)
             | Self::Astolfo(_)
             | Self::Armida(_)
-            | Self::Margutte(_) => None,
+            | Self::Margutte(_)
+            | Self::Ruscello(_) => None,
         }
     }
 
@@ -255,7 +278,8 @@ impl Pattern {
             | Self::Angelica(_)
             | Self::Astolfo(_)
             | Self::Armida(_)
-            | Self::Margutte(_) => None,
+            | Self::Margutte(_)
+            | Self::Ruscello(_) => None,
         }
     }
 }
@@ -559,6 +583,7 @@ impl ModuleState {
             "rabicano" => Some(Self::Rabicano(rabicano::RabicanoState::default())),
             "scintilla" => Some(Self::Scintilla(scintilla::ScintillaState::default())),
             "memoria" => Some(Self::Memoria(memoria::MemoriaState::default())),
+            "ruscello" => Some(Self::Ruscello(ruscello::RuscelloState::default())),
             #[cfg(any(test, feature = "test-module"))]
             "probe" => Some(Self::Probe(probe::ProbeState::default())),
             #[cfg(any(test, feature = "test-module"))]
@@ -592,6 +617,7 @@ impl ModuleState {
             "rabicano" => Some(Self::Rabicano(Deserialize::deserialize(deserializer)?)),
             "scintilla" => Some(Self::Scintilla(Deserialize::deserialize(deserializer)?)),
             "memoria" => Some(Self::Memoria(Deserialize::deserialize(deserializer)?)),
+            "ruscello" => Some(Self::Ruscello(Deserialize::deserialize(deserializer)?)),
             #[cfg(any(test, feature = "test-module"))]
             "probe" => Some(Self::Probe(Deserialize::deserialize(deserializer)?)),
             #[cfg(any(test, feature = "test-module"))]
@@ -675,6 +701,7 @@ impl ModuleState {
             Self::Rabicano(_) => Some(Pattern::Rabicano(drum_line::Hits::default())),
             Self::Scintilla(_) => Some(Pattern::Scintilla(drum_line::Hits::default())),
             Self::Memoria(_) => None,
+            Self::Ruscello(_) => Some(Pattern::Ruscello(ruscello::RuscelloPattern::default())),
             #[cfg(any(test, feature = "test-module"))]
             Self::Probe(_) => Some(Pattern::Probe([None; probe::STEPS])),
             #[cfg(any(test, feature = "test-module"))]
@@ -739,6 +766,7 @@ impl ModuleState {
             Self::Rabicano(ref state) => state,
             Self::Scintilla(ref state) => state,
             Self::Memoria(ref state) => state,
+            Self::Ruscello(ref state) => state,
             #[cfg(any(test, feature = "test-module"))]
             Self::Probe(ref state) => state,
             #[cfg(any(test, feature = "test-module"))]
@@ -762,6 +790,7 @@ impl ModuleState {
             Self::Rabicano(ref mut state) => state,
             Self::Scintilla(ref mut state) => state,
             Self::Memoria(ref mut state) => state,
+            Self::Ruscello(ref mut state) => state,
             #[cfg(any(test, feature = "test-module"))]
             Self::Probe(ref mut state) => state,
             #[cfg(any(test, feature = "test-module"))]

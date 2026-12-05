@@ -6,7 +6,7 @@ mod block;
 mod sample;
 
 pub use block::{Block, Chord, Event, EventKind, Midi, Transport};
-pub use sample::{Depth, SampleData, Samples};
+pub use sample::{Depth, SampleData, SampleSettings, Samples};
 
 use std::any::Any;
 use std::sync::Arc;
@@ -134,6 +134,8 @@ pub struct Setup {
     pub max_block: usize,
     /// The samples the module's state names, in its order.
     pub samples: Vec<Arc<SampleData>>,
+    /// Each sample's settings, in `samples`' order.
+    pub settings: Vec<SampleSettings>,
 }
 
 pub trait Module: Send {
