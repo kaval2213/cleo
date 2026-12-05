@@ -14,8 +14,10 @@
 //! param = [{ at = 0.0, id = "cutoff", value = 64.0 }]
 //! note = [{ at = 0.0, key = 36, velocity = 100, length = 0.2 }]
 //! hit = [{ step = 4, line = "conga-1", level = 3, pitch = 0, decay = 127 }]
-//! take = { wav = "take.wav", steps = 128 }
+//! sample = { wav = "take.wav", steps = 128, key = 0 }
 //! score = [{ sixteenth = 0, step = 0, steps = 32 }]
+//! cell = [{ step = 0, row = 0, length = 32, volume = 9, transpose = 7 }]
+//! chord = [{ at = 0.0, key = 5 }]
 //! ```
 //!
 //! A parameter at time 0 is the module's value from its start, over the preset's; a later one
@@ -24,15 +26,18 @@
 //! `cutoff` for `noise-1-cutoff`); with any hit the transport plays from the start, a step every
 //! sixteenth at the case's tempo.
 //!
-//! A take is Memoria's sample of that many steps, its path from the case file's folder; a run of
-//! the score plays its steps from `step` at the song sixteenths from `sixteenth`, and with a take
-//! the transport plays as with hits.
+//! The sample is song sample 1, its path from the case file's folder, `key` its key (0 is C), and
+//! with a sample the transport plays as with hits. For Memoria it is a take of `steps` steps, and
+//! a run of the score plays its steps from `step` at the song sixteenths from `sixteenth`; for
+//! Ruscello the cells go into pattern 0. A chord is Beatrice's, sent as to a following module.
 //!
 //! `cleo-render presets <module>` lists the module's factory presets, `index<TAB>group<TAB>name`
 //! a line.
 
-use cleo_module::{Block, Event, EventKind, Midi, SampleData, SampleSettings, Setup, Transport};
-use cleo_modules::{MemoriaEntry, ModuleState};
+use cleo_module::{
+    Block, Chord, Event, EventKind, Midi, SampleData, SampleSettings, Setup, Transport,
+};
+use cleo_modules::{MemoriaEntry, ModuleState, Pattern, RuscelloCell};
 use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::error::Error;
@@ -55,9 +60,13 @@ struct Case {
     note: Vec<Note>,
     #[serde(default)]
     hit: Vec<Hit>,
-    take: Option<Take>,
+    sample: Option<Sample>,
     #[serde(default)]
     score: Vec<Run>,
+    #[serde(default)]
+    cell: Vec<Cell>,
+    #[serde(default)]
+    chord: Vec<ChordChange>,
 }
 
 fn default_tempo() -> f64 {
@@ -89,9 +98,10 @@ struct Hit {
 }
 
 #[derive(Debug, Deserialize)]
-struct Take {
+struct Sample {
     wav: PathBuf,
-    steps: u32,
+    steps: Option<u32>,
+    key: Option<u8>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -99,6 +109,21 @@ struct Run {
     sixteenth: u32,
     step: u32,
     steps: u32,
+}
+
+#[derive(Debug, Deserialize)]
+struct Cell {
+    step: usize,
+    row: usize,
+    length: u8,
+    volume: u8,
+    transpose: i8,
+}
+
+#[derive(Debug, Deserialize)]
+struct ChordChange {
+    at: f64,
+    key: u8,
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
@@ -126,8 +151,8 @@ fn main() -> Result<(), Box<dyn Error>> {
         );
     };
     let mut case: Case = toml::from_str(&std::fs::read_to_string(case_path)?)?;
-    if let (Some(take), Some(folder)) = (&mut case.take, Path::new(case_path).parent()) {
-        take.wav = folder.join(&take.wav);
+    if let (Some(sample), Some(folder)) = (&mut case.sample, Path::new(case_path).parent()) {
+        sample.wav = folder.join(&sample.wav);
     }
     write(Path::new(out), case.rate, &render(&case, &resources)?)?;
     Ok(())
@@ -176,28 +201,20 @@ fn render(case: &Case, resources: &Path) -> Result<Vec<f32>, String> {
             events.push((frame(change.at), true, kind));
         }
     }
-    for note in &case.note {
-        let (channel, key) = (0, note.key);
-        let on = Midi::NoteOn {
-            channel,
-            key,
-            velocity: note.velocity,
-        };
-        let off = Midi::NoteOff {
-            channel,
-            key,
-            velocity: 64,
-        };
-        events.push((frame(note.at), true, EventKind::Midi(on)));
-        events.push((frame(note.at + note.length), false, EventKind::Midi(off)));
-    }
+    events.extend(notes_and_chords(case));
     if !case.hit.is_empty() {
         write_hits(&mut state, &case.hit)?;
     }
-    let samples: Vec<_> = (case.take.iter())
-        .map(|take| write_take(&mut state, take, &case.score))
+    let samples: Vec<_> = (case.sample.iter())
+        .map(|sample| write_sample(&mut state, sample, case))
         .collect::<Result<_, _>>()?;
-    let playing = !case.hit.is_empty() || case.take.is_some();
+    let settings = (case.sample.iter())
+        .map(|sample| SampleSettings {
+            key: sample.key,
+            ..SampleSettings::default()
+        })
+        .collect();
+    let playing = !case.hit.is_empty() || case.sample.is_some();
     if playing {
         events.extend(steps(case));
     }
@@ -206,7 +223,7 @@ fn render(case: &Case, resources: &Path) -> Result<Vec<f32>, String> {
     let mut module = state.build(&Setup {
         fs,
         max_block: BLOCK,
-        settings: vec![SampleSettings::default(); samples.len()],
+        settings,
         samples,
     });
     if let Some(table) = state.resources() {
@@ -250,18 +267,56 @@ fn render(case: &Case, resources: &Path) -> Result<Vec<f32>, String> {
     Ok(out)
 }
 
-/// Play at frame 0, then a step every sixteenth of the case.
+/// The notes, an off before an on of its frame, and the chords before a step of theirs.
+fn notes_and_chords(case: &Case) -> Vec<(usize, bool, EventKind)> {
+    let fs = f64::from(case.rate);
+    let frame = |seconds: f64| (seconds * fs).round().max(0.0) as usize;
+    let mut events = Vec::new();
+    for note in &case.note {
+        let (channel, key) = (0, note.key);
+        let on = Midi::NoteOn {
+            channel,
+            key,
+            velocity: note.velocity,
+        };
+        let off = Midi::NoteOff {
+            channel,
+            key,
+            velocity: 64,
+        };
+        events.push((frame(note.at), true, EventKind::Midi(on)));
+        events.push((frame(note.at + note.length), false, EventKind::Midi(off)));
+    }
+    for change in &case.chord {
+        let chord = Chord {
+            key: change.key,
+            ..Chord::default()
+        };
+        events.push((frame(change.at), false, EventKind::Chord(Some(chord))));
+    }
+    events
+}
+
+/// Play at frame 0, then a step every sixteenth of the case, pattern 0's event before each bar's
+/// first, as the engine sends them.
 fn steps(case: &Case) -> impl Iterator<Item = (usize, bool, EventKind)> {
     let sixteenth = 15.0 / case.tempo;
     let fs = f64::from(case.rate);
     let play = (0, false, EventKind::Play);
-    let steps = (0..(case.seconds / sixteenth).ceil() as u32).map(move |n| {
+    let steps = (0..(case.seconds / sixteenth).ceil() as u32).flat_map(move |n| {
+        let frame = (f64::from(n) * sixteenth * fs).round() as usize;
+        let bar = (n / 16) as u16;
+        let pattern = EventKind::Pattern {
+            index: 0,
+            since: bar,
+        };
         let step = EventKind::Step {
-            bar: (n / 16) as u16,
+            bar,
             sixteenth: (n % 16) as u8,
             sequence: false,
         };
-        ((f64::from(n) * sixteenth * fs).round() as usize, true, step)
+        let bar_start = (n % 16 == 0).then_some((frame, true, pattern));
+        bar_start.into_iter().chain([(frame, true, step)])
     });
     std::iter::once(play).chain(steps)
 }
@@ -299,24 +354,48 @@ fn write_hits(state: &mut ModuleState, case_hits: &[Hit]) -> Result<(), String> 
     Ok(())
 }
 
-/// The take as Memoria's song sample 1, playing at the score's runs; its data for the build.
-fn write_take(
+/// The sample as song sample 1: Memoria's take playing at the score's runs, or the sample of
+/// Ruscello's cells in pattern 0; its data for the build.
+fn write_sample(
     state: &mut ModuleState,
-    take: &Take,
-    runs: &[Run],
+    sample: &Sample,
+    case: &Case,
 ) -> Result<Arc<SampleData>, String> {
-    let ModuleState::Memoria(memoria) = state else {
-        return Err(format!("{} plays no take", state.module_type().id));
-    };
-    let data = cleo_formats::read_sample(&take.wav)
+    let data = cleo_formats::read_sample(&sample.wav)
         .map_err(|error| error.to_string())?
         .data;
-    let takes = BTreeMap::from([(1, take.steps)]);
-    for run in runs {
-        let entries: Vec<Option<MemoriaEntry>> = (run.step..run.step + run.steps)
-            .map(|step| Some(MemoriaEntry { take: 1, step }))
-            .collect();
-        memoria.write_steps(run.sixteenth, &entries, &takes);
+    match state {
+        ModuleState::Memoria(memoria) => {
+            let steps = sample.steps.ok_or("Memoria's take needs its steps")?;
+            let takes = BTreeMap::from([(1, steps)]);
+            for run in &case.score {
+                let entries: Vec<Option<MemoriaEntry>> = (run.step..run.step + run.steps)
+                    .map(|step| Some(MemoriaEntry { take: 1, step }))
+                    .collect();
+                memoria.write_steps(run.sixteenth, &entries, &takes);
+            }
+        }
+        ModuleState::Ruscello(_) => {
+            let Some(Pattern::Ruscello(mut pattern)) = state.pattern(0) else {
+                unreachable!("Ruscello's patterns are its grids")
+            };
+            for cell in &case.cell {
+                if (cell.step >= cleo_modules::RUSCELLO_STEPS)
+                    || (cell.row >= cleo_modules::RUSCELLO_ROWS)
+                {
+                    return Err(format!("cell {cell:?} out of the grid"));
+                }
+                let placed = RuscelloCell {
+                    sample: 1,
+                    length: cell.length,
+                    volume: cell.volume,
+                    transpose: cell.transpose,
+                };
+                pattern.set_cell(cell.step, cell.row, Some(placed));
+            }
+            state.set_pattern(0, Pattern::Ruscello(pattern));
+        }
+        _ => return Err(format!("{} plays no sample", state.module_type().id)),
     }
     Ok(Arc::new(data))
 }
@@ -420,7 +499,7 @@ mod tests {
         .expect("written");
         let text = format!(
             "module = \"memoria\"\nrate = 48000\nseconds = 0.5\n\
-             take = {{ wav = {path:?}, steps = 4 }}\n\
+             sample = {{ wav = {path:?}, steps = 4 }}\n\
              score = [{{ sixteenth = 0, step = 2, steps = 2 }}]"
         );
         let out = render(&toml::from_str(&text).expect("a case"), Path::new("")).expect("rendered");
@@ -437,6 +516,38 @@ mod tests {
             at(9000)
         );
         assert_eq!(at(20000), 0.0, "silent past the run");
+    }
+
+    #[test]
+    fn a_cell_sounds_from_its_step_and_follows_the_chord() {
+        let path =
+            std::env::temp_dir().join(format!("cleo-render-cell-{}.wav", std::process::id()));
+        let sine: Vec<f32> = (0..24000)
+            .map(|i| (std::f32::consts::TAU * 440.0 * i as f32 / 48000.0).sin() / 2.0)
+            .collect();
+        write(
+            &path,
+            48000,
+            &sine.iter().flat_map(|&x| [x, x]).collect::<Vec<_>>(),
+        )
+        .expect("written");
+        let render_with = |chord: &str| {
+            let text = format!(
+                "module = \"ruscello\"\nrate = 48000\nseconds = 0.5\n\
+                 sample = {{ wav = {path:?}, key = 0 }}\n\
+                 cell = [{{ step = 2, row = 1, length = 0, volume = 9, transpose = 0 }}]\n{chord}"
+            );
+            render(&toml::from_str(&text).expect("a case"), Path::new("")).expect("rendered")
+        };
+        let plain = render_with("");
+        let followed = render_with("chord = [{ at = 0.0, key = 7 }]");
+        std::fs::remove_file(&path).expect("removed");
+        let first = plain
+            .iter()
+            .position(|&x| x != 0.0)
+            .expect("the cell sounds");
+        assert_eq!(first / 2, 2 * 6000, "from its step");
+        assert_ne!(plain, followed, "the chord transposes the keyed sample");
     }
 
     #[test]
