@@ -1,6 +1,6 @@
 //! The central panel: the song's tracks against its bars.
 
-use super::overviews::Overviews;
+use super::overviews::{self, Overviews};
 use super::{
     MIN_WIDTH, Zoom, ZoomWheel, draw_cursor, edge_scroll, row_height, visible, zoom_buttons,
     zoomed_offset,
@@ -17,7 +17,7 @@ use cleo_engine::{
     StripSettings, TEMPO,
 };
 pub(crate) use cleo_model::clipboard::Row;
-use cleo_model::{Colour, ImportedKey, Loop, Model, Song};
+use cleo_model::{Colour, ImportedKey, Loop, Model, Recording, Song};
 use cleo_module::Kind;
 use cleo_modules::{MemoriaEntry, MemoriaState, ModuleState, PatternNote};
 use egui::{
@@ -27,7 +27,7 @@ use egui::{
 };
 use std::collections::{BTreeMap, HashMap};
 use std::hash::{DefaultHasher, Hash, Hasher};
-use std::ops::RangeInclusive;
+use std::ops::{Range, RangeInclusive};
 
 /// The track headers' width.
 pub(crate) const HEADER: f32 = 100.0;
@@ -194,18 +194,25 @@ pub(crate) enum Content<'s> {
     Sequence(&'s Sequence),
     /// The playing pattern's key range and its notes starting in the bar.
     Pattern(RangeInclusive<u8>, Vec<PatternNote>),
-    /// Memoria's takes, each one's steps, and the bar's entries.
+    /// Memoria's takes, each one's steps, the bar's entries, and the take under way where it
+    /// reaches the bar.
     Take(
         &'s BTreeMap<u32, u32>,
         &'s [Option<MemoriaEntry>; SIXTEENTHS],
+        Option<&'s Recording>,
     ),
     /// The track's first lane with entries.
     Lane(&'s Lane),
 }
 
-/// The bar's cell by the precedence of a sequence, the pattern's notes, Memoria's takes, the
-/// first lane.
-pub(crate) fn cell(song: &Song, row: Row, bar: usize) -> Cell<'_> {
+/// The bar's cell by the precedence of a sequence, the pattern's notes, Memoria's takes with
+/// `recording` (the track's take under way), the first lane.
+pub(crate) fn cell<'s>(
+    song: &'s Song,
+    recording: Option<&'s Recording>,
+    row: Row,
+    bar: usize,
+) -> Cell<'s> {
     let length = song.transport.timeline.bar_lengths[bar];
     match row {
         Row::Track(uid) => {
@@ -223,7 +230,7 @@ pub(crate) fn cell(song: &Song, row: Row, bar: usize) -> Cell<'_> {
             let muted = track.mute_score[bar];
             let pattern = (track.pattern_notes(bar)).filter(|(_, notes)| !notes.is_empty());
             let take = match &track.module {
-                ModuleState::Memoria(state) => taken(state, bar),
+                ModuleState::Memoria(state) => taken(state, recording, bar),
                 _ => None,
             };
             let content = match (muted, sequence, pattern, take, first_lane(&track.lanes)) {
@@ -269,11 +276,30 @@ pub(crate) fn sequence_at(sequences: &[Sequence], bar: usize) -> Option<&Sequenc
     })
 }
 
-/// Memoria's bar; `None` where no entry names a take.
-fn taken(state: &MemoriaState, bar: usize) -> Option<Content<'_>> {
-    let entries = state.score.get(&u16::try_from(bar).ok()?)?;
+/// Memoria's bar; `None` where no entry names a take and the take under way does not reach it.
+fn taken<'s>(
+    state: &'s MemoriaState,
+    recording: Option<&'s Recording>,
+    bar: usize,
+) -> Option<Content<'s>> {
+    static NONE: [Option<MemoriaEntry>; SIXTEENTHS] = [None; SIXTEENTHS];
+    let entries = (u16::try_from(bar).ok())
+        .and_then(|bar| state.score.get(&bar))
+        .unwrap_or(&NONE);
+    let recording = recording.filter(|take| !recorded_in(take, bar).is_empty());
     let named = |entry: &MemoriaEntry| state.takes.contains_key(&entry.take);
-    (entries.iter().flatten().any(named)).then_some(Content::Take(&state.takes, entries))
+    ((recording.is_some()) || (entries.iter().flatten().any(named))).then_some(Content::Take(
+        &state.takes,
+        entries,
+        recording,
+    ))
+}
+
+/// The song sixteenths of `bar` the take under way has recorded.
+fn recorded_in(recording: &Recording, bar: usize) -> Range<u32> {
+    let first = (bar * SIXTEENTHS) as u32;
+    let sixteenths = recording.sixteenths();
+    sixteenths.start.max(first)..sixteenths.end.min(first + SIXTEENTHS as u32)
 }
 
 /// The first lane with entries.
@@ -304,7 +330,9 @@ fn signature(cell: &Cell, bar: usize) -> u64 {
                 .hash(&mut hasher);
         }
         Content::Pattern(ref keys, ref notes) => (keys, notes).hash(&mut hasher),
-        Content::Take(_, entries) => entries.hash(&mut hasher),
+        Content::Take(_, entries, recording) => {
+            (entries, recording.map(|take| recorded_in(take, bar))).hash(&mut hasher);
+        }
         Content::Lane(lane) => lane[bar * SIXTEENTHS..][..SIXTEENTHS].hash(&mut hasher),
     }
     hasher.finish()
@@ -477,7 +505,11 @@ pub(crate) fn show(
                 let row = rows[index];
                 for bar in bars.clone() {
                     let min = rect.min + vec2(bar as f32 * size.x, index as f32 * size.y);
-                    let cell = cell(song, row, bar);
+                    let recording = match row {
+                        Row::Track(uid) => model.recording(uid),
+                        Row::Beatrice | Row::Master => None,
+                    };
+                    let cell = cell(song, recording, row, bar);
                     let changed = view.changed(row, bar, signature(&cell, bar), now);
                     if let Some(left) = changed {
                         ui.ctx().request_repaint_after_secs(left as f32);
@@ -1049,7 +1081,15 @@ fn draw_cell(
             Content::Empty => {}
             &Content::Sequence(sequence) => notes(painter, inner, sequence, bar, ink),
             Content::Pattern(keys, notes) => pattern_notes(painter, inner, keys, notes, ink),
-            &Content::Take(takes, entries) => take(painter, inner, takes, entries, overviews, ink),
+            &Content::Take(takes, entries, recording) => {
+                let part = Part {
+                    takes,
+                    entries,
+                    recording,
+                    overviews,
+                };
+                take(painter, inner, bar, &part, ink);
+            }
             &Content::Lane(lane) => curve(painter, inner, lane, bar, ink),
         }
     }
@@ -1126,24 +1166,31 @@ fn pattern_notes(
     }
 }
 
-/// Each sixteenth's part of its take.
-fn take(
-    painter: &Painter,
-    rect: Rect,
-    takes: &BTreeMap<u32, u32>,
-    entries: &[Option<MemoriaEntry>; SIXTEENTHS],
-    overviews: &Overviews,
-    colour: Color32,
-) {
+/// What [`take`] draws a Memoria bar from.
+struct Part<'s> {
+    takes: &'s BTreeMap<u32, u32>,
+    entries: &'s [Option<MemoriaEntry>; SIXTEENTHS],
+    recording: Option<&'s Recording>,
+    overviews: &'s Overviews,
+}
+
+/// Each sixteenth's part of its take, the take under way over the score.
+fn take(painter: &Painter, rect: Rect, bar: usize, part: &Part, colour: Color32) {
     let width = rect.width() / SIXTEENTHS as f32;
-    for (sixteenth, entry) in entries.iter().enumerate() {
+    for (sixteenth, entry) in part.entries.iter().enumerate() {
+        let left = rect.left() + width * sixteenth as f32;
+        let shown = Rect::from_x_y_ranges(left..=left + width, rect.y_range());
+        let index = (bar * SIXTEENTHS + sixteenth) as u32;
+        if let Some(take) = (part.recording).filter(|take| take.sixteenths().contains(&index)) {
+            overviews::draw_recorded(painter, shown, colour, take, index);
+            continue;
+        }
         let Some(entry) = *entry else { continue };
-        let Some(&steps) = takes.get(&entry.take) else {
+        let Some(&steps) = part.takes.get(&entry.take) else {
             continue;
         };
-        let left = rect.left() + width * sixteenth as f32;
-        let part = Rect::from_x_y_ranges(left..=left + width, rect.y_range());
-        overviews.draw_step(painter, part, colour, steps, entry);
+        part.overviews
+            .draw_step(painter, shown, colour, steps, entry);
     }
 }
 
@@ -1533,6 +1580,11 @@ mod tests {
     use egui::{Event, Key, Modifiers, MouseWheelUnit, TouchPhase};
     use egui_kittest::kittest::{NodeT, Queryable};
 
+    /// A cell with no take under way.
+    fn cell(song: &Song, row: Row, bar: usize) -> Cell<'_> {
+        super::cell(song, None, row, bar)
+    }
+
     fn song() -> Song {
         let mut song = Song::new(120);
         song.add(ModuleState::new("probe").unwrap(), "Probe");
@@ -1647,7 +1699,7 @@ mod tests {
     #[test]
     fn a_memoria_cell_holds_its_takes_and_changes_with_the_score() {
         let (mut song, uid, take) = memoria_song();
-        let Content::Take(takes, entries) = cell(&song, Row::Track(uid), 1).content else {
+        let Content::Take(takes, entries, None) = cell(&song, Row::Track(uid), 1).content else {
             panic!("bar 1 plays the take");
         };
         assert_eq!(takes[&take], 4);
@@ -1669,6 +1721,34 @@ mod tests {
         state.score.get_mut(&1).unwrap()[3] = Some(MemoriaEntry { take, step: 2 });
         let after = signature(&cell(&song, Row::Track(uid), 1), 1);
         assert_ne!(before, after, "a score change is a change of the cell");
+    }
+
+    #[test]
+    fn a_take_under_way_reaches_the_bars_it_records() {
+        let (song, uid, _) = memoria_song();
+        let recording = |steps| Recording {
+            start: 14,
+            steps,
+            ..Recording::default()
+        };
+        let (recording, grown) = (recording(4), recording(5));
+        let row = Row::Track(uid);
+        let content = |recording, bar| super::cell(&song, Some(recording), row, bar).content;
+        assert!(matches!(
+            content(&recording, 0),
+            Content::Take(_, _, Some(_))
+        ));
+        assert!(matches!(
+            content(&recording, 1),
+            Content::Take(_, _, Some(_))
+        ));
+        assert_eq!(content(&recording, 2), Content::Empty);
+        let signatures = |recording| {
+            [0, 1].map(|bar| signature(&super::cell(&song, Some(recording), row, bar), bar))
+        };
+        let (before, after) = (signatures(&recording), signatures(&grown));
+        assert_eq!(before[0], after[0], "bar 0's sixteenths are as they were");
+        assert_ne!(before[1], after[1], "bar 1 grew by a sixteenth");
     }
 
     #[test]

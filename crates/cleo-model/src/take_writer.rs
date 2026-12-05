@@ -1,8 +1,7 @@
 //! The take writer: a thread for each armed Memoria that moves its take's blocks off the audio
-//! thread into memory and gives each block back to the pool.
+//! thread to the model and gives each block back to the pool.
 
 use cleo_engine::NodeId;
-use cleo_module::{Depth, SampleData, Samples};
 use cleo_modules::{TakeMessage, TakeWriter};
 use std::sync::mpsc::Sender;
 use std::thread::{self, JoinHandle};
@@ -11,62 +10,57 @@ use std::time::Duration;
 /// The pool holds 2 s, so a poll this often never lets it run dry.
 const POLL: Duration = Duration::from_millis(10);
 
-/// A finished take, as the module's end of it says.
-pub(crate) struct Take {
-    pub node: NodeId,
-    pub start: u32,
-    pub steps: u32,
-    pub pool_ran_out: bool,
-    pub data: SampleData,
+/// What a take writer sends the model about its Memoria's take.
+pub(crate) enum Written {
+    /// The take's next frames, with the song sixteenth of its frame 0 and the sixteenths it has
+    /// recorded so far, the last one partly.
+    Frames {
+        node: NodeId,
+        start: u32,
+        steps: u32,
+        left: Vec<f32>,
+        right: Vec<f32>,
+    },
+    /// The take ended; the free blocks ran out first.
+    End { node: NodeId, pool_ran_out: bool },
+    /// The module dropped the recorder: a take under way is lost.
+    Dropped(NodeId),
 }
 
-/// Starts the thread; the take goes to `done` when it ends. A recorder the module drops
-/// without a take ends the thread with nothing sent.
-pub(crate) fn start(
-    node: NodeId,
-    fs: f64,
-    writer: TakeWriter,
-    done: Sender<Take>,
-) -> JoinHandle<()> {
+/// Starts the thread, which ends after the take's end or the recorder's drop.
+pub(crate) fn start(node: NodeId, mut writer: TakeWriter, sent: Sender<Written>) -> JoinHandle<()> {
     thread::Builder::new()
         .name("take writer".into())
         .spawn(move || {
-            if let Some(take) = collect(node, fs, writer) {
+            loop {
+                let written = match writer.takes.pop() {
+                    Ok(TakeMessage::Block(block)) => {
+                        let frames = Written::Frames {
+                            node,
+                            start: block.start,
+                            steps: block.steps,
+                            left: block.left[..block.frames].to_vec(),
+                            right: block.right[..block.frames].to_vec(),
+                        };
+                        (writer.free.push(block))
+                            .unwrap_or_else(|_| unreachable!("the free queue holds every block"));
+                        frames
+                    }
+                    Ok(TakeMessage::End { pool_ran_out }) => Written::End { node, pool_ran_out },
+                    Err(_) if (writer.takes.is_abandoned()) && (writer.takes.is_empty()) => {
+                        Written::Dropped(node)
+                    }
+                    Err(_) => {
+                        thread::sleep(POLL);
+                        continue;
+                    }
+                };
+                let last = !matches!(written, Written::Frames { .. });
                 // A song closed meanwhile has no receiver and no use for the take.
-                let _ = done.send(take);
+                if (sent.send(written).is_err()) || last {
+                    return;
+                }
             }
         })
         .expect("a thread starts")
-}
-
-fn collect(node: NodeId, fs: f64, mut writer: TakeWriter) -> Option<Take> {
-    // shortcut: the planes grow by doubling, up to twice a take's size at its end; size them
-    // from the recording's length if long takes run short of memory.
-    let (mut left, mut right) = (Vec::new(), Vec::new());
-    loop {
-        match writer.takes.pop() {
-            Ok(TakeMessage::Block(block)) => {
-                left.extend_from_slice(&block.left[..block.frames]);
-                right.extend_from_slice(&block.right[..block.frames]);
-                (writer.free.push(block))
-                    .unwrap_or_else(|_| unreachable!("the free queue holds every block"));
-            }
-            Ok(TakeMessage::End {
-                start,
-                steps,
-                pool_ran_out,
-            }) => {
-                let planes = Samples::F32([left.into(), right.into()].into());
-                return Some(Take {
-                    node,
-                    start,
-                    steps,
-                    pool_ran_out,
-                    data: SampleData::new(fs, Depth::Float, planes),
-                });
-            }
-            Err(_) if (writer.takes.is_abandoned()) && (writer.takes.is_empty()) => return None,
-            Err(_) => thread::sleep(POLL),
-        }
-    }
 }

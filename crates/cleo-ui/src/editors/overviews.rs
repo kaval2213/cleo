@@ -2,7 +2,7 @@
 //! view draw.
 
 use crate::widgets;
-use cleo_model::{Job, JobId, Overview, SampleWorker, Song};
+use cleo_model::{Job, JobId, Overview, Recording, SampleWorker, Song};
 use cleo_module::SampleData;
 use cleo_modules::{MemoriaEntry, ModuleState};
 use egui::{Color32, Painter, Rect};
@@ -89,23 +89,54 @@ impl Overviews {
         steps: u32,
         entry: MemoriaEntry,
     ) {
-        let Some((data, overview)) = self.held.get(&entry.take) else {
-            return;
-        };
-        // As the module reads it: steps 0 read as 1.
-        let per_step = overview.frames() as f64 / f64::from(steps.max(1));
-        let start = f64::from(entry.step) * per_step;
-        let per_column = per_step / f64::from(rect.width());
-        widgets::overview(
-            painter,
-            rect,
-            colour,
-            overview,
-            Some(data),
-            start,
-            per_column,
-        );
+        if let Some((data, overview)) = self.held.get(&entry.take) {
+            draw_part(
+                painter,
+                rect,
+                colour,
+                overview,
+                Some(data),
+                steps,
+                entry.step,
+            );
+        }
     }
+}
+
+/// Draws into `rect` the song sixteenth `sixteenth`'s part of the take under way.
+pub(crate) fn draw_recorded(
+    painter: &Painter,
+    rect: Rect,
+    colour: Color32,
+    recording: &Recording,
+    sixteenth: u32,
+) {
+    let (overview, steps) = (&recording.overview, recording.steps);
+    draw_part(
+        painter,
+        rect,
+        colour,
+        overview,
+        None,
+        steps,
+        sixteenth - recording.start,
+    );
+}
+
+fn draw_part(
+    painter: &Painter,
+    rect: Rect,
+    colour: Color32,
+    overview: &Overview,
+    data: Option<&SampleData>,
+    steps: u32,
+    step: u32,
+) {
+    // As the module reads it: steps 0 read as 1.
+    let per_step = overview.frames() as f64 / f64::from(steps.max(1));
+    let start = f64::from(step) * per_step;
+    let per_column = per_step / f64::from(rect.width());
+    widgets::overview(painter, rect, colour, overview, data, start, per_column);
 }
 
 #[cfg(test)]

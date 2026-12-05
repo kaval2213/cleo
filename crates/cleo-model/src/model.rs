@@ -1,11 +1,11 @@
 use crate::clipboard::{self, Bars, Item, Owner, Row, RowBars};
 use crate::export::{Export, ExportJob};
 use crate::song_worker::{SaveJob, SavePoint, Saved, SongJob};
-use crate::take_writer::{self, Take};
+use crate::take_writer::{self, Written};
 use crate::undo::{self, Edit, History, Step, StepName};
 use crate::{
-    Colour, Error, Imported, Info, Job, LearnedControl, Loop, Preset, PresetId, SaveMode, Settings,
-    Song, Step as BeatriceStep, Track, open_preset, save_preset,
+    Colour, Error, Imported, Info, Job, LearnedControl, Loop, Overview, Preset, PresetId, SaveMode,
+    Settings, Song, Step as BeatriceStep, Track, open_preset, save_preset,
 };
 use cleo_dsp::Interpolator;
 use cleo_engine::{
@@ -13,9 +13,9 @@ use cleo_engine::{
     Recorded, Remote, RenderProgress, SendSettings, SeqEvent, SeqKind, Sequence, StripControl,
     StripId, StripSettings, StripValues, Timeline,
 };
-use cleo_module::{Midi, SampleData, Setup};
+use cleo_module::{Depth, Midi, SampleData, Samples, Setup};
 use cleo_modules::{LineState, MemoriaState, ModuleState, PATTERNS, Pattern, TAKE_BLOCK, Takes};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::ops::{Range, RangeInclusive};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -49,9 +49,37 @@ pub struct Model {
     resources: Option<PathBuf>,
     /// The resource tables asked of the sample worker and not yet loaded.
     requested: BTreeSet<&'static str>,
-    /// The take writers' finished takes.
-    takes: (Sender<Take>, Receiver<Take>),
+    /// What the take writers send.
+    takes: (Sender<Written>, Receiver<Written>),
     writers: Vec<JoinHandle<()>>,
+    /// The takes under way by their Memoria.
+    recordings: HashMap<NodeId, Take>,
+}
+
+/// A Memoria's take while it records, as far as its writer has sent it.
+#[derive(Debug, Default, PartialEq)]
+pub struct Recording {
+    /// The song sixteenth of its frame 0.
+    pub start: u32,
+    /// The sixteenths it has recorded so far, the last one partly.
+    pub steps: u32,
+    pub overview: Overview,
+}
+
+impl Recording {
+    /// The song sixteenths it has recorded.
+    pub fn sixteenths(&self) -> Range<u32> {
+        self.start..self.start + self.steps
+    }
+}
+
+/// A take under way and its frames.
+struct Take {
+    recording: Recording,
+    fs: f64,
+    // shortcut: the planes grow by doubling, up to twice a take's size at its end; size them
+    // from the recording's length if long takes run short of memory.
+    planes: [Vec<f32>; 2],
 }
 
 /// Static mode's target: the track view's selected rows and bars, and the colour the bars it
@@ -107,6 +135,7 @@ impl Model {
                 requested: BTreeSet::new(),
                 takes: mpsc::channel(),
                 writers: Vec::new(),
+                recordings: HashMap::new(),
             },
             engine,
         )
@@ -1206,7 +1235,7 @@ impl Model {
             node: uid,
             edit: Box::new(Some(recorder)),
         });
-        let writer = take_writer::start(uid, fs, writer, self.takes.0.clone());
+        let writer = take_writer::start(uid, writer, self.takes.0.clone());
         self.writers.push(writer);
     }
 
@@ -1215,31 +1244,68 @@ impl Model {
         !self.writers.is_empty()
     }
 
-    /// Each frame: a Memoria's finished take becomes a song sample named after its track, placed
-    /// in its score from the sixteenth it started at, and Rec goes off; not an undo step.
-    /// Returns the tracks whose take ran out of pool, for the message.
+    /// Memoria `uid`'s take under way, as far as its writer has sent it.
+    pub fn recording(&self, uid: NodeId) -> Option<&Recording> {
+        self.recordings.get(&uid).map(|take| &take.recording)
+    }
+
+    /// Each frame: a Memoria's take under way grows by what its writer sent; a finished take
+    /// becomes a song sample named after its track, placed in its score from the sixteenth it
+    /// started at, and Rec goes off; not an undo step. Returns the tracks whose take ran out of
+    /// pool, for the message.
     pub fn drain_takes(&mut self) -> Vec<NodeId> {
         // A writer sends before it finishes, so the takes of those dropped here are queued.
         self.writers.retain(|writer| !writer.is_finished());
         let mut ran_out = Vec::new();
-        while let Ok(take) = self.takes.1.try_recv() {
-            let uid = take.node;
+        while let Ok(written) = self.takes.1.try_recv() {
+            let (uid, pool_ran_out) = match written {
+                Written::Frames {
+                    node,
+                    start,
+                    steps,
+                    left,
+                    right,
+                } => {
+                    let fs = self.setup.fs;
+                    let take = self.recordings.entry(node).or_insert_with(|| Take {
+                        recording: Recording {
+                            start,
+                            ..Recording::default()
+                        },
+                        fs,
+                        planes: [Vec::new(), Vec::new()],
+                    });
+                    take.recording.steps = steps;
+                    take.recording.overview.push(&[&left, &right], |x| x);
+                    take.planes[0].extend_from_slice(&left);
+                    take.planes[1].extend_from_slice(&right);
+                    continue;
+                }
+                Written::Dropped(node) => {
+                    self.recordings.remove(&node);
+                    continue;
+                }
+                Written::End { node, pool_ran_out } => (node, pool_ran_out),
+            };
+            let take = (self.recordings.remove(&uid)).expect("a take sends frames before its end");
             // A track removed while it recorded takes nothing.
             let Some(track) = self.song.tracks.iter().find(|track| track.uid == uid) else {
                 continue;
             };
             let name = track.name.clone();
-            let id = self.create_sample(&name, take.data);
+            let [left, right] = take.planes;
+            let planes = Samples::F32([left.into(), right.into()].into());
+            let id = self.create_sample(&name, SampleData::new(take.fs, Depth::Float, planes));
             let ModuleState::Memoria(state) = &mut self.song.track_mut(uid).module else {
                 unreachable!("only Memoria records takes");
             };
-            state.place_take(id, take.start, take.steps);
+            state.place_take(id, take.recording.start, take.recording.steps);
             let state = state.clone();
             let ids: Vec<u32> = state.takes.keys().copied().collect();
             let edit = state.score_edit(&self.song.samples_of(&ids));
             self.remote.send(Command::Edit { node: uid, edit });
             self.set_param(uid, MemoriaState::REC, 0.0);
-            if take.pool_ran_out {
+            if pool_ran_out {
                 ran_out.push(uid);
             }
         }
@@ -3696,6 +3762,50 @@ mod tests {
         run(&mut model, &mut engine, BAR);
         model.drain_recorded();
         assert!(model.modified());
+    }
+
+    #[test]
+    fn recording_take_grows_by_every_block() {
+        let mut song = Song::new(120);
+        let uid = song.add(ModuleState::new("memoria").unwrap(), "Memoria");
+        song.track_mut(uid).inputs = [vec![0], vec![1]];
+        let setup = EngineSetup {
+            driver_inputs: 2,
+            ..setup()
+        };
+        let (mut model, mut engine) = Model::new(song, setup);
+        model.set_param(uid, MemoriaState::REC, 1.0);
+        model.remote().send(Command::Play);
+        let frames = 3 * BAR / 4;
+        let left: Vec<f32> = (0..frames).map(|i| (i % 101) as f32 / 100.0).collect();
+        let right: Vec<f32> = left.iter().map(|x| -x).collect();
+        engine.process(&[&left, &right], &mut [], frames, std::time::Instant::now());
+        let sent = frames / TAKE_BLOCK * TAKE_BLOCK;
+        let waited = std::time::Instant::now();
+        loop {
+            model.drain_takes();
+            let grown = model
+                .recording(uid)
+                .map_or(0, |take| take.overview.frames());
+            if grown == sent {
+                break;
+            }
+            assert!(waited.elapsed().as_secs() < 10, "every block arrives");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        let take = model.recording(uid).unwrap();
+        let mut whole = Overview::default();
+        whole.push(&[&left[..sent], &right[..sent]], |x| x);
+        assert_eq!(take.overview, whole);
+        assert_eq!(take.sixteenths(), 0..9, "frame 8191 is in sixteenth 8");
+        model.remote().send(Command::Stop);
+        run(&mut model, &mut engine, RENDER_BLOCK);
+        while model.song().samples.is_empty() {
+            model.drain_takes();
+            assert!(waited.elapsed().as_secs() < 10, "the take arrives");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        assert!(model.recording(uid).is_none(), "the take is a sample now");
     }
 
     #[test]

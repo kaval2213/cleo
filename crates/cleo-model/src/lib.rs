@@ -26,7 +26,7 @@ pub use archive::{open_song, save_song};
 pub use export::{AudioFormat, Export, ExportJob, Exported, Rendered};
 pub use files::{Answer, Event, FilePreferences, Files, Request};
 pub use midi_import::{DRUM_BANK, DRUM_CHANNEL, ImportedKey, ImportedTrack, MidiImport};
-pub use model::{Model, Static};
+pub use model::{Model, Recording, Static};
 pub use musicxml::MusicXmlJob;
 pub use overview::{BLOCK, Overview};
 pub use preset::{open_preset, save_preset};

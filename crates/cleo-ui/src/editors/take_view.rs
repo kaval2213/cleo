@@ -1,14 +1,14 @@
 //! Memoria's take view: the punch strip over two lanes, left above right, the takes' waveforms
 //! in their score's sixteenths, the play cursor, a scroll bar over the song's bars.
 
-use super::overviews::Overviews;
+use super::overviews::{self, Overviews};
 use super::scroll_bar::{self, Scroll};
 use super::{Zoom, ZoomWheel, draw_cursor};
 use crate::theme::palette;
 use crate::{Strings, keys};
 use cleo_engine::{BARS, NodeId};
-use cleo_model::Model;
-use cleo_modules::{MemoriaState, ModuleState};
+use cleo_model::{Model, Recording};
+use cleo_modules::{MemoriaEntry, MemoriaState, ModuleState};
 use egui::{
     Align2, Color32, FontId, Painter, Rect, Role, Sense, Shape, Stroke, Ui, WidgetInfo, pos2, vec2,
 };
@@ -79,6 +79,8 @@ impl TakeView {
 pub(crate) struct Takes<'a> {
     pub(crate) state: &'a MemoriaState,
     pub(crate) overviews: &'a Overviews,
+    /// The take under way, drawn over the score.
+    pub(crate) recording: Option<&'a Recording>,
     /// On, and its first and last bars.
     pub(crate) punch: (bool, u16, u16),
     /// The play cursor in bars.
@@ -105,10 +107,50 @@ pub(crate) fn show(
     let takes = Takes {
         state,
         overviews,
+        recording: model.recording(uid),
         punch: (params[3] >= 0.5, params[4] as u16, params[5] as u16),
         position,
     };
     draw(ui, strings, view, &takes);
+}
+
+/// Song sixteenth `index`'s part of its take, the take under way over the score, with a border
+/// where a take starts and ends.
+fn take_part(
+    painter: &Painter,
+    part: Rect,
+    ink: Color32,
+    takes: &Takes<'_>,
+    entry: Option<MemoriaEntry>,
+    index: u32,
+) {
+    let recorded = (takes.recording).filter(|take| take.sixteenths().contains(&index));
+    let (step, steps) = if let Some(take) = recorded {
+        overviews::draw_recorded(painter, part, ink, take, index);
+        (index - take.start, take.steps)
+    } else {
+        let Some(entry) = entry else { return };
+        let Some(&steps) = takes.state.takes.get(&entry.take) else {
+            return;
+        };
+        if takes.overviews.channels(entry.take) == 1 {
+            // A mono take draws both lanes.
+            let (left, right) = part.split_top_bottom_at_y(part.center().y);
+            for lane in [left, right] {
+                (takes.overviews).draw_step(painter, lane, ink, steps, entry);
+            }
+        } else {
+            (takes.overviews).draw_step(painter, part, ink, steps, entry);
+        }
+        (entry.step, steps)
+    };
+    let border = Stroke::new(1.0, ink);
+    if step == 0 {
+        painter.vline(part.left() + 0.5, part.y_range(), border);
+    }
+    if step + 1 >= steps {
+        painter.vline(part.right() - 0.5, part.y_range(), border);
+    }
 }
 
 /// The view over `takes`: the wheel zooms, the scroll bar scrolls and stops following.
@@ -174,29 +216,10 @@ pub(crate) fn draw(ui: &mut Ui, strings: &Strings, view: &mut TakeView, takes: &
                 Color32::TRANSPARENT
             };
             painter.vline(at, lanes.y_range(), Stroke::new(1.0, line));
-            let Some(entry) = entries.and_then(|entries| entries[sixteenth]) else {
-                continue;
-            };
-            let Some(&steps) = takes.state.takes.get(&entry.take) else {
-                continue;
-            };
             let part = Rect::from_x_y_ranges(at..=at + width, lanes.y_range());
-            if takes.overviews.channels(entry.take) == 1 {
-                // A mono take draws both lanes.
-                let (left, right) = part.split_top_bottom_at_y(part.center().y);
-                for lane in [left, right] {
-                    (takes.overviews).draw_step(&painter, lane, ink, steps, entry);
-                }
-            } else {
-                (takes.overviews).draw_step(&painter, part, ink, steps, entry);
-            }
-            let border = Stroke::new(1.0, ink);
-            if entry.step == 0 {
-                painter.vline(part.left() + 0.5, lanes.y_range(), border);
-            }
-            if entry.step + 1 >= steps {
-                painter.vline(part.right() - 0.5, lanes.y_range(), border);
-            }
+            let entry = entries.and_then(|entries| entries[sixteenth]);
+            let index = (bar * SIXTEENTHS + sixteenth) as u32;
+            take_part(&painter, part, ink, takes, entry, index);
         }
         let number = (bar + 1).to_string();
         let font = FontId::proportional(10.0);
@@ -284,6 +307,7 @@ mod tests {
                 let takes = Takes {
                     state: &bench.state,
                     overviews: &bench.overviews,
+                    recording: None,
                     punch: bench.punch,
                     position: 0.0,
                 };

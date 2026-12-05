@@ -265,18 +265,18 @@ struct ScoreEdit {
 /// A piece of a take: its first `frames` frames are recorded.
 pub struct TakeBlock {
     pub frames: usize,
+    /// The song sixteenth of the take's frame 0.
+    pub start: u32,
+    /// The sixteenths the take has recorded up to this block, the last one partly.
+    pub steps: u32,
     pub left: Box<[f32]>,
     pub right: Box<[f32]>,
 }
 
-/// What the module sends the writer: a take's blocks in order, then its end.
+/// What the module sends the writer: a take's blocks in order, at least one, then its end.
 pub enum TakeMessage {
     Block(TakeBlock),
     End {
-        /// The song sixteenth of the take's frame 0.
-        start: u32,
-        /// The sixteenths it recorded, the last one partly.
-        steps: u32,
         /// The free blocks ran out, so the take ended early.
         pool_ran_out: bool,
     },
@@ -304,6 +304,8 @@ pub fn recorder(fs: f64, blocks: usize) -> (Recorder, TakeWriter) {
     for _ in 0..blocks {
         let block = TakeBlock {
             frames: 0,
+            start: 0,
+            steps: 0,
             left: written_buffer(TAKE_BLOCK).into(),
             right: written_buffer(TAKE_BLOCK).into(),
         };
@@ -619,7 +621,7 @@ impl Memoria {
             return;
         }
         let full = self.block.take().expect("the block is full");
-        self.send(TakeMessage::Block(full));
+        self.send_block(full);
         let recorder = self
             .recorder
             .as_mut()
@@ -634,17 +636,13 @@ impl Memoria {
     }
 
     fn end_take(&mut self, pool_ran_out: bool) {
-        let Rec::Recording { start, last, erase } = self.rec else {
+        let Rec::Recording { erase, .. } = self.rec else {
             unreachable!("only a recording take ends");
         };
         if let Some(block) = self.block.take() {
-            self.send(TakeMessage::Block(block));
+            self.send_block(block);
         }
-        self.send(TakeMessage::End {
-            start,
-            steps: last - start + 1,
-            pool_ran_out,
-        });
+        self.send(TakeMessage::End { pool_ran_out });
         self.rec = Rec::Spent;
         if erase {
             self.erasing = false;
@@ -652,6 +650,15 @@ impl Memoria {
                 self.read_score(self.sixteenth);
             }
         }
+    }
+
+    fn send_block(&mut self, mut block: TakeBlock) {
+        let Rec::Recording { start, last, .. } = self.rec else {
+            unreachable!("only a recording take sends blocks");
+        };
+        block.start = start;
+        block.steps = last - start + 1;
+        self.send(TakeMessage::Block(block));
     }
 
     fn send(&mut self, message: TakeMessage) {
@@ -1037,7 +1044,8 @@ mod tests {
         (module, writer)
     }
 
-    /// The take the writer was sent, its blocks' lengths and its end's `(start, steps, ran out)`.
+    /// The take the writer was sent, its blocks' lengths and `(start, steps, ran out)` of its
+    /// last block and its end.
     struct Written {
         take: [Vec<f32>; 2],
         blocks: Vec<usize>,
@@ -1047,19 +1055,18 @@ mod tests {
     fn written(writer: &mut TakeWriter) -> Written {
         let mut take = [Vec::new(), Vec::new()];
         let mut blocks = Vec::new();
+        let mut last = None;
         loop {
             match writer.takes.pop().expect("the take has ended") {
                 TakeMessage::Block(block) => {
                     take[0].extend_from_slice(&block.left[..block.frames]);
                     take[1].extend_from_slice(&block.right[..block.frames]);
                     blocks.push(block.frames);
+                    last = Some((block.start, block.steps));
                 }
-                TakeMessage::End {
-                    start,
-                    steps,
-                    pool_ran_out,
-                } => {
+                TakeMessage::End { pool_ran_out } => {
                     assert!(writer.takes.is_empty(), "one take a recorder");
+                    let (start, steps) = last.expect("a take sends a block");
                     return Written {
                         take,
                         blocks,
