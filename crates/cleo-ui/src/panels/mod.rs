@@ -61,6 +61,8 @@ pub(crate) struct Panels {
     pub(crate) take_views: HashMap<NodeId, TakeView>,
     sample_grids: HashMap<NodeId, SampleGrid>,
     pub(crate) drops: Drops,
+    /// The sample whose properties a panel asked for on this frame.
+    pub(crate) properties: Option<u32>,
     /// An editor in the panel drawn last took the clipboard on this frame's press.
     pub(crate) owner_taken: bool,
     /// The modules whose bottom row is folded, while the song is open.

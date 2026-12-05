@@ -1545,6 +1545,9 @@ impl eframe::App for App {
         if let Some((module_type, index)) = asked.dropped {
             self.add_module(module_type, index);
         }
+        if let Some(id) = asked.properties {
+            self.properties = Some(id);
+        }
         if let Some(uid) = asked.piano_roll {
             let index = self.model.song().track(uid).pattern;
             self.piano_roll.show(Target::Pattern { uid, index }, None);

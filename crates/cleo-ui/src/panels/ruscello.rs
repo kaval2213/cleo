@@ -25,7 +25,7 @@ pub(super) fn panel(
     pattern_group(ui, model, strings, uid);
     let grid = panels.sample_grids.entry(uid).or_default();
     group(ui, &strings.get(keys::RUSCELLO_CELLS), |ui| {
-        sample_grid::show(ui, strings, grid, model, uid);
+        panels.properties = sample_grid::show(ui, strings, grid, model, uid).or(panels.properties);
     });
     let track = model.song().track(uid);
     let index = track.pattern;
@@ -43,6 +43,10 @@ pub(super) fn panel(
             widgets::keyboard(ui, &title, OCTAVES, Keys::Pick(&mut key), KEYBOARD);
         });
         let picked = key.cast_signed() - MIDDLE;
+        eprintln!(
+            "DBG picked {picked} transpose {transpose} sel {:?}",
+            selected.as_ref().map(|s| (s.1, s.2))
+        );
         if let Some((pattern, step, row, cell)) = &mut selected
             && (picked != transpose)
         {
@@ -61,10 +65,11 @@ mod tests {
     use crate::editors::sample_grid::{Stands, cells};
     use crate::state::UiState;
     use cleo_engine::{Engine, NodeId};
+    use cleo_model::undo;
     use cleo_model::{Broken, FilePreferences};
     use cleo_module::{Depth, SampleData, Samples};
     use cleo_modules::{ModuleState, Pattern, RuscelloCell, RuscelloPattern};
-    use egui::{Event, Modifiers, PointerButton, Pos2, Rect, Role, pos2, vec2};
+    use egui::{Event, Key, Modifiers, PointerButton, Pos2, Rect, Role, pos2, vec2};
     use egui_kittest::Harness;
     use egui_kittest::kittest::{NodeT, Queryable};
 
@@ -123,17 +128,83 @@ mod tests {
         pattern
     }
 
+    fn button(
+        harness: &mut Harness<'static, App>,
+        pos: Pos2,
+        button: PointerButton,
+        pressed: bool,
+        modifiers: Modifiers,
+    ) {
+        let event = Event::PointerButton {
+            pos,
+            button,
+            pressed,
+            modifiers,
+        };
+        // shortcut: kittest's modifier events break a plain click in the app's harness, so only
+        // a modified press sends them; find why if a test needs a modified click.
+        if modifiers.is_none() {
+            harness.event(event);
+        } else {
+            harness.event_modifiers(event, modifiers);
+        }
+        harness.run();
+    }
+
     fn click(harness: &mut Harness<'static, App>, pos: Pos2) {
         harness.hover_at(pos);
         for pressed in [true, false] {
-            harness.event(Event::PointerButton {
+            button(
+                harness,
                 pos,
-                button: PointerButton::Primary,
+                PointerButton::Primary,
                 pressed,
-                modifiers: Modifiers::NONE,
-            });
+                Modifiers::NONE,
+            );
+        }
+    }
+
+    fn right_click(harness: &mut Harness<'static, App>, pos: Pos2) {
+        harness.hover_at(pos);
+        for pressed in [true, false] {
+            button(
+                harness,
+                pos,
+                PointerButton::Secondary,
+                pressed,
+                Modifiers::NONE,
+            );
+        }
+    }
+
+    /// Presses at `from`, drags to `to`, presses Escape there when `cancel`, and releases with
+    /// `modifiers`.
+    fn drag(
+        harness: &mut Harness<'static, App>,
+        (from, to): (Pos2, Pos2),
+        cancel: bool,
+        modifiers: Modifiers,
+    ) {
+        harness.hover_at(from);
+        button(harness, from, PointerButton::Primary, true, Modifiers::NONE);
+        harness.hover_at(from + vec2(10.0, 0.0));
+        harness.run();
+        harness.hover_at(to);
+        harness.run();
+        if cancel {
+            harness.key_press(Key::Escape);
             harness.run();
         }
+        button(harness, to, PointerButton::Primary, false, modifiers);
+    }
+
+    fn undo_key(harness: &mut Harness<'static, App>) -> Option<&'static str> {
+        (harness.state_mut().model_mut().undo_name()).map(|name| name.key)
+    }
+
+    /// The cell at step 32 row 2: 24 points wide from x 192, from y 49 to 72 in the rows.
+    fn loop_cell(rows: Rect) -> Rect {
+        Rect::from_min_size(rows.min + vec2(192.0, 49.0), vec2(24.0, 23.0))
     }
 
     /// The grid's rows, without the playing-step bar.
@@ -198,5 +269,132 @@ mod tests {
         let missing = song.missing_samples();
         assert_eq!(missing.len(), 1);
         assert_eq!(missing[0].name, "Gone");
+    }
+
+    #[test]
+    fn move_is_one_undo_step_and_escape_keeps_the_cell() {
+        let mut engine = None;
+        let (mut harness, uid) = harness(&mut engine);
+        let before = pattern(&mut harness, uid);
+        let rows = rows(&harness);
+        let from = loop_cell(rows).center();
+        let to = from + vec2(8.0 * 6.0, 24.0);
+        let undo = undo_key(&mut harness);
+
+        drag(&mut harness, (from, to), true, Modifiers::NONE);
+        assert_eq!(pattern(&mut harness, uid), before, "Escape keeps it");
+        let below = pos2(from.x, rows.bottom() + 40.0);
+        drag(&mut harness, (from, below), false, Modifiers::NONE);
+        assert_eq!(
+            pattern(&mut harness, uid),
+            before,
+            "a drop outside keeps it"
+        );
+        assert_eq!(undo_key(&mut harness), undo);
+
+        drag(&mut harness, (from, to), false, Modifiers::NONE);
+        let moved = pattern(&mut harness, uid);
+        assert_eq!(moved.cell(32, 2), None);
+        assert_eq!(moved.cell(40, 3), before.cell(32, 2));
+        assert_eq!(undo_key(&mut harness), Some(undo::MOVE_CELL));
+        harness.state_mut().model_mut().undo();
+        assert_eq!(pattern(&mut harness, uid), before, "one step");
+
+        drag(&mut harness, (from, to), false, Modifiers::COMMAND);
+        let copied = pattern(&mut harness, uid);
+        assert_eq!(copied.cell(32, 2), before.cell(32, 2));
+        assert_eq!(copied.cell(40, 3), before.cell(32, 2));
+        assert_eq!(undo_key(&mut harness), Some(undo::COPY_CELL));
+    }
+
+    #[test]
+    fn length_drag_stops_at_the_grid_end() {
+        let mut engine = None;
+        let (mut harness, uid) = harness(&mut engine);
+        let mut shown = pattern(&mut harness, uid);
+        let mut cell = shown.cell(32, 2).unwrap();
+        cell.length = 2;
+        shown.set_cell(60, 0, Some(cell));
+        let model = harness.state_mut().model_mut();
+        model.set_pattern(uid, 0, Pattern::Ruscello(shown));
+        harness.run();
+        let rows = rows(&harness);
+        // Step 60's two steps end at x 372; row 0's cell is 23 points high.
+        let edge = rows.min + vec2(371.0, 15.0);
+        drag(
+            &mut harness,
+            (edge, edge + vec2(100.0, 0.0)),
+            false,
+            Modifiers::NONE,
+        );
+        assert_eq!(pattern(&mut harness, uid).cell(60, 0).unwrap().length, 4);
+        assert_eq!(undo_key(&mut harness), Some(undo::CELL_LENGTH));
+
+        right_click(&mut harness, rows.min + vec2(363.0, 15.0));
+        harness.get_by_label("Natural length").click();
+        harness.run();
+        assert_eq!(pattern(&mut harness, uid).cell(60, 0).unwrap().length, 0);
+    }
+
+    #[test]
+    fn press_without_change_adds_no_undo_step() {
+        let mut engine = None;
+        let (mut harness, uid) = harness(&mut engine);
+        let before = pattern(&mut harness, uid);
+        let cell = loop_cell(rows(&harness));
+        let undo = undo_key(&mut harness);
+        let (right, top) = (cell.right() - 1.0, cell.top() + 1.0);
+        for pos in [
+            pos2(right, cell.center().y),
+            pos2(cell.center().x, top),
+            cell.center(),
+        ] {
+            click(&mut harness, pos);
+            assert_eq!(pattern(&mut harness, uid), before);
+            assert_eq!(undo_key(&mut harness), undo);
+        }
+
+        let top = pos2(cell.center().x, top);
+        drag(
+            &mut harness,
+            (top, top + vec2(0.0, 20.0)),
+            false,
+            Modifiers::NONE,
+        );
+        assert_eq!(
+            pattern(&mut harness, uid).cell(32, 2).unwrap().volume,
+            4,
+            "the quietest"
+        );
+        assert_eq!(undo_key(&mut harness), Some(undo::CELL_VOLUME));
+    }
+
+    #[test]
+    fn delete_and_the_menu_act_on_the_selected_cell() {
+        let mut engine = None;
+        let (mut harness, uid) = harness(&mut engine);
+        let rows = rows(&harness);
+        let tracks = harness.state_mut().model_mut().song().tracks.len();
+        click(&mut harness, loop_cell(rows).center());
+        harness.key_press(Key::Delete);
+        harness.run();
+        assert_eq!(pattern(&mut harness, uid).cell(32, 2), None);
+        assert_eq!(undo_key(&mut harness), Some(undo::REMOVE_CELL));
+        assert_eq!(
+            harness.state_mut().model_mut().song().tracks.len(),
+            tracks,
+            "the module stays"
+        );
+
+        let first = rows.min + vec2(36.0, 37.0);
+        right_click(&mut harness, first);
+        harness.get_by_label("Remove").click();
+        harness.run();
+        assert_eq!(pattern(&mut harness, uid).cell(4, 1), None);
+
+        right_click(&mut harness, rows.min + vec2(20.0 * 6.0 + 4.0, 20.0));
+        harness.get_by_label("Sample properties…").click();
+        harness.run();
+        harness.get_by_label("Sample properties");
     }
 }

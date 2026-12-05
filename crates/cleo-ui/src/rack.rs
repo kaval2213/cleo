@@ -32,6 +32,8 @@ pub(crate) struct Asked {
     pub(crate) dropped: Option<(&'static ModuleType, usize)>,
     /// The module whose current pattern a Shift+click asks for in the piano roll.
     pub(crate) piano_roll: Option<NodeId>,
+    /// The sample a panel asks Sample properties for.
+    pub(crate) properties: Option<u32>,
 }
 
 /// The rack's selection, which is also the clipboard's owner.
@@ -110,6 +112,7 @@ pub(crate) fn show(
     {
         asked.dropped = Some((dragged.0, model.song().tracks.len()));
     }
+    asked.properties = rack.panels.properties.take();
     asked
 }
 

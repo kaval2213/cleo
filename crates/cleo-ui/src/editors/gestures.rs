@@ -72,6 +72,25 @@ pub(crate) enum Gesture {
     ChordEnd {
         start: u16,
     },
+    /// A sample grid's cell, by its step and row: its length dragged by its right edge, its
+    /// length at the press and the press's x.
+    CellLength {
+        at: (usize, usize),
+        from: (u8, f32),
+    },
+    /// A sample grid's cell: its volume dragged by its top edge, its volume at the press and the
+    /// press's height.
+    CellVolume {
+        at: (usize, usize),
+        from: (u8, f32),
+    },
+    /// A sample grid's cell carried by its body, `grab` points right of its left edge, over the
+    /// place it would drop on.
+    CellMove {
+        at: (usize, usize),
+        grab: f32,
+        to: Option<(usize, usize)>,
+    },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -94,7 +113,10 @@ impl Gesture {
             | Self::StepValue { .. }
             | Self::ChordRow { .. }
             | Self::ChordStart { .. }
-            | Self::ChordEnd { .. } => None,
+            | Self::ChordEnd { .. }
+            | Self::CellLength { .. }
+            | Self::CellVolume { .. }
+            | Self::CellMove { .. } => None,
         }
     }
 }
@@ -288,7 +310,10 @@ pub(crate) fn drag(
         | Gesture::StepValue { .. }
         | Gesture::ChordRow { .. }
         | Gesture::ChordStart { .. }
-        | Gesture::ChordEnd { .. } => {}
+        | Gesture::ChordEnd { .. }
+        | Gesture::CellLength { .. }
+        | Gesture::CellVolume { .. }
+        | Gesture::CellMove { .. } => {}
     }
 }
 

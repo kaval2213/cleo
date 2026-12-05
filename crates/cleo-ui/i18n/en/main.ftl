@@ -543,6 +543,11 @@ undo-delete-notes = Delete { $count ->
 }
 undo-draw-hits = Draw hits on { $line }
 undo-line-states = Mute or solo { $line }
+undo-move-cell = Move cell
+undo-copy-cell = Copy cell
+undo-cell-length = Set cell length
+undo-cell-volume = Set cell volume
+undo-remove-cell = Remove cell
 
 ## Modules
 
@@ -915,6 +920,9 @@ memoria-input = Input
 memoria-take-view = Take view
 ruscello-cells = Cells
 ruscello-transpose = Transpose
+ruscello-properties = Sample properties…
+ruscello-natural-length = Natural length
+ruscello-remove = Remove
 
 module-ruscello = Ruscello
 module-ruscello-tooltip = A sample sequencer of four rows: each cell plays a sample at its pitch, stretched to its length at the song's tempo

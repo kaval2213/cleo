@@ -30,6 +30,12 @@ pub const DELETE_NOTES: &str = "undo-delete-notes";
 /// The drum grid's, named with its `$line`.
 pub const DRAW_HITS: &str = "undo-draw-hits";
 pub const LINE_STATES: &str = "undo-line-states";
+/// Ruscello's grid's.
+pub const MOVE_CELL: &str = "undo-move-cell";
+pub const COPY_CELL: &str = "undo-copy-cell";
+pub const CELL_LENGTH: &str = "undo-cell-length";
+pub const CELL_VOLUME: &str = "undo-cell-volume";
+pub const REMOVE_CELL: &str = "undo-remove-cell";
 
 /// An undo step's name: its catalogue key, the pattern the key's `$pattern` names, the
 /// items its `$count` counts, the drum line its `$line` names (a catalogue key) and the key its

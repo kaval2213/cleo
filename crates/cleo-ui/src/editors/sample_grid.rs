@@ -1,14 +1,17 @@
 //! Ruscello's grid: the current pattern's 64 steps and four rows of cells, all shown, each cell
 //! a block from its step over its length, as high as its volume, its sample's name inside; the
-//! playing step a bar under the rows.
+//! playing step a bar under the rows; its cells dragged, moved, copied and removed.
 
-use super::gestures::Editing;
+use super::gestures::{Editing, Gesture};
 use crate::theme::palette;
 use crate::{Strings, keys};
 use cleo_engine::NodeId;
+use cleo_model::undo::{self, StepName};
 use cleo_model::{Model, Sample};
 use cleo_modules::{Pattern, RUSCELLO_ROWS, RUSCELLO_STEPS, RuscelloCell, RuscelloPattern};
-use egui::{Align2, FontId, Rect, Role, Sense, Stroke, StrokeKind, Ui, WidgetInfo, pos2, vec2};
+use egui::{
+    Align2, FontId, Key, Pos2, Rect, Role, Sense, Stroke, StrokeKind, Ui, WidgetInfo, pos2, vec2,
+};
 use std::collections::BTreeMap;
 
 const STEP: f32 = 6.0;
@@ -19,6 +22,10 @@ const PLAYING: f32 = 2.0;
 const NARROWEST: f32 = 8.0;
 /// A cell at volume 0 is this high, one point more a volume step.
 const LOWEST: f32 = 8.0;
+/// A cell's right and top edges' grab zones.
+const EDGE: f32 = 3.0;
+/// The quietest volume a drag sets.
+const QUIETEST: i32 = 4;
 
 /// What the panel keeps of its grid between frames.
 #[derive(Debug, Default)]
@@ -119,47 +126,219 @@ pub(crate) fn cells(
     drawn
 }
 
-/// The grid over `uid`'s current pattern; a press selects the cell under it, the last drawn
-/// there.
+/// The grid over `uid`'s current pattern: a press selects the cell under it, the last drawn
+/// there, and its right edge drags the length, its top edge the volume, its body carries it to
+/// a move or with Mod a copy; Delete and the right click's menu act on the selected cell. Each
+/// change is one undo step. The sample whose properties the menu asks for.
 pub(crate) fn show(
     ui: &mut Ui,
     strings: &Strings,
     grid: &mut SampleGrid,
     model: &mut Model,
     uid: NodeId,
-) {
-    let Some(shown) = grid.editing.begin(model, uid) else {
-        return;
-    };
-    let Pattern::Ruscello(pattern) = &shown.pattern else {
-        return;
+) -> Option<u32> {
+    let mut shown = grid.editing.begin(model, uid)?;
+    let Pattern::Ruscello(pattern) = &mut shown.pattern else {
+        return None;
     };
     let (rect, response) = ui.allocate_exact_size(size(), Sense::click_and_drag());
     let label = strings.get(keys::RUSCELLO_CELLS);
     response.widget_info(|| WidgetInfo::labeled(Role::Grid, true, &label));
     let rows = Rect::from_min_size(rect.min, vec2(rect.width(), rect.height() - PLAYING));
     let song = model.song();
-    let drawn = cells(
-        rows,
-        pattern,
-        &song.samples,
-        song.transport.timeline.tempo,
-        strings,
-    );
-    let pressed = ui.input(|input| input.pointer.primary_pressed());
+    let (samples, tempo) = (&song.samples, song.transport.timeline.tempo);
+    let hit = cells(rows, pattern, samples, tempo, strings);
+    let (pressed, down, dragging, command, escape, delete, pointer) = ui.input(|input| {
+        let pointer = &input.pointer;
+        (
+            pointer.primary_pressed() || pointer.secondary_pressed(),
+            pointer.primary_down(),
+            pointer.is_decidedly_dragging(),
+            input.modifiers.command,
+            input.key_pressed(Key::Escape),
+            input.key_pressed(Key::Delete),
+            pointer.latest_pos(),
+        )
+    });
+    let mut key = None;
     if let (true, true, Some(pos)) = (
         pressed,
         response.is_pointer_button_down_on(),
         response.interact_pointer_pos(),
     ) {
-        grid.selected = (drawn.iter().rev())
-            .find(|cell| cell.rect.contains(pos))
-            .map(|cell| (cell.step, cell.row));
+        response.request_focus();
+        let cell = hit.iter().rev().find(|cell| cell.rect.contains(pos));
+        grid.selected = cell.map(|cell| (cell.step, cell.row));
+        if let (Some(cell), true) = (cell, down) {
+            grid.editing.gesture = Some(press(pattern, cell, pos));
+        }
+    }
+    if let (Some(gesture), true, Some(pos)) = (&mut grid.editing.gesture, dragging, pointer) {
+        drag(gesture, pattern, rows, pos);
+    }
+    if (escape) && (matches!(grid.editing.gesture, Some(Gesture::CellMove { .. }))) {
+        grid.editing.gesture = None;
+    }
+    if let (false, Some(gesture)) = (down, grid.editing.gesture) {
+        grid.editing.gesture = None;
+        key = release(gesture, pattern, command, &mut grid.selected);
+    }
+    let selected =
+        (grid.selected).and_then(|(step, row)| Some((step, row, pattern.cell(step, row)?)));
+    let mut asked = None;
+    if let Some((step, row, cell)) = selected {
+        let mut natural = false;
+        let mut remove = (delete) && (response.has_focus());
+        response.context_menu(|ui| {
+            if ui.button(strings.get(keys::RUSCELLO_PROPERTIES)).clicked() {
+                asked = Some(cell.sample);
+            }
+            natural = ui
+                .button(strings.get(keys::RUSCELLO_NATURAL_LENGTH))
+                .clicked();
+            remove |= ui.button(strings.get(keys::RUSCELLO_REMOVE)).clicked();
+        });
+        if (natural) && (cell.length != 0) {
+            pattern.set_cell(step, row, Some(RuscelloCell { length: 0, ..cell }));
+            key = Some(undo::CELL_LENGTH);
+        }
+        if remove {
+            pattern.set_cell(step, row, None);
+            grid.selected = None;
+            key = Some(undo::REMOVE_CELL);
+        }
     }
     if ui.is_rect_visible(rect) {
-        draw(ui, rows, &drawn, grid.selected, shown.step);
+        let drawn = cells(rows, pattern, samples, tempo, strings);
+        let ghost = match grid.editing.gesture {
+            Some(Gesture::CellMove {
+                at, to: Some(to), ..
+            }) => (drawn.iter().find(|cell| (cell.step, cell.row) == at)).map(|cell| {
+                let by = vec2(
+                    (to.0 as f32 - at.0 as f32) * STEP,
+                    (to.1 as f32 - at.1 as f32) * ROW,
+                );
+                cell.rect.translate(by).intersect(rows)
+            }),
+            _ => None,
+        };
+        draw(ui, rows, &drawn, grid.selected, ghost, shown.step);
     }
-    grid.editing.end(model, uid, shown);
+    let name = StepName {
+        // Only a frame with a key changes the pattern; a held gesture's frames name nothing.
+        key: key.unwrap_or(undo::MOVE_CELL),
+        pattern: None,
+        count: None,
+        line: None,
+        chord: None,
+    };
+    grid.editing.end_step(model, uid, shown, name);
+    asked
+}
+
+/// A press at `pos` on `cell`: within `EDGE` of its right edge its length, of its top edge its
+/// volume, else the cell carried.
+fn press(pattern: &RuscelloPattern, cell: &Drawn, pos: Pos2) -> Gesture {
+    let at = (cell.step, cell.row);
+    let pressed = pattern.cell(cell.step, cell.row);
+    if pos.x >= cell.rect.right() - EDGE {
+        let length = pressed.map_or(0, |cell| cell.length);
+        Gesture::CellLength {
+            at,
+            from: (length, pos.x),
+        }
+    } else if pos.y <= cell.rect.top() + EDGE {
+        let volume = pressed.map_or(0, |cell| cell.volume);
+        Gesture::CellVolume {
+            at,
+            from: (volume, pos.y),
+        }
+    } else {
+        Gesture::CellMove {
+            at,
+            grab: pos.x - cell.rect.left(),
+            to: None,
+        }
+    }
+}
+
+/// The gesture with the pointer at `pos`: the length to the step boundary nearest it, 1 to the
+/// grid's end; the volume a step a point, 4 to 15; each the press's while the pointer is as
+/// near the press; the place a carried cell would drop on, none outside the rows.
+fn drag(gesture: &mut Gesture, pattern: &mut RuscelloPattern, rows: Rect, pos: Pos2) {
+    let step_at = |x: f32| ((x - rows.left()) / STEP).round();
+    let mut edit = |(step, row): (usize, usize), change: &dyn Fn(&mut RuscelloCell)| {
+        if let Some(mut cell) = pattern.cell(step, row) {
+            change(&mut cell);
+            pattern.set_cell(step, row, Some(cell));
+        }
+    };
+    match gesture {
+        Gesture::CellLength {
+            at,
+            from: (length, x),
+        } => {
+            let longest = (RUSCELLO_STEPS - at.0) as f32;
+            let (step, pressed) = (step_at(pos.x), step_at(*x));
+            let length = if (step as i32) == (pressed as i32) {
+                *length
+            } else {
+                (step - at.0 as f32).clamp(1.0, longest) as u8
+            };
+            edit(*at, &|cell| cell.length = length);
+        }
+        Gesture::CellVolume {
+            at,
+            from: (volume, y),
+        } => {
+            let moved = (*y - pos.y).round() as i32;
+            let volume = if moved == 0 {
+                *volume
+            } else {
+                (i32::from(*volume) + moved).clamp(QUIETEST, i32::from(RuscelloCell::VOLUME)) as u8
+            };
+            edit(*at, &|cell| cell.volume = volume);
+        }
+        Gesture::CellMove { grab, to, .. } => {
+            *to = rows.contains(pos).then(|| {
+                let step = step_at(pos.x - *grab).clamp(0.0, (RUSCELLO_STEPS - 1) as f32);
+                let row = ((pos.y - rows.top()) / ROW) as usize;
+                (step as usize, row.min(RUSCELLO_ROWS - 1))
+            });
+        }
+        _ => {}
+    }
+}
+
+/// The gesture's release: a carried cell moved, or with `copy` copied, to its place, there
+/// cut at the grid's end and selected; the undo step's key, none where nothing changes.
+fn release(
+    gesture: Gesture,
+    pattern: &mut RuscelloPattern,
+    copy: bool,
+    selected: &mut Option<(usize, usize)>,
+) -> Option<&'static str> {
+    match gesture {
+        Gesture::CellLength { .. } => Some(undo::CELL_LENGTH),
+        Gesture::CellVolume { .. } => Some(undo::CELL_VOLUME),
+        Gesture::CellMove {
+            at, to: Some(to), ..
+        } if (to != at) => {
+            let mut cell = pattern.cell(at.0, at.1)?;
+            cell.length = cell.length.min((RUSCELLO_STEPS - to.0) as u8);
+            if !copy {
+                pattern.set_cell(at.0, at.1, None);
+            }
+            pattern.set_cell(to.0, to.1, Some(cell));
+            *selected = Some(to);
+            Some(if copy {
+                undo::COPY_CELL
+            } else {
+                undo::MOVE_CELL
+            })
+        }
+        _ => None,
+    }
 }
 
 fn draw(
@@ -167,6 +346,7 @@ fn draw(
     rows: Rect,
     drawn: &[Drawn],
     selected: Option<(usize, usize)>,
+    ghost: Option<Rect>,
     playing: Option<u16>,
 ) {
     let painter = ui.painter();
@@ -209,6 +389,10 @@ fn draw(
     if let Some(cell) = outlined {
         let stroke = Stroke::new(2.0, palette(ui).selection);
         painter.rect_stroke(cell.rect, 1.0, stroke, StrokeKind::Outside);
+    }
+    if let Some(ghost) = ghost {
+        let stroke = Stroke::new(1.0, palette(ui).accent);
+        painter.rect_stroke(ghost, 1.0, stroke, StrokeKind::Inside);
     }
     if let Some(step) = playing {
         let x = rows.left() + f32::from(step) * STEP;
