@@ -1,13 +1,13 @@
 //! Memoria's take view: the punch strip over two lanes, left above right, the takes' waveforms
 //! in their score's sixteenths, the play cursor, a scroll bar over the song's bars.
 
-use super::drops::Drops;
+use super::drops::{self, Drops, Place};
 use super::overviews::{self, Overviews};
 use super::scroll_bar::{self, Scroll};
 use super::{Zoom, ZoomWheel, draw_cursor, edge_scroll};
 use crate::shortcuts::Action;
 use crate::theme::palette;
-use crate::widgets::{SampleFileDrag, StepsDrag};
+use crate::widgets::StepsDrag;
 use crate::{Strings, keys};
 use cleo_engine::{BARS, NodeId};
 use cleo_model::clipboard::Owner;
@@ -207,7 +207,7 @@ pub(crate) fn show(
         drops.hover(file);
     }
     if let Some((files, start)) = asked.dropped {
-        drops.drop(uid, start, files);
+        drops.drop(uid, Place::Steps(start), files);
     }
     if let Some(range) = asked.carried {
         DragAndDrop::set_payload(ui.ctx(), StepsDrag(uid, range));
@@ -384,37 +384,13 @@ fn gestures(
     (asked.filter(|&asked| asked != punch), carried)
 }
 
-/// The files of a drag over `lanes`, the system's or a browser entry's, and the song sixteenth
-/// under the pointer; whether they were dropped on this frame.
+/// The files of a drag over `lanes` and the song sixteenth under the pointer; whether they
+/// were dropped on this frame.
 fn dragged_files(ui: &Ui, view: &TakeView, lanes: Rect) -> Option<(Vec<PathBuf>, u32, bool)> {
-    let pointer = ui.input(|input| input.pointer.latest_pos());
-    let pos = pointer.filter(|pos| lanes.contains(*pos))?;
+    let (files, pos, dropped) = drops::dragged_files(ui, lanes)?;
     let bar = view.first + (pos.x - lanes.left()) * view.bars / WIDTH;
     let index = ((bar * 16.0) as u32).min((BARS * SIXTEENTHS) as u32 - 1);
-    let (hovered, dropped, released) = ui.input(|input| {
-        let hovered = input.raw.hovered_files.iter();
-        let dropped = input.raw.dropped_files.iter();
-        (
-            hovered
-                .filter_map(|file| file.path.clone())
-                .collect::<Vec<_>>(),
-            dropped
-                .map(|file| file.path().to_owned())
-                .collect::<Vec<_>>(),
-            input.pointer.any_released(),
-        )
-    });
-    if !dropped.is_empty() {
-        return Some((dropped, index, true));
-    }
-    let ctx = ui.ctx();
-    if let Some(entry) = DragAndDrop::payload::<SampleFileDrag>(ctx) {
-        if released {
-            DragAndDrop::clear_payload(ctx);
-        }
-        return Some((vec![entry.0.clone()], index, released));
-    }
-    (!hovered.is_empty()).then_some((hovered, index, false))
+    Some((files, index, dropped))
 }
 
 /// Song sixteenth `index`'s part of its take, the take under way over the score, with a border
@@ -643,6 +619,7 @@ fn punch(ui: &Ui, painter: &Painter, strip: Rect, view: &TakeView, (on, first, l
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::widgets::SampleFileDrag;
     use egui::{Event, Modifiers, PointerButton, Pos2};
     use egui_kittest::Harness;
     use egui_kittest::kittest::Queryable;

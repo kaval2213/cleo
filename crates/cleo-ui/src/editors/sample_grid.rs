@@ -1,16 +1,20 @@
 //! Ruscello's grid: the current pattern's 64 steps and four rows of cells, all shown, each cell
 //! a block from its step over its length, as high as its volume, its sample's name inside; the
-//! playing step a bar under the rows; its cells dragged, moved, copied and removed.
+//! playing step a bar under the rows; its cells dragged, moved, copied and removed; samples
+//! dropped on it.
 
+use super::drops::{self, Drops, Place};
 use super::gestures::{Editing, Gesture};
 use crate::theme::palette;
+use crate::widgets::StepsDrag;
 use crate::{Strings, keys};
 use cleo_engine::NodeId;
 use cleo_model::undo::{self, StepName};
 use cleo_model::{Model, Sample};
 use cleo_modules::{Pattern, RUSCELLO_ROWS, RUSCELLO_STEPS, RuscelloCell, RuscelloPattern};
 use egui::{
-    Align2, FontId, Key, Pos2, Rect, Role, Sense, Stroke, StrokeKind, Ui, WidgetInfo, pos2, vec2,
+    Align2, DragAndDrop, FontId, Key, Pos2, Rect, Role, Sense, Stroke, StrokeKind, Ui, WidgetInfo,
+    pos2, vec2,
 };
 use std::collections::BTreeMap;
 
@@ -128,12 +132,14 @@ pub(crate) fn cells(
 
 /// The grid over `uid`'s current pattern: a press selects the cell under it, the last drawn
 /// there, and its right edge drags the length, its top edge the volume, its body carries it to
-/// a move or with Mod a copy; Delete and the right click's menu act on the selected cell. Each
-/// change is one undo step. The sample whose properties the menu asks for.
+/// a move or with Mod a copy; Delete and the right click's menu act on the selected cell; files,
+/// browser entries and Memoria's steps dropped become cells from the step and row under the
+/// pointer down. Each change is one undo step. The sample whose properties the menu asks for.
 pub(crate) fn show(
     ui: &mut Ui,
     strings: &Strings,
     grid: &mut SampleGrid,
+    drops: &mut Drops,
     model: &mut Model,
     uid: NodeId,
 ) -> Option<u32> {
@@ -232,8 +238,35 @@ pub(crate) fn show(
         line: None,
         chord: None,
     };
+    let index = shown.index;
     grid.editing.end_step(model, uid, shown, name);
+    take_drop(ui, rows, drops, model, uid, index);
     asked
+}
+
+/// Files, a browser entry or Memoria's steps dropped on `rows`: new cells in `uid`'s pattern
+/// `index` from the step and row under the pointer down, the files once they are read.
+fn take_drop(ui: &Ui, rows: Rect, drops: &mut Drops, model: &mut Model, uid: NodeId, index: u8) {
+    let place = |pos: Pos2| {
+        let step = ((pos.x - rows.left()) / STEP) as usize;
+        let row = ((pos.y - rows.top()) / ROW) as usize;
+        (step.min(RUSCELLO_STEPS - 1), row.min(RUSCELLO_ROWS - 1))
+    };
+    if let Some((files, pos, true)) = drops::dragged_files(ui, rows) {
+        let (step, row) = place(pos);
+        let pattern = index;
+        drops.drop(uid, Place::Cells { pattern, step, row }, files);
+    }
+    let (released, pointer) =
+        ui.input(|input| (input.pointer.any_released(), input.pointer.latest_pos()));
+    if let (true, Some(pos)) = (released, pointer.filter(|&pos| rows.contains(pos)))
+        && let Some(steps) = DragAndDrop::take_payload::<StepsDrag>(ui.ctx())
+        && let StepsDrag(from, range) = (*steps).clone()
+        && let Some(id) = model.steps_sample(from, range)
+    {
+        let (step, row) = place(pos);
+        model.add_cells(uid, index, step, row, &[id]);
+    }
 }
 
 /// A press at `pos` on `cell`: within `EDGE` of its right edge its length, of its top edge its

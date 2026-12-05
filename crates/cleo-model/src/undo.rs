@@ -36,6 +36,8 @@ pub const COPY_CELL: &str = "undo-copy-cell";
 pub const CELL_LENGTH: &str = "undo-cell-length";
 pub const CELL_VOLUME: &str = "undo-cell-volume";
 pub const REMOVE_CELL: &str = "undo-remove-cell";
+/// Samples dropped on Ruscello's grid, named with their `$count`.
+pub const ADD_SAMPLES: &str = "undo-add-samples";
 
 /// An undo step's name: its catalogue key, the pattern the key's `$pattern` names, the
 /// items its `$count` counts, the drum line its `$line` names (a catalogue key) and the key its

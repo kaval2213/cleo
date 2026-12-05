@@ -139,6 +139,29 @@ impl Default for RuscelloState {
     }
 }
 
+impl RuscelloState {
+    /// The module's edit that plays the samples `ids` with their data and settings, in that
+    /// order, built off the audio thread: a cell naming one of them sounds, a sounding read of
+    /// a sample not among them ends.
+    pub fn samples_edit(
+        ids: &[u32],
+        samples: &[Arc<SampleData>],
+        settings: &[SampleSettings],
+    ) -> Box<dyn Any + Send> {
+        Box::new(SlotsEdit(slots(ids, samples, settings)))
+    }
+}
+
+fn slots(ids: &[u32], samples: &[Arc<SampleData>], settings: &[SampleSettings]) -> Vec<Slot> {
+    (ids.iter().enumerate())
+        .map(|(index, &id)| Slot {
+            id,
+            data: samples.get(index).cloned(),
+            settings: settings.get(index).copied().unwrap_or_default(),
+        })
+        .collect()
+}
+
 impl State for RuscelloState {
     fn module_type(&self) -> &'static ModuleType {
         &RUSCELLO
@@ -154,18 +177,10 @@ impl State for RuscelloState {
 
     fn build(&self, setup: &Setup) -> Box<dyn Module> {
         let fs = setup.fs;
-        let ids = self.sample_ids();
-        let slots = (ids.iter().enumerate())
-            .map(|(index, &id)| Slot {
-                id,
-                data: setup.samples.get(index).cloned(),
-                settings: setup.settings.get(index).copied().unwrap_or_default(),
-            })
-            .collect();
         Box::new(Ruscello {
             fs,
             fade_len: (FADE_S * fs).round() as u32,
-            slots,
+            slots: slots(&self.sample_ids(), &setup.samples, &setup.settings),
             patterns: self.patterns.clone(),
             playing: 0,
             since: 0,
@@ -248,6 +263,9 @@ struct SettingsEdit {
     id: u32,
     settings: SampleSettings,
 }
+
+/// The samples the module plays in, the old ones back out in the same box.
+struct SlotsEdit(Vec<Slot>);
 
 struct Slot {
     id: u32,
@@ -541,6 +559,18 @@ impl Module for Ruscello {
         {
             std::mem::swap(settings, &mut slot.settings);
             self.reread_cells();
+        } else if let Some(SlotsEdit(slots)) = edit.downcast_mut() {
+            for reader in self.voices.iter_mut().flat_map(|voice| &mut voice.reads) {
+                let Some(read) = &mut reader.read else {
+                    continue;
+                };
+                let id = self.slots[read.slot].id;
+                match slots.iter().position(|slot| slot.id == id) {
+                    Some(slot) => read.slot = slot,
+                    None => reader.end(),
+                }
+            }
+            std::mem::swap(slots, &mut self.slots);
         } else if let Some((index, pattern)) = edit.downcast_mut::<(u8, RuscelloPattern)>() {
             std::mem::swap(pattern, &mut self.patterns[usize::from(*index)]);
             self.reread_cells();
@@ -1178,6 +1208,43 @@ mod tests {
         let out = later.render(module.as_mut());
         assert!(out[0][480] < 0.5 && out[0][480] > 0.25, "{}", out[0][480]);
         assert!((out[0][1500] - 0.25).abs() < 1e-3, "{}", out[0][1500]);
+    }
+
+    #[test]
+    fn samples_edit_keeps_the_sounding_read_and_plays_as_if_built_with_it() {
+        let fs = 48000.0;
+        let first = sample(
+            fs,
+            noise(LEFT_SEED, 48000, 0.5),
+            noise(RIGHT_SEED, 48000, 0.5),
+        );
+        let added = mono(fs, sine(440.0, fs, 12000, 0.5));
+        let before = state(&[(0, 0, cell(5, 0, 0))]);
+        // A smaller id moves the sounding sample to the second slot.
+        let after = state(&[(0, 0, cell(5, 0, 0)), (8, 1, cell(2, 0, 0))]);
+        let both = vec![Arc::clone(&added), Arc::clone(&first)];
+        let whole = Play::new(fs, 20 * 6000);
+        let whole = whole.render(&mut *build(
+            &after,
+            fs,
+            both.iter().cloned().map(plain).collect(),
+        ));
+        let mut module = build(&before, fs, vec![plain(first)]);
+        let [mut left, mut right] = Play::new(fs, 4 * 6000).render(&mut *module);
+        let settings = [SampleSettings::default(); 2];
+        module.edit(RuscelloState::samples_edit(&[2, 5], &both, &settings));
+        module.edit(Box::new((0_u8, after.patterns[0].clone())));
+        let rest = Play {
+            from: 4,
+            ..Play::new(fs, 16 * 6000)
+        }
+        .render(&mut *module);
+        left.extend(&rest[0]);
+        right.extend(&rest[1]);
+        assert!((left == whole[0]) && (right == whole[1]));
+        // The first sample has ended by step 8.
+        let row = &whole[1][8 * 6000 + 100..9 * 6000];
+        assert!(row.iter().any(|&x| x.abs() > 0.4), "the added cell sounds");
     }
 
     #[test]

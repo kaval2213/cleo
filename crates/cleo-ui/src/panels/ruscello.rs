@@ -25,7 +25,8 @@ pub(super) fn panel(
     pattern_group(ui, model, strings, uid);
     let grid = panels.sample_grids.entry(uid).or_default();
     group(ui, &strings.get(keys::RUSCELLO_CELLS), |ui| {
-        panels.properties = sample_grid::show(ui, strings, grid, model, uid).or(panels.properties);
+        panels.properties = sample_grid::show(ui, strings, grid, &mut panels.drops, model, uid)
+            .or(panels.properties);
     });
     let track = model.song().track(uid);
     let index = track.pattern;
@@ -43,10 +44,6 @@ pub(super) fn panel(
             widgets::keyboard(ui, &title, OCTAVES, Keys::Pick(&mut key), KEYBOARD);
         });
         let picked = key.cast_signed() - MIDDLE;
-        eprintln!(
-            "DBG picked {picked} transpose {transpose} sel {:?}",
-            selected.as_ref().map(|s| (s.1, s.2))
-        );
         if let Some((pattern, step, row, cell)) = &mut selected
             && (picked != transpose)
         {
@@ -62,6 +59,7 @@ pub(super) fn panel(
 mod tests {
     use crate::App;
     use crate::app::tests::model;
+    use crate::browser::tests::{Dropped, TempDir, write_wav};
     use crate::editors::sample_grid::{Stands, cells};
     use crate::state::UiState;
     use cleo_engine::{Engine, NodeId};
@@ -72,6 +70,8 @@ mod tests {
     use egui::{Event, Key, Modifiers, PointerButton, Pos2, Rect, Role, pos2, vec2};
     use egui_kittest::Harness;
     use egui_kittest::kittest::{NodeT, Queryable};
+    use std::sync::Arc;
+    use std::time::Duration;
 
     /// Ruscello "Loops": Loop at step 4 row 1 transposed +3, Loop at step 32 row 2, the broken
     /// Gone at step 20 row 0.
@@ -396,5 +396,67 @@ mod tests {
         harness.get_by_label("Sample properties…").click();
         harness.run();
         harness.get_by_label("Sample properties");
+    }
+
+    /// Drops the files at `pos` and waits for the drop's undo step, if any.
+    fn drop_files(harness: &mut Harness<'static, App>, pos: Pos2, files: &[std::path::PathBuf]) {
+        let undo = undo_key(harness);
+        harness.hover_at(pos);
+        let files = files
+            .iter()
+            .map(|file| Arc::new(Dropped(file.clone())) as _);
+        harness.input_mut().dropped_files.extend(files);
+        for _ in 0..200 {
+            harness.step();
+            if undo_key(harness) != undo {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        harness.run();
+    }
+
+    #[test]
+    fn unreadable_drop_shows_the_error_and_adds_nothing() {
+        let dir = TempDir::new();
+        let names = ["one.wav", "bad.wav", "two.wav", "three.wav"];
+        for name in names {
+            write_wav(&dir.0.join(name), 0.0, 0.25);
+        }
+        std::fs::write(dir.0.join("bad.wav"), b"not audio").unwrap();
+        let mut engine = None;
+        let (mut harness, uid) = harness(&mut engine);
+        let before = pattern(&mut harness, uid);
+        let rows = rows(&harness);
+        let samples = |harness: &mut Harness<'static, App>| {
+            harness.state_mut().model_mut().song().samples.len()
+        };
+        let had = samples(&mut harness);
+        let undo = undo_key(&mut harness);
+        // Step 10, row 2.
+        let at = rows.min + vec2(63.0, 60.0);
+        drop_files(&mut harness, at, &[dir.0.join("bad.wav")]);
+        assert_eq!(pattern(&mut harness, uid), before);
+        assert_eq!(undo_key(&mut harness), undo, "no step");
+        assert_eq!(samples(&mut harness), had);
+        harness.get_by_label_contains("bad.wav");
+
+        let files: Vec<_> = names.iter().map(|name| dir.0.join(name)).collect();
+        drop_files(&mut harness, at, &files);
+        let dropped = pattern(&mut harness, uid);
+        let model = harness.state_mut().model_mut();
+        let name = model.undo_name().expect("the drop's step");
+        assert_eq!((name.key, name.count), (undo::ADD_SAMPLES, Some(2)));
+        let samples = &model.song().samples;
+        let placed: Vec<&str> = (0..4)
+            .filter_map(|row| Some(samples[&dropped.cell(10, row)?.sample].name.as_str()))
+            .collect();
+        assert_eq!(
+            placed,
+            ["one", "two"],
+            "from row 2 down, the bad one left out, three past the last row"
+        );
+        let cell = dropped.cell(10, 2).unwrap();
+        assert_eq!((cell.volume, cell.transpose), (RuscelloCell::VOLUME, 0));
     }
 }

@@ -15,7 +15,8 @@ use cleo_engine::{
 };
 use cleo_module::{Depth, Midi, SampleData, Samples, Setup};
 use cleo_modules::{
-    LineState, MemoriaEntry, MemoriaState, ModuleState, PATTERNS, Pattern, TAKE_BLOCK, Takes,
+    LineState, MemoriaEntry, MemoriaState, ModuleState, PATTERNS, Pattern, RUSCELLO_ROWS,
+    RUSCELLO_STEPS, RuscelloCell, RuscelloState, TAKE_BLOCK, Takes,
 };
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ops::{Range, RangeInclusive};
@@ -761,19 +762,36 @@ impl Model {
         match edit {
             Edit::Patterns { uid, patterns } => {
                 let module = &mut self.song.track_mut(uid).module;
+                let before = module.sample_ids();
                 // `set_pattern` checks that the module has the pattern.
-                let replaced = patterns
+                let (replaced, edits): (Vec<_>, Vec<_>) = patterns
                     .into_iter()
-                    .filter_map(|(index, pattern)| {
+                    .map(|(index, pattern)| {
                         let old = module.pattern(index);
                         let edit = module.set_pattern(index, pattern);
-                        self.remote.send(Command::Edit { node: uid, edit });
-                        old.map(|old| (index, old))
+                        (old.map(|old| (index, old)), edit)
                     })
-                    .collect();
+                    .unzip();
+                let after = module.sample_ids();
+                if (matches!(module, ModuleState::Ruscello(_)))
+                    && (after.iter().any(|id| !before.contains(id)))
+                {
+                    // The samples it played stay, so a sounding cell removed here plays on.
+                    let ids: Vec<u32> = (before.into_iter().chain(after))
+                        .collect::<BTreeSet<_>>()
+                        .into_iter()
+                        .collect();
+                    let (samples, settings) =
+                        (self.song.samples_of(&ids), self.song.settings_of(&ids));
+                    let edit = RuscelloState::samples_edit(&ids, &samples, &settings);
+                    self.remote.send(Command::Edit { node: uid, edit });
+                }
+                for edit in edits {
+                    self.remote.send(Command::Edit { node: uid, edit });
+                }
                 Edit::Patterns {
                     uid,
-                    patterns: replaced,
+                    patterns: replaced.into_iter().flatten().collect(),
                 }
             }
             Edit::Beatrice(mut beatrice) => {
@@ -1478,6 +1496,49 @@ impl Model {
             takes,
         };
         self.named_step(name, edit);
+    }
+
+    /// New cells of the samples in Ruscello `uid`'s pattern `index` at `step`, the first in
+    /// `row`, the next in the rows below, those past the last row dropped, as one step: each
+    /// at full volume, untransposed, as long as its sample's steps when it has a tempo and they
+    /// fit the grid, replacing the cell there.
+    pub fn add_cells(&mut self, uid: NodeId, index: u8, step: usize, row: usize, ids: &[u32]) {
+        let Some(Pattern::Ruscello(mut pattern)) = self.song.track(uid).module.pattern(index)
+        else {
+            unreachable!("only Ruscello has cells");
+        };
+        let placed: Vec<(usize, u32)> = (row..RUSCELLO_ROWS).zip(ids.iter().copied()).collect();
+        for &(row, id) in &placed {
+            let sample = &self.song.samples[&id];
+            let settings = sample.settings.over(sample.file_settings);
+            let length = settings.tempo_bpm.map_or(0, |tempo| {
+                let seconds = sample.data.frames() as f64 / sample.data.fs();
+                let steps = (settings.steps)
+                    .map_or(4.0 * seconds * f64::from(tempo) / 60.0, f64::from)
+                    .round();
+                if steps <= RUSCELLO_STEPS as f64 {
+                    (steps as usize).min(RUSCELLO_STEPS - step) as u8
+                } else {
+                    0
+                }
+            });
+            let cell = RuscelloCell {
+                sample: id,
+                length,
+                volume: RuscelloCell::VOLUME,
+                transpose: 0,
+            };
+            pattern.set_cell(step, row, Some(cell));
+        }
+        let name = StepName {
+            key: undo::ADD_SAMPLES,
+            pattern: None,
+            count: Some(placed.len()),
+            line: None,
+            chord: None,
+        };
+        let patterns = vec![(index, Pattern::Ruscello(pattern))];
+        self.named_step(name, Edit::Patterns { uid, patterns });
     }
 
     /// Starts static mode on `target`, or ends it with `None`; the UI keeps the target its
@@ -2571,6 +2632,50 @@ mod tests {
         let edited = play(&mut model, &mut engine, StripId::Master);
         assert_eq!(edited, played(built_tuned, StripId::Master));
         assert_ne!(edited, untuned);
+    }
+
+    #[test]
+    fn dropped_sample_sounds_without_a_rebuild() {
+        let sine = (0..44100)
+            .map(|n| (n as f32 * 0.05).sin() * 0.5)
+            .collect::<Vec<_>>();
+        let sample = || {
+            let channels = [sine.clone().into()].into();
+            SampleData::new(44100.0, Depth::Float, Samples::F32(channels))
+        };
+        let mut song = Song::new(120);
+        let id = song.create_sample("Tone", sample());
+        let other = song.create_sample("Other", sample());
+        song.samples.get_mut(&id).unwrap().file_settings.tempo_bpm = Some(120.0);
+        let uid = song.add(ModuleState::new("ruscello").unwrap(), "Ruscello");
+        let (mut model, mut engine) = Model::new(song.clone(), setup());
+        let silent = play(&mut model, &mut engine, StripId::Master);
+        assert!(silent.iter().all(|&x| x == 0.0));
+        model.add_cells(uid, 0, 0, 3, &[id, other]);
+        let Some(Pattern::Ruscello(pattern)) = model.song().track(uid).module.pattern(0) else {
+            unreachable!("the track is Ruscello's");
+        };
+        // A second at 120 BPM: eight sixteenths.
+        let cell = pattern.cell(0, 3).expect("the first in the row");
+        assert_eq!((cell.sample, cell.length, cell.volume), (id, 8, 15));
+        assert_eq!(
+            model.undo_name().unwrap().count,
+            Some(1),
+            "the next past the last row"
+        );
+        let mut built = song.clone();
+        (built.track_mut(uid).module).set_pattern(0, Pattern::Ruscello(pattern));
+        let expected = played(built, StripId::Master);
+        assert!(expected.iter().any(|&x| x.abs() > 0.1), "the cell sounds");
+        assert_eq!(play(&mut model, &mut engine, StripId::Master), expected);
+        model.undo();
+        assert!(
+            play(&mut model, &mut engine, StripId::Master)
+                .iter()
+                .all(|&x| x == 0.0)
+        );
+        model.redo();
+        assert_eq!(play(&mut model, &mut engine, StripId::Master), expected);
     }
 
     #[test]

@@ -548,6 +548,10 @@ undo-copy-cell = Copy cell
 undo-cell-length = Set cell length
 undo-cell-volume = Set cell volume
 undo-remove-cell = Remove cell
+undo-add-samples = Add { $count ->
+    [one] 1 sample
+   *[other] { $count } samples
+}
 
 ## Modules
 
