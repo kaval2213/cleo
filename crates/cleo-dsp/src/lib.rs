@@ -14,6 +14,7 @@ pub mod nodal;
 mod noise;
 mod oversampler;
 mod smoother;
+mod stretch;
 mod svf;
 #[cfg(any(test, feature = "test-util"))]
 pub mod test_util;
@@ -29,6 +30,7 @@ pub use lfo::{Lfo, LfoWave};
 pub use noise::Noise;
 pub use oversampler::{Adaa1, MAX_FACTOR, Oversampler};
 pub use smoother::Smoother;
+pub use stretch::{Search, Stretch};
 pub use svf::{Response, Svf};
 
 /// A buffer of `len` default values whose pages are written now, off the audio thread: a zeroed
