@@ -888,6 +888,11 @@ scintilla-cowbell = Cowbell
 scintilla-closed-hat = Closed hat
 scintilla-open-hat = Open hat
 scintilla-ride = Ride
+module-memoria = Memoria
+module-memoria-tooltip = An audio track: records its input in time with the song and plays the takes stretched to the song's tempo at their own pitch
+memoria-thru = Thru
+memoria-thru-off = Off
+memoria-thru-on = On
 
 ## Modules for the tests
 

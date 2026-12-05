@@ -20,6 +20,7 @@ serde.workspace = true
 [dev-dependencies]
 cleo-dsp = { path = "../cleo-dsp", features = ["test-util"] }
 cleo-engine = { path = "../cleo-engine" }
+ron.workspace = true
 
 [lints]
 workspace = true

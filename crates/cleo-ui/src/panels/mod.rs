@@ -250,9 +250,9 @@ mod tests {
     use egui_kittest::Harness;
     use egui_kittest::kittest::{NodeT, Queryable};
 
-    /// The types whose panel is drawn: not the test modules.
+    /// The types whose panel is drawn: not the test modules, nor Memoria until its panel.
     fn with_panels() -> impl Iterator<Item = &'static &'static ModuleType> {
-        (MODULE_TYPES.iter()).filter(|t| !t.id.starts_with("probe"))
+        (MODULE_TYPES.iter()).filter(|t| (!t.id.starts_with("probe")) && (t.id != "memoria"))
     }
 
     /// Whether the panel shows the parameter at first: not Armida's preset parameters, which
