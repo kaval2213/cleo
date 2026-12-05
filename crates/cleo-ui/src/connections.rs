@@ -100,6 +100,27 @@ pub(crate) fn show(ui: &mut Ui, strings: &Strings, model: &mut Model) {
     });
 }
 
+/// The driver inputs of one module's two channels: its panel's input selector.
+pub(crate) fn module_inputs(ui: &mut Ui, strings: &Strings, model: &mut Model, uid: NodeId) {
+    let track = model.song().track(uid).name.clone();
+    Grid::new(("module inputs", uid))
+        .num_columns(2)
+        .show(ui, |ui| {
+            let headings = [keys::CONNECTIONS_INPUT_LEFT, keys::CONNECTIONS_INPUT_RIGHT];
+            for (channel, heading) in headings.iter().map(|key| strings.get(key)).enumerate() {
+                ui.label(&heading);
+                input(
+                    ui,
+                    strings,
+                    model,
+                    (uid, channel),
+                    &format!("{track} · {heading}"),
+                );
+                ui.end_row();
+            }
+        });
+}
+
 /// The driver outputs a strip's channel plays to; a click plugs it there, or unplugs it.
 fn output(ui: &mut Ui, strings: &Strings, model: &mut Model, source: (StripId, usize), name: &str) {
     let plugged: Vec<usize> = (model.song().routing.outputs.iter())

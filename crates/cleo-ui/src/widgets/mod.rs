@@ -35,7 +35,7 @@ pub use selector::selector;
 pub use slider::{WIDTH as SLIDER_WIDTH, slider};
 pub use stepper::stepper;
 pub(crate) use strip::desc_of;
-pub use switch::switch;
+pub use switch::{switch, switch_lit};
 pub use xy_pad::xy_pad;
 
 use crate::shortcuts::Repeat;
@@ -683,6 +683,11 @@ pub(crate) fn value_text(strings: &Strings, desc: &ParamDesc, value: f32) -> Str
             share => format!("R {share} %"),
         },
         None if matches!(desc.steps, Steps::Count(128)) => desc.to_midi(value).to_string(),
+        None if matches!(desc.steps, Steps::Count(2)) => strings.get(if value >= 0.5 {
+            keys::SWITCH_ON
+        } else {
+            keys::SWITCH_OFF
+        }),
         None => format!("{value:.*}", decimals(desc, 2)),
     }
 }

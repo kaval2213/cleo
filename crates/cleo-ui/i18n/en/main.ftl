@@ -118,6 +118,9 @@ group-pad = Pad
 group-envelope = Envelope
 group-noise = Noise
 group-osc = Osc
+group-record = Record
+switch-off = Off
+switch-on = On
 pad-mix = Mix
 pad-tune-2 = Tune 2
 pad-envelope = Envelope
@@ -892,19 +895,14 @@ scintilla-ride = Ride
 module-memoria = Memoria
 module-memoria-tooltip = An audio track: records its input in time with the song and plays the takes stretched to the song's tempo at their own pitch
 memoria-thru = Thru
-memoria-thru-off = Off
-memoria-thru-on = On
 memoria-rec = Rec
-memoria-rec-off = Off
-memoria-rec-on = On
 memoria-mode = Mode
 memoria-mode-mix = Mix
 memoria-mode-erase = Erase
 memoria-punch = Punch
-memoria-punch-off = Off
-memoria-punch-on = On
 memoria-punch-first = Punch first bar
 memoria-punch-last = Punch last bar
+memoria-input = Input
 
 ## Modules for the tests
 

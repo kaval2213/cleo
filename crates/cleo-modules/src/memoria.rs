@@ -4,8 +4,8 @@
 use crate::State;
 use cleo_dsp::{Search, Smoother, Stretch, written_buffer};
 use cleo_module::{
-    Block, Event, EventKind, Kind, Module, ModuleType, ParamDesc, SampleData, Samples, Setup,
-    Steps, Transport,
+    Block, Event, EventKind, IndicatorDesc, Kind, Module, ModuleType, ParamDesc, SampleData,
+    Samples, Setup, Steps, Transport,
 };
 use rtrb::{Consumer, Producer, RingBuffer};
 use serde::{Deserialize, Deserializer, Serialize};
@@ -30,7 +30,7 @@ const THRU: ParamDesc = ParamDesc {
     min: 0.0,
     max: 1.0,
     default: 0.0,
-    steps: Steps::Labels(&["memoria-thru-off", "memoria-thru-on"]),
+    steps: Steps::Count(2),
     unit: None,
     smoothing_ms: None,
     shown: None,
@@ -40,7 +40,6 @@ const THRU: ParamDesc = ParamDesc {
 const REC: ParamDesc = ParamDesc {
     id: "rec",
     name: "memoria-rec",
-    steps: Steps::Labels(&["memoria-rec-off", "memoria-rec-on"]),
     ..THRU
 };
 
@@ -54,7 +53,6 @@ const MODE: ParamDesc = ParamDesc {
 const PUNCH: ParamDesc = ParamDesc {
     id: "punch",
     name: "memoria-punch",
-    steps: Steps::Labels(&["memoria-punch-off", "memoria-punch-on"]),
     ..THRU
 };
 
@@ -79,7 +77,7 @@ pub(crate) static MEMORIA: ModuleType = ModuleType {
     kind: Kind::Instrument,
     inputs: 2,
     params: &PARAMS,
-    indicators: &[],
+    indicators: &[IndicatorDesc { id: "recording" }],
     uses_patterns: false,
     follows: false,
     sequences: false,
@@ -807,6 +805,11 @@ impl Module for Memoria {
             self.record((left, right), (in_left, in_right));
             self.clock += 1;
         }
+        block.indicators[0] = match self.rec {
+            Rec::Off | Rec::Spent => 0.0,
+            Rec::Armed { .. } => 1.0,
+            Rec::Recording { .. } => 2.0,
+        };
     }
 
     fn edit(&mut self, mut edit: Box<dyn Any + Send>) -> Option<Box<dyn Any + Send>> {
@@ -951,6 +954,11 @@ mod tests {
         }
 
         fn render(&self, module: &mut dyn Module) -> [Vec<f32>; 2] {
+            self.render_indicated(module).0
+        }
+
+        /// The output and each block's recording indicator.
+        fn render_indicated(&self, module: &mut dyn Module) -> ([Vec<f32>; 2], Vec<f32>) {
             let mut events = self.steps();
             events.extend(self.events.iter().copied());
             if let Some(stop) = self.stop {
@@ -958,6 +966,7 @@ mod tests {
             }
             events.sort_by_key(|&(frame, _)| frame);
             let mut out = [Vec::with_capacity(self.len), Vec::with_capacity(self.len)];
+            let mut indicated = Vec::new();
             for start in (0..self.len).step_by(BLOCK) {
                 let end = (start + BLOCK).min(self.len);
                 let mut block_events: Vec<Event> = (events.iter())
@@ -983,18 +992,20 @@ mod tests {
                     .collect();
                 let inputs = [&input[..], &input[..]];
                 let (mut left, mut right) = (vec![0.0; end - start], vec![0.0; end - start]);
+                let mut indicators = [0.0];
                 module.process(&mut Block::new(
                     &inputs,
                     [&mut left, &mut right],
                     transport,
                     &mut block_events,
                     &mut [None; PARAMS.len()],
-                    &mut [],
+                    &mut indicators,
                 ));
                 out[0].extend(left);
                 out[1].extend(right);
+                indicated.push(indicators[0]);
             }
-            out
+            (out, indicated)
         }
     }
 
@@ -1398,6 +1409,24 @@ mod tests {
                 take[0].len()
             );
         }
+    }
+
+    #[test]
+    fn rec_led_blinks_armed_and_lights_recording() {
+        let fs = 44100.0;
+        let sixteenths = |n: f64| (n * sixteenth(fs)).round() as usize;
+        let (mut module, _writer) = recording(&MemoriaState::default(), fs, vec![], 64);
+        let mut play = Play::new(fs, sixteenths(24.0));
+        play.events = vec![
+            (sixteenths(0.5), param(1, 1.0)),
+            (sixteenths(20.5), param(1, 0.0)),
+        ];
+        let (_, indicated) = play.render_indicated(module.as_mut());
+        let at = |n: f64| indicated[sixteenths(n) / BLOCK];
+        assert_eq!(at(0.1), 0.0, "off");
+        assert_eq!(at(8.0), 1.0, "armed until bar 1");
+        assert_eq!(at(18.0), 2.0, "recording from bar 1");
+        assert_eq!(at(23.0), 0.0, "Rec off ends the take");
     }
 
     #[test]

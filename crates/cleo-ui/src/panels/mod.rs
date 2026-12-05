@@ -9,6 +9,7 @@ mod brigliadoro;
 mod ferrau;
 mod marfisa;
 mod margutte;
+mod memoria;
 mod rabicano;
 mod rodomonte;
 mod scintilla;
@@ -78,6 +79,7 @@ pub(crate) fn panel(
             "baiardo" => baiardo::panel,
             "rabicano" => rabicano::panel,
             "scintilla" => scintilla::panel,
+            "memoria" => memoria::panel,
             _ => return false,
         };
     // Its own scope, so that the editors' ids differ between two modules' panels.
@@ -250,14 +252,14 @@ mod tests {
     use egui_kittest::Harness;
     use egui_kittest::kittest::{NodeT, Queryable};
 
-    /// The types whose panel is drawn: not the test modules, nor Memoria until its panel.
+    /// The types whose panel is drawn: not the test modules.
     fn with_panels() -> impl Iterator<Item = &'static &'static ModuleType> {
-        (MODULE_TYPES.iter()).filter(|t| (!t.id.starts_with("probe")) && (t.id != "memoria"))
+        (MODULE_TYPES.iter()).filter(|t| !t.id.starts_with("probe"))
     }
 
-    /// Whether the panel shows the parameter at first: not Armida's preset parameters, which
-    /// have no control, nor her pad pages but the first; a drum machine's of the rows its grid
-    /// shows, Baiardo's of its pages' first lines.
+    /// Whether the panel shows the parameter at first: not Memoria's punch, nor Armida's preset
+    /// parameters, which have no control, nor her pad pages but the first; a drum machine's of
+    /// the rows its grid shows, Baiardo's of its pages' first lines.
     fn shown_at_first(module_type: &ModuleType, desc: &ParamDesc) -> bool {
         let module = ModuleState::new(module_type.id).unwrap();
         let index = (module_type.params.iter()).position(|d| d.id == desc.id);
@@ -268,6 +270,10 @@ mod tests {
                     .any(|page| page.1.start == line);
             }
             return (line as f32) < crate::editors::drum_grid::ROWS;
+        }
+        if module_type.id == "memoria" {
+            // The punch is drawn in the take view, not as controls.
+            return !desc.id.starts_with("punch");
         }
         let hidden_pages = super::armida::PAGES[1..].iter().flat_map(|(_, ids)| ids);
         (module_type.id != "armida")

@@ -14,7 +14,7 @@ use cleo_engine::{
     StripSettings, TEMPO, Timeline,
 };
 use cleo_module::{Midi, ModuleType};
-use cleo_modules::{ModuleState, PATTERNS};
+use cleo_modules::{MemoriaState, ModuleState, PATTERNS};
 use ron::Value;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -560,6 +560,10 @@ fn song(file: SongFile<StateIn>) -> Result<(Song, Vec<String>), ron::Error> {
             if let Some(&value) = track.state.params.get(desc.id) {
                 module.set_param(index, value);
             }
+        }
+        // A song never opens armed: a recorder comes only with Rec turned on.
+        if let ModuleState::Memoria(_) = module {
+            module.set_param(MemoriaState::REC, 0.0);
         }
         let uid = song.add(module, &track.name);
         let wanted = NodeId(track.uid);
@@ -1203,6 +1207,15 @@ pub(crate) mod tests {
         assert_eq!(track.module.params()[0], 0.75);
         assert_eq!(track.preset, Some(PresetId::User(0)));
         assert!(text.contains("rows: [0, 4, 7, 10]"), "{text}");
+    }
+
+    #[test]
+    fn song_saved_with_rec_on_opens_with_rec_off() {
+        let mut song = Song::new(120);
+        let uid = song.add(ModuleState::new("memoria").unwrap(), "Voice");
+        song.track_mut(uid).module.set_param(MemoriaState::REC, 1.0);
+        let read = read(&song_to_ron(&song, &BTreeMap::new())).0;
+        assert_eq!(read.track(uid).module.params()[MemoriaState::REC], 0.0);
     }
 
     #[test]

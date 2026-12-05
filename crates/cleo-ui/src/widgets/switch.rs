@@ -1,6 +1,7 @@
 //! A switch: an on and off button with its LED, or up to five labelled positions as a row of
 //! segments. A click selects; a drag does nothing.
 
+use super::led::{Lit, blink};
 use super::{Param, Rules, at_step, count, step_of, value_text};
 use crate::strings::Strings;
 use crate::theme;
@@ -14,6 +15,17 @@ const LED: f32 = 8.0;
 
 /// Two unlabelled steps are off and on; labelled steps are segments.
 pub fn switch(ui: &mut Ui, model: &mut Model, strings: &Strings, param: Param<'_>) -> Response {
+    switch_lit(ui, model, strings, param, None)
+}
+
+/// An off and on switch whose LED shows `lit` instead of its value.
+pub fn switch_lit(
+    ui: &mut Ui,
+    model: &mut Model,
+    strings: &Strings,
+    param: Param<'_>,
+    lit: Option<Lit>,
+) -> Response {
     let mut rules = Rules::new(ui, model, strings, param);
     let desc = rules.desc;
     let positions = count(desc).expect("a switch's parameter has steps");
@@ -54,7 +66,8 @@ pub fn switch(ui: &mut Ui, model: &mut Model, strings: &Strings, param: Param<'_
     rules.operate(ui, model, &response, None);
     if ui.is_rect_visible(rect) {
         let selected = step_of(desc, rules.value, positions);
-        draw(ui, &response, galleys, selected, on_off, segment);
+        let lit = on_off.then(|| lit.unwrap_or(if selected == 1 { Lit::On } else { Lit::Off }));
+        draw(ui, &response, galleys, selected, lit, segment);
     }
     rules.finish(ui, model, response)
 }
@@ -64,9 +77,10 @@ fn draw(
     response: &Response,
     galleys: Vec<Arc<Galley>>,
     selected: usize,
-    on_off: bool,
+    lit: Option<Lit>,
     segment: f32,
 ) {
+    let on_off = lit.is_some();
     let rect = response.rect;
     let height = rect.height();
     let padding = ui.spacing().button_padding.x;
@@ -76,8 +90,8 @@ fn draw(
     for (index, galley) in galleys.into_iter().enumerate() {
         let left = rect.left() + segment * index as f32;
         let cell = Rect::from_min_size(pos2(left, rect.top()), vec2(segment, height));
-        let lit = !on_off && (index == selected);
-        let (fill, text) = if lit {
+        let segment_lit = !on_off && (index == selected);
+        let (fill, text) = if segment_lit {
             (
                 ui.visuals().selection.bg_fill,
                 ui.visuals().selection.stroke.color,
@@ -86,13 +100,14 @@ fn draw(
             (visuals.bg_fill, visuals.fg_stroke.color)
         };
         painter.rect(cell, 2.0, fill, visuals.bg_stroke, StrokeKind::Inside);
-        if on_off {
+        if let Some(lit) = lit {
             let palette = theme::palette(ui);
-            let colour = if selected == 1 {
-                palette.led_on
-            } else {
-                palette.led_off
+            let on = match lit {
+                Lit::Off => false,
+                Lit::On => true,
+                Lit::Blinking => blink(ui),
             };
+            let colour = if on { palette.led_on } else { palette.led_off };
             let centre = pos2(cell.left() + padding + LED / 2.0, cell.center().y);
             painter.circle_filled(centre, LED / 2.0, colour);
         }
