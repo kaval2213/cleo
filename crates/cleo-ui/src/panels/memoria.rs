@@ -173,6 +173,49 @@ mod tests {
         );
     }
 
+    /// Presses at `from`, drags to `to`, presses Escape there when `cancel`, and releases.
+    fn drag(harness: &mut Harness<'static, App>, from: Pos2, to: Pos2, cancel: bool) {
+        harness.hover_at(from);
+        button(harness, from, true);
+        harness.hover_at(from + vec2(10.0, 0.0));
+        harness.run();
+        harness.hover_at(to);
+        harness.run();
+        if cancel {
+            harness.key_press(Key::Escape);
+            harness.run();
+        }
+        button(harness, to, false);
+    }
+
+    #[test]
+    fn drag_out_makes_a_sample_only_on_drop() {
+        let mut engine = None;
+        let (mut harness, _) = harness(&mut engine);
+        let view = (harness.get_by_role_and_label(Role::Canvas, "Take view")).rect();
+        let browser = harness.get_by_label("Filter").rect().center();
+        // Four bars shown: 96 points a bar, the lanes 8 points under the strip; bar 2's first
+        // half selected.
+        let at = |x: f32| view.left_top() + vec2(x, 30.0);
+        drag(&mut harness, at(96.0), at(144.0), false);
+        let samples = |harness: &mut Harness<'static, App>| {
+            harness.state_mut().model_mut().song().samples.len()
+        };
+        drag(&mut harness, at(120.0), browser, true);
+        assert_eq!(samples(&mut harness), 1, "a cancelled drag adds none");
+        drag(&mut harness, at(120.0), at(300.0), false);
+        assert_eq!(samples(&mut harness), 1, "a drop on its own view adds none");
+        drag(&mut harness, at(120.0), browser, false);
+        let song = harness.state_mut().model_mut().song();
+        assert_eq!(song.samples.len(), 2, "a drop on the browser adds one");
+        let data = &song.samples.last_key_value().unwrap().1.data;
+        assert_eq!(
+            (data.fs(), data.depth(), data.frames()),
+            (48000.0, Depth::Float, 500),
+            "the take's half at its rate, 32-bit float",
+        );
+    }
+
     #[test]
     fn a_press_on_the_take_view_owns_the_clipboard_for_delete() {
         let mut engine = None;

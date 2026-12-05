@@ -1353,6 +1353,53 @@ impl Model {
         self.clipboard = Some(Item::Steps { entries, takes });
     }
 
+    /// Memoria `uid`'s song sixteenths `range` as a new embedded sample named after the track:
+    /// each step its take's part, an empty one a step of silence, stereo 32-bit float at the
+    /// rate of the first take they name, with their steps and tempo as its file's; `None` when
+    /// they name no take with data.
+    // shortcut: a take at another rate than the first is copied frame for frame, so it plays at
+    // the wrong speed; resample it when Memoria mixes rates in practice.
+    pub fn steps_sample(&mut self, uid: NodeId, range: Range<u32>) -> Option<u32> {
+        let track = self.song.track(uid);
+        let ModuleState::Memoria(state) = &track.module else {
+            unreachable!("only Memoria has steps");
+        };
+        let (entries, takes) = state.steps(range);
+        let parts: Vec<Option<(&SampleData, Range<usize>)>> = (entries.iter())
+            .map(|entry| {
+                let entry = (*entry)?;
+                let sample = self.song.samples.get(&entry.take);
+                let data = &sample.filter(|sample| sample.data.frames() > 0)?.data;
+                let frames = data.frames();
+                let steps = takes[&entry.take].max(1) as usize;
+                let step = entry.step as usize;
+                let end = |step: usize| (step * frames / steps).min(frames);
+                Some((&**data, end(step)..end(step + 1)))
+            })
+            .collect();
+        let (first, frames) = parts.iter().flatten().next()?;
+        let (fs, silence) = (first.fs(), frames.len());
+        let mut planes = [Vec::new(), Vec::new()];
+        for part in &parts {
+            for (channel, plane) in planes.iter_mut().enumerate() {
+                match part {
+                    Some((data, frames)) => extend_plane(plane, data, channel, frames.clone()),
+                    None => plane.resize(plane.len() + silence, 0.0),
+                }
+            }
+        }
+        let name = track.name.clone();
+        let [left, right] = planes;
+        let seconds = left.len() as f64 / fs;
+        let samples = Samples::F32([left.into(), right.into()].into());
+        let id = self.create_sample(&name, SampleData::new(fs, Depth::Float, samples));
+        let steps = entries.len() as f32;
+        let sample = self.song.samples.get_mut(&id).expect("created above");
+        sample.file_settings.steps = Some(steps);
+        sample.file_settings.tempo_bpm = Some((15.0 * f64::from(steps) / seconds) as f32);
+        Some(id)
+    }
+
     /// Copies Memoria `uid`'s song sixteenths `range` and clears them as one step.
     pub fn cut_steps(&mut self, uid: NodeId, range: Range<u32>) {
         self.copy_steps(uid, range.clone());
@@ -1946,6 +1993,20 @@ const CLEARED_CHORDS: [BeatriceStep; 8] = [BeatriceStep {
 
 /// The pattern notes of the bars no sequence plays, a step a tick at 4 ticks a quarter, cut at
 /// the bars' end.
+/// Appends `data`'s channel `channel` over `frames` as `f32`, a mono sample's one channel for
+/// each.
+fn extend_plane(plane: &mut Vec<f32>, data: &SampleData, channel: usize, frames: Range<usize>) {
+    match data.samples() {
+        Samples::I16 { channels, scale } => {
+            let source = &channels[channel.min(channels.len() - 1)][frames];
+            plane.extend(source.iter().map(|&x| f32::from(x) * scale));
+        }
+        Samples::F32(channels) => {
+            plane.extend_from_slice(&channels[channel.min(channels.len() - 1)][frames]);
+        }
+    }
+}
+
 fn pattern_events(track: &Track, bars: Range<u16>) -> Vec<SeqEvent> {
     let end = u32::from(bars.end - bars.start) * 16;
     let channel = track.channel.unwrap_or(0);
@@ -3981,6 +4042,54 @@ mod tests {
             *opened.samples[&id].data, recorded,
             "the saved WAV is float"
         );
+    }
+
+    #[test]
+    fn steps_sample_joins_the_takes_parts_and_silence() {
+        let mut song = Song::new(120);
+        let uid = song.add(ModuleState::new("memoria").unwrap(), "Voice");
+        let left: Vec<f32> = (0..8).map(|i| i as f32).collect();
+        let right: Vec<f32> = left.iter().map(|x| -x).collect();
+        let planes = Samples::F32([left.into(), right.into()].into());
+        let stereo = song.create_sample("Stereo", SampleData::new(FS, Depth::Float, planes));
+        let mono = Samples::I16 {
+            channels: [(0..16).collect::<Vec<i16>>().into()].into(),
+            scale: 0.5,
+        };
+        let mono = song.create_sample("Mono", SampleData::new(44100.0, Depth::Int(16), mono));
+        let ModuleState::Memoria(state) = &mut song.track_mut(uid).module else {
+            unreachable!("added above");
+        };
+        let entries = [
+            Some(MemoriaEntry {
+                take: stereo,
+                step: 1,
+            }),
+            None,
+            Some(MemoriaEntry {
+                take: mono,
+                step: 0,
+            }),
+        ];
+        let takes = BTreeMap::from([(stereo, 4), (mono, 2)]);
+        state.write_steps(16, &entries, &takes);
+        let (mut model, _engine) = Model::new(song, setup());
+        assert_eq!(model.steps_sample(uid, 17..18), None, "an empty step alone");
+        let id = model.steps_sample(uid, 16..19).expect("a sample");
+        let sample = &model.song().samples[&id];
+        assert_eq!(sample.name, "Voice");
+        let halves: Vec<f32> = (0..8).map(|x| x as f32 * 0.5).collect();
+        let left = [&[2.0, 3.0, 0.0, 0.0][..], &halves].concat();
+        let right = [&[-2.0, -3.0, 0.0, 0.0][..], &halves].concat();
+        let planes = Samples::F32([left.into(), right.into()].into());
+        let joined = SampleData::new(FS, Depth::Float, planes);
+        assert_eq!(
+            *sample.data, joined,
+            "at the first take's rate, a step of silence"
+        );
+        assert_eq!(sample.file_settings.steps, Some(3.0));
+        let tempo = 15.0 * 3.0 * FS / 12.0;
+        assert_eq!(sample.file_settings.tempo_bpm, Some(tempo as f32));
     }
 
     #[test]

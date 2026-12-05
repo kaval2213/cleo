@@ -20,7 +20,7 @@ use crate::song_properties::{self, SongProperties};
 use crate::state::{BrowserTab, PanelLayout, Tab, UiState};
 use crate::strings::Strings;
 use crate::tool_bar::{self, ToolBar};
-use crate::widgets::{self, Scope, ScopeSettings};
+use crate::widgets::{self, Scope, ScopeSettings, StepsDrag};
 use cleo_engine::{BARS, Command, NodeId, RenderProgress, StripId, TapPoint};
 use cleo_formats::SampleFile;
 use cleo_model::clipboard::Owner;
@@ -303,6 +303,31 @@ impl App {
                 (Listened::Sample(id), None)
             }
         });
+    }
+
+    /// What a frame of the browser asked.
+    fn browsed(&mut self, frame: &eframe::Frame, browsed: browser::Asked) {
+        if let Some(module_type) = browsed.added {
+            self.add_module(module_type, self.model.song().tracks.len());
+        }
+        if browsed.add_folder {
+            let (kind, mode) = (FileKind::Sample, Mode::Folder);
+            let dialog = FileDialog::new(&self.strings, &self.state, frame, kind, mode);
+            self.file_dialog = Some(dialog);
+        }
+        if browsed.stop {
+            self.listen(None);
+        }
+        if let Some(file) = browsed.listen {
+            self.listen(Some(Listened::File(file)));
+        }
+        if let Some((id, asked)) = browsed.sample {
+            self.sample_asked(frame, id, asked);
+        }
+        self.import(browsed.dropped);
+        if let Some(StepsDrag(uid, range)) = browsed.steps {
+            self.model.steps_sample(uid, range);
+        }
     }
 
     /// A song sample's context menu item.
@@ -1525,24 +1550,7 @@ impl eframe::App for App {
             self.piano_roll.show(Target::Pattern { uid, index }, None);
             (self.state.tab, self.state.bottom.shown) = (Tab::PianoRoll, true);
         }
-        if let Some(module_type) = browsed.added {
-            self.add_module(module_type, self.model.song().tracks.len());
-        }
-        if browsed.add_folder {
-            let (kind, mode) = (FileKind::Sample, Mode::Folder);
-            let dialog = FileDialog::new(&self.strings, &self.state, frame, kind, mode);
-            self.file_dialog = Some(dialog);
-        }
-        if browsed.stop {
-            self.listen(None);
-        }
-        if let Some(file) = browsed.listen {
-            self.listen(Some(Listened::File(file)));
-        }
-        if let Some((id, asked)) = browsed.sample {
-            self.sample_asked(frame, id, asked);
-        }
-        self.import(browsed.dropped);
+        self.browsed(frame, browsed);
         let strings = &self.strings;
         let (model, view, state) = (&mut self.model, &mut self.track_view, &mut self.state);
         let (selection, selected) = (&mut self.track_selection, self.selected);

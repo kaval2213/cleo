@@ -7,7 +7,7 @@ use super::scroll_bar::{self, Scroll};
 use super::{Zoom, ZoomWheel, draw_cursor, edge_scroll};
 use crate::shortcuts::Action;
 use crate::theme::palette;
-use crate::widgets::SampleFileDrag;
+use crate::widgets::{SampleFileDrag, StepsDrag};
 use crate::{Strings, keys};
 use cleo_engine::{BARS, NodeId};
 use cleo_model::clipboard::Owner;
@@ -45,6 +45,8 @@ enum Drag {
     Punch { fixed: u16, start: bool },
     /// A selection edge, the other at the song sixteenth `fixed`.
     Select { fixed: u32 },
+    /// The selection carried out of the view.
+    Out,
 }
 
 /// What the panel keeps of a take view between frames.
@@ -108,7 +110,8 @@ impl TakeView {
         let (edges, dragged) = if dropping {
             (lanes.x_range().shrink(DROP_EDGE), latest)
         } else {
-            (lanes.x_range(), latest.filter(|_| self.drag.is_some()))
+            let edge = matches!(self.drag, Some(Drag::Punch { .. } | Drag::Select { .. }));
+            (lanes.x_range(), latest.filter(|_| edge))
         };
         let now = ui.input(|input| input.time);
         let by = edge_scroll(&mut self.edge, dragged, edges, now);
@@ -162,6 +165,8 @@ pub(crate) struct Asked {
     hovered: Option<PathBuf>,
     /// Files dropped on the lanes, from the song sixteenth.
     dropped: Option<(Vec<PathBuf>, u32)>,
+    /// The selection, on the frame a drag starts carrying it out.
+    carried: Option<Range<u32>>,
 }
 
 /// The take view of Memoria `uid`, following the transport; whether a press made it the
@@ -203,6 +208,9 @@ pub(crate) fn show(
     }
     if let Some((files, start)) = asked.dropped {
         drops.drop(uid, start, files);
+    }
+    if let Some(range) = asked.carried {
+        DragAndDrop::set_payload(ui.ctx(), StepsDrag(uid, range));
     }
     if asked.pressed {
         model.set_owner(Some(Owner::Takes(uid)));
@@ -267,14 +275,15 @@ fn ordered(a: u32, b: u32) -> Option<Range<u32>> {
 }
 
 /// The presses on the strip set the punch, on the lanes the selection; a drag carries the
-/// pressed edge. The punch asked, when it changes.
+/// pressed edge, or from inside the selection the selection out of the view. The punch asked,
+/// when it changes, and the selection on the frame it is carried out.
 fn gestures(
     ui: &Ui,
     response: &Response,
     view: &mut TakeView,
     lanes: Rect,
     punch: Punch,
-) -> Option<Punch> {
+) -> (Option<Punch>, Option<Range<u32>>) {
     let at = |x: f32| view.first + (x - lanes.left()) * view.bars / WIDTH;
     let x = |bar: f32| lanes.left() + (bar - view.first) * WIDTH / view.bars;
     let sixteenth = |x: f32| {
@@ -342,6 +351,13 @@ fn gestures(
                 }
                 Some(selection) if edge(selection.start) => selection.end,
                 Some(selection) if edge(selection.end) => selection.start,
+                Some(selection)
+                    if (selection.start as f32..selection.end as f32)
+                        .contains(&(at(pos.x) * 16.0)) =>
+                {
+                    view.drag = Some(Drag::Out);
+                    return (None, None);
+                }
                 _ => {
                     view.selection = None;
                     pressed
@@ -350,6 +366,8 @@ fn gestures(
             view.drag = Some(Drag::Select { fixed });
         }
     }
+    let carried = (view.drag == Some(Drag::Out)) && (response.drag_started());
+    let carried = view.selection.clone().filter(|_| carried);
     if let (Some(drag), true, Some(pos)) = (view.drag, dragging, pointer) {
         match drag {
             Drag::Punch { fixed, start } => {
@@ -357,12 +375,13 @@ fn gestures(
                 asked = Some((true, first, last));
             }
             Drag::Select { fixed } => view.selection = ordered(fixed, sixteenth(pos.x)),
+            Drag::Out => {}
         }
     }
     if !down {
         view.drag = None;
     }
-    asked.filter(|&asked| asked != punch)
+    (asked.filter(|&asked| asked != punch), carried)
 }
 
 /// The files of a drag over `lanes`, the system's or a browser entry's, and the song sixteenth
@@ -462,7 +481,7 @@ pub(crate) fn draw(
     let files = dragged_files(ui, view, lanes);
     view.edge_scroll(ui, lanes, files.is_some());
     view.clamp();
-    let punch_asked = gestures(ui, &response, view, lanes, takes.punch);
+    let (punch_asked, carried) = gestures(ui, &response, view, lanes, takes.punch);
     let scroll = Scroll {
         offset: view.first,
         view: view.bars,
@@ -530,6 +549,7 @@ pub(crate) fn draw(
         punch: punch_asked,
         pressed: (response.contains_pointer()) && (ui.input(|input| input.pointer.any_pressed())),
         edit: menu(&response, strings),
+        carried,
         ..Asked::default()
     };
     (asked.hovered, asked.dropped) = drop_files(ui, &painter, lanes, view, takes, files);

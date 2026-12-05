@@ -4,11 +4,11 @@ use crate::file_dialog::FileKind;
 use crate::keys;
 use crate::state::BrowserTab;
 use crate::strings::Strings;
-use crate::widgets::{ModuleDrag, SampleFileDrag};
+use crate::widgets::{ModuleDrag, SampleFileDrag, StepsDrag};
 use cleo_model::{Location, Model};
 use cleo_module::{Kind, ModuleType};
 use cleo_modules::MODULE_TYPES;
-use egui::{Label, ScrollArea, Sense, TextEdit, Ui};
+use egui::{DragAndDrop, Label, ScrollArea, Sense, TextEdit, Ui};
 use std::cmp::Ordering;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
@@ -79,6 +79,8 @@ pub(crate) struct Asked {
     pub(crate) stop: bool,
     /// Files dropped from the system over the browser.
     pub(crate) dropped: Vec<PathBuf>,
+    /// Memoria's steps dropped on the browser, to become a song sample.
+    pub(crate) steps: Option<StepsDrag>,
     /// A song sample's menu item chosen.
     pub(crate) sample: Option<(u32, SampleAsked)>,
 }
@@ -102,6 +104,10 @@ pub(crate) fn show(
             let files = input.raw.dropped_files.iter();
             files.map(|file| file.path().to_owned()).collect()
         });
+    }
+    let released = ctx.input(|input| input.pointer.any_released());
+    if (released) && (ui.rect_contains_pointer(ui.max_rect())) {
+        asked.steps = DragAndDrop::take_payload::<StepsDrag>(&ctx).map(|steps| (*steps).clone());
     }
     ui.horizontal(|ui| {
         let modules = strings.get(keys::BROWSER_MODULES);

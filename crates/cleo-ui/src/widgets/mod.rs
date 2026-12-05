@@ -588,6 +588,11 @@ pub struct ModuleDrag(pub &'static ModuleType);
 #[derive(Clone, Debug)]
 pub struct SampleFileDrag(pub PathBuf);
 
+/// The `egui::DragAndDrop` payload of Memoria's selected steps dragged out of its take view:
+/// the track and its song sixteenths.
+#[derive(Clone, Debug)]
+pub struct StepsDrag(pub NodeId, pub std::ops::Range<u32>);
+
 fn latched(ctx: &Context, now: f64) -> bool {
     let scrolled = ctx.data(|data| data.get_temp::<f64>(Id::unique(RACK_SCROLLED)));
     scrolled.is_some_and(|at| now - at < SCROLL_LATCH)
