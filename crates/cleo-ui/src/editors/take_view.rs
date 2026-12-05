@@ -3,15 +3,17 @@
 
 use super::overviews::{self, Overviews};
 use super::scroll_bar::{self, Scroll};
-use super::{Zoom, ZoomWheel, draw_cursor};
+use super::{Zoom, ZoomWheel, draw_cursor, edge_scroll};
 use crate::theme::palette;
 use crate::{Strings, keys};
 use cleo_engine::{BARS, NodeId};
 use cleo_model::{Model, Recording};
 use cleo_modules::{MemoriaEntry, MemoriaState, ModuleState};
 use egui::{
-    Align2, Color32, FontId, Painter, Rect, Role, Sense, Shape, Stroke, Ui, WidgetInfo, pos2, vec2,
+    Align2, Color32, FontId, Painter, Rect, Response, Role, Sense, Shape, Stroke, Ui, WidgetInfo,
+    pos2, vec2,
 };
+use std::cmp::Ordering;
 use std::ops::Range;
 
 const WIDTH: f32 = 384.0;
@@ -24,6 +26,19 @@ const ZOOM: (f32, f32) = (2.0, 16.0);
 const SIXTEENTHS: usize = 16;
 /// A punch edge's arrow.
 const ARROW: f32 = 5.0;
+/// A press this near a punch or selection edge drags it.
+const EDGE: f32 = 5.0;
+/// The punch: on, its first and last bars.
+type Punch = (bool, u16, u16);
+
+/// A press's drag until the release; the edge not dragged stays fixed.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Drag {
+    /// A punch edge, its start or its end, the other at the bar boundary `fixed`.
+    Punch { fixed: u16, start: bool },
+    /// A selection edge, the other at the song sixteenth `fixed`.
+    Select { fixed: u32 },
+}
 
 /// What the panel keeps of a take view between frames.
 pub(crate) struct TakeView {
@@ -36,6 +51,9 @@ pub(crate) struct TakeView {
     follow: bool,
     /// The selected song sixteenths.
     selection: Option<Range<u32>>,
+    drag: Option<Drag>,
+    /// A drag past an edge's last scroll time.
+    edge: Option<f64>,
     /// The transport playing and Rec armed when last drawn: either starting starts following.
     playing: bool,
     armed: bool,
@@ -49,6 +67,8 @@ impl Default for TakeView {
             wheel: ZoomWheel::default(),
             follow: true,
             selection: None,
+            drag: None,
+            edge: None,
             playing: false,
             armed: false,
         }
@@ -81,8 +101,7 @@ pub(crate) struct Takes<'a> {
     pub(crate) overviews: &'a Overviews,
     /// The take under way, drawn over the score.
     pub(crate) recording: Option<&'a Recording>,
-    /// On, and its first and last bars.
-    pub(crate) punch: (bool, u16, u16),
+    pub(crate) punch: Punch,
     /// The play cursor in bars.
     pub(crate) position: f32,
 }
@@ -108,10 +127,137 @@ pub(crate) fn show(
         state,
         overviews,
         recording: model.recording(uid),
-        punch: (params[3] >= 0.5, params[4] as u16, params[5] as u16),
+        punch: (
+            params[MemoriaState::PUNCH] >= 0.5,
+            params[MemoriaState::PUNCH + 1] as u16,
+            params[MemoriaState::PUNCH + 2] as u16,
+        ),
         position,
     };
-    draw(ui, strings, view, &takes);
+    let Some((on, first, last)) = draw(ui, strings, view, &takes) else {
+        return;
+    };
+    let index = MemoriaState::PUNCH;
+    model.set_param(uid, index, f32::from(u8::from(on)));
+    model.set_param(uid, index + 1, f32::from(first));
+    model.set_param(uid, index + 2, f32::from(last));
+}
+
+/// The bars between the bar boundary `fixed` and the one nearest `at`; dragged onto `fixed`,
+/// the one bar on the dragged edge's side, the `start`'s before it.
+fn punch_to(fixed: u16, start: bool, at: f32) -> (u16, u16) {
+    let moving = at.round().clamp(0.0, BARS as f32) as u16;
+    let (first, end) = match moving.cmp(&fixed) {
+        Ordering::Less => (moving, fixed),
+        Ordering::Greater => (fixed, moving),
+        Ordering::Equal if start => (fixed - 1, fixed),
+        Ordering::Equal => (fixed, fixed + 1),
+    };
+    (first, end - 1)
+}
+
+/// The sixteenths between two, none when they meet.
+fn ordered(a: u32, b: u32) -> Option<Range<u32>> {
+    (a != b).then(|| a.min(b)..a.max(b))
+}
+
+/// The presses on the strip set the punch, on the lanes the selection; a drag carries the
+/// pressed edge. The punch asked, when it changes.
+fn gestures(
+    ui: &Ui,
+    response: &Response,
+    view: &mut TakeView,
+    lanes: Rect,
+    punch: Punch,
+) -> Option<Punch> {
+    let at = |x: f32| view.first + (x - lanes.left()) * view.bars / WIDTH;
+    let x = |bar: f32| lanes.left() + (bar - view.first) * WIDTH / view.bars;
+    let sixteenth = |x: f32| {
+        (at(x) * 16.0)
+            .round()
+            .clamp(0.0, (BARS * SIXTEENTHS) as f32) as u32
+    };
+    let (pressed, down, dragging, shift, pointer) = ui.input(|input| {
+        (
+            input.pointer.primary_pressed(),
+            input.pointer.primary_down(),
+            input.pointer.is_decidedly_dragging(),
+            input.modifiers.shift,
+            input.pointer.latest_pos(),
+        )
+    });
+    let (on, first, last) = (punch.0, punch.1.min(punch.2), punch.1.max(punch.2));
+    let mut asked = None;
+    if let (true, true, Some(pos)) = (
+        pressed,
+        response.is_pointer_button_down_on(),
+        response.interact_pointer_pos(),
+    ) {
+        let near = |edge: f32| (x(edge) - pos.x).abs() <= EDGE;
+        if pos.y < lanes.top() {
+            let bar = at(pos.x);
+            let clicked = bar.clamp(0.0, BARS as f32 - 1.0) as u16;
+            let (start, end) = (f32::from(first), f32::from(last) + 1.0);
+            asked = Some(if shift {
+                if (bar - start).abs() < (bar - end).abs() {
+                    (true, clicked, last)
+                } else {
+                    (true, first, clicked)
+                }
+            } else if near(start) {
+                view.drag = Some(Drag::Punch {
+                    fixed: last + 1,
+                    start: true,
+                });
+                (true, first, last)
+            } else if near(end) {
+                view.drag = Some(Drag::Punch {
+                    fixed: first,
+                    start: false,
+                });
+                (true, first, last)
+            } else if (start..end).contains(&bar) {
+                (!on, first, last)
+            } else {
+                (true, clicked, clicked)
+            });
+        } else {
+            let pressed = sixteenth(pos.x);
+            let edge = |sixteenth: u32| near(sixteenth as f32 / 16.0);
+            let fixed = match view.selection.clone() {
+                Some(selection) if shift => {
+                    let fixed =
+                        if pressed.abs_diff(selection.start) < pressed.abs_diff(selection.end) {
+                            selection.end
+                        } else {
+                            selection.start
+                        };
+                    view.selection = ordered(fixed, pressed);
+                    fixed
+                }
+                Some(selection) if edge(selection.start) => selection.end,
+                Some(selection) if edge(selection.end) => selection.start,
+                _ => {
+                    view.selection = None;
+                    pressed
+                }
+            };
+            view.drag = Some(Drag::Select { fixed });
+        }
+    }
+    if let (Some(drag), true, Some(pos)) = (view.drag, dragging, pointer) {
+        match drag {
+            Drag::Punch { fixed, start } => {
+                let (first, last) = punch_to(fixed, start, at(pos.x));
+                asked = Some((true, first, last));
+            }
+            Drag::Select { fixed } => view.selection = ordered(fixed, sixteenth(pos.x)),
+        }
+    }
+    if !down {
+        view.drag = None;
+    }
+    asked.filter(|&asked| asked != punch)
 }
 
 /// Song sixteenth `index`'s part of its take, the take under way over the score, with a border
@@ -153,8 +299,15 @@ fn take_part(
     }
 }
 
-/// The view over `takes`: the wheel zooms, the scroll bar scrolls and stops following.
-pub(crate) fn draw(ui: &mut Ui, strings: &Strings, view: &mut TakeView, takes: &Takes<'_>) {
+/// The view over `takes`: the wheel zooms, the scroll bar and a drag past an edge scroll and
+/// stop following, the presses set the punch and the selection. The punch asked, when it
+/// changes.
+pub(crate) fn draw(
+    ui: &mut Ui,
+    strings: &Strings,
+    view: &mut TakeView,
+    takes: &Takes<'_>,
+) -> Option<Punch> {
     let size = vec2(WIDTH, STRIP + 2.0 * LANE + SCROLL_BAR);
     let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
     let strip = Rect::from_min_size(rect.min, vec2(WIDTH, STRIP));
@@ -164,7 +317,7 @@ pub(crate) fn draw(ui: &mut Ui, strings: &Strings, view: &mut TakeView, takes: &
     let response = ui.interact(
         strip.union(lanes),
         ui.scope_id().with("take view"),
-        Sense::hover(),
+        Sense::click_and_drag(),
     );
     response.widget_info(|| WidgetInfo::labeled(Role::Canvas, true, &label));
     if let Some(Zoom::Time(steps)) = view.wheel.take(ui, lanes) {
@@ -175,7 +328,19 @@ pub(crate) fn draw(ui: &mut Ui, strings: &Strings, view: &mut TakeView, takes: &
         view.first = at - anchor * view.bars / WIDTH;
         view.clamp();
     }
+    let latest = ui.input(|input| input.pointer.latest_pos());
+    let dragged = latest.filter(|_| view.drag.is_some()).map(|pos| pos.x);
+    let now = ui.input(|input| input.time);
+    let by = edge_scroll(&mut view.edge, dragged, lanes.x_range(), now);
+    if view.edge.is_some() {
+        ui.ctx().request_repaint();
+    }
+    if by != 0.0 {
+        view.first += by * view.bars / WIDTH;
+        view.follow = false;
+    }
     view.clamp();
+    let asked = gestures(ui, &response, view, lanes, takes.punch);
     let scroll = Scroll {
         offset: view.first,
         view: view.bars,
@@ -232,8 +397,9 @@ pub(crate) fn draw(ui: &mut Ui, strings: &Strings, view: &mut TakeView, takes: &
             visuals.weak_text_color(),
         );
     }
-    punch(ui, &painter, strip, view, takes.punch);
+    punch(ui, &painter, strip, view, asked.unwrap_or(takes.punch));
     draw_cursor(ui, strip.union(lanes), x(takes.position));
+    asked
 }
 
 /// The punch's colour: the accent on, dimmed off.
@@ -248,13 +414,7 @@ fn punch_colour(ui: &Ui, on: bool) -> Color32 {
 
 /// The punch's bars as a band in the strip with an arrow at each edge; off-screen, an arrow at
 /// the view's edge towards it.
-fn punch(
-    ui: &Ui,
-    painter: &Painter,
-    strip: Rect,
-    view: &TakeView,
-    (on, first, last): (bool, u16, u16),
-) {
+fn punch(ui: &Ui, painter: &Painter, strip: Rect, view: &TakeView, (on, first, last): Punch) {
     let colour = punch_colour(ui, on);
     let x = |bar: f32| strip.left() + (bar - view.first) * WIDTH / view.bars;
     let (start, end) = (
@@ -285,16 +445,18 @@ fn punch(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use egui::{Event, Modifiers, PointerButton, Pos2};
     use egui_kittest::Harness;
+    use egui_kittest::kittest::Queryable;
 
     struct Bench {
         view: TakeView,
         state: MemoriaState,
         overviews: Overviews,
-        punch: (bool, u16, u16),
+        punch: Punch,
     }
 
-    fn harness(punch: (bool, u16, u16)) -> Harness<'static, Bench> {
+    fn harness(punch: Punch) -> Harness<'static, Bench> {
         let bench = Bench {
             view: TakeView::default(),
             state: MemoriaState::default(),
@@ -302,7 +464,7 @@ mod tests {
             punch,
         };
         let strings = Strings::english();
-        let mut harness = Harness::builder().build_ui_state(
+        let mut harness = Harness::builder().with_step_dt(1.0 / 60.0).build_ui_state(
             move |ui, bench: &mut Bench| {
                 let takes = Takes {
                     state: &bench.state,
@@ -311,7 +473,9 @@ mod tests {
                     punch: bench.punch,
                     position: 0.0,
                 };
-                draw(ui, &strings, &mut bench.view, &takes);
+                if let Some(punch) = draw(ui, &strings, &mut bench.view, &takes) {
+                    bench.punch = punch;
+                }
             },
             bench,
         );
@@ -327,6 +491,171 @@ mod tests {
                 _ => None,
             })
             .collect()
+    }
+
+    /// The screen place of bar `bar` of the view as it is now, on the strip or the lanes.
+    fn at(harness: &Harness<'_, Bench>, bar: f32, strip: bool) -> Pos2 {
+        let rect = harness
+            .get_by_role_and_label(Role::Canvas, "Take view")
+            .rect();
+        let view = &harness.state().view;
+        let x = rect.left() + (bar - view.first) * WIDTH / view.bars;
+        let y = if strip { STRIP / 2.0 } else { STRIP + LANE };
+        pos2(x, rect.top() + y)
+    }
+
+    fn button(harness: &mut Harness<'_, Bench>, pos: Pos2, pressed: bool, modifiers: Modifiers) {
+        harness.hover_at(pos);
+        let event = Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers,
+        };
+        harness.event_modifiers(event, modifiers);
+        harness.run();
+    }
+
+    /// A click at bar `bar` on the strip or the lanes.
+    fn click(harness: &mut Harness<'_, Bench>, bar: f32, strip: bool, modifiers: Modifiers) {
+        let pos = at(harness, bar, strip);
+        button(harness, pos, true, modifiers);
+        button(harness, pos, false, modifiers);
+    }
+
+    /// Presses at `from`, moves to `to` and holds there for `frames`, then releases.
+    fn drag(harness: &mut Harness<'_, Bench>, from: Pos2, to: Pos2, frames: usize) {
+        button(harness, from, true, Modifiers::NONE);
+        harness.hover_at(from + vec2(10.0, 0.0));
+        harness.run();
+        harness.hover_at(to);
+        harness.run_steps(frames);
+        button(harness, to, false, Modifiers::NONE);
+    }
+
+    fn selection(harness: &Harness<'_, Bench>) -> Option<Range<u32>> {
+        harness.state().view.selection.clone()
+    }
+
+    #[test]
+    fn shift_click_extends_from_the_nearer_edge() {
+        let mut harness = harness((false, 2, 2));
+        click(&mut harness, 0.5, true, Modifiers::SHIFT);
+        assert_eq!(harness.state().punch, (true, 0, 2), "left of the punch");
+        click(&mut harness, 3.5, true, Modifiers::SHIFT);
+        assert_eq!(harness.state().punch, (true, 0, 3), "right of it");
+        click(&mut harness, 1.2, true, Modifiers::SHIFT);
+        assert_eq!(
+            harness.state().punch,
+            (true, 1, 3),
+            "inside, nearer the start"
+        );
+        click(&mut harness, 2.6, true, Modifiers::SHIFT);
+        assert_eq!(
+            harness.state().punch,
+            (true, 1, 2),
+            "inside, nearer the end"
+        );
+        let (from, to) = (at(&harness, 1.0, false), at(&harness, 2.0, false));
+        drag(&mut harness, from, to, 1);
+        assert_eq!(selection(&harness), Some(16..32));
+        click(&mut harness, 0.5, false, Modifiers::SHIFT);
+        assert_eq!(selection(&harness), Some(8..32), "left of the selection");
+        click(&mut harness, 2.5, false, Modifiers::SHIFT);
+        assert_eq!(selection(&harness), Some(8..40), "right of it");
+        click(&mut harness, 2.0, false, Modifiers::SHIFT);
+        assert_eq!(selection(&harness), Some(8..32), "inside, nearer the end");
+        click(&mut harness, 1.0, false, Modifiers::SHIFT);
+        assert_eq!(
+            selection(&harness),
+            Some(16..32),
+            "inside, nearer the start"
+        );
+    }
+
+    #[test]
+    fn punch_clicks_toggle_inside_and_set_one_bar_elsewhere() {
+        let mut harness = harness((false, 1, 2));
+        click(&mut harness, 2.5, true, Modifiers::NONE);
+        assert_eq!(harness.state().punch, (true, 1, 2), "inside turns it on");
+        click(&mut harness, 1.5, true, Modifiers::NONE);
+        assert_eq!(harness.state().punch, (false, 1, 2), "and off");
+        click(&mut harness, 3.5, true, Modifiers::NONE);
+        assert_eq!(harness.state().punch, (true, 3, 3), "elsewhere one bar, on");
+    }
+
+    #[test]
+    fn punch_edge_dragged_onto_the_other_leaves_one_bar() {
+        let mut harness = harness((false, 1, 2));
+        let (end, start) = (at(&harness, 3.0, true), at(&harness, 1.0, true));
+        drag(&mut harness, end, start, 1);
+        assert_eq!(
+            harness.state().punch,
+            (true, 1, 1),
+            "the end onto the start"
+        );
+        let (start, end) = (at(&harness, 1.0, true), at(&harness, 2.0, true));
+        drag(&mut harness, start, end, 1);
+        assert_eq!(
+            harness.state().punch,
+            (true, 1, 1),
+            "the start onto the end"
+        );
+        let (start, past) = (at(&harness, 1.0, true), at(&harness, 3.0, true));
+        drag(&mut harness, start, past, 1);
+        assert_eq!(
+            harness.state().punch,
+            (true, 2, 2),
+            "the start past the end"
+        );
+        assert_eq!(punch_to(1, true, -1.0), (0, 0), "the song's first bar");
+        assert_eq!(
+            punch_to(399, false, 401.0),
+            (399, 399),
+            "the song's last bar"
+        );
+    }
+
+    /// The bar under the screen's `x` in the view as it is now.
+    fn bar_under(harness: &Harness<'_, Bench>, x: f32) -> f32 {
+        let view = &harness.state().view;
+        let left = harness
+            .get_by_role_and_label(Role::Canvas, "Take view")
+            .rect()
+            .left();
+        view.first + (x - left) * view.bars / WIDTH
+    }
+
+    /// Presses at `from` and holds the pointer 20 points past the view's right edge for half a
+    /// second, then releases; the bar under the pointer.
+    fn hold_past_the_right_edge(harness: &mut Harness<'_, Bench>, from: Pos2) -> f32 {
+        let rect = harness
+            .get_by_role_and_label(Role::Canvas, "Take view")
+            .rect();
+        let past = pos2(rect.right() + 20.0, from.y);
+        button(harness, from, true, Modifiers::NONE);
+        harness.hover_at(past);
+        harness.run_steps(30);
+        button(harness, past, false, Modifiers::NONE);
+        bar_under(harness, past.x)
+    }
+
+    #[test]
+    fn dragged_edge_follows_the_scroll() {
+        let mut harness = harness((false, 1, 2));
+        let (from, to) = (at(&harness, 1.0, false), at(&harness, 2.0, false));
+        drag(&mut harness, from, to, 1);
+        let from = at(&harness, 2.0, false);
+        let pointed = hold_past_the_right_edge(&mut harness, from);
+        assert!(harness.state().view.first > 0.0, "the view scrolled");
+        let end = (pointed * 16.0).round() as u32;
+        assert_eq!(selection(&harness), Some(16..end), "the selection's end");
+        harness.state_mut().view.first = 0.0;
+        harness.run();
+        let from = at(&harness, 3.0, true);
+        let pointed = hold_past_the_right_edge(&mut harness, from);
+        let last = pointed.round() as u16 - 1;
+        assert_eq!(harness.state().punch, (true, 1, last), "the punch's end");
     }
 
     #[test]

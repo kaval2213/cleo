@@ -126,6 +126,8 @@ fn score_in_the_song<'de, D: Deserializer<'de>>(
 impl MemoriaState {
     /// The parameter that arms a recording.
     pub const REC: usize = 1;
+    /// The parameter that turns the punch on, followed by its first and last bars.
+    pub const PUNCH: usize = 3;
 
     /// A recorded take of `steps` sixteenths placed from the song sixteenth `start`, its entries
     /// past the song's bars dropped.
