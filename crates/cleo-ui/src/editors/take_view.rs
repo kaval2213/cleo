@@ -1,22 +1,25 @@
 //! Memoria's take view: the punch strip over two lanes, left above right, the takes' waveforms
 //! in their score's sixteenths, the play cursor, a scroll bar over the song's bars.
 
+use super::drops::Drops;
 use super::overviews::{self, Overviews};
 use super::scroll_bar::{self, Scroll};
 use super::{Zoom, ZoomWheel, draw_cursor, edge_scroll};
 use crate::shortcuts::Action;
 use crate::theme::palette;
+use crate::widgets::SampleFileDrag;
 use crate::{Strings, keys};
 use cleo_engine::{BARS, NodeId};
 use cleo_model::clipboard::Owner;
 use cleo_model::{Model, Recording};
 use cleo_modules::{MemoriaEntry, MemoriaState, ModuleState};
 use egui::{
-    Align2, Color32, Context, FontId, Painter, Rect, Response, Role, Sense, Shape, Stroke, Ui,
-    WidgetInfo, pos2, vec2,
+    Align2, Color32, Context, DragAndDrop, FontId, Painter, Rect, Response, Role, Sense, Shape,
+    Stroke, Ui, WidgetInfo, pos2, vec2,
 };
 use std::cmp::Ordering;
 use std::ops::Range;
+use std::path::{Path, PathBuf};
 
 const WIDTH: f32 = 384.0;
 const STRIP: f32 = 8.0;
@@ -30,6 +33,8 @@ const SIXTEENTHS: usize = 16;
 const ARROW: f32 = 5.0;
 /// A press this near a punch or selection edge drags it.
 const EDGE: f32 = 5.0;
+/// A drop dragged this near the view's left or right edge scrolls it.
+const DROP_EDGE: f32 = 16.0;
 /// The punch: on, its first and last bars.
 type Punch = (bool, u16, u16);
 
@@ -94,6 +99,28 @@ impl TakeView {
         }
     }
 
+    /// A drag past the lanes' left or right edge scrolls the view, a drop's near the edge,
+    /// and stops following.
+    fn edge_scroll(&mut self, ui: &Ui, lanes: Rect, dropping: bool) {
+        let latest = ui
+            .input(|input| input.pointer.latest_pos())
+            .map(|pos| pos.x);
+        let (edges, dragged) = if dropping {
+            (lanes.x_range().shrink(DROP_EDGE), latest)
+        } else {
+            (lanes.x_range(), latest.filter(|_| self.drag.is_some()))
+        };
+        let now = ui.input(|input| input.time);
+        let by = edge_scroll(&mut self.edge, dragged, edges, now);
+        if self.edge.is_some() {
+            ui.ctx().request_repaint();
+        }
+        if by != 0.0 {
+            self.first += by * self.bars / WIDTH;
+            self.follow = false;
+        }
+    }
+
     /// Starts following when the transport starts or Rec is armed; while following and
     /// playing, a cursor at `position` (in bars) outside the view moves it to the cursor's page.
     fn follow(&mut self, playing: bool, armed: bool, position: f32) {
@@ -118,6 +145,8 @@ pub(crate) struct Takes<'a> {
     pub(crate) punch: Punch,
     /// The play cursor in bars.
     pub(crate) position: f32,
+    /// A file's steps once it is read, for a drop's preview.
+    pub(crate) steps: &'a dyn Fn(&Path) -> Option<u32>,
 }
 
 /// What the view asks of its caller.
@@ -129,6 +158,10 @@ pub(crate) struct Asked {
     pressed: bool,
     /// The right click menu's item.
     edit: Option<Action>,
+    /// The first file of a drop shown over the lanes.
+    hovered: Option<PathBuf>,
+    /// Files dropped on the lanes, from the song sixteenth.
+    dropped: Option<(Vec<PathBuf>, u32)>,
 }
 
 /// The take view of Memoria `uid`, following the transport; whether a press made it the
@@ -137,6 +170,7 @@ pub(crate) fn show(
     ui: &mut Ui,
     strings: &Strings,
     view: &mut TakeView,
+    drops: &mut Drops,
     model: &mut Model,
     overviews: &Overviews,
     uid: NodeId,
@@ -149,6 +183,8 @@ pub(crate) fn show(
     };
     let params = module.params();
     view.follow(playing, params[MemoriaState::REC] >= 0.5, position);
+    let tempo = model.song().transport.timeline.tempo;
+    let steps = |file: &Path| drops.steps(file, tempo);
     let takes = Takes {
         state,
         overviews,
@@ -159,8 +195,15 @@ pub(crate) fn show(
             params[MemoriaState::PUNCH + 2] as u16,
         ),
         position,
+        steps: &steps,
     };
     let asked = draw(ui, strings, view, &takes);
+    if let Some(file) = &asked.hovered {
+        drops.hover(file);
+    }
+    if let Some((files, start)) = asked.dropped {
+        drops.drop(uid, start, files);
+    }
     if asked.pressed {
         model.set_owner(Some(Owner::Takes(uid)));
     }
@@ -322,6 +365,39 @@ fn gestures(
     asked.filter(|&asked| asked != punch)
 }
 
+/// The files of a drag over `lanes`, the system's or a browser entry's, and the song sixteenth
+/// under the pointer; whether they were dropped on this frame.
+fn dragged_files(ui: &Ui, view: &TakeView, lanes: Rect) -> Option<(Vec<PathBuf>, u32, bool)> {
+    let pointer = ui.input(|input| input.pointer.latest_pos());
+    let pos = pointer.filter(|pos| lanes.contains(*pos))?;
+    let bar = view.first + (pos.x - lanes.left()) * view.bars / WIDTH;
+    let index = ((bar * 16.0) as u32).min((BARS * SIXTEENTHS) as u32 - 1);
+    let (hovered, dropped, released) = ui.input(|input| {
+        let hovered = input.raw.hovered_files.iter();
+        let dropped = input.raw.dropped_files.iter();
+        (
+            hovered
+                .filter_map(|file| file.path.clone())
+                .collect::<Vec<_>>(),
+            dropped
+                .map(|file| file.path().to_owned())
+                .collect::<Vec<_>>(),
+            input.pointer.any_released(),
+        )
+    });
+    if !dropped.is_empty() {
+        return Some((dropped, index, true));
+    }
+    let ctx = ui.ctx();
+    if let Some(entry) = DragAndDrop::payload::<SampleFileDrag>(ctx) {
+        if released {
+            DragAndDrop::clear_payload(ctx);
+        }
+        return Some((vec![entry.0.clone()], index, released));
+    }
+    (!hovered.is_empty()).then_some((hovered, index, false))
+}
+
 /// Song sixteenth `index`'s part of its take, the take under way over the score, with a border
 /// where a take starts and ends.
 fn take_part(
@@ -383,17 +459,8 @@ pub(crate) fn draw(
     );
     response.widget_info(|| WidgetInfo::labeled(Role::Canvas, true, &label));
     view.zoom(ui, lanes);
-    let latest = ui.input(|input| input.pointer.latest_pos());
-    let dragged = latest.filter(|_| view.drag.is_some()).map(|pos| pos.x);
-    let now = ui.input(|input| input.time);
-    let by = edge_scroll(&mut view.edge, dragged, lanes.x_range(), now);
-    if view.edge.is_some() {
-        ui.ctx().request_repaint();
-    }
-    if by != 0.0 {
-        view.first += by * view.bars / WIDTH;
-        view.follow = false;
-    }
+    let files = dragged_files(ui, view, lanes);
+    view.edge_scroll(ui, lanes, files.is_some());
     view.clamp();
     let punch_asked = gestures(ui, &response, view, lanes, takes.punch);
     let scroll = Scroll {
@@ -459,11 +526,39 @@ pub(crate) fn draw(
         view,
         punch_asked.unwrap_or(takes.punch),
     );
-    draw_cursor(ui, strip.union(lanes), x(takes.position));
-    Asked {
+    let mut asked = Asked {
         punch: punch_asked,
         pressed: (response.contains_pointer()) && (ui.input(|input| input.pointer.any_pressed())),
         edit: menu(&response, strings),
+        ..Asked::default()
+    };
+    (asked.hovered, asked.dropped) = drop_files(ui, &painter, lanes, view, takes, files);
+    draw_cursor(ui, strip.union(lanes), x(takes.position));
+    asked
+}
+
+/// A drag's files over `lanes`: the preview over the steps the first will fill, and that
+/// file; or the files dropped, from their song sixteenth.
+fn drop_files(
+    ui: &Ui,
+    painter: &Painter,
+    lanes: Rect,
+    view: &TakeView,
+    takes: &Takes<'_>,
+    files: Option<(Vec<PathBuf>, u32, bool)>,
+) -> (Option<PathBuf>, Option<(Vec<PathBuf>, u32)>) {
+    let x =
+        |sixteenth: u32| lanes.left() + (sixteenth as f32 / 16.0 - view.first) * WIDTH / view.bars;
+    match files {
+        Some((files, start, true)) => (None, Some((files, start))),
+        Some((files, start, false)) => {
+            let steps = (takes.steps)(&files[0]).unwrap_or(1);
+            let end = (start + steps).min((BARS * SIXTEENTHS) as u32);
+            let band = Rect::from_x_y_ranges(x(start)..=x(end), lanes.y_range());
+            painter.rect_filled(band, 0.0, preview_colour(ui));
+            (files.into_iter().next(), None)
+        }
+        None => (None, None),
     }
 }
 
@@ -478,6 +573,11 @@ fn menu(response: &Response, strings: &Strings) -> Option<Action> {
         }
     });
     chosen
+}
+
+/// A drop's preview over the steps its first sample fills.
+fn preview_colour(ui: &Ui) -> Color32 {
+    palette(ui).accent.gamma_multiply(0.25)
 }
 
 /// The punch's colour: the accent on, dimmed off.
@@ -534,6 +634,10 @@ mod tests {
         punch: Punch,
         /// The menu's item chosen last.
         edit: Option<Action>,
+        /// Every file's steps, for a drop's preview.
+        steps: Option<u32>,
+        hovered: Option<PathBuf>,
+        dropped: Option<(Vec<PathBuf>, u32)>,
     }
 
     fn harness(punch: Punch) -> Harness<'static, Bench> {
@@ -543,6 +647,9 @@ mod tests {
             overviews: Overviews::default(),
             punch,
             edit: None,
+            steps: None,
+            hovered: None,
+            dropped: None,
         };
         let strings = Strings::english();
         let mut harness = Harness::builder().with_step_dt(1.0 / 60.0).build_ui_state(
@@ -553,8 +660,11 @@ mod tests {
                     recording: None,
                     punch: bench.punch,
                     position: 0.0,
+                    steps: &|_| bench.steps,
                 };
                 let asked = draw(ui, &strings, &mut bench.view, &takes);
+                bench.hovered = asked.hovered;
+                bench.dropped = bench.dropped.take().or(asked.dropped);
                 if let Some(punch) = asked.punch {
                     bench.punch = punch;
                 }
@@ -739,6 +849,53 @@ mod tests {
         let pointed = hold_past_the_right_edge(&mut harness, from);
         let last = pointed.round() as u16 - 1;
         assert_eq!(harness.state().punch, (true, 1, last), "the punch's end");
+    }
+
+    /// The drop preview's band: its left and right.
+    fn preview(harness: &Harness<'_, Bench>) -> Option<(f32, f32)> {
+        let fill = crate::theme::DARK.accent.gamma_multiply(0.25);
+        (harness.output().shapes.iter()).find_map(|clipped| match &clipped.shape {
+            Shape::Rect(rect) if rect.fill == fill => Some((rect.rect.left(), rect.rect.right())),
+            _ => None,
+        })
+    }
+
+    #[test]
+    fn drop_preview_spans_the_sample_and_clears() {
+        let mut harness = harness((false, 0, 0));
+        let file = PathBuf::from("loop.wav");
+        DragAndDrop::set_payload(&harness.ctx, SampleFileDrag(file.clone()));
+        let over = at(&harness, 1.1, false);
+        harness.hover_at(over);
+        harness.run();
+        let (left, right) = preview(&harness).expect("a preview while unread");
+        assert_eq!(
+            left,
+            at(&harness, 17.0 / 16.0, false).x,
+            "at the sixteenth under the pointer"
+        );
+        assert_eq!(right - left, 6.0, "one sixteenth until the file is read");
+        assert_eq!(harness.state().hovered, Some(file.clone()));
+        harness.state_mut().steps = Some(8);
+        harness.run();
+        let (left, right) = preview(&harness).expect("a preview");
+        assert_eq!(right - left, 8.0 * 6.0, "the sample's steps");
+
+        let rect = harness
+            .get_by_role_and_label(Role::Canvas, "Take view")
+            .rect();
+        harness.hover_at(rect.left_top() - vec2(0.0, 20.0));
+        harness.run();
+        assert_eq!(preview(&harness), None, "the pointer left");
+        assert_eq!(harness.state().hovered, None);
+
+        harness.hover_at(over);
+        harness.run();
+        assert!(preview(&harness).is_some(), "back over the lanes");
+        button(&mut harness, over, false, Modifiers::NONE);
+        assert_eq!(harness.state().dropped, Some((vec![file], 17)));
+        harness.run();
+        assert_eq!(preview(&harness), None, "dropped");
     }
 
     #[test]

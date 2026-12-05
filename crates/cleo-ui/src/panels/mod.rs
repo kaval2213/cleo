@@ -17,6 +17,7 @@ mod scintilla;
 use crate::dialogs::note_name;
 use crate::editors::chord_steps::ChordSteps;
 use crate::editors::chord_view::ChordView;
+use crate::editors::drops::Drops;
 use crate::editors::drum_grid::{self, DrumGrid};
 use crate::editors::note_roll::NoteRoll;
 use crate::editors::overviews::Overviews;
@@ -56,6 +57,7 @@ pub(crate) struct Panels {
     /// Baiardo's shown noise line and osc line.
     line_pages: HashMap<NodeId, [usize; 2]>,
     pub(crate) take_views: HashMap<NodeId, TakeView>,
+    pub(crate) drops: Drops,
     /// An editor in the panel drawn last took the clipboard on this frame's press.
     pub(crate) owner_taken: bool,
     /// The modules whose bottom row is folded, while the song is open.

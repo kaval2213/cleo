@@ -13,6 +13,8 @@ pub const PASTE: &str = "undo-paste";
 pub const DELETE_BARS: &str = "undo-delete-bars";
 /// Memoria's take view's Delete.
 pub const DELETE_STEPS: &str = "undo-delete-steps";
+/// Samples dropped on Memoria's take view, named with their `$count`.
+pub const DROP_SAMPLES: &str = "undo-drop-samples";
 pub const IMPORT_KEY: &str = "undo-import-key";
 pub const IMPORT_ROMANTEXT: &str = "undo-import-romantext";
 /// Named with its `$key`.

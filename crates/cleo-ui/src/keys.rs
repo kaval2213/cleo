@@ -445,6 +445,7 @@ pub const UNDO: &[&str] = &[
     undo::PASTE,
     undo::DELETE_BARS,
     undo::DELETE_STEPS,
+    undo::DROP_SAMPLES,
     undo::IMPORT_KEY,
     undo::IMPORT_ROMANTEXT,
     undo::USE_KEY,

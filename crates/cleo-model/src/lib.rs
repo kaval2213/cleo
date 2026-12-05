@@ -33,7 +33,9 @@ pub use preset::{open_preset, save_preset};
 pub use progression::Placement;
 pub use resources::load as load_takes;
 pub use romantext::RomanTextImport;
-pub use samples::{Broken, Imported, Location, Missing, Sample, SaveMode, Settings};
+pub use samples::{
+    Broken, Imported, Location, Missing, ReadAhead, Sample, SaveMode, Settings, memoria_steps,
+};
 pub use song_worker::{SaveJob, Saved, SongDone, SongJob, SongWorker};
 pub use worker::{Done, Job, JobId, SampleWorker};
 pub use writing::write_file;

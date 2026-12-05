@@ -14,7 +14,9 @@ use cleo_engine::{
     StripId, StripSettings, StripValues, Timeline,
 };
 use cleo_module::{Depth, Midi, SampleData, Samples, Setup};
-use cleo_modules::{LineState, MemoriaState, ModuleState, PATTERNS, Pattern, TAKE_BLOCK, Takes};
+use cleo_modules::{
+    LineState, MemoriaEntry, MemoriaState, ModuleState, PATTERNS, Pattern, TAKE_BLOCK, Takes,
+};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ops::{Range, RangeInclusive};
 use std::path::{Path, PathBuf};
@@ -1393,6 +1395,37 @@ impl Model {
             },
         );
         Some(start..end)
+    }
+
+    /// Places the samples in Memoria `uid` one after the other from the song sixteenth
+    /// `start`, each over its steps at the song tempo, as one step; those past the song's end
+    /// dropped.
+    pub fn drop_samples(&mut self, uid: NodeId, start: u32, ids: &[u32]) {
+        let tempo = self.song.transport.timeline.tempo;
+        let mut entries = Vec::new();
+        let mut takes = BTreeMap::new();
+        for &id in ids {
+            let sample = &self.song.samples[&id];
+            let settings = sample.settings.over(sample.file_settings);
+            let steps = crate::memoria_steps(settings, &sample.data, tempo);
+            takes.insert(id, steps);
+            entries.extend((0..steps).map(|step| Some(MemoriaEntry { take: id, step })));
+        }
+        entries.truncate((BARS * 16).saturating_sub(start as usize));
+        let name = StepName {
+            key: undo::DROP_SAMPLES,
+            pattern: None,
+            count: Some(ids.len()),
+            line: None,
+            chord: None,
+        };
+        let edit = Edit::Steps {
+            uid,
+            start,
+            entries,
+            takes,
+        };
+        self.named_step(name, edit);
     }
 
     /// Starts static mode on `target`, or ends it with `None`; the UI keeps the target its

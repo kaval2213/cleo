@@ -359,7 +359,11 @@ impl App {
     fn drain_samples(&mut self) -> bool {
         // First, so a decode's first frames find the overview they grow.
         let overviews = (self.track_view.overviews).update(self.model.song(), &mut self.samples);
+        let reading = self.rack.panels.drops.update(&mut self.samples);
         for (job, done) in self.samples.drain() {
+            let Some(done) = self.rack.panels.drops.done(job, done) else {
+                continue;
+            };
             if let Done::Overview(overview) = done {
                 self.track_view.overviews.done(job, overview);
                 continue;
@@ -419,6 +423,13 @@ impl App {
                 _ => {}
             }
         }
+        let placed = self.rack.panels.drops.place(&mut self.model);
+        for error in &placed.errors {
+            (self.notices).push(Notice::format_failure(&self.strings, error));
+        }
+        for (job, id) in placed.jobs {
+            self.imports.insert(self.samples.submit(job), id);
+        }
         if let Some(missing) = &mut self.missing
             && let Some((search, _)) = missing.search
             && !self.samples.is_running(search)
@@ -428,7 +439,7 @@ impl App {
         for job in self.model.resource_jobs() {
             self.samples.submit(job);
         }
-        overviews || !self.imports.is_empty()
+        overviews || reading || !self.imports.is_empty()
     }
 
     /// A search's result: an exact find taken at once, a case-only one kept for Use.

@@ -33,6 +33,38 @@ pub struct Sample {
     pub broken: Option<Broken>,
 }
 
+/// A file read ahead of its import, by the sample worker's `Decode`: while it is held, an
+/// import of the file takes its data without reading the file again.
+pub struct ReadAhead(Loaded);
+
+impl ReadAhead {
+    pub fn new(path: &Path, file: SampleFile) -> Self {
+        let loaded = Loaded::from(file);
+        // Unshared, an import reads the file itself.
+        if let Ok(canonical) = path.canonicalize()
+            && let Ok(metadata) = metadata(&canonical)
+        {
+            share(&canonical, &metadata, &loaded);
+        }
+        Self(loaded)
+    }
+
+    /// Its steps in Memoria at the song tempo `tempo`, by the file's own settings.
+    pub fn memoria_steps(&self, tempo: u16) -> u32 {
+        memoria_steps(Settings::from(self.0.acid), &self.0.data, tempo)
+    }
+}
+
+/// A sample's steps in Memoria: its beats × 4, else its sixteenths at the song tempo `tempo`;
+/// at least one.
+pub fn memoria_steps(settings: Settings, data: &SampleData, tempo: u16) -> u32 {
+    let steps = settings.steps.map_or_else(
+        || 4.0 * data.frames() as f64 * f64::from(tempo) / 60.0 / data.fs(),
+        f64::from,
+    );
+    (steps as u32).max(1)
+}
+
 /// Why a sample plays nothing, and what it keeps so that a save writes its references back.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Broken {

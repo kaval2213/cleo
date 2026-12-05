@@ -510,6 +510,10 @@ undo-cut = Cut
 undo-paste = Paste
 undo-delete-bars = Delete bars
 undo-delete-steps = Delete steps
+undo-drop-samples = Drop { $count ->
+    [one] 1 sample
+   *[other] { $count } samples
+} on Memoria
 undo-import-key = Set the imported key
 undo-import-romantext = Import RomanText
 undo-use-key = Beatrice: use { $key }

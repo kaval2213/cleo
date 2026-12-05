@@ -451,7 +451,7 @@ pub(crate) mod tests {
     }
 
     #[derive(Debug)]
-    struct Dropped(PathBuf);
+    pub(crate) struct Dropped(pub(crate) PathBuf);
 
     impl DroppedFile for Dropped {
         fn path(&self) -> &Path {
