@@ -300,6 +300,7 @@ keys! {
     ERROR_UNSUPPORTED = "error-unsupported",
     ERROR_NO_MP3_ENCODER = "error-no-mp3-encoder",
     ERROR_MP3_ENCODER = "error-mp3-encoder",
+    MEMORIA_POOL_RAN_OUT = "memoria-pool-ran-out",
     ACTION_PLAY_STOP = "action-play-stop",
     ACTION_RECORD = "action-record",
     ACTION_TO_START = "action-to-start",

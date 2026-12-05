@@ -458,6 +458,7 @@ error-damaged-file = { $path } is a damaged { $format } file.
 error-unsupported = { $path } is a { $format } file in { $coding }, which Cleo does not decode.
 error-no-mp3-encoder = No MP3 encoder found: install lame or ffmpeg, or set the path to one in the settings.
 error-mp3-encoder = The MP3 encoder { $program } failed.
+memoria-pool-ran-out = { $track } stopped recording: the take came in faster than it could be stored. The take is kept up to there.
 
 ## Keys
 

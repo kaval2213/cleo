@@ -1,6 +1,7 @@
 use crate::clipboard::{self, Bars, Item, Owner, Row, RowBars};
 use crate::export::{Export, ExportJob};
 use crate::song_worker::{SaveJob, SavePoint, Saved, SongJob};
+use crate::take_writer::{self, Take};
 use crate::undo::{self, Edit, History, Step, StepName};
 use crate::{
     Colour, Error, Imported, Info, Job, LearnedControl, Loop, Preset, PresetId, SaveMode, Settings,
@@ -13,11 +14,13 @@ use cleo_engine::{
     StripId, StripSettings, StripValues, Timeline,
 };
 use cleo_module::{Midi, SampleData, Setup};
-use cleo_modules::{LineState, ModuleState, PATTERNS, Pattern, Takes};
+use cleo_modules::{LineState, MemoriaState, ModuleState, PATTERNS, Pattern, TAKE_BLOCK, Takes};
 use std::collections::BTreeSet;
 use std::ops::{Range, RangeInclusive};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::thread::JoinHandle;
 
 /// The song and the engine that plays it: every edit changes both.
 pub struct Model {
@@ -46,6 +49,9 @@ pub struct Model {
     resources: Option<PathBuf>,
     /// The resource tables asked of the sample worker and not yet loaded.
     requested: BTreeSet<&'static str>,
+    /// The take writers' finished takes.
+    takes: (Sender<Take>, Receiver<Take>),
+    writers: Vec<JoinHandle<()>>,
 }
 
 /// Static mode's target: the track view's selected rows and bars, and the colour the bars it
@@ -99,6 +105,8 @@ impl Model {
                 static_target: None,
                 resources: None,
                 requested: BTreeSet::new(),
+                takes: mpsc::channel(),
+                writers: Vec::new(),
             },
             engine,
         )
@@ -1163,8 +1171,16 @@ impl Model {
     }
 
     /// A module parameter's value, clamped to its range; not an undo step, but in static mode
-    /// an automated one's is written into the target's bars as one.
+    /// an automated one's is written into the target's bars as one. Memoria's Rec on gets a
+    /// recorder and its take writer first.
     pub fn set_param(&mut self, uid: NodeId, index: usize, value: f32) {
+        let module = &mut self.song.track_mut(uid).module;
+        if (matches!(module, ModuleState::Memoria(_)))
+            && (index == MemoriaState::REC)
+            && (value >= 0.5)
+        {
+            self.give_recorder(uid);
+        }
         let module = &mut self.song.track_mut(uid).module;
         module.set_param(index, value);
         let value = module.params()[index];
@@ -1179,6 +1195,55 @@ impl Model {
             let control = Control::Param(index as u16);
             self.record_static_lane(Row::Track(uid), control, desc.to_midi(value));
         }
+    }
+
+    /// A pool of 2 s at the device rate, a block more for the part.
+    fn give_recorder(&mut self, uid: NodeId) {
+        let fs = self.setup.fs;
+        let blocks = (2.0 * fs / TAKE_BLOCK as f64).ceil() as usize;
+        let (recorder, writer) = cleo_modules::recorder(fs, blocks);
+        self.remote.send(Command::Edit {
+            node: uid,
+            edit: Box::new(Some(recorder)),
+        });
+        let writer = take_writer::start(uid, fs, writer, self.takes.0.clone());
+        self.writers.push(writer);
+    }
+
+    /// Whether a take writer may still send a take, so the UI keeps draining.
+    pub fn writing_takes(&self) -> bool {
+        !self.writers.is_empty()
+    }
+
+    /// Each frame: a Memoria's finished take becomes a song sample named after its track, placed
+    /// in its score from the sixteenth it started at, and Rec goes off; not an undo step.
+    /// Returns the tracks whose take ran out of pool, for the message.
+    pub fn drain_takes(&mut self) -> Vec<NodeId> {
+        // A writer sends before it finishes, so the takes of those dropped here are queued.
+        self.writers.retain(|writer| !writer.is_finished());
+        let mut ran_out = Vec::new();
+        while let Ok(take) = self.takes.1.try_recv() {
+            let uid = take.node;
+            // A track removed while it recorded takes nothing.
+            let Some(track) = self.song.tracks.iter().find(|track| track.uid == uid) else {
+                continue;
+            };
+            let name = track.name.clone();
+            let id = self.create_sample(&name, take.data);
+            let ModuleState::Memoria(state) = &mut self.song.track_mut(uid).module else {
+                unreachable!("only Memoria records takes");
+            };
+            state.place_take(id, take.start, take.steps);
+            let state = state.clone();
+            let ids: Vec<u32> = state.takes.keys().copied().collect();
+            let edit = state.score_edit(&self.song.samples_of(&ids));
+            self.remote.send(Command::Edit { node: uid, edit });
+            self.set_param(uid, MemoriaState::REC, 0.0);
+            if take.pool_ran_out {
+                ran_out.push(uid);
+            }
+        }
+        ran_out
     }
 
     /// Starts static mode on `target`, or ends it with `None`; the UI keeps the target its
@@ -1981,7 +2046,10 @@ mod tests {
     use crate::resources::load;
     use crate::resources::tests::{Folder, write_takes};
     use crate::samples::tests::data;
+    use crate::writing::tests::TempDir;
     use cleo_engine::{RENDER_BLOCK, RenderProgress, SeqEvent, SeqKind, Sequence};
+    use cleo_module::{Depth, Samples};
+    use cleo_modules::MemoriaEntry;
     use cleo_theory::{TICKS_PER_QUARTER, tiny};
     use std::collections::BTreeMap;
 
@@ -3628,5 +3696,64 @@ mod tests {
         run(&mut model, &mut engine, BAR);
         model.drain_recorded();
         assert!(model.modified());
+    }
+
+    #[test]
+    fn take_is_float_and_unclipped() {
+        let mut song = Song::new(120);
+        let uid = song.add(ModuleState::new("memoria").unwrap(), "Memoria");
+        song.track_mut(uid).inputs = [vec![0], vec![1]];
+        let setup = EngineSetup {
+            driver_inputs: 2,
+            ..setup()
+        };
+        let (mut model, mut engine) = Model::new(song, setup);
+        model.set_param(uid, MemoriaState::REC, 1.0);
+        model.remote().send(Command::Play);
+        // 1.5 s, under the pool's 2 s, so the writer need not keep up; peaking at +6 dBFS, in
+        // steps no 16-bit sample holds.
+        let frames = 3 * BAR / 4;
+        let left: Vec<f32> = (0..frames)
+            .map(|i| (i % 1001) as f32 / 400.0 - 0.5)
+            .collect();
+        let right: Vec<f32> = left.iter().map(|x| -x).collect();
+        let now = std::time::Instant::now();
+        engine.process(&[&left, &right], &mut [], frames, now);
+        model.remote().send(Command::Stop);
+        run(&mut model, &mut engine, RENDER_BLOCK);
+        let waited = std::time::Instant::now();
+        while model.song().samples.is_empty() {
+            assert!(model.drain_takes().is_empty(), "the pool holds the take");
+            assert!(waited.elapsed().as_secs() < 10, "the take arrives");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        let track = model.song().track(uid);
+        assert_eq!(
+            track.module.params()[MemoriaState::REC],
+            0.0,
+            "Rec goes off"
+        );
+        let ModuleState::Memoria(state) = &track.module else {
+            unreachable!("the track is Memoria's");
+        };
+        let (&id, &steps) = state.takes.first_key_value().expect("one take");
+        assert_eq!(steps, 12);
+        assert_eq!(
+            state.score[&0][11],
+            Some(MemoriaEntry { take: id, step: 11 })
+        );
+        let sample = &model.song().samples[&id];
+        assert_eq!(sample.name, "Memoria");
+        let planes = Samples::F32([left.into(), right.into()].into());
+        let recorded = SampleData::new(FS, Depth::Float, planes);
+        assert_eq!(*sample.data, recorded);
+        let dir = TempDir::new();
+        let path = dir.0.join("song.cleo");
+        crate::save_song(&path, &mut model.song().clone(), SaveMode::Include).unwrap();
+        let (opened, _) = crate::open_song(&path).unwrap();
+        assert_eq!(
+            *opened.samples[&id].data, recorded,
+            "the saved WAV is float"
+        );
     }
 }

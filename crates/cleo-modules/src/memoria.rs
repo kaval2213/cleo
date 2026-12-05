@@ -125,28 +125,36 @@ fn score_in_the_song<'de, D: Deserializer<'de>>(
     Ok(score)
 }
 
-impl State for MemoriaState {
-    fn module_type(&self) -> &'static ModuleType {
-        &MEMORIA
+impl MemoriaState {
+    /// The parameter that arms a recording.
+    pub const REC: usize = 1;
+
+    /// A recorded take of `steps` sixteenths placed from the song sixteenth `start`, its entries
+    /// past the song's bars dropped.
+    pub fn place_take(&mut self, id: u32, start: u32, steps: u32) {
+        self.takes.insert(id, steps);
+        for step in 0..steps {
+            let index = start + step;
+            let Ok(bar) = u16::try_from(index / 16) else {
+                break;
+            };
+            if bar >= BARS {
+                break;
+            }
+            let entries = self.score.entry(bar).or_insert([None; SIXTEENTHS]);
+            entries[index as usize % SIXTEENTHS] = Some(Entry { take: id, step });
+        }
     }
 
-    fn params(&self) -> &[f32] {
-        &self.params
+    /// The module's edit for these takes and this score, `samples` the takes' data in
+    /// `sample_ids`' order.
+    pub fn score_edit(&self, samples: &[Arc<SampleData>]) -> Box<dyn Any + Send> {
+        Box::new(self.playable(samples))
     }
 
-    fn params_mut(&mut self) -> &mut [f32] {
-        &mut self.params
-    }
-
-    fn build(&self, setup: &Setup) -> Box<dyn Module> {
+    fn playable(&self, samples: &[Arc<SampleData>]) -> ScoreEdit {
         let takes: Vec<Take> = (self.takes.iter())
-            .zip(
-                setup
-                    .samples
-                    .iter()
-                    .map(Some)
-                    .chain(std::iter::repeat(None)),
-            )
+            .zip(samples.iter().map(Some).chain(std::iter::repeat(None)))
             .map(|((&id, &steps), data)| Take {
                 id,
                 steps: steps.max(1),
@@ -162,6 +170,25 @@ impl State for MemoriaState {
                 });
             }
         }
+        ScoreEdit { takes, score }
+    }
+}
+
+impl State for MemoriaState {
+    fn module_type(&self) -> &'static ModuleType {
+        &MEMORIA
+    }
+
+    fn params(&self) -> &[f32] {
+        &self.params
+    }
+
+    fn params_mut(&mut self) -> &mut [f32] {
+        &mut self.params
+    }
+
+    fn build(&self, setup: &Setup) -> Box<dyn Module> {
+        let ScoreEdit { takes, score } = self.playable(&setup.samples);
         let fs = setup.fs;
         let on = |index: usize| self.params[index] >= 0.5;
         Box::new(Memoria {
@@ -227,6 +254,14 @@ impl State for MemoriaState {
 struct SampleEdit {
     id: u32,
     data: Option<Arc<SampleData>>,
+}
+
+/// The takes and the score as the module plays them, built off the audio thread; the old ones
+/// go back out in the same box.
+struct ScoreEdit {
+    takes: Vec<Take>,
+    /// A take's index in `takes` and its step, a sixteenth from the song's start.
+    score: Box<[Option<(usize, u32)>]>,
 }
 
 /// A piece of a take: its first `frames` frames are recorded.
@@ -779,6 +814,20 @@ impl Module for Memoria {
             && let Some(take) = self.takes.iter_mut().find(|take| take.id == *id)
         {
             std::mem::swap(data, &mut take.data);
+        } else if let Some(ScoreEdit { takes, score }) = edit.downcast_mut() {
+            // A sounding read keeps its take by id; one whose take is gone ends.
+            for stream in &mut self.streams {
+                let Some(read) = &mut stream.read else {
+                    continue;
+                };
+                let id = self.takes[read.take].id;
+                match takes.iter().position(|take| take.id == id) {
+                    Some(index) => read.take = index,
+                    None => stream.end(),
+                }
+            }
+            std::mem::swap(takes, &mut self.takes);
+            std::mem::swap(score, &mut self.score);
         } else if let Some(recorder) = edit.downcast_mut::<Option<Recorder>>() {
             std::mem::swap(recorder, &mut self.recorder);
             if self.rec == Rec::Spent {
@@ -1473,5 +1522,60 @@ mod tests {
         let entries: Vec<_> = state.score.values().flatten().flatten().collect();
         assert!(entries.iter().all(|entry| entry.take == 5) && (entries.len() == 4));
         assert!(State::drop_sample(&mut state, 3).is_none());
+    }
+
+    #[test]
+    fn placed_take_fills_its_steps_up_to_the_song_end() {
+        let mut state = MemoriaState::default();
+        state.place_take(7, 14, 4);
+        assert_eq!(state, self::state(&[(7, 4)], &[(14, 7, 0, 4)]));
+        state.place_take(8, 399 * 16 + 14, 5);
+        assert_eq!(state.takes[&8], 5);
+        let last = state.score[&399];
+        assert_eq!(
+            last[14..],
+            [
+                Some(Entry { take: 8, step: 0 }),
+                Some(Entry { take: 8, step: 1 })
+            ]
+        );
+        assert_eq!(state.score.len(), 3, "bars 0, 1 and 399");
+    }
+
+    #[test]
+    fn score_edit_keeps_the_sounding_read_and_plays_as_if_built_with_it() {
+        let fs = 48000.0;
+        let len = frames_for(1.0, 16, fs);
+        let first = take(fs, noise(LEFT_SEED, len, 0.5), noise(RIGHT_SEED, len, 0.5));
+        let short = frames_for(1.0, 4, fs);
+        let added = take(fs, sine(440.0, fs, short, 0.5), sine(660.0, fs, short, 0.5));
+        let before = state(&[(5, 16)], &[(0, 5, 0, 16)]);
+        let mut after = before.clone();
+        // A smaller id moves the sounding take to the second place.
+        after.place_take(2, 16, 4);
+        let both = vec![added, first.clone()];
+        let whole = Play::new(fs, step_frame(20, fs)).render(&mut *build(&after, fs, both.clone()));
+        let mut module = build(&before, fs, vec![first]);
+        let half = step_frame(8, fs);
+        let [mut left, mut right] = Play::new(fs, half).render(&mut *module);
+        let old = module
+            .edit(after.score_edit(&both))
+            .expect("the edit comes back");
+        assert!(
+            old.downcast_ref::<ScoreEdit>()
+                .is_some_and(|old| old.takes.len() == 1)
+        );
+        let rest = Play {
+            from: 8.0,
+            ..Play::new(fs, whole[0].len() - half)
+        }
+        .render(&mut *module);
+        left.extend(&rest[0]);
+        right.extend(&rest[1]);
+        assert!((left == whole[0]) && (right == whole[1]));
+        assert!(
+            peak(&whole[0][step_frame(16, fs)..]) > 0.4,
+            "the placed take plays"
+        );
     }
 }

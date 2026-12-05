@@ -1399,6 +1399,14 @@ impl eframe::App for App {
         if let Some(controller) = self.model.drain_recorded() {
             widgets::learnt(ctx, controller);
         }
+        for uid in self.model.drain_takes() {
+            let track = self.model.song().track(uid).name.clone();
+            self.notices.push(Notice {
+                kind: Kind::Warning,
+                text: (self.strings).format(keys::MEMORIA_POOL_RAN_OUT, &[("track", track.into())]),
+                reason: None,
+            });
+        }
         if ctx.input(|input| input.viewport().close_requested()) && !self.quitting {
             self.close_requested(ctx);
         }
@@ -1424,8 +1432,15 @@ impl eframe::App for App {
         let remote = self.model.remote();
         let metering =
             self.connections && (0..inputs).any(|driver| remote.input_peak(driver) > SILENT);
+        let taking = self.model.writing_takes();
         let transport = self.model.remote().transport();
-        if transport.playing() || transport.recording() || sounding || metering || awaiting {
+        if transport.playing()
+            || transport.recording()
+            || sounding
+            || metering
+            || awaiting
+            || taking
+        {
             ctx.request_repaint_after(FRAME);
         }
         ctx.input(|input| {

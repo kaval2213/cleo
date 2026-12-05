@@ -16,6 +16,7 @@ mod romantext;
 mod samples;
 mod song;
 mod song_worker;
+mod take_writer;
 mod tempo;
 pub mod undo;
 mod worker;
