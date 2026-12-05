@@ -119,6 +119,7 @@ group-envelope = Envelope
 group-noise = Noise
 group-osc = Osc
 group-record = Record
+group-takes = Takes
 switch-off = Off
 switch-on = On
 pad-mix = Mix
@@ -903,6 +904,7 @@ memoria-punch = Punch
 memoria-punch-first = Punch first bar
 memoria-punch-last = Punch last bar
 memoria-input = Input
+memoria-take-view = Take view
 
 ## Modules for the tests
 

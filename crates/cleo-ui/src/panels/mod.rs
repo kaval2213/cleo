@@ -19,7 +19,9 @@ use crate::editors::chord_steps::ChordSteps;
 use crate::editors::chord_view::ChordView;
 use crate::editors::drum_grid::{self, DrumGrid};
 use crate::editors::note_roll::NoteRoll;
+use crate::editors::overviews::Overviews;
 use crate::editors::step_roll::StepRoll;
+use crate::editors::take_view::TakeView;
 use crate::keys;
 use crate::strings::Strings;
 use crate::widgets::{self, Param, Size};
@@ -53,6 +55,7 @@ pub(crate) struct Panels {
     pad_pages: HashMap<NodeId, usize>,
     /// Baiardo's shown noise line and osc line.
     line_pages: HashMap<NodeId, [usize; 2]>,
+    take_views: HashMap<NodeId, TakeView>,
     /// The modules whose bottom row is folded, while the song is open.
     folded: HashSet<NodeId>,
 }
@@ -64,22 +67,26 @@ pub(crate) fn panel(
     model: &mut Model,
     strings: &Strings,
     panels: &mut Panels,
+    overviews: &Overviews,
     uid: NodeId,
 ) -> bool {
-    let draw: fn(&mut Ui, &mut Model, &Strings, &mut Panels, NodeId) -> bool =
+    let memoria = |ui: &mut Ui, model: &mut Model, strings: &Strings, panels: &mut Panels, uid| {
+        memoria::panel(ui, model, strings, panels, overviews, uid)
+    };
+    let draw: &dyn Fn(&mut Ui, &mut Model, &Strings, &mut Panels, NodeId) -> bool =
         match model.song().track(uid).module.module_type().id {
-            "rodomonte" => rodomonte::panel,
-            "ferrau" => ferrau::panel,
-            "angelica" => angelica::panel,
-            "astolfo" => astolfo::panel,
-            "armida" => armida::panel,
-            "margutte" => margutte::panel,
-            "marfisa" => marfisa::panel,
-            "brigliadoro" => brigliadoro::panel,
-            "baiardo" => baiardo::panel,
-            "rabicano" => rabicano::panel,
-            "scintilla" => scintilla::panel,
-            "memoria" => memoria::panel,
+            "rodomonte" => &rodomonte::panel,
+            "ferrau" => &ferrau::panel,
+            "angelica" => &angelica::panel,
+            "astolfo" => &astolfo::panel,
+            "armida" => &armida::panel,
+            "margutte" => &margutte::panel,
+            "marfisa" => &marfisa::panel,
+            "brigliadoro" => &brigliadoro::panel,
+            "baiardo" => &baiardo::panel,
+            "rabicano" => &rabicano::panel,
+            "scintilla" => &scintilla::panel,
+            "memoria" => &memoria,
             _ => return false,
         };
     // Its own scope, so that the editors' ids differ between two modules' panels.

@@ -1,6 +1,8 @@
-//! Memoria's panel: Record.
+//! Memoria's panel: Record, then Takes.
 
 use super::{Panels, group, indicator, param};
+use crate::editors::overviews::Overviews;
+use crate::editors::take_view;
 use crate::strings::Strings;
 use crate::widgets::{self, Lit};
 use crate::{connections, keys};
@@ -12,7 +14,8 @@ pub(super) fn panel(
     ui: &mut Ui,
     model: &mut Model,
     strings: &Strings,
-    _: &mut Panels,
+    panels: &mut Panels,
+    overviews: &Overviews,
     uid: NodeId,
 ) -> bool {
     let title = strings.get(keys::GROUP_RECORD);
@@ -31,6 +34,10 @@ pub(super) fn panel(
         Popup::from_toggle_button_response(&input)
             .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
             .show(|ui| connections::module_inputs(ui, strings, model, uid));
+    });
+    group(ui, &strings.get(keys::GROUP_TAKES), |ui| {
+        let view = panels.take_views.entry(uid).or_default();
+        take_view::show(ui, strings, view, model, overviews, uid);
     });
     false
 }

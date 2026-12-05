@@ -8,9 +8,11 @@ pub(crate) mod chord_view;
 pub(crate) mod drum_grid;
 mod gestures;
 pub mod note_roll;
+pub(crate) mod overviews;
 pub(crate) mod piano_roll;
 mod scroll_bar;
 pub(crate) mod step_roll;
+pub(crate) mod take_view;
 pub(crate) mod track_view;
 
 use crate::dialogs::note_name;

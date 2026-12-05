@@ -1,5 +1,6 @@
 //! The rack: every track's panel in the song's order, stacked and scrolled vertically.
 
+use crate::editors::overviews::Overviews;
 use crate::file_dialog::Mode;
 use crate::panels::{self, Panels};
 use crate::strings::Strings;
@@ -45,6 +46,7 @@ pub(crate) fn show(
     strings: &Strings,
     rack: &mut Rack,
     selected: &mut Option<NodeId>,
+    overviews: &Overviews,
 ) -> Asked {
     let mut asked = Asked::default();
     let area = ui.max_rect();
@@ -67,7 +69,7 @@ pub(crate) fn show(
                     ui.set_width(ui.available_width());
                     let file = header(ui, model, strings, uid);
                     asked.preset_file = asked.preset_file.or(file.map(|mode| (uid, mode)));
-                    if panels::panel(ui, model, strings, &mut rack.panels, uid) {
+                    if panels::panel(ui, model, strings, &mut rack.panels, overviews, uid) {
                         asked.piano_roll = Some(uid);
                     }
                 });

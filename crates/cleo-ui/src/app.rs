@@ -1491,9 +1491,10 @@ impl eframe::App for App {
         );
         let mut asked = rack::Asked::default();
         let (rack, selected) = (&mut self.rack, &mut self.selected);
+        let overviews = &self.track_view.overviews;
         let label = strings.get(keys::RACK);
         side(ui, Panel::right("rack"), &mut state.rack, &label, |ui| {
-            asked = rack::show(ui, model, strings, rack, selected);
+            asked = rack::show(ui, model, strings, rack, selected, overviews);
         });
         if let Some((uid, mode)) = asked.preset_file {
             self.preset_file(frame, uid, mode);
