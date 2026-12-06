@@ -365,6 +365,13 @@ impl<N> Slot<N> {
             next: None,
         }
     }
+
+    /// Whether its key is held: the waiting note's, else the sounding one's.
+    pub(crate) fn held(&self) -> bool {
+        self.next
+            .as_ref()
+            .map_or(self.gate, |next| next.note.is_some() && next.gate)
+    }
 }
 
 /// What a voice does this sample.
@@ -397,14 +404,6 @@ impl VoicePolicy {
         let free = (slots.iter()).position(|slot| open(&slot) && !slot.sounding);
         let freed = (slots.iter())
             .position(|slot| slot.next.as_ref().is_some_and(|next| next.note.is_none()));
-        if let (None, Some(index)) = (free, freed) {
-            self.taken += 1;
-            let slot = &mut slots[index];
-            slot.taken = self.taken;
-            let next = slot.next.as_mut().expect("found by its next");
-            (next.note, next.gate) = (Some(note), true);
-            return;
-        }
         let oldest = |held: bool| {
             (slots.iter().enumerate())
                 .filter(|(_, slot)| open(slot) && slot.sounding && (slot.gate == held))
@@ -412,10 +411,45 @@ impl VoicePolicy {
                 .map(|(index, _)| index)
         };
         // Every voice is already taken at this instant: more notes at once than voices.
-        let Some(index) = free.or_else(|| oldest(false)).or_else(|| oldest(true)) else {
+        let Some(index) = free
+            .or(freed)
+            .or_else(|| oldest(false))
+            .or_else(|| oldest(true))
+        else {
             return;
         };
-        let stolen = free.is_none();
+        self.take(slots, index, note, free.or(freed).is_none());
+    }
+
+    /// The cyclic assignment: the note takes the first voice from `next` on whose key is not
+    /// held, at once and from where its sound stands; with every key held, the voice whose key
+    /// was taken first, its note fading out as `note_on`'s. `next` moves past the voice taken.
+    pub(crate) fn note_on_cyclic<N>(&mut self, slots: &mut [Slot<N>], next: &mut usize, note: N) {
+        let count = slots.len();
+        let free = (0..count)
+            .map(|offset| (*next + offset) % count)
+            .find(|&index| !slots[index].held());
+        let oldest = (slots.iter().enumerate())
+            .filter(|(_, slot)| slot.next.is_none())
+            .min_by_key(|(_, slot)| slot.taken)
+            .map(|(index, _)| index);
+        // Every voice is already taken at this instant: more notes at once than voices.
+        let Some(index) = free.or(oldest) else {
+            return;
+        };
+        *next = (index + 1) % count;
+        self.take(slots, index, note, free.is_none());
+    }
+
+    /// Gives the voice at `index` the note: a voice fading to silence keeps its fade; a stolen
+    /// voice's note fades out first, and the other notes of this instant wait with it.
+    fn take<N>(&mut self, slots: &mut [Slot<N>], index: usize, note: N, stolen: bool) {
+        self.taken += 1;
+        slots[index].taken = self.taken;
+        if let Some(next) = (slots[index].next.as_mut()).filter(|next| next.note.is_none()) {
+            (next.note, next.gate) = (Some(note), true);
+            return;
+        }
         let fading_now = (slots.iter()).any(|slot| {
             slot.next
                 .as_ref()
@@ -429,12 +463,14 @@ impl VoicePolicy {
                 }
             }
         }
-        self.taken += 1;
-        let slot = &mut slots[index];
-        slot.taken = self.taken;
-        slot.next = Some(Next {
+        let left = slots[index].next.as_ref().map_or(0, |next| next.wait);
+        slots[index].next = Some(Next {
             note: Some(note),
-            wait: if stolen || fading_now { self.fade } else { 0 },
+            wait: if stolen || fading_now {
+                self.fade
+            } else {
+                left
+            },
             gate: true,
         });
     }

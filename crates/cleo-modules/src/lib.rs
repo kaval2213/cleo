@@ -16,6 +16,7 @@ mod astolfo_waves;
 mod astolfo_presets;
 mod baiardo;
 mod brigliadoro;
+mod erminia;
 mod ferrau;
 mod fortuna;
 mod marfisa;
@@ -41,6 +42,7 @@ pub use astolfo::AstolfoState;
 pub use baiardo::{BaiardoKit, BaiardoState};
 pub use brigliadoro::{BrigliadoroKit, BrigliadoroState};
 pub use drum_line::Hits;
+pub use erminia::ErminiaState;
 pub use ferrau::{FerrauPattern, FerrauState};
 pub use fortuna::{
     ENTRIES as FORTUNA_ENTRIES, FortunaState, ScratchEntry, ScratchScore, pitch as fortuna_pitch,
@@ -135,6 +137,7 @@ pub static MODULE_TYPES: &[&ModuleType] = &[
     &memoria::MEMORIA,
     &ruscello::RUSCELLO,
     &fortuna::FORTUNA,
+    &erminia::ERMINIA,
     #[cfg(any(test, feature = "test-module"))]
     &probe::PROBE,
     #[cfg(any(test, feature = "test-module"))]
@@ -162,6 +165,7 @@ pub enum ModuleState {
     Memoria(memoria::MemoriaState),
     Ruscello(ruscello::RuscelloState),
     Fortuna(fortuna::FortunaState),
+    Erminia(erminia::ErminiaState),
     #[cfg(any(test, feature = "test-module"))]
     Probe(probe::ProbeState),
     #[cfg(any(test, feature = "test-module"))]
@@ -185,6 +189,7 @@ pub enum Pattern {
     Rabicano(drum_line::Hits<rabicano::RabicanoKit>),
     Scintilla(drum_line::Hits<scintilla::ScintillaKit>),
     Ruscello(ruscello::RuscelloPattern),
+    Erminia(note_block::NotePattern),
     #[cfg(any(test, feature = "test-module"))]
     Probe([Option<u8>; probe::STEPS]),
     #[cfg(any(test, feature = "test-module"))]
@@ -210,6 +215,7 @@ impl Pattern {
             Self::Baiardo(ref hits) => Some(hits),
             Self::Rabicano(ref hits) => Some(hits),
             Self::Scintilla(ref hits) => Some(hits),
+            Self::Erminia(ref pattern) => Some(pattern),
             Self::Ruscello(_) => None,
         }
     }
@@ -231,6 +237,7 @@ impl Pattern {
             Self::Baiardo(ref mut hits) => Some(hits),
             Self::Rabicano(ref mut hits) => Some(hits),
             Self::Scintilla(ref mut hits) => Some(hits),
+            Self::Erminia(ref mut pattern) => Some(pattern),
             Self::Ruscello(_) => None,
         }
     }
@@ -264,6 +271,7 @@ impl Pattern {
             | Self::Astolfo(_)
             | Self::Armida(_)
             | Self::Margutte(_)
+            | Self::Erminia(_)
             | Self::Ruscello(_) => None,
         }
     }
@@ -285,6 +293,7 @@ impl Pattern {
             | Self::Astolfo(_)
             | Self::Armida(_)
             | Self::Margutte(_)
+            | Self::Erminia(_)
             | Self::Ruscello(_) => None,
         }
     }
@@ -597,6 +606,7 @@ impl ModuleState {
             "memoria" => Some(Self::Memoria(memoria::MemoriaState::default())),
             "ruscello" => Some(Self::Ruscello(ruscello::RuscelloState::default())),
             "fortuna" => Some(Self::Fortuna(fortuna::FortunaState::default())),
+            "erminia" => Some(Self::Erminia(erminia::ErminiaState::default())),
             #[cfg(any(test, feature = "test-module"))]
             "probe" => Some(Self::Probe(probe::ProbeState::default())),
             #[cfg(any(test, feature = "test-module"))]
@@ -632,6 +642,7 @@ impl ModuleState {
             "memoria" => Some(Self::Memoria(Deserialize::deserialize(deserializer)?)),
             "ruscello" => Some(Self::Ruscello(Deserialize::deserialize(deserializer)?)),
             "fortuna" => Some(Self::Fortuna(Deserialize::deserialize(deserializer)?)),
+            "erminia" => Some(Self::Erminia(Deserialize::deserialize(deserializer)?)),
             #[cfg(any(test, feature = "test-module"))]
             "probe" => Some(Self::Probe(Deserialize::deserialize(deserializer)?)),
             #[cfg(any(test, feature = "test-module"))]
@@ -726,6 +737,7 @@ impl ModuleState {
             Self::Scintilla(_) => Some(Pattern::Scintilla(drum_line::Hits::default())),
             Self::Memoria(_) | Self::Fortuna(_) => None,
             Self::Ruscello(_) => Some(Pattern::Ruscello(ruscello::RuscelloPattern::default())),
+            Self::Erminia(_) => Some(Pattern::Erminia(note_block::NotePattern::default())),
             #[cfg(any(test, feature = "test-module"))]
             Self::Probe(_) => Some(Pattern::Probe([None; probe::STEPS])),
             #[cfg(any(test, feature = "test-module"))]
@@ -792,6 +804,7 @@ impl ModuleState {
             Self::Memoria(ref state) => state,
             Self::Ruscello(ref state) => state,
             Self::Fortuna(ref state) => state,
+            Self::Erminia(ref state) => state,
             #[cfg(any(test, feature = "test-module"))]
             Self::Probe(ref state) => state,
             #[cfg(any(test, feature = "test-module"))]
@@ -817,6 +830,7 @@ impl ModuleState {
             Self::Memoria(ref mut state) => state,
             Self::Ruscello(ref mut state) => state,
             Self::Fortuna(ref mut state) => state,
+            Self::Erminia(ref mut state) => state,
             #[cfg(any(test, feature = "test-module"))]
             Self::Probe(ref mut state) => state,
             #[cfg(any(test, feature = "test-module"))]

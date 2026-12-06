@@ -2,7 +2,7 @@
 //! rate and decimated, its output in volts under the line's decay envelope and gain; a line's
 //! older sound fading out by a raised cosine, a choke group's higher ranks faded, each line a
 //! voice group of its own, the lines summed unclipped. The machine's one noise generator feeds
-//! every line.
+//! every line. Also the synthesizers' circuit blocks that are no voice of their own.
 
 use crate::LineState;
 use crate::drum_line::{Choke, FADE_S, Front, Hits, Kit, Strike, decay_tau_s, fade_gain};
@@ -352,6 +352,73 @@ impl<K: Kit> Module for CircuitMachine<K> {
                 }
             }
         }
+    }
+}
+
+/// The attack's asymptote over the peak (the circuit descriptions' curve of the chip).
+const OVERSHOOT: f64 = 1.5;
+
+/// An `Ir3r01`'s factors a sample.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Ir3r01Rates {
+    attack: f64,
+    decay: f64,
+    release: f64,
+    sustain: f64,
+}
+
+impl Ir3r01Rates {
+    /// The attack `attack_s` from 0 to the peak, the decay and the release each `decay_s` and
+    /// `release_s` to −60 dB, the sustain `sustain` of the peak.
+    pub(crate) fn new(attack_s: f64, decay_s: f64, release_s: f64, sustain: f64, fs: f64) -> Self {
+        let to_peak = (OVERSHOOT / (OVERSHOOT - 1.0)).ln();
+        let to_60_db = 1000.0_f64.ln();
+        Self {
+            attack: time::one_pole_factor(attack_s / to_peak, fs),
+            decay: time::one_pole_factor(decay_s / to_60_db, fs),
+            release: time::one_pole_factor(release_s / to_60_db, fs),
+            sustain,
+        }
+    }
+}
+
+/// The IR3R01 envelope chip by its behaviour, as the service notes give no inside: the attack
+/// charges toward `OVERSHOOT` times the peak and ends at the peak, the decay falls toward the
+/// sustain and the release toward 0, each exponential; a gate's rise restarts the attack from
+/// where the level stands. A release ends at exactly 0 below `END_LEVEL`.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Ir3r01 {
+    level: f64,
+    attacking: bool,
+    held: bool,
+}
+
+impl Ir3r01 {
+    pub(crate) fn tick(&mut self, rates: &Ir3r01Rates, gate: bool) -> f64 {
+        if gate && !self.held {
+            self.attacking = true;
+        }
+        self.held = gate;
+        if gate && self.attacking {
+            self.level += (OVERSHOOT - self.level) * rates.attack;
+            if self.level >= 1.0 {
+                self.level = 1.0;
+                self.attacking = false;
+            }
+        } else if gate {
+            self.level += (rates.sustain - self.level) * rates.decay;
+        } else {
+            self.level -= self.level * rates.release;
+            if self.level < f64::from(END_LEVEL) {
+                self.level = 0.0;
+            }
+        }
+        self.level
+    }
+
+    /// The attack again from where the level stands, for a new note whose gate never fell.
+    pub(crate) const fn retrigger(&mut self) {
+        self.attacking = true;
     }
 }
 
