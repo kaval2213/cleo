@@ -276,9 +276,8 @@ mod tests {
         (MODULE_TYPES.iter()).filter(|t| !t.id.starts_with("probe"))
     }
 
-    /// Whether the panel shows the parameter at first: not Memoria's punch, nor Fortuna's
-    /// turntables, nor Armida's preset parameters, which have no control, nor her pad pages but
-    /// the first; a drum machine's of the rows its grid shows, Baiardo's of its pages' first
+    /// Whether the panel shows the parameter at first: not Memoria's punch, nor Armida's preset
+    /// parameters, which have no control, nor her pad pages but the first; a drum machine's of the rows its grid shows, Baiardo's of its pages' first
     /// lines.
     fn shown_at_first(module_type: &ModuleType, desc: &ParamDesc) -> bool {
         let module = ModuleState::new(module_type.id).unwrap();
@@ -290,10 +289,6 @@ mod tests {
                     .any(|page| page.1.start == line);
             }
             return (line as f32) < crate::editors::drum_grid::ROWS;
-        }
-        if module_type.id == "fortuna" {
-            // The records' sliders come with their gestures.
-            return !desc.id.ends_with("turntable");
         }
         if module_type.id == "memoria" {
             // The punch is drawn in the take view, not as controls.

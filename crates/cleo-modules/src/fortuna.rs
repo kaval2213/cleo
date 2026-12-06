@@ -157,6 +157,12 @@ pub(crate) static FORTUNA: ModuleType = ModuleType {
     indicators: &[
         IndicatorDesc { id: "left-turn" },
         IndicatorDesc { id: "right-turn" },
+        IndicatorDesc {
+            id: "left-position",
+        },
+        IndicatorDesc {
+            id: "right-position",
+        },
     ],
     uses_patterns: false,
     follows: false,
@@ -797,8 +803,10 @@ impl Module for Fortuna {
             block.outputs[0][frame] = left;
             block.outputs[1][frame] = right;
         }
-        for (indicator, deck) in block.indicators.iter_mut().zip(&self.decks) {
-            *indicator = (deck.x / TURN_S).rem_euclid(1.0) as f32;
+        for (index, deck) in self.decks.iter().enumerate() {
+            block.indicators[index] = (deck.x / TURN_S).rem_euclid(1.0) as f32;
+            block.indicators[DECKS + index] =
+                (deck.source()).map_or(0.0, |(fs, frames)| deck.x.rem_euclid(frames / fs) as f32);
         }
     }
 
@@ -983,7 +991,7 @@ mod tests {
                     transport,
                     &mut block_events,
                     &mut [],
-                    &mut [],
+                    &mut [0.0; FORTUNA.indicators.len()],
                 ));
                 out[0].extend(left);
                 out[1].extend(right);

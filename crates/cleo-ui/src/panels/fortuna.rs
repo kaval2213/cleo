@@ -5,10 +5,11 @@ use crate::keys;
 use crate::strings::Strings;
 use crate::theme;
 use crate::widgets::{self, Axis};
-use cleo_engine::NodeId;
+use cleo_engine::{Command, Control, NodeId, StripId};
 use cleo_model::Model;
-use cleo_modules::ModuleState;
-use egui::{Sense, Stroke, Ui, Vec2, vec2};
+use cleo_modules::{FortunaState, ModuleState};
+use egui::accesskit::Action;
+use egui::{PointerButton, Response, Sense, Stroke, Ui, Vec2, WidgetInfo, vec2};
 use std::f32::consts::TAU;
 
 const PITCH_LENGTH: f32 = 96.0;
@@ -16,6 +17,18 @@ const CROSSFADER_LENGTH: f32 = 128.0;
 const RECORD: f32 = 72.0;
 /// The record's label in the middle, a share of its radius.
 const LABEL: f32 = 0.33;
+/// Points dragged up a turn of the record.
+const POINTS_A_TURN: f64 = 500.0;
+/// The crossfader's move a point dragged right on a record.
+const CROSSFADER_A_POINT: f32 = 0.01;
+
+/// The hand on a record between frames: the points dragged since the press and the
+/// crossfader's value at it.
+#[derive(Clone, Copy)]
+struct Grab {
+    moved: Vec2,
+    crossfader: f32,
+}
 
 pub(super) fn panel(
     ui: &mut Ui,
@@ -66,11 +79,11 @@ fn deck(
         };
         if deck == 0 {
             pitch(ui, model);
-            record(ui, model, uid, prefix, deck);
+            record(ui, model, strings, uid, &title, prefix, deck);
             controls(ui, model, panels);
         } else {
             controls(ui, model, panels);
-            record(ui, model, uid, prefix, deck);
+            record(ui, model, strings, uid, &title, prefix, deck);
             pitch(ui, model);
         }
     });
@@ -109,13 +122,115 @@ fn sample_name(
     }
 }
 
-/// The platter, and the record turned by the deck's position with a mark at its rim; an empty
-/// platter without a sample.
-fn record(ui: &mut Ui, model: &Model, uid: NodeId, prefix: &str, deck: usize) {
-    let (rect, _) = ui.allocate_exact_size(Vec2::splat(RECORD), Sense::hover());
-    if !ui.is_rect_visible(rect) {
-        return;
+/// The deck's record: a press grabs it, a drag up turns it and right moves the crossfader, the
+/// release lets go of both; Mod+click learns its turntable. To AccessKit a slider of the deck's
+/// position in seconds, a step a point of a drag.
+fn record(
+    ui: &mut Ui,
+    model: &mut Model,
+    strings: &Strings,
+    uid: NodeId,
+    title: &str,
+    prefix: &str,
+    deck: usize,
+) {
+    let turntable = param(model, uid, &format!("{prefix}-turntable"), title);
+    let learning = widgets::learning(ui);
+    let (_, response) = ui.allocate_exact_size(Vec2::splat(RECORD), Sense::click_and_drag());
+    let held = hand(ui, model, &response, uid, deck, learning);
+    let steps = ui.input(|input| {
+        input.num_accesskit_action_requests(response.id, Action::Increment) as f64
+            - input.num_accesskit_action_requests(response.id, Action::Decrement) as f64
+    });
+    if steps != 0.0 {
+        // A turn by the hand that lets go at once.
+        for turns in [Some(steps / POINTS_A_TURN), None] {
+            let edit = FortunaState::hand(deck, turns);
+            model.remote().send(Command::Edit { node: uid, edit });
+        }
     }
+    let position = indicator(model, uid, &format!("{prefix}-position"));
+    let label = widgets::param_label(model, strings, turntable);
+    response.widget_info(|| WidgetInfo::slider(true, f64::from(position), &label));
+    ui.ctx().accesskit_node_builder(response.id, |node| {
+        node.add_action(Action::Increment);
+        node.add_action(Action::Decrement);
+    });
+    widgets::learn_popup(ui, model, strings, &response, turntable, learning);
+    if ui.is_rect_visible(response.rect) {
+        draw(ui, model, &response, uid, prefix, deck, held);
+    }
+}
+
+/// The press holds the turntable and the crossfader and grabs the record, the drag moves
+/// both from where they were, the release lets go of what the press took; whether the hand
+/// holds the record.
+fn hand(
+    ui: &Ui,
+    model: &mut Model,
+    response: &Response,
+    uid: NodeId,
+    deck: usize,
+    learning: bool,
+) -> bool {
+    let id = response.id;
+    let strip = StripId::Node(uid);
+    let turntable = Control::Param((FortunaState::TURNTABLE + deck) as u16);
+    let crossfader = Control::Param(FortunaState::CROSSFADER as u16);
+    let pressed = response.is_pointer_button_down_on()
+        && ui.input(|input| input.pointer.button_down(PointerButton::Primary));
+    let mut grab: Option<Grab> = ui.data(|data| data.get_temp(id)).flatten();
+    let mut turns = None;
+    match grab {
+        None if pressed && !learning => {
+            model.touch(strip, turntable, true);
+            model.touch(strip, crossfader, true);
+            let at = model.song().track(uid).module.params()[FortunaState::CROSSFADER];
+            grab = Some(Grab {
+                moved: Vec2::ZERO,
+                crossfader: at,
+            });
+            turns = Some(Some(0.0));
+        }
+        Some(_) if !pressed => {
+            model.touch(strip, turntable, false);
+            model.touch(strip, crossfader, false);
+            grab = None;
+            turns = Some(None);
+        }
+        _ => {}
+    }
+    if let Some(grab) = &mut grab {
+        let delta = ui.input(|input| input.pointer.delta());
+        grab.moved += delta;
+        if delta.y != 0.0 {
+            turns = Some(Some(f64::from(-grab.moved.y) / POINTS_A_TURN));
+        }
+        if delta.x != 0.0 {
+            let value = grab.crossfader + CROSSFADER_A_POINT * grab.moved.x;
+            model.set_param(uid, FortunaState::CROSSFADER, value);
+        }
+    }
+    if let Some(turns) = turns {
+        let edit = FortunaState::hand(deck, turns);
+        model.remote().send(Command::Edit { node: uid, edit });
+    }
+    ui.data_mut(|data| data.insert_temp(id, grab));
+    grab.is_some()
+}
+
+/// The platter, and the record turned by the deck's position with a mark at its rim, the
+/// hand's grip at its edge while held; an empty platter without a sample.
+fn draw(
+    ui: &Ui,
+    model: &Model,
+    response: &Response,
+    uid: NodeId,
+    prefix: &str,
+    deck: usize,
+    held: bool,
+) {
+    let rect = response.rect;
     let painter = ui.painter();
     let (centre, radius) = (rect.center(), RECORD / 2.0);
     let visuals = ui.visuals();
@@ -137,6 +252,10 @@ fn record(ui: &mut Ui, model: &Model, uid: NodeId, prefix: &str, deck: usize) {
         centre + along * (radius - 2.0),
     ];
     painter.line_segment(mark, Stroke::new(2.0, accent));
+    if held {
+        let grip = Stroke::new(2.0, visuals.widgets.active.fg_stroke.color);
+        painter.circle_stroke(centre, radius - 1.0, grip);
+    }
 }
 
 #[cfg(test)]
@@ -144,7 +263,7 @@ mod tests {
     use crate::App;
     use crate::app::tests::{model, process};
     use crate::state::UiState;
-    use cleo_engine::{Engine, NodeId};
+    use cleo_engine::{Control, Engine, NodeId};
     use cleo_model::FilePreferences;
     use cleo_modules::{FortunaState, ModuleState};
     use egui::{Event, Modifiers, PointerButton, Pos2, Role, vec2};
@@ -238,6 +357,46 @@ mod tests {
         harness.run();
         assert_eq!(crossfader(&mut harness, uid), 0.5, "Mod+click");
         harness.get_by_label("Learn");
+    }
+
+    fn record(deck: &str) -> String {
+        format!("Decks · {deck} deck · {deck} turntable")
+    }
+
+    #[test]
+    fn learn_names_the_three_controls() {
+        let mut engine = None;
+        let (mut harness, uid) = harness(&mut engine);
+        harness.get_by_role_and_label(Role::Slider, CROSSFADER);
+        for (deck, name) in [(0, "Left"), (1, "Right")] {
+            (harness.get_by_role_and_label(Role::Slider, &record(name)))
+                .click_modifiers(Modifiers::COMMAND);
+            harness.run();
+            harness.get_by_label("On").click();
+            harness.run();
+            harness.key_press(egui::Key::Escape);
+            harness.run();
+            let learned = &harness.state_mut().model_mut().song().track(uid).learned;
+            let control = Control::Param((FortunaState::TURNTABLE + deck) as u16);
+            assert_eq!(learned.last().map(|l| l.control), Some(control), "{name}");
+        }
+    }
+
+    #[test]
+    fn release_lets_go_only_of_its_press() {
+        let mut engine = None;
+        let (mut harness, uid) = harness(&mut engine);
+        let centre = (harness.get_by_role_and_label(Role::Slider, &record("Left")))
+            .rect()
+            .center();
+        drag(&mut harness, centre, Modifiers::NONE);
+        let moved = crossfader(&mut harness, uid);
+        assert!((moved - 0.6).abs() < 1e-6, "the drag's right part: {moved}");
+        let motor = (harness.get_by_label("Decks · Left deck · Motor"))
+            .rect()
+            .center();
+        drag(&mut harness, motor, Modifiers::NONE);
+        assert_eq!(crossfader(&mut harness, uid), moved);
     }
 
     #[test]

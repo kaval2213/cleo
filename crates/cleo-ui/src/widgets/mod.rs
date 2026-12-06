@@ -155,18 +155,10 @@ pub(crate) struct Rules<'m> {
 
 impl<'m> Rules<'m> {
     pub(crate) fn new(ui: &mut Ui, model: &Model, strings: &'m Strings, param: Param<'m>) -> Self {
-        let Param {
-            strip,
-            control,
-            group,
-        } = param;
+        let Param { strip, control, .. } = param;
         let id = ui.make_persistent_id(salt(param));
         let desc = strip::desc_of(model.song(), strip, control);
-        let track = match strip {
-            StripId::Master => strings.get(keys::MASTER),
-            StripId::Node(uid) => model.song().track(uid).name.clone(),
-        };
-        let label = label(strings, &track, group, desc);
+        let label = param_label(model, strings, param);
         let now = ui.input(|input| input.time);
         let mut gesture: Gesture = ui.data(|data| data.get_temp(id)).unwrap_or_default();
         let published = strip::published(model, strip, control);
@@ -529,11 +521,8 @@ fn marks(ui: &Ui, model: &mut Model, rules: &[&Rules<'_>], response: Response) -
     if rules.iter().any(|rules| rules.learning) && response.clicked() {
         learn::open_on(ui.ctx(), model, response.id, strip, &learnable);
     }
+    learn_outline(ui, &response);
     let accent = theme::palette(ui).accent;
-    if learn::is_open_on(ui.ctx(), response.id) {
-        let outline = Stroke::new(2.0, accent);
-        (ui.painter()).rect_stroke(response.rect.expand(2.0), 2.0, outline, StrokeKind::Outside);
-    }
     let texts: Vec<String> = (rules.iter())
         .map(|rules| value_text(strings, rules.desc, rules.value))
         .collect();
@@ -555,6 +544,57 @@ fn marks(ui: &Ui, model: &mut Model, rules: &[&Rules<'_>], response: Response) -
         ui.painter().circle_filled(corner, DOT, accent);
     }
     response.on_hover_text(lines.join("\n"))
+}
+
+fn learn_outline(ui: &Ui, response: &Response) {
+    if learn::is_open_on(ui.ctx(), response.id) {
+        let outline = Stroke::new(2.0, theme::palette(ui).accent);
+        (ui.painter()).rect_stroke(response.rect.expand(2.0), 2.0, outline, StrokeKind::Outside);
+    }
+}
+
+/// A press or a click this pass opens the learn popup rather than acting; for a widget of a
+/// panel's own, read before it acts.
+pub(crate) fn learning(ui: &Ui) -> bool {
+    learn::takes_clicks(ui)
+}
+
+/// The learn popup of a panel's own widget for the learnable `param`: a click while
+/// `learning` opens it on `response`, outlined while open.
+pub(crate) fn learn_popup(
+    ui: &Ui,
+    model: &mut Model,
+    strings: &Strings,
+    response: &Response,
+    param: Param<'_>,
+    learning: bool,
+) {
+    let controls = [param.control];
+    let desc = strip::desc_of(model.song(), param.strip, param.control);
+    let names = [strings.get(desc.name)];
+    learn::popup(
+        ui.ctx(),
+        model,
+        strings,
+        response,
+        param.strip,
+        &controls,
+        &names,
+    );
+    if learning && response.clicked() {
+        learn::open_on(ui.ctx(), model, response.id, param.strip, &controls);
+    }
+    learn_outline(ui, response);
+}
+
+/// `<module> · <group> · <control>` of `param`.
+pub(crate) fn param_label(model: &Model, strings: &Strings, param: Param<'_>) -> String {
+    let desc = strip::desc_of(model.song(), param.strip, param.control);
+    let track = match param.strip {
+        StripId::Master => strings.get(keys::MASTER),
+        StripId::Node(uid) => model.song().track(uid).name.clone(),
+    };
+    label(strings, &track, param.group, desc)
 }
 
 /// "CC 74 on any channel", for a tooltip.
