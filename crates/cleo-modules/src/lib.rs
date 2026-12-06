@@ -42,7 +42,9 @@ pub use baiardo::{BaiardoKit, BaiardoState};
 pub use brigliadoro::{BrigliadoroKit, BrigliadoroState};
 pub use drum_line::Hits;
 pub use ferrau::{FerrauPattern, FerrauState};
-pub use fortuna::{ENTRIES as FORTUNA_ENTRIES, FortunaState, ScratchScore, pitch as fortuna_pitch};
+pub use fortuna::{
+    ENTRIES as FORTUNA_ENTRIES, FortunaState, ScratchEntry, ScratchScore, pitch as fortuna_pitch,
+};
 pub use marfisa::{MarfisaKit, MarfisaState};
 pub use margutte::{MarguttePattern, MargutteState, Step as MargutteStep};
 pub use memoria::{

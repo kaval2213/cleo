@@ -9,6 +9,7 @@ use cleo_module::{
     Block, EventKind, Kind, Module, ModuleType, ParamDesc, SampleData, SampleSettings, Samples,
     Setup, Steps, Transport, Unit,
 };
+use rtrb::{Consumer, Producer, RingBuffer};
 use serde::{Deserialize, Deserializer, Serialize};
 use std::any::Any;
 use std::collections::BTreeMap;
@@ -38,6 +39,8 @@ const REST: f64 = 40.0;
 /// The read's kernel stretches with the record's speed up to this many source frames a sample.
 const MAX_STRETCH: f64 = 4.0;
 const MAX_TAPS: usize = 128;
+/// Recorded entries on their way to the song: 51 s at 300 BPM.
+const SCRATCH_QUEUE: usize = 16384;
 
 /// `t` 0–1 of the pitch slider as the factor of the record's speed.
 pub fn pitch(t: f32) -> f64 {
@@ -223,6 +226,39 @@ impl FortunaState {
         Box::new(Hand { deck, turns })
     }
 
+    pub fn score(&self) -> &ScratchScore {
+        &self.score
+    }
+
+    /// The module's edit carrying the queue its recorded entries leave by, and the model's end
+    /// of it; every slot written once, so the audio thread does not map fresh pages.
+    pub fn scratch_queue() -> (Box<dyn Any + Send>, Consumer<ScratchEntry>) {
+        let (mut entries, mut queue) = RingBuffer::new(SCRATCH_QUEUE);
+        let any = ScratchEntry {
+            entry: 0,
+            values: [f64::NAN; 3],
+        };
+        while entries.push(any).is_ok() {}
+        while queue.pop().is_ok() {}
+        (Box::new(Some(entries)), queue)
+    }
+
+    /// Writes an entry the module recorded.
+    pub fn record(&mut self, recorded: ScratchEntry) {
+        let bar = (recorded.entry / ENTRIES as u32) as u16;
+        let index = recorded.entry as usize % ENTRIES;
+        let lanes = [
+            &mut self.score.left,
+            &mut self.score.right,
+            &mut self.score.crossfader,
+        ];
+        for (lane, value) in lanes.into_iter().zip(recorded.values) {
+            if !value.is_nan() {
+                lane.entry(bar).or_insert_with(|| vec![-1.0; ENTRIES])[index] = value;
+            }
+        }
+    }
+
     fn flat_score(&self) -> Vec<[f64; 3]> {
         let mut flat = vec![[f64::NAN; 3]; usize::from(BARS) * ENTRIES];
         let lanes = [&self.score.left, &self.score.right, &self.score.crossfader];
@@ -291,6 +327,14 @@ impl State for FortunaState {
             .contains(&Some(id))
             .then(|| Box::new(SettingsEdit { id, settings }) as Box<dyn Any + Send>)
     }
+}
+
+/// A recorded entry of the scratch score: the left and right positions in frames and the
+/// crossfader, NaN where empty.
+#[derive(Clone, Copy, Debug)]
+pub struct ScratchEntry {
+    entry: u32,
+    values: [f64; 3],
 }
 
 /// A sample's data in for each deck playing it, the old data back out in the same box.
@@ -468,6 +512,8 @@ struct Fortuna {
     last: Option<u32>,
     /// The current entry.
     entry: Option<usize>,
+    /// Where recorded entries leave for the song.
+    recorded: Option<Producer<ScratchEntry>>,
 }
 
 impl Fortuna {
@@ -514,6 +560,7 @@ impl Fortuna {
             position: None,
             last: None,
             entry: None,
+            recorded: None,
         }
     }
 
@@ -598,15 +645,25 @@ impl Fortuna {
             return;
         };
         if recording {
+            let mut written = self.crossfader_moved;
             for (deck, value) in self.decks.iter().zip(values.iter_mut()) {
                 if (deck.hand.is_some() || deck.cc.is_some())
                     && let Some((source_fs, frames)) = deck.source()
                 {
                     *value = (deck.p * source_fs).rem_euclid(frames);
+                    written = true;
                 }
             }
             if self.crossfader_moved {
                 values[2] = f64::from(self.angle_target / FRAC_PI_2);
+            }
+            if written && let Some(recorded) = &mut self.recorded {
+                // shortcut: a full queue (the UI stalled for its length) loses the entries from
+                // the song, the module still replaying them; tell the user if it happens.
+                let _ = recorded.push(ScratchEntry {
+                    entry: entry as u32,
+                    values: *values,
+                });
             }
         }
         self.crossfader_moved = false;
@@ -746,6 +803,8 @@ impl Module for Fortuna {
                     deck.settings = *settings;
                 }
             }
+        } else if let Some(recorded) = edit.downcast_mut::<Option<Producer<ScratchEntry>>>() {
+            std::mem::swap(recorded, &mut self.recorded);
         } else if let Some(&Hand { deck, turns }) = edit.downcast_ref()
             && let Some(deck) = self.decks.get_mut(deck)
         {

@@ -15,9 +15,10 @@ use cleo_engine::{
 };
 use cleo_module::{Depth, Midi, SampleData, Samples, Setup};
 use cleo_modules::{
-    LineState, MemoriaEntry, MemoriaState, ModuleState, PATTERNS, Pattern, RUSCELLO_ROWS,
-    RUSCELLO_STEPS, RuscelloCell, RuscelloState, TAKE_BLOCK, Takes,
+    FortunaState, LineState, MemoriaEntry, MemoriaState, ModuleState, PATTERNS, Pattern,
+    RUSCELLO_ROWS, RUSCELLO_STEPS, RuscelloCell, RuscelloState, ScratchEntry, TAKE_BLOCK, Takes,
 };
+use rtrb::Consumer;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ops::{Range, RangeInclusive};
 use std::path::{Path, PathBuf};
@@ -57,6 +58,8 @@ pub struct Model {
     writers: Vec<JoinHandle<()>>,
     /// The takes under way by their Memoria.
     recordings: HashMap<NodeId, Take>,
+    /// Each Fortuna's queue of the scratch entries it records.
+    scratch: Vec<(NodeId, Consumer<ScratchEntry>)>,
 }
 
 /// A Memoria's take while it records, as far as its writer has sent it.
@@ -116,32 +119,44 @@ impl Model {
     /// New's is `Song::new`'s.
     pub fn new(song: Song, setup: EngineSetup) -> (Self, Engine) {
         let (engine, remote) = Self::build(&song, setup);
-        (
-            Self {
-                song,
-                remote,
-                setup,
-                held: Vec::new(),
-                history: History::default(),
-                saved_place: None,
-                edits: 0,
-                saved_edits: 0,
-                file: None,
-                save_mode: None,
-                clear_new_patterns: false,
-                clipboard: None,
-                owner: None,
-                inputs: Vec::new(),
-                armed: Vec::new(),
-                static_target: None,
-                resources: None,
-                requested: BTreeSet::new(),
-                takes: mpsc::channel(),
-                writers: Vec::new(),
-                recordings: HashMap::new(),
-            },
-            engine,
-        )
+        let mut model = Self {
+            song,
+            remote,
+            setup,
+            held: Vec::new(),
+            history: History::default(),
+            saved_place: None,
+            edits: 0,
+            saved_edits: 0,
+            file: None,
+            save_mode: None,
+            clear_new_patterns: false,
+            clipboard: None,
+            owner: None,
+            inputs: Vec::new(),
+            armed: Vec::new(),
+            static_target: None,
+            resources: None,
+            requested: BTreeSet::new(),
+            takes: mpsc::channel(),
+            writers: Vec::new(),
+            recordings: HashMap::new(),
+            scratch: Vec::new(),
+        };
+        let fortunas: Vec<NodeId> = (model.song.tracks.iter())
+            .filter(|track| matches!(track.module, ModuleState::Fortuna(_)))
+            .map(|track| track.uid)
+            .collect();
+        for uid in fortunas {
+            model.give_scratch_queue(uid);
+        }
+        (model, engine)
+    }
+
+    fn give_scratch_queue(&mut self, uid: NodeId) {
+        let (edit, queue) = FortunaState::scratch_queue();
+        self.remote.send(Command::Edit { node: uid, edit });
+        self.scratch.push((uid, queue));
     }
 
     /// The engine of `song`, for live play and export alike. Learned controls wait for
@@ -513,6 +528,9 @@ impl Model {
         send_track(&mut self.remote, &self.song, track);
         self.edits += 1;
         let has_patterns = track.module.pattern(0).is_some();
+        if matches!(track.module, ModuleState::Fortuna(_)) {
+            self.give_scratch_queue(uid);
+        }
         self.send_mutes();
         if self.clear_new_patterns && has_patterns {
             self.clear_all_patterns(uid);
@@ -702,6 +720,7 @@ impl Model {
             self.owner = None;
         }
         self.armed.retain(|&armed| armed != uid);
+        self.scratch.retain(|(node, _)| *node != uid);
         self.song.remove(uid);
         self.remote.send(Command::Remove(uid));
         self.send_mutes();
@@ -1299,9 +1318,10 @@ impl Model {
 
     /// Each frame: a Memoria's take under way grows by what its writer sent; a finished take
     /// becomes a song sample named after its track, placed in its score from the sixteenth it
-    /// started at, and Rec goes off; not an undo step. Returns the tracks whose take ran out of
-    /// pool, for the message.
+    /// started at, and Rec goes off; a Fortuna's recorded scratch entries go into its score;
+    /// not an undo step. Returns the tracks whose take ran out of pool, for the message.
     pub fn drain_takes(&mut self) -> Vec<NodeId> {
+        self.drain_scratch();
         // A writer sends before it finishes, so the takes of those dropped here are queued.
         self.writers.retain(|writer| !writer.is_finished());
         let mut ran_out = Vec::new();
@@ -1355,6 +1375,20 @@ impl Model {
             }
         }
         ran_out
+    }
+
+    fn drain_scratch(&mut self) {
+        let mut recorded = false;
+        for (uid, queue) in &mut self.scratch {
+            let ModuleState::Fortuna(state) = &mut self.song.track_mut(*uid).module else {
+                unreachable!("only Fortuna records scratch entries");
+            };
+            while let Ok(entry) = queue.pop() {
+                state.record(entry);
+                recorded = true;
+            }
+        }
+        self.edits += u64::from(recorded);
     }
 
     /// Sends Memoria `uid` its takes and score.
@@ -4195,6 +4229,52 @@ mod tests {
         assert_eq!(
             *opened.samples[&id].data, recorded,
             "the saved WAV is float"
+        );
+    }
+
+    #[test]
+    fn recorded_scratch_is_kept_by_the_song() {
+        let mut song = Song::new(120);
+        // A ramp: the output tells where the record stands.
+        let ramp: Vec<f32> = (0..8000).map(|i| i as f32 / 8000.0).collect();
+        let planes = Samples::F32([ramp.into()].into());
+        let id = song.create_sample("Ramp", SampleData::new(FS, Depth::Float, planes));
+        let state = ron::from_str(&format!("(decks: (Some({id}), None))")).unwrap();
+        let uid = song.add(ModuleState::Fortuna(state), "Fortuna");
+        let (mut model, mut engine) = Model::new(song, setup());
+        model.set_param(uid, FortunaState::MOTOR, 0.0);
+        let edit = FortunaState::hand(0, Some(0.25));
+        model.remote().send(Command::Edit { node: uid, edit });
+        record(&mut model);
+        run(&mut model, &mut engine, BAR);
+        model.remote().send(Command::Stop);
+        run(&mut model, &mut engine, RENDER_BLOCK);
+        model.drain_takes();
+        assert!(model.modified());
+        let module = model.song().track(uid).module.clone();
+        let ModuleState::Fortuna(state) = &module else {
+            unreachable!("the track is Fortuna's");
+        };
+        let held = state.score().left[&0][0];
+        assert!(held > 0.0, "the hand turned the record");
+        assert_eq!(
+            state.score().left[&0],
+            vec![held; cleo_modules::FORTUNA_ENTRIES],
+            "every entry of the bar the hand held"
+        );
+        let dir = TempDir::new();
+        let path = dir.0.join("song.cleo");
+        crate::save_song(&path, &mut model.song().clone(), SaveMode::Include).unwrap();
+        let (opened, _) = crate::open_song(&path).unwrap();
+        assert_eq!(opened.track(uid).module, module);
+        let left = played(opened, StripId::Node(uid));
+        // By bar 0's end the record has come to the held position; the centred pan and
+        // crossfader each give 1/√2.
+        let expected = (held / 8000.0) as f32 * volume_gain(100) * 0.5;
+        assert!(
+            (left[BAR - 1] - expected).abs() < 1e-3,
+            "{} against {expected}",
+            left[BAR - 1]
         );
     }
 
