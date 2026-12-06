@@ -7,6 +7,7 @@ mod astolfo;
 mod baiardo;
 mod brigliadoro;
 mod ferrau;
+mod fortuna;
 mod marfisa;
 mod margutte;
 mod memoria;
@@ -97,6 +98,7 @@ pub(crate) fn panel(
             "scintilla" => &scintilla::panel,
             "memoria" => &memoria,
             "ruscello" => &ruscello::panel,
+            "fortuna" => &fortuna::panel,
             _ => return false,
         };
     // Its own scope, so that the editors' ids differ between two modules' panels.
@@ -271,13 +273,13 @@ mod tests {
 
     /// The types whose panel is drawn: not the test modules.
     fn with_panels() -> impl Iterator<Item = &'static &'static ModuleType> {
-        // Fortuna's panel comes with its records.
-        (MODULE_TYPES.iter()).filter(|t| !t.id.starts_with("probe") && (t.id != "fortuna"))
+        (MODULE_TYPES.iter()).filter(|t| !t.id.starts_with("probe"))
     }
 
-    /// Whether the panel shows the parameter at first: not Memoria's punch, nor Armida's preset
-    /// parameters, which have no control, nor her pad pages but the first; a drum machine's of
-    /// the rows its grid shows, Baiardo's of its pages' first lines.
+    /// Whether the panel shows the parameter at first: not Memoria's punch, nor Fortuna's
+    /// turntables, nor Armida's preset parameters, which have no control, nor her pad pages but
+    /// the first; a drum machine's of the rows its grid shows, Baiardo's of its pages' first
+    /// lines.
     fn shown_at_first(module_type: &ModuleType, desc: &ParamDesc) -> bool {
         let module = ModuleState::new(module_type.id).unwrap();
         let index = (module_type.params.iter()).position(|d| d.id == desc.id);
@@ -288,6 +290,10 @@ mod tests {
                     .any(|page| page.1.start == line);
             }
             return (line as f32) < crate::editors::drum_grid::ROWS;
+        }
+        if module_type.id == "fortuna" {
+            // The records' sliders come with their gestures.
+            return !desc.id.ends_with("turntable");
         }
         if module_type.id == "memoria" {
             // The punch is drawn in the take view, not as controls.
@@ -343,6 +349,13 @@ mod tests {
         let index = (module_type.params.iter()).position(|d| d.id == desc.id);
         let line = (index.and_then(|index| module.param_line(index)))
             .map(|line| strings.get(module.lines()[line].name));
+        // Fortuna's decks name their controls alike.
+        let deck = match (module_type.id, desc.id.split('-').next()) {
+            ("fortuna", Some("left")) => Some(strings.get(crate::keys::FORTUNA_LEFT_DECK)),
+            ("fortuna", Some("right")) => Some(strings.get(crate::keys::FORTUNA_RIGHT_DECK)),
+            _ => None,
+        };
+        let line = line.or(deck);
         let named = |label: &str| {
             label.starts_with(&format!("{} · ", module_type.id))
                 && label.ends_with(&format!(" · {control}"))

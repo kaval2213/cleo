@@ -4279,6 +4279,34 @@ mod tests {
     }
 
     #[test]
+    fn song_keeps_motors_and_crossfader() {
+        let mut song = Song::new(120);
+        let uid = song.add(ModuleState::new("fortuna").unwrap(), "Fortuna");
+        let (mut model, _engine) = Model::new(song, setup());
+        model.set_param(uid, FortunaState::MOTOR, 0.0);
+        model.set_param(uid, FortunaState::CROSSFADER, 0.3);
+        let dir = TempDir::new();
+        let path = dir.0.join("song.cleo");
+        crate::save_song(&path, &mut model.song().clone(), SaveMode::Include).unwrap();
+        let (opened, _) = crate::open_song(&path).unwrap();
+        let (mut loaded, mut engine) = Model::new(opened, setup());
+        run(&mut loaded, &mut engine, RENDER_BLOCK);
+        let values = loaded.values(StripId::Node(uid)).unwrap();
+        for (index, value) in [
+            (FortunaState::MOTOR, 0.0),
+            (FortunaState::MOTOR + 1, 1.0),
+            (FortunaState::CROSSFADER, 0.3),
+        ] {
+            assert_eq!(
+                loaded.song().track(uid).module.params()[index],
+                value,
+                "{index}"
+            );
+            assert_eq!(values.param(index), value, "the engine has {index}");
+        }
+    }
+
+    #[test]
     fn steps_sample_joins_the_takes_parts_and_silence() {
         let mut song = Song::new(120);
         let uid = song.add(ModuleState::new("memoria").unwrap(), "Voice");

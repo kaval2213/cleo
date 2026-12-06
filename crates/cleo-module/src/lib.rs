@@ -109,6 +109,8 @@ pub enum Unit {
     Q,
     /// −100 fully left to +100 fully right.
     Pan,
+    /// A count of bars, 0 off.
+    Bars,
 }
 
 #[derive(Debug)]

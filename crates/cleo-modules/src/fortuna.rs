@@ -6,8 +6,8 @@ use crate::State;
 use crate::memoria::stereo;
 use cleo_dsp::{Interpolator, Kernel, Smoother, fixed_point};
 use cleo_module::{
-    Block, EventKind, Kind, Module, ModuleType, ParamDesc, SampleData, SampleSettings, Samples,
-    Setup, Steps, Transport, Unit,
+    Block, EventKind, IndicatorDesc, Kind, Module, ModuleType, ParamDesc, SampleData,
+    SampleSettings, Samples, Setup, Steps, Transport, Unit,
 };
 use rtrb::{Consumer, Producer, RingBuffer};
 use serde::{Deserialize, Deserializer, Serialize};
@@ -95,6 +95,7 @@ const LEFT_LOOP_BARS: ParamDesc = ParamDesc {
     max: 16.0,
     default: 0.0,
     steps: Steps::Count(17),
+    unit: Some(Unit::Bars),
     ..LEFT_MOTOR
 };
 
@@ -153,7 +154,10 @@ pub(crate) static FORTUNA: ModuleType = ModuleType {
     kind: Kind::Instrument,
     inputs: 0,
     params: &PARAMS,
-    indicators: &[],
+    indicators: &[
+        IndicatorDesc { id: "left-turn" },
+        IndicatorDesc { id: "right-turn" },
+    ],
     uses_patterns: false,
     follows: false,
     sequences: false,
@@ -224,6 +228,11 @@ impl FortunaState {
     /// from where the hand grabbed it, `None` lets go.
     pub fn hand(deck: usize, turns: Option<f64>) -> Box<dyn Any + Send> {
         Box::new(Hand { deck, turns })
+    }
+
+    /// Each deck's song sample.
+    pub fn decks(&self) -> [Option<u32>; DECKS] {
+        self.decks
     }
 
     pub fn score(&self) -> &ScratchScore {
@@ -787,6 +796,9 @@ impl Module for Fortuna {
             let (left, right) = self.tick(speed, transport.tempo_bpm, transport.recording);
             block.outputs[0][frame] = left;
             block.outputs[1][frame] = right;
+        }
+        for (indicator, deck) in block.indicators.iter_mut().zip(&self.decks) {
+            *indicator = (deck.x / TURN_S).rem_euclid(1.0) as f32;
         }
     }
 

@@ -122,6 +122,11 @@ group-record = Record
 group-takes = Takes
 switch-off = Off
 switch-on = On
+value-bars = { $count ->
+    [0] Off
+    [one] 1 bar
+   *[other] { $count } bars
+}
 pad-mix = Mix
 pad-tune-2 = Tune 2
 pad-envelope = Envelope
@@ -933,15 +938,19 @@ module-ruscello-tooltip = A sample sequencer of four rows: each cell plays a sam
 
 module-fortuna = Fortuna
 module-fortuna-tooltip = Two turntables and a crossfader: each record turns at the song's tempo and scratches under the hand
-fortuna-left-pitch = Left pitch
-fortuna-right-pitch = Right pitch
-fortuna-left-motor = Left motor
-fortuna-right-motor = Right motor
-fortuna-left-loop-bars = Left loop bars
-fortuna-right-loop-bars = Right loop bars
+fortuna-left-pitch = Pitch
+fortuna-right-pitch = Pitch
+fortuna-left-motor = Motor
+fortuna-right-motor = Motor
+fortuna-left-loop-bars = Loop bars
+fortuna-right-loop-bars = Loop bars
 fortuna-crossfader = Crossfader
 fortuna-left-turntable = Left turntable
 fortuna-right-turntable = Right turntable
+fortuna-left-deck = Left deck
+fortuna-mixer = Mixer
+fortuna-right-deck = Right deck
+fortuna-no-sample = No sample
 
 ## Modules for the tests
 

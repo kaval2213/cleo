@@ -687,6 +687,7 @@ pub(crate) fn value_text(strings: &Strings, desc: &ParamDesc, value: f32) -> Str
             share if value < 0.0 => format!("L {share} %"),
             share => format!("R {share} %"),
         },
+        Some(Unit::Bars) => strings.format(keys::VALUE_BARS, &[("count", value.round().into())]),
         None if matches!(desc.steps, Steps::Count(128)) => desc.to_midi(value).to_string(),
         None if matches!(desc.steps, Steps::Count(2)) => strings.get(if value >= 0.5 {
             keys::SWITCH_ON
@@ -744,7 +745,8 @@ fn signed(value: f32, decimals: usize) -> String {
 }
 
 /// A typed number: a comma or a point as the decimal sign, `k` for thousands, the unit's
-/// symbol or none (Q's before the number, a pan's L, R or C), any case; `None` for anything else.
+/// symbol or none (Q's before the number, a pan's L, R or C, bars' Off), any case; `None` for
+/// anything else.
 pub(crate) fn parse_number(text: &str, unit: Option<Unit>) -> Option<f64> {
     let text = text
         .trim()
@@ -771,6 +773,8 @@ pub(crate) fn parse_number(text: &str, unit: Option<Unit>) -> Option<f64> {
             };
             return number_of(text.trim(), &[("%", 1.0)]).map(|share| sign * share);
         }
+        Some(Unit::Bars) if text == "off" => return Some(0.0),
+        Some(Unit::Bars) => &[("bars", 1.0), ("bar", 1.0)],
     };
     number_of(&text, symbols)
 }
@@ -1182,6 +1186,14 @@ mod tests {
         for (typed, value) in [("L 30 %", -30.0), ("r30", 30.0), ("-30", -30.0), ("C", 0.0)] {
             assert_eq!(parse_value(&pan, &strings, typed), Some(value), "{typed:?}");
         }
+        let bars = desc(0.0, 16.0, Steps::Count(17), Some(Unit::Bars));
+        for (typed, value) in [("Off", 0.0), ("4 bars", 4.0), ("1 bar", 1.0), ("8", 8.0)] {
+            assert_eq!(
+                parse_value(&bars, &strings, typed),
+                Some(value),
+                "{typed:?}"
+            );
+        }
         let labels = desc(
             0.0,
             1.0,
@@ -1307,6 +1319,9 @@ mod tests {
                 text(Unit::Pan, Steps::Continuous, -100.0, 100.0, 100.0),
                 "R 100 %",
             ),
+            (text(Unit::Bars, Steps::Count(17), 0.0, 16.0, 0.0), "Off"),
+            (text(Unit::Bars, Steps::Count(17), 0.0, 16.0, 1.0), "1 bar"),
+            (text(Unit::Bars, Steps::Count(17), 0.0, 16.0, 4.0), "4 bars"),
         ];
         for (shown, expected) in cases {
             assert_eq!(shown, expected);
