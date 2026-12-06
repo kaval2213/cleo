@@ -32,7 +32,7 @@ const LARGEST_F: i32 = 0x3FFF;
 const LARGEST_ATTENUATION: i32 = 0x3FFF;
 /// The envelope's attenuation is held here before the shift into the total (part 4: "gates
 /// clamp the envelope at 0").
-pub(crate) const LARGEST_ENVELOPE: i32 = 0xFFF;
+const LARGEST_ENVELOPE: i32 = 0xFFF;
 /// The carriers' compensation: log2 of their count in 2.3 bits.
 const COM_LOG: [i32; OPERATORS] = [0b00000, 0b01000, 0b01101, 0b10000, 0b10011, 0b10101];
 /// The M register's 15 bits.
@@ -290,6 +290,7 @@ pub(crate) fn dac(m: i32) -> i32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_events::atlante_vectors;
 
     fn frequency(f: i32) -> f64 {
         f64::from(ROMS.increment(f)) * FS_CHIP / f64::from(1 << 23)
@@ -557,23 +558,9 @@ mod tests {
         }
     }
 
-    macro_rules! vectors {
-        ($($name:literal),* $(,)?) => {
-            [$((
-                $name,
-                include_str!(concat!(
-                    env!("CARGO_MANIFEST_DIR"),
-                    "/tests/data/atlante/",
-                    $name,
-                    ".txt",
-                )),
-            )),*]
-        };
-    }
-
     #[test]
     fn the_streams_equal_the_model_s_vectors() {
-        let cases = vectors![
+        let cases = [
             "stack-2-1",
             "stack-6-5-4-3",
             "two-stacks",
@@ -587,8 +574,8 @@ mod tests {
             "fixed-and-detune",
             "full-alg-32-fbl-7",
         ];
-        for (name, text) in cases {
-            let case = case(text);
+        for name in cases {
+            let case = case(&atlante_vectors(name));
             assert_eq!(case.samples.len(), 4096, "{name}");
             let mut voice = Voice {
                 attenuation: case.attenuation,

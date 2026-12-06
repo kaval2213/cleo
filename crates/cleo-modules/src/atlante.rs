@@ -2,9 +2,9 @@
 //! (`atlante_ops`): each voice's stream at the chip's 49096 Hz, the voices summed after their
 //! DACs, the output's two-pole low pass at 16 kHz, read at the device's rate.
 
+use crate::atlante_egs::{Envelopes, HOLD, LevelByte, Registers, key_group};
 use crate::atlante_ops::{
-    DAC_FULL, FS_CHIP, LARGEST_ENVELOPE, OPERATORS, PITCH_EG_REST, ROMS, Tuning, Voice, dac,
-    voice_word,
+    DAC_FULL, FS_CHIP, OPERATORS, PITCH_EG_REST, ROMS, Tuning, Voice, dac, voice_word,
 };
 use crate::note_block::{NotePattern, NotePlayer, Play, Slot, Turn, VoicePolicy};
 use crate::{PATTERNS, Pattern, State};
@@ -37,47 +37,53 @@ fn master_tune_cents(tune: f32) -> f32 {
     (2.0 * tune - 256.0) * 1200.0 / 4096.0
 }
 
+/// Operator `$k`'s control `$field` on the integers 0 to `$top`.
+macro_rules! op {
+    ($k:literal, $field:literal, $top:literal, $default:expr) => {
+        integer(
+            concat!("op", $k, "-", $field),
+            concat!("atlante-op", $k, "-", $field),
+            $top,
+            $default,
+        )
+    };
+}
+
+const CURVES: Steps = Steps::Labels(&[
+    "atlante-minus-lin",
+    "atlante-minus-exp",
+    "atlante-plus-exp",
+    "atlante-plus-lin",
+]);
+
 /// Each operator's controls, operator 6 first as the voice's data holds them, then the voice's.
 macro_rules! params {
     ($($k:literal),*) => {
         [
             $(
-                integer(
-                    concat!("op", $k, "-output-level"),
-                    concat!("atlante-op", $k, "-output-level"),
-                    99,
-                    if $k == 1 { 99.0 } else { 0.0 },
-                ),
+                op!($k, "r1", 99, 99.0),
+                op!($k, "r2", 99, 99.0),
+                op!($k, "r3", 99, 99.0),
+                op!($k, "r4", 99, 99.0),
+                op!($k, "l1", 99, 99.0),
+                op!($k, "l2", 99, 99.0),
+                op!($k, "l3", 99, 99.0),
+                op!($k, "l4", 99, 0.0),
+                op!($k, "breakpoint", 99, 0.0),
+                op!($k, "left-depth", 99, 0.0),
+                op!($k, "right-depth", 99, 0.0),
+                ParamDesc { steps: CURVES, ..op!($k, "left-curve", 3, 0.0) },
+                ParamDesc { steps: CURVES, ..op!($k, "right-curve", 3, 0.0) },
+                op!($k, "rate-scaling", 7, 0.0),
+                op!($k, "key-velocity", 7, 0.0),
+                op!($k, "output-level", 99, if $k == 1 { 99.0 } else { 0.0 }),
                 ParamDesc {
                     steps: Steps::Labels(&["atlante-ratio", "atlante-fixed"]),
-                    ..integer(
-                        concat!("op", $k, "-mode"),
-                        concat!("atlante-op", $k, "-mode"),
-                        1,
-                        0.0,
-                    )
+                    ..op!($k, "mode", 1, 0.0)
                 },
-                integer(
-                    concat!("op", $k, "-coarse"),
-                    concat!("atlante-op", $k, "-coarse"),
-                    31,
-                    1.0,
-                ),
-                integer(
-                    concat!("op", $k, "-fine"),
-                    concat!("atlante-op", $k, "-fine"),
-                    99,
-                    0.0,
-                ),
-                ParamDesc {
-                    shown: Some(|p| p - 7.0),
-                    ..integer(
-                        concat!("op", $k, "-detune"),
-                        concat!("atlante-op", $k, "-detune"),
-                        14,
-                        7.0,
-                    )
-                },
+                op!($k, "coarse", 31, 1.0),
+                op!($k, "fine", 99, 0.0),
+                ParamDesc { shown: Some(|p| p - 7.0), ..op!($k, "detune", 14, 7.0) },
             )*
             ParamDesc {
                 shown: Some(|p| p + 1.0),
@@ -106,12 +112,21 @@ pub(crate) static ATLANTE: ModuleType = ModuleType {
     presets: &[],
 };
 
-const OPERATOR_PARAMS: usize = 5;
-const OUTPUT_LEVEL: usize = 0;
-const MODE: usize = 1;
-const COARSE: usize = 2;
-const FINE: usize = 3;
-const DETUNE: usize = 4;
+const OPERATOR_PARAMS: usize = 20;
+const R1: usize = 0;
+const L1: usize = 4;
+const BREAKPOINT: usize = 8;
+const LEFT_DEPTH: usize = 9;
+const RIGHT_DEPTH: usize = 10;
+const LEFT_CURVE: usize = 11;
+const RIGHT_CURVE: usize = 12;
+const RATE_SCALING: usize = 13;
+const KEY_VELOCITY: usize = 14;
+const OUTPUT_LEVEL: usize = 15;
+const MODE: usize = 16;
+const COARSE: usize = 17;
+const FINE: usize = 18;
+const DETUNE: usize = 19;
 const ALGORITHM: usize = OPERATORS * OPERATOR_PARAMS;
 const FEEDBACK: usize = ALGORITHM + 1;
 const OSC_KEY_SYNC: usize = ALGORITHM + 2;
@@ -126,8 +141,9 @@ const fn operator_param(k: usize, field: usize) -> usize {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AtlanteState {
+    /// Boxed: the largest of the module states by far.
     #[serde(skip)]
-    params: [f32; PARAMS],
+    params: Box<[f32; PARAMS]>,
     #[serde(with = "crate::patterns")]
     patterns: Vec<NotePattern>,
 }
@@ -135,7 +151,7 @@ pub struct AtlanteState {
 impl Default for AtlanteState {
     fn default() -> Self {
         Self {
-            params: std::array::from_fn(|i| ATLANTE.params[i].default),
+            params: Box::new(std::array::from_fn(|i| ATLANTE.params[i].default)),
             patterns: vec![NotePattern::default(); usize::from(PATTERNS)],
         }
     }
@@ -147,11 +163,11 @@ impl State for AtlanteState {
     }
 
     fn params(&self) -> &[f32] {
-        &self.params
+        &*self.params
     }
 
     fn params_mut(&mut self) -> &mut [f32] {
-        &mut self.params
+        &mut *self.params
     }
 
     fn build(&self, setup: &Setup) -> Box<dyn Module> {
@@ -183,28 +199,18 @@ const VOICES: usize = 16;
 const LOWPASS_HZ: f64 = 16000.0;
 /// The low pass's states are written as 0 below this while no voice sounds.
 const SETTLED: f64 = 1.0 / 16_777_216.0;
-/// A level's attenuation below 20, in 1/32 octave: a curve of 20 points (99 − v from 20 on).
-const LOW_LEVELS: [i32; 20] = [
-    127, 122, 118, 114, 110, 107, 104, 102, 100, 98, 96, 94, 92, 90, 88, 86, 85, 84, 82, 81,
-];
-
-/// The attenuation OUTPUT LEVEL gives at velocity sensitivity 0 and the envelope at its full
-/// level: the level's 1/32 octaves doubled into the operator byte's 1/16, 16 envelope steps a
-/// byte step counted from 1, so 99 is 256.
-// shortcut: the envelope stays at its full level and no velocity or keyboard scaling applies;
-// the envelope generator replaces this.
-fn fixed_attenuation(output_level: i32) -> i32 {
-    let level = match output_level {
-        0..20 => LOW_LEVELS[output_level as usize],
-        _ => 99 - output_level,
-    };
-    16 * ((15 + 2 * level).clamp(4, 255) + 1)
+/// A voice's note: its key and velocity.
+#[derive(Clone, Copy, Debug)]
+struct Key {
+    key: u8,
+    velocity: u8,
 }
 
-/// The controls as the chip takes them.
+/// The controls as the chips take them.
 struct Controls {
     tunings: [Tuning; OPERATORS],
-    attenuation: [i32; OPERATORS],
+    registers: [Registers; OPERATORS],
+    levels: [LevelByte; OPERATORS],
     /// MASTER TUNE's offset of the voice word.
     tune: i32,
     algorithm: usize,
@@ -215,18 +221,31 @@ struct Controls {
 impl Controls {
     fn new(params: &[f32; PARAMS]) -> Self {
         let param = |index: usize| params[index].round() as i32;
+        let field = |i: usize, field: usize| param(operator_param(i + 1, field));
         let tunings = std::array::from_fn(|i| Tuning {
-            fixed: param(operator_param(i + 1, MODE)) == 1,
-            coarse: param(operator_param(i + 1, COARSE)),
-            fine: param(operator_param(i + 1, FINE)),
-            detune: param(operator_param(i + 1, DETUNE)),
+            fixed: field(i, MODE) == 1,
+            coarse: field(i, COARSE),
+            fine: field(i, FINE),
+            detune: field(i, DETUNE),
         });
-        let attenuation = std::array::from_fn(|i| {
-            fixed_attenuation(param(operator_param(i + 1, OUTPUT_LEVEL))).min(LARGEST_ENVELOPE)
+        let registers = std::array::from_fn(|i| {
+            Registers::new(
+                std::array::from_fn(|stage| field(i, R1 + stage)),
+                std::array::from_fn(|stage| field(i, L1 + stage)),
+                field(i, RATE_SCALING),
+            )
+        });
+        let levels = std::array::from_fn(|i| LevelByte {
+            output_level: field(i, OUTPUT_LEVEL),
+            breakpoint: field(i, BREAKPOINT),
+            depths: [field(i, LEFT_DEPTH), field(i, RIGHT_DEPTH)],
+            curves: [field(i, LEFT_CURVE), field(i, RIGHT_CURVE)],
+            sensitivity: field(i, KEY_VELOCITY),
         });
         Self {
             tunings,
-            attenuation,
+            registers,
+            levels,
             tune: param(MASTER_TUNE) << 1,
             algorithm: param(ALGORITHM) as usize,
             feedback: param(FEEDBACK) as u32,
@@ -238,7 +257,17 @@ impl Controls {
     fn set(&self, voice: &mut Voice, key: u8) {
         let word = voice_word(key, PITCH_EG_REST, self.tune);
         voice.set_f(self.tunings.map(|tuning| tuning.f(word)));
-        voice.attenuation = self.attenuation;
+    }
+
+    /// A key on: each operator's level byte from the key and velocity, its envelope from
+    /// where it stands.
+    fn key_on(&self, envelopes: &mut Envelopes, key: Key) {
+        let group = key_group(key.key);
+        for ((envelope, registers), level) in
+            envelopes.iter_mut().zip(&self.registers).zip(&self.levels)
+        {
+            envelope.key_on(registers, level.byte(group, key.velocity), group);
+        }
     }
 }
 
@@ -248,8 +277,11 @@ struct Atlante {
     params: [f32; PARAMS],
     controls: Controls,
     policy: VoicePolicy,
-    slots: [Slot<u8>; VOICES],
+    slots: [Slot<Key>; VOICES],
     voices: [Voice; VOICES],
+    envelopes: [Envelopes; VOICES],
+    /// The envelope chip's sample count, shared by every operator.
+    count: u32,
     lowpass: Svf,
     kernel: &'static Kernel,
     /// The chip's output not yet read, at `FS_CHIP`.
@@ -267,11 +299,18 @@ impl Atlante {
         let mut atlante = Self {
             patterns: state.patterns.clone(),
             player: NotePlayer::new(),
-            params: state.params,
+            params: *state.params,
             controls: Controls::new(&state.params),
             policy: VoicePolicy::new(FS_CHIP),
-            slots: std::array::from_fn(|_| Slot::new(69)),
+            slots: std::array::from_fn(|_| {
+                Slot::new(Key {
+                    key: 69,
+                    velocity: 100,
+                })
+            }),
             voices: std::array::from_fn(|_| Voice::default()),
+            envelopes: [Envelopes::default(); VOICES],
+            count: 0,
             lowpass: Svf::new(Response::LowPass, LOWPASS_HZ, FRAC_1_SQRT_2, FS_CHIP),
             kernel,
             chip: Vec::with_capacity(chip_frames),
@@ -285,33 +324,48 @@ impl Atlante {
     /// Every voice's words from the controls and its key.
     fn retune(&mut self) {
         for (slot, voice) in self.slots.iter().zip(&mut self.voices) {
-            self.controls.set(voice, slot.note);
+            self.controls.set(voice, slot.note.key);
         }
     }
 
     /// One sample of the chip's stream: the voices' DAC outputs summed, through the low pass.
+    /// A released voice sounds until every operator's envelope is at the hold.
     fn chip_sample(&mut self) -> f32 {
         let roms = &*ROMS;
         let c = &self.controls;
         let algorithm = &roms.algorithms[c.algorithm];
+        let count = self.count;
+        self.count = count.wrapping_add(1);
         let mut sum = 0.0;
-        for (slot, voice) in self.slots.iter_mut().zip(&mut self.voices) {
+        let voices = self
+            .slots
+            .iter_mut()
+            .zip(&mut self.voices)
+            .zip(&mut self.envelopes);
+        for ((slot, voice), envelopes) in voices {
             let share = match self.policy.tick(slot) {
                 Turn::Start => {
-                    c.set(voice, slot.note);
+                    c.set(voice, slot.note.key);
                     voice.start(c.sync);
+                    c.key_on(envelopes, slot.note);
                     1.0
                 }
                 Turn::Sound(share) => share,
             };
-            // shortcut: a voice ends at its key off; the envelope generator's release replaces
-            // this.
-            if !slot.gate {
-                slot.sounding = false;
-            }
             if !slot.sounding {
                 voice.advance();
                 continue;
+            }
+            for ((envelope, registers), e) in
+                (envelopes.iter_mut().zip(&c.registers)).zip(&mut voice.attenuation)
+            {
+                if !slot.gate {
+                    envelope.key_off(registers);
+                }
+                *e = envelope.tick(count, registers);
+            }
+            if !slot.gate && voice.attenuation.iter().all(|&e| e == HOLD) {
+                slot.sounding = false;
             }
             sum += f64::from(share) * f64::from(dac(voice.tick(roms, algorithm, c.feedback)));
         }
@@ -353,11 +407,10 @@ impl Atlante {
 }
 
 /// A pattern's or a MIDI note on the voices.
-// shortcut: velocity is not heard yet; the operators' key velocity sensitivity hears it.
-fn play(policy: &mut VoicePolicy, slots: &mut [Slot<u8>], play: Play) {
+fn play(policy: &mut VoicePolicy, slots: &mut [Slot<Key>], play: Play) {
     match play {
-        Play::On { key, .. } => policy.note_on(slots, key),
-        Play::Off { key } => VoicePolicy::release(slots, |&note| note == key),
+        Play::On { key, velocity, .. } => policy.note_on(slots, Key { key, velocity }),
+        Play::Off { key } => VoicePolicy::release(slots, |note| note.key == key),
     }
 }
 
@@ -445,7 +498,9 @@ mod tests {
     /// The chip's stream (through the low pass) with `key` held from the start.
     fn chip(params: &[(usize, f32)], key: u8, samples: usize) -> Vec<f32> {
         let mut atlante = module(params, 44100.0);
-        atlante.policy.note_on(&mut atlante.slots, key);
+        atlante
+            .policy
+            .note_on(&mut atlante.slots, Key { key, velocity: 100 });
         (0..samples).map(|_| atlante.chip_sample()).collect()
     }
 
@@ -500,10 +555,15 @@ mod tests {
         for (sync, alike) in [(1.0, true), (0.0, false)] {
             let mut atlante = module(&[(OSC_KEY_SYNC, sync)], 44100.0);
             let mut take = || {
-                atlante.policy.note_on(&mut atlante.slots, 69);
-                let y: Vec<f32> = (0..999).map(|_| atlante.chip_sample()).collect();
+                let a4 = Key {
+                    key: 69,
+                    velocity: 100,
+                };
+                atlante.policy.note_on(&mut atlante.slots, a4);
+                // 2048 samples a take: the envelopes' tick patterns at the same phase
+                let y: Vec<f32> = (0..1024).map(|_| atlante.chip_sample()).collect();
                 VoicePolicy::release_all(&mut atlante.slots);
-                for _ in 0..1000 {
+                for _ in 0..1024 {
                     atlante.chip_sample();
                 }
                 y
@@ -525,6 +585,49 @@ mod tests {
                 "{fs} Hz: silent from {end}"
             );
         }
+    }
+
+    fn rms_db(y: &[f32]) -> f64 {
+        let power = y.iter().map(|&x| f64::from(x).powi(2)).sum::<f64>() / y.len() as f64;
+        10.0 * power.log10()
+    }
+
+    #[test]
+    fn key_velocity_7_lowers_velocity_64_by_15_8_db_against_127() {
+        let fs = 48000.0;
+        let level = |sensitivity: f32, velocity: u8| {
+            let params = [(operator_param(1, KEY_VELOCITY), sensitivity)];
+            let len = fs as usize / 2;
+            let y = process(
+                &mut module(&params, fs),
+                len,
+                BLOCK,
+                &[(0, note(69, velocity))],
+            );
+            rms_db(&y[len / 2..])
+        };
+        // the bytes 4 (1 held at the floor) and 46: 42 steps of 1/16 octave
+        let drop = level(7.0, 127) - level(7.0, 64);
+        assert!((drop - 15.80).abs() < 0.1, "{drop} dB");
+        assert!(
+            (level(0.0, 127) - level(0.0, 64)).abs() < 1e-9,
+            "sensitivity 0"
+        );
+    }
+
+    #[test]
+    fn a_released_note_sounds_on_by_r4() {
+        let fs = 44100.0;
+        let off = fs as usize / 2;
+        let params = [(operator_param(1, R1 + 3), 50.0)];
+        let events = [(0, note(60, 100)), (off, note_off(60))];
+        let y = process(&mut module(&params, fs), 3 * fs as usize, BLOCK, &events);
+        // R4 50 takes 1.25 s from full to the hold; the output is 0 from about 3583 on
+        let end = (silent_from(&y).expect("silent at the end") - off) as f64 / fs;
+        assert!(
+            (1.0..1.25).contains(&end),
+            "silent {end} s after the key off"
+        );
     }
 
     #[test]

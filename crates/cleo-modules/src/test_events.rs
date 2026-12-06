@@ -142,3 +142,12 @@ pub fn build_with_takes(state: &ModuleState, setup: &Setup) -> Box<dyn Module> {
     }
     module
 }
+
+/// The model's vectors for Atlante: `tests/data/atlante/<name>.txt`.
+pub fn atlante_vectors(name: &str) -> String {
+    let path = format!(
+        "{}/tests/data/atlante/{name}.txt",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    std::fs::read_to_string(&path).unwrap_or_else(|error| panic!("{path}: {error}"))
+}
