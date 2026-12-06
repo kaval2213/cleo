@@ -201,6 +201,7 @@ pub(crate) static BRUNELLO: ModuleType = ModuleType {
 };
 
 const RANGE: usize = 0;
+const VCO_MOD: usize = 1;
 const PULSE_WIDTH: usize = 2;
 const PWM_MODE: usize = 3;
 const LFO_RATE: usize = 4;
@@ -224,6 +225,11 @@ const TRIGGER: usize = 21;
 const PORTAMENTO: usize = 22;
 const PORTAMENTO_MODE: usize = 23;
 const TRANSPOSE: usize = 24;
+const BENDER: usize = 25;
+const BEND_VCO: usize = 26;
+const BEND_VCF: usize = 27;
+const LFO_MOD: usize = 28;
+const MOD_LEVER: usize = 29;
 const TUNE: usize = 30;
 const PARAMS: usize = 31;
 
@@ -264,6 +270,10 @@ impl State for BrunelloState {
 
     fn module_controls(&self) -> &'static [&'static str] {
         &["tune"]
+    }
+
+    fn bend_semitones(&self) -> f32 {
+        (12.0 * bend_octaves(1.0, self.params[BEND_VCO])) as f32
     }
 
     fn pattern(&self, index: u8) -> Option<Pattern> {
@@ -373,6 +383,35 @@ const POT_OHMS: f64 = 100e3;
 /// The key whose KCV is 0 V: five keys below the lowest F with TRANSPOSE L ("check").
 const KCV_KEY: f64 = 36.0;
 
+// The bender board (p. 5): IC3a (R3 100k back) takes VCO MOD (VR11's wiper) through R1 150k at
+// its − input, VCO bend (VR4) through R4 100k and LFO MOD (VR6) through R2 150k at its + input;
+// its output reaches the CEM3340 at 1 V an octave. VCF bend (VR5) and VR6 reach `IC18b`.
+/// R3 / R1: octaves at the pitch per volt of VR11's wiper.
+const VCO_MOD_OCTAVES_PER_V: f64 = 100e3 / 150e3;
+const R_VCO_MOD: f64 = 150e3;
+/// `IC3b` at the lever's ends: VCO bend full bends 1200 cents (the owner's manual, "check").
+const BEND_V: f64 = 1.0;
+/// VR4's wiper load, R4 and R2 in series to `IC3a`'s + input.
+const R_BEND_VCO: f64 = 250e3;
+/// VR5's wiper into R185, VR6's into R184 (`IC18b`, "check": which line reaches which).
+const R_VCF_BEND: f64 = 100e3;
+const R_VCF_LFO: f64 = 220e3;
+/// VR6's wiper through R2 onto R4, times `IC3a`'s + gain `1 + R3 / R1`: octaves per volt.
+const LFO_MOD_VCO_OCTAVES_PER_V: f64 = 100e3 / 250e3 * (1.0 + 100e3 / 150e3);
+/// VR6's wiper load: R2 and R184 in parallel.
+const R_LFO_MOD: f64 = 1.0 / (1.0 / 150e3 + 1.0 / R_VCF_LFO);
+/// The MOD lever: C9 0.47 µF charged through R22 1M toward +15 V while pushed, emptied through
+/// R27 100 Ω on release; TR3 follows it into R25 68k, TR2's tail, from `V_BE` on.
+const C9: f64 = 0.47e-6;
+const LEVER_TAUS_S: [f64; 2] = [1e6 * C9, 100.0 * C9];
+const LEVER_SUPPLY_V: f64 = 15.0;
+const V_BE: f64 = 0.65;
+const R_TAIL: f64 = 68e3;
+/// `IC2a` (R12, R8 22k against R10, R11 68k): volts per amp of TR2's collector difference.
+const LEVER_GAIN_OHMS: f64 = 22e3;
+/// R13 100k onto R7 2.2k at TR2's base, from the triangle (LFO IN, `MOD_V` at its top).
+const LEVER_BASE_V: f64 = MOD_V * 2.2e3 / 102.2e3;
+
 fn lfo_hz(p: f32) -> f64 {
     LFO_HZ[0] * (LFO_HZ[1] / LFO_HZ[0]).powf(f64::from(p))
 }
@@ -384,6 +423,27 @@ fn envelope_tau_s(p: f32, r_series: f64) -> f64 {
 
 fn portamento_tau_s(p: f32) -> f64 {
     PORTAMENTO_OHMS * taper_a(f64::from(p)) * C10
+}
+
+/// The bender `b` (−1 … 1) through VCO bend at `p`, in octaves.
+fn bend_octaves(b: f64, p: f32) -> f64 {
+    BEND_V * loaded(f64::from(p), POT_OHMS, R_BEND_VCO) * b
+}
+
+/// VCO MOD at `p` on the modulator `l` (−1 … 1), in octaves.
+fn vco_mod_octaves(l: f64, p: f32) -> f64 {
+    VCO_MOD_OCTAVES_PER_V * MOD_V * loaded(taper_a(f64::from(p)), POT_OHMS, R_VCO_MOD) * l
+}
+
+/// VR6's wiper's share of `IC2a`'s output.
+fn lfo_mod_share(p: f32) -> f64 {
+    loaded(taper_a(f64::from(p)), POT_OHMS, R_LFO_MOD)
+}
+
+/// `IC2a`'s output for C9 at `c9` volts and the triangle `t` (−1 … 1): TR2's pair rounds its peaks.
+fn lever_v(c9: f64, t: f64) -> f64 {
+    let tail = (c9 - V_BE).max(0.0) / R_TAIL;
+    LEVER_GAIN_OHMS * tail * tanh(LEVER_BASE_V * t / (2.0 * VT))
 }
 
 /// The CEM3340 at 1 V an octave: the key in keys (glided), RANGE's octave, TUNE's cents.
@@ -414,6 +474,9 @@ struct Corner {
     env: f64,
     modulation: f64,
     kybd: f64,
+    /// The bender's at its end and LFO MOD's per volt of `IC2a`.
+    bend: f64,
+    lfo_mod: f64,
 }
 
 impl Corner {
@@ -424,13 +487,20 @@ impl Corner {
             env: OCTAVE_OHMS * ENV_PEAK_V * wiper(f64::from(params[VCF_ENV]), R_ENV),
             modulation: OCTAVE_OHMS * MOD_V * wiper(taper_a(f64::from(params[VCF_MOD])), R_MOD),
             kybd: f64::from(params[VCF_KYBD]),
+            bend: OCTAVE_OHMS * BEND_V * wiper(f64::from(params[BEND_VCF]), R_VCF_BEND),
+            lfo_mod: OCTAVE_OHMS / R_VCF_LFO * lfo_mod_share(params[LFO_MOD]),
         }
     }
 
-    /// For the glided `key`, the envelope `e` (0 … 1) and the modulator `l` (−1 … 1).
-    fn hz(&self, key: f64, e: f64, l: f64) -> f64 {
-        let octaves =
-            self.freq + self.env * e + self.modulation * l + self.kybd * (key - KCV_KEY) / 12.0;
+    /// For the glided `key`, the envelope `e` (0 … 1), the modulator `l` (−1 … 1), the bender `b`
+    /// (−1 … 1) and `IC2a`'s `lever` volts.
+    fn hz(&self, key: f64, e: f64, l: f64, b: f64, lever: f64) -> f64 {
+        let octaves = self.freq
+            + self.env * e
+            + self.modulation * l
+            + self.kybd * (key - KCV_KEY) / 12.0
+            + self.bend * b
+            + self.lfo_mod * lever;
         CORNER_ZERO_HZ * exp(LN_2 * octaves)
     }
 }
@@ -711,16 +781,18 @@ impl Lfo {
         self.phase = 0.0;
     }
 
-    /// The waveform's value and whether the square rose within the sample.
-    fn tick(&mut self, hz: f64, fs: f64, waveform: usize, noise_v: f64) -> (f64, bool) {
+    /// The waveform's value, the triangle (LFO IN, whatever the waveform) and whether the square
+    /// rose within the sample.
+    fn tick(&mut self, hz: f64, fs: f64, waveform: usize, noise_v: f64) -> (f64, f64, bool) {
         self.phase += hz / fs;
         let rose = self.phase >= 1.0;
         if rose {
             self.phase = self.phase.fract();
             self.random = f64::from(self.randoms.next().expect("endless"));
         }
+        let triangle = 1.0 - 4.0 * ((self.phase + 0.25).fract() - 0.5).abs();
         let value = match waveform {
-            0 => 1.0 - 4.0 * ((self.phase + 0.25).fract() - 0.5).abs(),
+            0 => triangle,
             1 => {
                 if self.phase < 0.5 {
                     1.0
@@ -731,7 +803,7 @@ impl Lfo {
             2 => self.random,
             _ => noise_v / NOISE_RMS_V * TRIANGLE_RMS,
         };
-        (value, rose)
+        (value, triangle, rose)
     }
 }
 
@@ -845,6 +917,13 @@ struct Brunello {
     /// The portamento's key: C10's voltage in keys.
     cv: f64,
     portamento_pole: f64,
+    /// The bender, from its control or MIDI pitch bend, the last wins.
+    bend: f64,
+    /// The MOD lever, from its control or CC 1, the last wins.
+    pushed: bool,
+    c9: f64,
+    /// C9's factors a sample, pushed and released.
+    c9_factors: [f64; 2],
     sources: Sources,
     lfo: Lfo,
     envelope: Envelope,
@@ -872,6 +951,10 @@ impl Brunello {
             presses: 0,
             cv: 48.0,
             portamento_pole: time::decay_multiplier(portamento_tau_s(params[PORTAMENTO]), fs),
+            bend: f64::from(params[BENDER]),
+            pushed: params[MOD_LEVER] >= 0.5,
+            c9: 0.0,
+            c9_factors: LEVER_TAUS_S.map(|tau| time::one_pole_factor(tau, fs)),
             sources: Sources::new(fs),
             lfo: Lfo::new(),
             envelope: Envelope::default(),
@@ -883,8 +966,13 @@ impl Brunello {
         self.params[index] = value;
         self.rates = Rates::new(&self.params, self.fs);
         self.corner = Corner::new(&self.params);
-        if index == PORTAMENTO {
-            self.portamento_pole = time::decay_multiplier(portamento_tau_s(value), self.fs);
+        match index {
+            PORTAMENTO => {
+                self.portamento_pole = time::decay_multiplier(portamento_tau_s(value), self.fs);
+            }
+            BENDER => self.bend = f64::from(value),
+            MOD_LEVER => self.pushed = value >= 0.5,
+            _ => {}
         }
     }
 
@@ -956,6 +1044,14 @@ impl Brunello {
                     None => self.gate = Gate::Down,
                 }
             }
+            Midi::PitchBend { value, .. } => {
+                self.bend = ((f64::from(value) - 8192.0) / 8192.0).clamp(-1.0, 1.0);
+            }
+            Midi::Control {
+                controller: 1,
+                value,
+                ..
+            } => self.pushed = value >= 64,
             _ => {}
         }
     }
@@ -978,9 +1074,15 @@ impl Brunello {
         let params = &self.params;
         let noise_v = self.sources.noise.tick();
         let waveform = params[LFO_WAVEFORM] as usize;
-        let (l, rose) = self
-            .lfo
-            .tick(lfo_hz(params[LFO_RATE]), self.fs, waveform, noise_v);
+        let (l, triangle, rose) =
+            self.lfo
+                .tick(lfo_hz(params[LFO_RATE]), self.fs, waveform, noise_v);
+        self.c9 += if self.pushed {
+            (LEVER_SUPPLY_V - self.c9) * self.c9_factors[0]
+        } else {
+            -self.c9 * self.c9_factors[1]
+        };
+        let ic2a_v = lever_v(self.c9, triangle);
         let mode = Trigger::of(params[TRIGGER]);
         let trigger = self.trigger || (rose && gate && (mode == Trigger::Lfo));
         self.trigger = false;
@@ -997,7 +1099,11 @@ impl Brunello {
         } else {
             key
         };
-        let hz = vco_hz(self.cv, params[RANGE] as usize, f64::from(params[TUNE]));
+        let octaves = vco_mod_octaves(l, params[VCO_MOD])
+            + bend_octaves(self.bend, params[BEND_VCO])
+            + LFO_MOD_VCO_OCTAVES_PER_V * lfo_mod_share(params[LFO_MOD]) * ic2a_v;
+        let cents = f64::from(params[TUNE]) + 1200.0 * octaves;
+        let hz = vco_hz(self.cv, params[RANGE] as usize, cents);
         let p = f64::from(params[PULSE_WIDTH]);
         let x = match params[PWM_MODE] as usize {
             0 => p * (1.0 + l) / 2.0,
@@ -1012,7 +1118,8 @@ impl Brunello {
         } else {
             e
         };
-        (current, self.corner.hz(self.cv, e, l), level)
+        let corner_hz = self.corner.hz(self.cv, e, l, self.bend, ic2a_v);
+        (current, corner_hz, level)
     }
 }
 
@@ -1475,7 +1582,7 @@ mod tests {
         let mut last = lfo.tick(hz, fs, 2, 0.0).0;
         let (mut new_values, mut wraps) = (0, 0);
         for _ in 0..(10.0 * fs) as usize {
-            let (value, rose) = lfo.tick(hz, fs, 2, 0.0);
+            let (value, _, rose) = lfo.tick(hz, fs, 2, 0.0);
             let changed = value.to_bits() != last.to_bits();
             assert_eq!(changed, rose);
             new_values += usize::from(changed);
@@ -1799,7 +1906,7 @@ mod tests {
             (&[(VCF_FREQ, 0.5), (VCF_MOD, 1.0)], 0.0, 1.0, 4305.0),
         ];
         for (params, e, l, expected) in cases {
-            let hz = module(params, 48000.0).corner.hz(60.0, e, l);
+            let hz = module(params, 48000.0).corner.hz(60.0, e, l, 0.0, 0.0);
             assert!((hz / expected - 1.0).abs() < 0.001, "{params:?}: {hz}");
         }
     }
@@ -1811,7 +1918,7 @@ mod tests {
         for fs in RATES {
             let module = module(&[(VCF_FREQ, 0.389), (VCF_KYBD, 1.0)], fs);
             let ring = |key: f64| {
-                let (hz, _) = oscillation(module.corner.hz(key, 0.0, 0.0), 1.0, 0.5, fs);
+                let (hz, _) = oscillation(module.corner.hz(key, 0.0, 0.0, 0.0, 0.0), 1.0, 0.5, fs);
                 hz.expect("oscillates")
             };
             let a4 = ring(69.0);
@@ -1860,7 +1967,11 @@ mod tests {
             let (mut low, mut high) = (0.0, 1.0);
             for _ in 0..30 {
                 let mid = f32::midpoint(low, high);
-                if module(&[(VCF_FREQ, mid)], fs).corner.hz(0.0, 0.0, 0.0) < 20e3 {
+                if module(&[(VCF_FREQ, mid)], fs)
+                    .corner
+                    .hz(0.0, 0.0, 0.0, 0.0, 0.0)
+                    < 20e3
+                {
                     low = mid;
                 } else {
                     high = mid;
@@ -1876,6 +1987,213 @@ mod tests {
             );
             let alias = alias_db(steady(&y, 1.0, fs), key_hz(96.0), fs);
             assert!(alias <= -80.0, "{fs} Hz: {alias}");
+        }
+    }
+
+    fn cc1(value: u8) -> Midi {
+        Midi::Control {
+            channel: 0,
+            controller: 1,
+            value,
+        }
+    }
+
+    /// `IC2a`'s output at the triangle's top with C9 full.
+    fn lever_full_v() -> f64 {
+        lever_v(LEVER_SUPPLY_V, 1.0)
+    }
+
+    #[test]
+    fn the_bender_on_the_vco_follows_its_loaded_wiper() {
+        let table = [
+            (0.25, 279.069_767_441_860_45),
+            (0.5, 545.454_545_454_545_4),
+            (0.75, 837.209_302_325_581_5),
+            (1.0, 1200.0),
+        ];
+        for (p, cents) in table {
+            let off = 1200.0 * bend_octaves(1.0, p) - cents;
+            assert!(off.abs() < 0.1, "{p}: {off}");
+        }
+        let state = BrunelloState::default();
+        assert!((state.bend_semitones() - 12.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn the_bender_at_its_ends_with_vco_full_moves_the_pitch_an_octave() {
+        for fs in RATES {
+            let up = held(&[(BENDER, 1.0), (BEND_VCO, 1.0)], 69, 2.5, fs);
+            let off = cents(saw_hz(steady(&up, 1.5, fs), fs), 880.0);
+            assert!(off.abs() < 0.1, "{fs} Hz, up: {off}");
+            // MIDI pitch bend 0 is the lever's low end, after the control
+            let mut module = module(&[(BENDER, 1.0), (BEND_VCO, 1.0)], fs);
+            module.midi(Midi::PitchBend {
+                channel: 0,
+                value: 0,
+            });
+            module.midi(Midi::NoteOn {
+                channel: 0,
+                key: 69,
+                velocity: 100,
+            });
+            let down: Vec<f32> = (0..(2.5 * fs) as usize)
+                .map(|_| (1e6 * module.voice().0) as f32)
+                .collect();
+            let off = cents(saw_hz(steady(&down, 1.5, fs), fs), 220.0);
+            assert!(off.abs() < 0.1, "{fs} Hz, down: {off}");
+        }
+    }
+
+    #[test]
+    fn the_bender_on_the_vcf_moves_the_corner_by_its_loaded_wiper() {
+        for (p, octaves) in [(0.25, 0.315_789_473_684_210_7), (0.5, 0.6), (1.0, 1.5)] {
+            let corner = module(&[(BEND_VCF, p)], 48000.0).corner;
+            for b in [-1.0, 1.0] {
+                let moved = (corner.hz(60.0, 0.0, 0.0, b, 0.0)
+                    / corner.hz(60.0, 0.0, 0.0, 0.0, 0.0))
+                .log2();
+                let off = moved / (b * octaves) - 1.0;
+                assert!(off.abs() < 1e-3, "{p}, {b}: {moved}");
+            }
+        }
+    }
+
+    #[test]
+    fn vco_mod_at_the_modulators_top_gives_the_tables_cents() {
+        let table = [
+            (0.25, 86.305_133_168_602_47),
+            (0.5, 276.497_695_852_534_55),
+            (0.75, 692.030_579_919_643_7),
+            (1.0, 2000.0),
+        ];
+        for (p, cents) in table {
+            let off = 1200.0 * vco_mod_octaves(1.0, p) - cents;
+            assert!(off.abs() < 0.1, "{p}: {off}");
+        }
+    }
+
+    #[test]
+    fn the_mod_lever_fades_in_with_c9_and_stops_at_once() {
+        let full = lever_full_v();
+        assert!((full / 3.613_162_308_346_579 - 1.0).abs() < 1e-6, "{full}");
+        for fs in RATES {
+            let mut module = module(&[], fs);
+            module.midi(cc1(64));
+            let pushed: Vec<f64> = (0..(1.5 * fs) as usize)
+                .map(|_| {
+                    module.voice();
+                    lever_v(module.c9, 1.0) / full
+                })
+                .collect();
+            let first = |level: f64| {
+                let n = pushed.iter().position(|&v| v > level).expect("reached");
+                (n + 1) as f64 / fs
+            };
+            let off = (first(0.0) - 0.020_8) * 1000.0;
+            assert!(off.abs() < 0.1, "{fs} Hz, from: {off} ms");
+            for (level, at_s) in [(0.5, 0.346_6), (0.9, 1.103)] {
+                let off = first(level) / at_s - 1.0;
+                assert!(off.abs() < 0.01, "{fs} Hz, {level}: {off}");
+            }
+            let before = lever_v(module.c9, 1.0);
+            module.midi(cc1(63));
+            let samples = (0..usize::MAX)
+                .position(|_| {
+                    module.voice();
+                    lever_v(module.c9, 1.0) < 0.01 * before
+                })
+                .expect("stops");
+            let at_s = (samples + 1) as f64 / fs;
+            assert!(at_s < 0.14e-3 + 1.0 / fs, "{fs} Hz: {at_s} s");
+        }
+    }
+
+    #[test]
+    fn the_mod_levers_pair_rounds_the_triangles_peaks() {
+        let period = 4096_usize;
+        let mut lfo = Lfo::new();
+        let y: Vec<f64> = (0..period)
+            .map(|_| lever_v(LEVER_SUPPLY_V, lfo.tick(1.0, period as f64, 0, 0.0).1))
+            .collect();
+        let harmonic = |k: f64| {
+            let sum: Complex64 = (y.iter().enumerate())
+                .map(|(n, &v)| {
+                    v * Complex64::from_polar(1.0, -2.0 * PI * k * n as f64 / period as f64)
+                })
+                .sum();
+            sum.norm()
+        };
+        let db = 20.0 * (harmonic(3.0) / harmonic(1.0)).log10();
+        assert!((db + 27.966).abs() < 0.2, "{db}");
+    }
+
+    #[test]
+    fn lfo_mod_with_the_lever_full_moves_the_pitch_and_corner_together() {
+        let full = lever_full_v();
+        for (p, cents, octaves) in [
+            (0.5, 379.349_711_435_075_3, 0.323_309_413_154_893_64),
+            (1.0, 2_890.529_846_677_263, 2.463_519_755_690_85),
+        ] {
+            let vco = 1200.0 * LFO_MOD_VCO_OCTAVES_PER_V * lfo_mod_share(p) * full;
+            assert!((vco / cents - 1.0).abs() < 1e-3, "{p}: {vco}");
+            let corner = module(&[(LFO_MOD, p)], 48000.0).corner;
+            let moved =
+                (corner.hz(60.0, 0.0, 0.0, 0.0, full) / corner.hz(60.0, 0.0, 0.0, 0.0, 0.0)).log2();
+            assert!((moved / octaves - 1.0).abs() < 1e-3, "{p}: {moved}");
+        }
+    }
+
+    #[test]
+    fn transpose_h_moves_the_pitch_and_kybd_an_octave() {
+        for fs in RATES {
+            let y = held(&[(TRANSPOSE, 2.0)], 60, 2.5, fs);
+            let off = cents(saw_hz(steady(&y, 1.5, fs), fs), 523.251_130_601_197_3);
+            assert!(off.abs() < 0.01, "{fs} Hz: {off}");
+            let corner_hz = |transpose: f32| {
+                let mut module = module(&[(TRANSPOSE, transpose), (VCF_KYBD, 1.0)], fs);
+                module.midi(Midi::NoteOn {
+                    channel: 0,
+                    key: 60,
+                    velocity: 100,
+                });
+                module.voice().1
+            };
+            let moved = (corner_hz(2.0) / corner_hz(1.0)).log2();
+            assert!((moved - 1.0).abs() < 1e-9, "{fs} Hz: {moved}");
+        }
+    }
+
+    #[test]
+    fn no_nan_with_every_control_jumping_end_to_end_and_the_lever_toggled_every_sample() {
+        for fs in RATES {
+            let len = (1.0 * fs) as usize;
+            let mut events = vec![(0, note(29, 100)), (len / 2, note(120, 100))];
+            events.extend(
+                (0..len).map(|n| (n, EventKind::Midi(cc1(if n % 2 == 0 { 127 } else { 0 })))),
+            );
+            let half = len / 4;
+            for (index, desc) in BRUNELLO.params.iter().enumerate() {
+                let param = |value| EventKind::Param {
+                    index: index as u16,
+                    value,
+                };
+                events.extend([
+                    (half, param(desc.max)),
+                    (half + 1, param(desc.min)),
+                    (half + 2, param(desc.max)),
+                ]);
+            }
+            events.sort_by_key(|&(frame, _)| frame);
+            let y = process(
+                &mut module(&[(LFO_MOD, 1.0), (LFO_RATE, 1.0)], fs),
+                len,
+                BLOCK,
+                &events,
+            );
+            assert!(
+                y.iter().all(|x| x.abs() < 15.85),
+                "{fs} Hz: finite, under +24 dBFS"
+            );
         }
     }
 }
