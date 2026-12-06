@@ -268,6 +268,10 @@ impl FortunaState {
         &self.score
     }
 
+    pub fn set_score(&mut self, score: ScratchScore) {
+        self.score = score;
+    }
+
     /// The module's edit carrying the queue its recorded entries leave by, and the model's end
     /// of it; every slot written once, so the audio thread does not map fresh pages.
     pub fn scratch_queue() -> (Box<dyn Any + Send>, Consumer<ScratchEntry>) {

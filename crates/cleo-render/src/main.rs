@@ -14,10 +14,13 @@
 //! param = [{ at = 0.0, id = "cutoff", value = 64.0 }]
 //! note = [{ at = 0.0, key = 36, velocity = 100, length = 0.2 }]
 //! hit = [{ step = 4, line = "conga-1", level = 3, pitch = 0, decay = 127 }]
-//! sample = { wav = "take.wav", steps = 128, key = 0 }
+//! sample = { wav = "take.wav", steps = 128, key = 0, tempo = 120.0 }
 //! score = [{ sixteenth = 0, step = 0, steps = 32 }]
 //! cell = [{ step = 0, row = 0, length = 32, volume = 9, transpose = 7 }]
 //! chord = [{ at = 0.0, key = 5 }]
+//!
+//! [scratch.left]  # and right, crossfader: a bar's 256 entries, −1 empty
+//! 1 = [88200.0, 88210.0, -1.0]
 //! ```
 //!
 //! A parameter at time 0 is the module's value from its start, over the preset's; a later one
@@ -26,10 +29,11 @@
 //! `cutoff` for `noise-1-cutoff`); with any hit the transport plays from the start, a step every
 //! sixteenth at the case's tempo.
 //!
-//! The sample is song sample 1, its path from the case file's folder, `key` its key (0 is C), and
-//! with a sample the transport plays as with hits. For Memoria it is a take of `steps` steps, and
-//! a run of the score plays its steps from `step` at the song sixteenths from `sixteenth`; for
-//! Ruscello the cells go into pattern 0. A chord is Beatrice's, sent as to a following module.
+//! The sample is song sample 1, its path from the case file's folder, `key` its key (0 is C),
+//! `tempo` its tempo, and with a sample the transport plays as with hits. For Memoria it is a
+//! take of `steps` steps, and a run of the score plays its steps from `step` at the song
+//! sixteenths from `sixteenth`; for Ruscello the cells go into pattern 0; Fortuna plays it on both
+//! decks, with the scratch score. A chord is Beatrice's, sent as to a following module.
 //!
 //! `cleo-render presets <module>` lists the module's factory presets, `index<TAB>group<TAB>name`
 //! a line.
@@ -37,7 +41,7 @@
 use cleo_module::{
     Block, Chord, Event, EventKind, Midi, SampleData, SampleSettings, Setup, Transport,
 };
-use cleo_modules::{MemoriaEntry, ModuleState, Pattern, RuscelloCell};
+use cleo_modules::{MemoriaEntry, ModuleState, Pattern, RuscelloCell, ScratchScore};
 use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::error::Error;
@@ -67,6 +71,7 @@ struct Case {
     cell: Vec<Cell>,
     #[serde(default)]
     chord: Vec<ChordChange>,
+    scratch: Option<ScratchScore>,
 }
 
 fn default_tempo() -> f64 {
@@ -102,6 +107,7 @@ struct Sample {
     wav: PathBuf,
     steps: Option<u32>,
     key: Option<u8>,
+    tempo: Option<f32>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -205,15 +211,20 @@ fn render(case: &Case, resources: &Path) -> Result<Vec<f32>, String> {
     if !case.hit.is_empty() {
         write_hits(&mut state, &case.hit)?;
     }
-    let samples: Vec<_> = (case.sample.iter())
-        .map(|sample| write_sample(&mut state, sample, case))
-        .collect::<Result<_, _>>()?;
-    let settings = (case.sample.iter())
-        .map(|sample| SampleSettings {
+    let (mut samples, mut settings) = (Vec::new(), Vec::new());
+    if let Some(sample) = &case.sample {
+        let data = write_sample(&mut state, sample, case)?;
+        let each = SampleSettings {
             key: sample.key,
+            tempo_bpm: sample.tempo,
             ..SampleSettings::default()
-        })
-        .collect();
+        };
+        // One a sample id the module plays, as the model gives them: Fortuna's decks twice.
+        for _ in state.sample_ids() {
+            samples.push(Arc::clone(&data));
+            settings.push(each);
+        }
+    }
     let playing = !case.hit.is_empty() || case.sample.is_some();
     if playing {
         events.extend(steps(case));
@@ -354,8 +365,8 @@ fn write_hits(state: &mut ModuleState, case_hits: &[Hit]) -> Result<(), String> 
     Ok(())
 }
 
-/// The sample as song sample 1: Memoria's take playing at the score's runs, or the sample of
-/// Ruscello's cells in pattern 0; its data for the build.
+/// The sample as song sample 1: Memoria's take playing at the score's runs, the sample of
+/// Ruscello's cells in pattern 0, or Fortuna's on both decks with the scratch score; its data.
 fn write_sample(
     state: &mut ModuleState,
     sample: &Sample,
@@ -394,6 +405,12 @@ fn write_sample(
                 pattern.set_cell(cell.step, cell.row, Some(placed));
             }
             state.set_pattern(0, Pattern::Ruscello(pattern));
+        }
+        ModuleState::Fortuna(fortuna) => {
+            for deck in 0..2 {
+                fortuna.set_deck(deck, Some(1));
+            }
+            fortuna.set_score(case.scratch.clone().unwrap_or_default());
         }
         _ => return Err(format!("{} plays no sample", state.module_type().id)),
     }
@@ -548,6 +565,42 @@ mod tests {
             .expect("the cell sounds");
         assert_eq!(first / 2, 2 * 6000, "from its step");
         assert_ne!(plain, followed, "the chord transposes the keyed sample");
+    }
+
+    #[test]
+    fn a_scratch_score_holds_the_left_deck() {
+        // A ramp of one second: the frame a deck reads is its level.
+        let path =
+            std::env::temp_dir().join(format!("cleo-render-deck-{}.wav", std::process::id()));
+        let ramp: Vec<f32> = (0..48000).map(|i| i as f32 / 48000.0).collect();
+        write(
+            &path,
+            48000,
+            &ramp.iter().flat_map(|&x| [x, x]).collect::<Vec<_>>(),
+        )
+        .expect("written");
+        let render_with = |scratch: &str| {
+            let text = format!(
+                "module = \"fortuna\"\nrate = 48000\nseconds = 0.5\n\
+                 sample = {{ wav = {path:?}, tempo = 120.0 }}\n\
+                 param = [{{ at = 0.0, id = \"crossfader\", value = 0.0 }}]\n{scratch}"
+            );
+            render(&toml::from_str(&text).expect("a case"), Path::new("")).expect("rendered")
+        };
+        let held = format!("[scratch.left]\n0 = {:?}\n", vec![12000.0; 256]);
+        let (motor, scratched) = (render_with(""), render_with(&held));
+        std::fs::remove_file(&path).expect("removed");
+        let at = |out: &[f32]| out[2 * 21600];
+        assert!(
+            (at(&motor) - 0.45).abs() < 1e-3,
+            "the motor turns the record: {}",
+            at(&motor)
+        );
+        assert!(
+            (at(&scratched) - 0.25).abs() < 1e-3,
+            "the score holds it at frame 12000: {}",
+            at(&scratched)
+        );
     }
 
     #[test]
