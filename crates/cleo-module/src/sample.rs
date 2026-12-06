@@ -5,6 +5,7 @@ pub struct SampleSettings {
     pub gain_db: f32,
     /// 0–11 from C; `None` without a key or with pitch shifting off.
     pub key: Option<u8>,
+    pub tempo_bpm: Option<f32>,
 }
 
 /// A sample as its source holds it, planar at the source's rate, shared by `Arc` and never

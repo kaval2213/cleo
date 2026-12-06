@@ -357,6 +357,7 @@ impl Song {
                         key: settings
                             .key
                             .filter(|_| settings.pitch_shift_off != Some(true)),
+                        tempo_bpm: settings.tempo_bpm,
                     }
                 })
             })
@@ -954,6 +955,7 @@ pub(crate) mod tests {
             key: Some(4),
             gain_db: Some(-3.0),
             fine_tune_cents: Some(20.0),
+            tempo_bpm: Some(94.0),
             ..Settings::default()
         };
         sample.settings.fine_tune_cents = Some(-10.0);
@@ -961,6 +963,7 @@ pub(crate) mod tests {
             fine_tune_cents: -10.0,
             gain_db: -3.0,
             key: Some(4),
+            tempo_bpm: Some(94.0),
         };
         assert_eq!(
             song.settings_of(&[id, id + 1]),

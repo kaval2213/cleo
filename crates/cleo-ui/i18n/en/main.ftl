@@ -931,6 +931,18 @@ ruscello-remove = Remove
 module-ruscello = Ruscello
 module-ruscello-tooltip = A sample sequencer of four rows: each cell plays a sample at its pitch, stretched to its length at the song's tempo
 
+module-fortuna = Fortuna
+module-fortuna-tooltip = Two turntables and a crossfader: each record turns at the song's tempo and scratches under the hand
+fortuna-left-pitch = Left pitch
+fortuna-right-pitch = Right pitch
+fortuna-left-motor = Left motor
+fortuna-right-motor = Right motor
+fortuna-left-loop-bars = Left loop bars
+fortuna-right-loop-bars = Right loop bars
+fortuna-crossfader = Crossfader
+fortuna-left-turntable = Left turntable
+fortuna-right-turntable = Right turntable
+
 ## Modules for the tests
 
 module-probe = Probe

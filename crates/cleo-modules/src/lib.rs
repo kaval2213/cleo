@@ -17,6 +17,7 @@ mod astolfo_presets;
 mod baiardo;
 mod brigliadoro;
 mod ferrau;
+mod fortuna;
 mod marfisa;
 mod margutte;
 mod margutte_control;
@@ -41,6 +42,7 @@ pub use baiardo::{BaiardoKit, BaiardoState};
 pub use brigliadoro::{BrigliadoroKit, BrigliadoroState};
 pub use drum_line::Hits;
 pub use ferrau::{FerrauPattern, FerrauState};
+pub use fortuna::{ENTRIES as FORTUNA_ENTRIES, FortunaState, ScratchScore, pitch as fortuna_pitch};
 pub use marfisa::{MarfisaKit, MarfisaState};
 pub use margutte::{MarguttePattern, MargutteState, Step as MargutteStep};
 pub use memoria::{
@@ -130,6 +132,7 @@ pub static MODULE_TYPES: &[&ModuleType] = &[
     &scintilla::SCINTILLA,
     &memoria::MEMORIA,
     &ruscello::RUSCELLO,
+    &fortuna::FORTUNA,
     #[cfg(any(test, feature = "test-module"))]
     &probe::PROBE,
     #[cfg(any(test, feature = "test-module"))]
@@ -156,6 +159,7 @@ pub enum ModuleState {
     Scintilla(scintilla::ScintillaState),
     Memoria(memoria::MemoriaState),
     Ruscello(ruscello::RuscelloState),
+    Fortuna(fortuna::FortunaState),
     #[cfg(any(test, feature = "test-module"))]
     Probe(probe::ProbeState),
     #[cfg(any(test, feature = "test-module"))]
@@ -590,6 +594,7 @@ impl ModuleState {
             "scintilla" => Some(Self::Scintilla(scintilla::ScintillaState::default())),
             "memoria" => Some(Self::Memoria(memoria::MemoriaState::default())),
             "ruscello" => Some(Self::Ruscello(ruscello::RuscelloState::default())),
+            "fortuna" => Some(Self::Fortuna(fortuna::FortunaState::default())),
             #[cfg(any(test, feature = "test-module"))]
             "probe" => Some(Self::Probe(probe::ProbeState::default())),
             #[cfg(any(test, feature = "test-module"))]
@@ -624,6 +629,7 @@ impl ModuleState {
             "scintilla" => Some(Self::Scintilla(Deserialize::deserialize(deserializer)?)),
             "memoria" => Some(Self::Memoria(Deserialize::deserialize(deserializer)?)),
             "ruscello" => Some(Self::Ruscello(Deserialize::deserialize(deserializer)?)),
+            "fortuna" => Some(Self::Fortuna(Deserialize::deserialize(deserializer)?)),
             #[cfg(any(test, feature = "test-module"))]
             "probe" => Some(Self::Probe(Deserialize::deserialize(deserializer)?)),
             #[cfg(any(test, feature = "test-module"))]
@@ -716,7 +722,7 @@ impl ModuleState {
             Self::Baiardo(_) => Some(Pattern::Baiardo(drum_line::Hits::default())),
             Self::Rabicano(_) => Some(Pattern::Rabicano(drum_line::Hits::default())),
             Self::Scintilla(_) => Some(Pattern::Scintilla(drum_line::Hits::default())),
-            Self::Memoria(_) => None,
+            Self::Memoria(_) | Self::Fortuna(_) => None,
             Self::Ruscello(_) => Some(Pattern::Ruscello(ruscello::RuscelloPattern::default())),
             #[cfg(any(test, feature = "test-module"))]
             Self::Probe(_) => Some(Pattern::Probe([None; probe::STEPS])),
@@ -783,6 +789,7 @@ impl ModuleState {
             Self::Scintilla(ref state) => state,
             Self::Memoria(ref state) => state,
             Self::Ruscello(ref state) => state,
+            Self::Fortuna(ref state) => state,
             #[cfg(any(test, feature = "test-module"))]
             Self::Probe(ref state) => state,
             #[cfg(any(test, feature = "test-module"))]
@@ -807,6 +814,7 @@ impl ModuleState {
             Self::Scintilla(ref mut state) => state,
             Self::Memoria(ref mut state) => state,
             Self::Ruscello(ref mut state) => state,
+            Self::Fortuna(ref mut state) => state,
             #[cfg(any(test, feature = "test-module"))]
             Self::Probe(ref mut state) => state,
             #[cfg(any(test, feature = "test-module"))]

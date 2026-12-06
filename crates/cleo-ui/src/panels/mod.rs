@@ -271,7 +271,8 @@ mod tests {
 
     /// The types whose panel is drawn: not the test modules.
     fn with_panels() -> impl Iterator<Item = &'static &'static ModuleType> {
-        (MODULE_TYPES.iter()).filter(|t| !t.id.starts_with("probe"))
+        // Fortuna's panel comes with its records.
+        (MODULE_TYPES.iter()).filter(|t| !t.id.starts_with("probe") && (t.id != "fortuna"))
     }
 
     /// Whether the panel shows the parameter at first: not Memoria's punch, nor Armida's preset
