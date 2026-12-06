@@ -7,7 +7,7 @@
 use crate::LineState;
 use crate::drum_line::{Choke, FADE_S, Front, Hits, Kit, Strike, decay_tau_s, fade_gain};
 use cleo_dsp::math::exp;
-use cleo_dsp::{END_LEVEL, MAX_FACTOR, Noise, Oversampler, time};
+use cleo_dsp::{END_LEVEL, MAX_FACTOR, Noise, Oversampler, Response, Svf, time};
 use cleo_module::{Block, Module, Setup, VoiceGroup};
 use std::any::Any;
 use std::f64::consts::LN_10;
@@ -52,6 +52,44 @@ pub(crate) fn high_pass(state: &mut (f64, f64), pole: f64, x: f64) -> f64 {
     *y = pole * (*y + x - *last);
     *last = x;
     *y
+}
+
+/// A nonlinear block at 4 times the rate, at every rate: its input band-limited to
+/// `Oversampler`'s pass band by a fourth-order Butterworth low pass, so no image of the band above
+/// it enters the nonlinear stages.
+pub(crate) struct Oversampled {
+    band: [Svf; 2],
+    oversampler: Oversampler,
+}
+
+pub(crate) const OVERSAMPLE_LOG2: u32 = 2;
+const BAND_HZ: f64 = 20e3;
+const BUTTERWORTH_Q: [f64; 2] = [0.541_196_100_146_197, 1.306_562_964_876_376_5];
+
+impl Oversampled {
+    pub(crate) fn new(fs: f64) -> Self {
+        Self {
+            band: BUTTERWORTH_Q.map(|q| Svf::new(Response::LowPass, BAND_HZ, q, fs)),
+            oversampler: Oversampler::new(OVERSAMPLE_LOG2, fs),
+        }
+    }
+
+    /// The block's rate.
+    pub(crate) fn rate(&self, fs: f64) -> f64 {
+        self.oversampler.factor() as f64 * fs
+    }
+
+    /// `x` through the band limit, up to the block's rate, each sample through `block`, and back.
+    pub(crate) fn tick(&mut self, x: f64, mut block: impl FnMut(f64) -> f64) -> f32 {
+        let mut high = [0.0; MAX_FACTOR];
+        let high = &mut high[..self.oversampler.factor()];
+        let x = (self.band.iter_mut()).fold(x, |x, svf| svf.tick(x));
+        self.oversampler.up(x as f32, high);
+        for y in high.iter_mut() {
+            *y = block(f64::from(*y)) as f32;
+        }
+        self.oversampler.down(high)
+    }
 }
 
 /// A circuit line as its machine states it.

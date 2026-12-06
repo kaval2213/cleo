@@ -4,16 +4,19 @@
 //! waveforms, an OTA VCA and an RC portamento in keys. The cited pages are the service notes'
 //! (first edition, 1 November 1982) and the owner's manual's.
 
-use crate::circuit::{high_pass, taper_a};
+use crate::circuit::{Oversampled, high_pass, loaded, taper_a};
 use crate::rodomonte::{NOTES, RodomontePattern, STEPS};
 use crate::{PATTERNS, Pattern, State};
+use cleo_dsp::math::{exp, tanh};
 use cleo_dsp::nodal::VT;
-use cleo_dsp::{BlepEdges, BlepTable, Cem3340, END_LEVEL, Noise, time};
+use cleo_dsp::{BlepEdges, BlepTable, Cem3340, END_LEVEL, FirstNode, Ir3109, Noise, time};
 use cleo_module::{
     Block, EventKind, Kind, Midi, Module, ModuleType, ParamDesc, Setup, Steps, Unit,
 };
 use serde::{Deserialize, Serialize};
 use std::any::Any;
+use std::f64::consts::LN_2;
+use std::sync::LazyLock;
 
 /// A panel position 0–1.
 const fn position(id: &'static str, name: &'static str, default: f32) -> ParamDesc {
@@ -207,6 +210,11 @@ const SAW: usize = 7;
 const SUB: usize = 8;
 const NOISE: usize = 9;
 const SUB_MODE: usize = 10;
+const VCF_FREQ: usize = 11;
+const VCF_ENV: usize = 12;
+const VCF_MOD: usize = 13;
+const VCF_KYBD: usize = 14;
+const VCF_RES: usize = 15;
 const VCA_MODE: usize = 16;
 const ATTACK: usize = 17;
 const DECAY: usize = 18;
@@ -317,11 +325,53 @@ const PORTAMENTO_OHMS: f64 = 2e6;
 const C10: f64 = 0.33e-6;
 /// The gate is high for half a step, as the sequencer's.
 const GATE_SIXTEENTHS: f64 = 0.5;
-/// The output with the filter open: pin 15 at `+68 kΩ` times the mixer's current, through R130
-/// 150k onto the VCA's R139 1k, the OTA's small-signal gain `1 / 2 V_T` in its full scale.
-// shortcut: the filter passes through and the VCA is linear; the VCF's step puts its block and
-// the VCA's tanh here.
-const OUT_PER_AMP: f64 = 68e3 * (1e3 / 152e3) / (2.0 * VT);
+
+// The VCF (the synth board, p. 7): the IR3109's stages on 240 pF, each OTA's input a node of
+// 560 Ω to the signal rail fed through 68k by the stage before and by its own buffer; pin 2's node
+// takes the mixer's current through C45, stage 1's buffer through R114 68k and node D through
+// R113 15k. The resonance: pin 15 across RES (VR18, 100k B, to true ground), its wiper at TR26's
+// base, TR26's collector current through R136 15k followed by TR27 into C52 10 µF, R129 5.6k onto
+// node D, which D30 and D31 clip to the rail.
+const R_STAGE: f64 = 68e3;
+const R_SHUNT: f64 = 560.0;
+/// Each 68k's weight at stages 2 to 4.
+const STAGE_WEIGHT: f64 = 1.0 / (R_STAGE * (2.0 / R_STAGE + 1.0 / R_SHUNT));
+const R_FEEDBACK: f64 = 15e3;
+const R_LIMIT: f64 = 5.6e3;
+const G_FIRST: f64 = 1.0 / R_STAGE + 1.0 / R_SHUNT + 1.0 / R_FEEDBACK;
+/// TR26's emitter: R131 10k, and R132 150k to node X, which the VCA's 1k holds near the rail.
+const R_EMITTER: f64 = 1.0 / (1.0 / 10e3 + 1.0 / 150e3);
+const R_COLLECTOR: f64 = 15e3;
+const C52: f64 = 10e-6;
+/// The signal rail over true ground: `IC2a` buffers R5 20k and R6 10k off the 5 V reference
+/// ("check").
+const RAIL_V: f64 = 5.0 * 10e3 / 30e3;
+/// TR26 (2SC1815GR).
+const TR26_IS: f64 = 1e-14;
+/// D30 and D31 (1S2473) as 1N4148s ("check").
+const DIODE_IS: f64 = 2.52e-9;
+const DIODE_N: f64 = 1.752;
+/// Node X: R130 150k from pin 15 and R132 150k from TR26's emitter onto R139 1k at the VCA's
+/// input, through C53 10 µF.
+const VCA_PIN: f64 = 1e3 / (150e3 + 2e3);
+const C53_TAU_S: f64 = 10e-6 * (75e3 + 1e3);
+/// The stages' corner at FREQ 0 and the KCV's 0 V: the specification's 10 Hz (p. 1).
+const CORNER_ZERO_HZ: f64 = 10.0;
+/// `IC18b`'s sum: KYBD's 1 V an octave through R193 150k is an octave (adjustment 3, p. 4), so
+/// an input's octaves are its current times 150k.
+const OCTAVE_OHMS: f64 = 150e3;
+/// FREQ (VR17) off +15 V into R186 200k; ENV (VR19) from the envelope's peak into R189 100k; MOD
+/// (VR20, A taper) from the modulator's swing into R191 100k ("check": the peak and the swing are
+/// not in the notes). Each an unbuffered 100k pot.
+const FREQ_V: f64 = 15.0;
+const R_FREQ: f64 = 200e3;
+const ENV_PEAK_V: f64 = 7.5;
+const R_ENV: f64 = 100e3;
+const MOD_V: f64 = 2.5;
+const R_MOD: f64 = 100e3;
+const POT_OHMS: f64 = 100e3;
+/// The key whose KCV is 0 V: five keys below the lowest F with TRANSPOSE L ("check").
+const KCV_KEY: f64 = 36.0;
 
 fn lfo_hz(p: f32) -> f64 {
     LFO_HZ[0] * (LFO_HZ[1] / LFO_HZ[0]).powf(f64::from(p))
@@ -355,6 +405,209 @@ fn sub_level(resets: u32, mode: usize) -> f64 {
         1 => two,
         _ => one & two,
     })
+}
+
+/// The stages' corner from `IC18b`'s sum, in octaves over `CORNER_ZERO_HZ`: FREQ's, and ENV's,
+/// MOD's and KYBD's at full.
+struct Corner {
+    freq: f64,
+    env: f64,
+    modulation: f64,
+    kybd: f64,
+}
+
+impl Corner {
+    fn new(params: &[f32; PARAMS]) -> Self {
+        let wiper = |p: f64, load: f64| loaded(p, POT_OHMS, load) / load;
+        Self {
+            freq: OCTAVE_OHMS * FREQ_V * wiper(f64::from(params[VCF_FREQ]), R_FREQ),
+            env: OCTAVE_OHMS * ENV_PEAK_V * wiper(f64::from(params[VCF_ENV]), R_ENV),
+            modulation: OCTAVE_OHMS * MOD_V * wiper(taper_a(f64::from(params[VCF_MOD])), R_MOD),
+            kybd: f64::from(params[VCF_KYBD]),
+        }
+    }
+
+    /// For the glided `key`, the envelope `e` (0 … 1) and the modulator `l` (−1 … 1).
+    fn hz(&self, key: f64, e: f64, l: f64) -> f64 {
+        let octaves =
+            self.freq + self.env * e + self.modulation * l + self.kybd * (key - KCV_KEY) / 12.0;
+        CORNER_ZERO_HZ * exp(LN_2 * octaves)
+    }
+}
+
+/// A function on a uniform grid, read linearly between points and along the end segments past
+/// the ends, with its slope.
+struct Table {
+    values: Vec<f64>,
+    low: f64,
+    per_volt: f64,
+}
+
+impl Table {
+    fn new(f: impl Fn(f64) -> f64, low: f64, high: f64, points: usize) -> Self {
+        let per_volt = (points - 1) as f64 / (high - low);
+        Self {
+            values: (0..points).map(|k| f(low + k as f64 / per_volt)).collect(),
+            low,
+            per_volt,
+        }
+    }
+
+    fn at(&self, x: f64) -> (f64, f64) {
+        let position = (x - self.low) * self.per_volt;
+        let k = (position.max(0.0) as usize).min(self.values.len() - 2);
+        let rise = self.values[k + 1] - self.values[k];
+        (
+            self.values[k] + (position - k as f64) * rise,
+            rise * self.per_volt,
+        )
+    }
+}
+
+/// TR26's emitter current for its base at `w` volts over true ground, by Shockley's law against
+/// its emitter resistor: `I R_E + V_T ln(I / I_s) = w`, bisected on `ln I`.
+fn emitter_current(w: f64) -> f64 {
+    let (mut low, mut high) = (-60.0, 1e-2_f64.ln());
+    for _ in 0..80 {
+        let mid = f64::midpoint(low, high);
+        if exp(mid) * R_EMITTER + VT * (mid - TR26_IS.ln()) > w {
+            high = mid;
+        } else {
+            low = mid;
+        }
+    }
+    exp(f64::midpoint(low, high))
+}
+
+/// Node D over the rail for TR27's side of R129 at `u`, pin 2 taken at the rail:
+/// `(u − v) / R129 = v / R113 + 2 I_s sinh(v / n V_T)`, bisected.
+fn node_d(u: f64) -> f64 {
+    let (mut low, mut high) = (-2.0, 2.0);
+    for _ in 0..60 {
+        let mid = f64::midpoint(low, high);
+        let x = mid / (DIODE_N * VT);
+        let rest = (u - mid) / R_LIMIT - mid / R_FEEDBACK - DIODE_IS * (exp(x) - exp(-x));
+        if rest == 0.0 {
+            return mid;
+        }
+        if rest > 0.0 {
+            low = mid;
+        } else {
+            high = mid;
+        }
+    }
+    f64::midpoint(low, high)
+}
+
+static TR26: LazyLock<Table> = LazyLock::new(|| Table::new(emitter_current, -2.0, 6.0, 8001));
+static NODE_D: LazyLock<Table> = LazyLock::new(|| Table::new(node_d, -40.0, 40.0, 40001));
+
+/// TR26's emitter current at rest, pin 15 at the rail, for RES `res`.
+fn rest_current(res: f64) -> f64 {
+    TR26.at(res * RAIL_V).0
+}
+
+/// The IR3109 with its first node fed by the mixer's current and by the resonance loop through
+/// node D: TR26 and node D as tables, C52 a state, the loop the ladder's corner term.
+struct Vcf {
+    ladder: Ir3109,
+    tr26: &'static Table,
+    node_d: &'static Table,
+    /// C52's voltage, TR27's side over node D's.
+    c52: f64,
+    /// `1 / (R129 C52)` a sample: C52's step per volt across R129.
+    c52_rate: f64,
+}
+
+impl Vcf {
+    /// At rest for RES `res`: C52 charged to TR26's operating point.
+    fn new(rate: f64, res: f64) -> Self {
+        Self {
+            ladder: Ir3109::new(STAGE_WEIGHT, rate),
+            tr26: &TR26,
+            node_d: &NODE_D,
+            c52: -R_COLLECTOR * rest_current(res),
+            c52_rate: 1.0 / (R_LIMIT * C52 * rate),
+        }
+    }
+
+    /// `v4` (pin 15 over the rail) and TR26's emitter (over true ground) for the mixer's
+    /// `current` after C45, RES `res`.
+    fn tick(&mut self, current: f64, corner_hz: f64, res: f64) -> (f64, f64) {
+        let Self {
+            tr26, node_d, c52, ..
+        } = *self;
+        // TR26's current, TR27's side of R129 and its slope in v4
+        let behind = |v4: f64| {
+            let (i, slope) = tr26.at(res * (RAIL_V + v4));
+            (i, -R_COLLECTOR * i - c52, -R_COLLECTOR * slope * res)
+        };
+        let v4 = self.ladder.tick(corner_hz, |v1, v4| {
+            let (_, u, du) = behind(v4);
+            let (vd, dvd) = node_d.at(u);
+            FirstNode {
+                volts: (current + v1 / R_STAGE + vd / R_FEEDBACK) / G_FIRST,
+                d_v1: 1.0 / (R_STAGE * G_FIRST),
+                d_v4: dvd * du / (R_FEEDBACK * G_FIRST),
+            }
+        });
+        let (i, u, _) = behind(v4);
+        self.c52 += (u - node_d.at(u).0) * self.c52_rate;
+        (v4, i * R_EMITTER)
+    }
+}
+
+/// Node X through C53 onto R139, the VCA's OTA (`IC15`), its `I_abc` the level; in the OTA's full
+/// scale.
+struct Vca {
+    c53: (f64, f64),
+    c53_pole: f64,
+}
+
+impl Vca {
+    /// At rest with TR26's emitter at `emitter_v`.
+    fn new(rate: f64, emitter_v: f64) -> Self {
+        Self {
+            c53: (emitter_v * VCA_PIN, 0.0),
+            c53_pole: time::decay_multiplier(C53_TAU_S, rate),
+        }
+    }
+
+    fn tick(&mut self, v4: f64, emitter_v: f64, level: f64) -> f64 {
+        let pin = high_pass(&mut self.c53, self.c53_pole, (v4 + emitter_v) * VCA_PIN);
+        tanh(pin / (2.0 * VT)) * level
+    }
+}
+
+/// The VCF and the VCA in one block at the oversampled rate.
+struct Filter {
+    oversampled: Oversampled,
+    vcf: Vcf,
+    vca: Vca,
+}
+
+impl Filter {
+    fn new(fs: f64, res: f64) -> Self {
+        let oversampled = Oversampled::new(fs);
+        let rate = oversampled.rate(fs);
+        Self {
+            oversampled,
+            vcf: Vcf::new(rate, res),
+            vca: Vca::new(rate, R_EMITTER * rest_current(res)),
+        }
+    }
+
+    fn tick(&mut self, current: f64, corner_hz: f64, res: f64, level: f64) -> f32 {
+        let Self {
+            oversampled,
+            vcf,
+            vca,
+        } = self;
+        oversampled.tick(current, |x| {
+            let (v4, emitter_v) = vcf.tick(x, corner_hz, res);
+            vca.tick(v4, emitter_v, level)
+        })
+    }
 }
 
 /// What holds the gate up.
@@ -577,6 +830,7 @@ struct Brunello {
     chord: u8,
     params: [f32; PARAMS],
     rates: Rates,
+    corner: Corner,
     tempo_bpm: f64,
     /// The sounding key, before TRANSPOSE.
     key: u8,
@@ -594,6 +848,7 @@ struct Brunello {
     sources: Sources,
     lfo: Lfo,
     envelope: Envelope,
+    filter: Filter,
 }
 
 impl Brunello {
@@ -607,6 +862,7 @@ impl Brunello {
             chord: 0,
             params,
             rates: Rates::new(&params, fs),
+            corner: Corner::new(&params),
             tempo_bpm: 120.0,
             key: 48,
             gate: Gate::Down,
@@ -619,12 +875,14 @@ impl Brunello {
             sources: Sources::new(fs),
             lfo: Lfo::new(),
             envelope: Envelope::default(),
+            filter: Filter::new(fs, f64::from(params[VCF_RES])),
         }
     }
 
     fn set_param(&mut self, index: usize, value: f32) {
         self.params[index] = value;
         self.rates = Rates::new(&self.params, self.fs);
+        self.corner = Corner::new(&self.params);
         if index == PORTAMENTO {
             self.portamento_pole = time::decay_multiplier(portamento_tau_s(value), self.fs);
         }
@@ -703,6 +961,14 @@ impl Brunello {
     }
 
     fn sample(&mut self) -> f32 {
+        let (current, corner_hz, level) = self.voice();
+        let res = f64::from(self.params[VCF_RES]);
+        self.filter.tick(current, corner_hz, res, level)
+    }
+
+    /// The voice before the filter: the mixer's current after C45, the stages' corner and the
+    /// VCA's level.
+    fn voice(&mut self) -> (f64, f64, f64) {
         match &mut self.gate {
             Gate::Step(Some(0)) => self.gate = Gate::Down,
             Gate::Step(Some(left)) => *left -= 1,
@@ -746,7 +1012,7 @@ impl Brunello {
         } else {
             e
         };
-        (OUT_PER_AMP * current * level) as f32
+        (current, self.corner.hz(self.cv, e, l), level)
     }
 }
 
@@ -805,7 +1071,10 @@ mod tests {
     use super::*;
     use crate::rodomonte::Step;
     use crate::test_events::{BLOCK, note, note_off, process, step};
+    use cleo_dsp::DenormalGuard;
     use cleo_dsp::test_util::{RATES, alias_db, period_frequency, silent_from};
+    use realfft::num_complex::Complex64;
+    use std::f64::consts::PI;
 
     fn module(params: &[(usize, f32)], fs: f64) -> Brunello {
         let mut state = BrunelloState::default();
@@ -815,12 +1084,17 @@ mod tests {
         Brunello::new(&state, fs)
     }
 
-    /// The output over `seconds` with the key held from the start, the VCA in GATE mode.
+    /// The filter's input current in µA over `seconds` with the key held from the start.
     fn held(params: &[(usize, f32)], key: u8, seconds: f64, fs: f64) -> Vec<f32> {
-        let mut params = params.to_vec();
-        params.push((VCA_MODE, 1.0));
-        let len = (seconds * fs) as usize;
-        process(&mut module(&params, fs), len, BLOCK, &[(0, note(key, 100))])
+        let mut module = module(params, fs);
+        module.midi(Midi::NoteOn {
+            channel: 0,
+            key,
+            velocity: 100,
+        });
+        (0..(seconds * fs) as usize)
+            .map(|_| (1e6 * module.voice().0) as f32)
+            .collect()
     }
 
     /// From `from_s` on: C45's high pass settles with a time constant of 0.87 s.
@@ -935,7 +1209,7 @@ mod tests {
                 let y = steady(&y, 1.5, fs);
                 if expected == 0.0 {
                     let swing = y.iter().fold(0.0f32, |a, &b| a.max(b.abs()));
-                    assert!(swing < 1e-3, "{fs} Hz: {swing}");
+                    assert!(swing < 0.1, "{fs} Hz: {swing}");
                     continue;
                 }
                 let rises = crossings(y);
@@ -1082,7 +1356,7 @@ mod tests {
     fn levels(module: &mut Brunello, seconds: f64) -> Vec<f64> {
         (0..(seconds * module.fs) as usize)
             .map(|_| {
-                module.sample();
+                module.voice();
                 module.envelope.level
             })
             .collect()
@@ -1132,7 +1406,7 @@ mod tests {
             let mut began = Vec::new();
             let mut was = false;
             for n in 0..len {
-                module.sample();
+                module.voice();
                 let attacking = module.envelope.attacking;
                 if attacking && (!was) {
                     began.push(n);
@@ -1182,7 +1456,7 @@ mod tests {
                 key: 60,
                 velocity: 100,
             });
-            module.sample();
+            module.voice();
             let increment = lfo_hz(0.5) / fs;
             assert_eq!(
                 (module.lfo.phase - increment).abs() < 1e-12,
@@ -1216,7 +1490,7 @@ mod tests {
     fn glide(module: &mut Brunello, seconds: f64) -> Vec<f64> {
         (0..(seconds * module.fs) as usize)
             .map(|_| {
-                module.sample();
+                module.voice();
                 module.cv
             })
             .collect()
@@ -1339,8 +1613,11 @@ mod tests {
         }
     }
 
+    /// Under the engine's flush to zero: without it the decimator's all-pass sections can hold a
+    /// subnormal for ever.
     #[test]
     fn a_released_note_ends_at_exactly_zero() {
+        let _guard = DenormalGuard::new();
         for fs in RATES {
             for vca in [0.0, 1.0] {
                 let mut module = module(&[(VCA_MODE, vca), (NOISE, 1.0), (RELEASE, 0.0)], fs);
@@ -1394,6 +1671,211 @@ mod tests {
                     "{fs} Hz, {params:?}: {peak}"
                 );
             }
+        }
+    }
+
+    /// The VCF's gain in dB re 68 kΩ, pin 2's current to pin 15, for a sine of 10 nA at `hz` from
+    /// rest, over the second half, its mean taken out.
+    fn vcf_db(corner_hz: f64, res: f64, hz: f64, rate: f64) -> f64 {
+        let mut vcf = Vcf::new(rate, res);
+        let len = (rate * (12.0 / hz).max(0.3)) as usize;
+        let phase = |n: usize| 2.0 * PI * hz * n as f64 / rate;
+        let v4: Vec<f64> = (0..len)
+            .map(|n| vcf.tick(1e-8 * phase(n).sin(), corner_hz, res).0)
+            .collect();
+        let half = len / 2..len;
+        let mean = v4[half.clone()].iter().sum::<f64>() / half.len() as f64;
+        let sum: Complex64 = half
+            .clone()
+            .map(|n| (v4[n] - mean) * Complex64::from_polar(1.0, -phase(n)))
+            .sum();
+        20.0 * (2.0 * sum.norm() / half.len() as f64 / (1e-8 * R_STAGE)).log10()
+    }
+
+    /// The circuit's small-signal transfer function, pin 2's current to pin 15, in dB re 68 kΩ.
+    fn linear_db(corner_hz: f64, res: f64, hz: f64) -> f64 {
+        let s = Complex64::new(0.0, 2.0 * PI * hz);
+        let omega = 2.0 * PI * corner_hz;
+        let stage = -omega / (s + omega);
+        let first_weight = 1.0 / (R_STAGE * G_FIRST);
+        // stage 1's output per ampere into its node
+        let first = -(omega / STAGE_WEIGHT) / (s + omega * first_weight / STAGE_WEIGHT) / G_FIRST;
+        let slope = TR26.at(res * RAIL_V).1;
+        let diodes = 2.0 * DIODE_IS / (DIODE_N * VT);
+        let z_d = 1.0 / (1.0 / R_FEEDBACK + diodes);
+        // amperes into pin 2 per volt of v4
+        let feedback =
+            -R_COLLECTOR * slope * res * z_d / (z_d + R_LIMIT + 1.0 / (s * C52)) / R_FEEDBACK;
+        let path = stage.powi(3) * first;
+        20.0 * (path / (1.0 - path * feedback)).norm().log10() - 20.0 * R_STAGE.log10()
+    }
+
+    #[test]
+    fn response_at_10_na_is_the_linear_function_within_0_1_db() {
+        for fs in RATES {
+            for corner_hz in [100.0, 1000.0] {
+                for res in [0.0, 0.5, 0.7] {
+                    for ratio in [0.1, 0.5, 1.0, 2.0, 4.0] {
+                        let hz = corner_hz * ratio;
+                        let db = vcf_db(corner_hz, res, hz, 4.0 * fs);
+                        let off = db - linear_db(corner_hz, res, hz);
+                        assert!(
+                            off.abs() < 0.1,
+                            "{fs} Hz, corner {corner_hz} × {ratio}, RES {res}: {db}, {off}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_pass_band_falls_with_res() {
+        for fs in RATES {
+            for (res, expected) in [(0.3, -3.8), (0.5, -10.7), (0.7, -13.1)] {
+                let db = vcf_db(2000.0, res, 30.0, 4.0 * fs);
+                assert!((db - expected).abs() < 0.2, "{fs} Hz, RES {res}: {db}");
+            }
+        }
+    }
+
+    /// The VCF kicked by a 1 µA step and left alone: its pitch, none below 0.01 Vpp, and pin 15's
+    /// peak-to-peak over the last 0.2 s.
+    fn oscillation(corner_hz: f64, res: f64, seconds: f64, fs: f64) -> (Option<f64>, f64) {
+        let rate = 4.0 * fs;
+        let mut vcf = Vcf::new(rate, res);
+        let len = (seconds * rate) as usize;
+        let v4: Vec<f32> = (0..len)
+            .map(|n| {
+                let current = if n < 10 { 0.0 } else { 1e-6 };
+                vcf.tick(current, corner_hz, res).0 as f32
+            })
+            .collect();
+        let tail = &v4[len - (0.2 * rate) as usize..];
+        let top = tail.iter().fold(f32::MIN, |a, &b| a.max(b));
+        let bottom = tail.iter().fold(f32::MAX, |a, &b| a.min(b));
+        let pp = f64::from(top - bottom);
+        let hz = (pp >= 0.01).then(|| period_frequency(tail, rate)).flatten();
+        (hz, pp)
+    }
+
+    #[test]
+    fn self_oscillation_starts_at_res_0_784() {
+        for fs in RATES {
+            for (res, oscillates) in [(0.774, false), (0.794, true)] {
+                let (hz, pp) = oscillation(1000.0, res, 1.0, fs);
+                assert_eq!(hz.is_some(), oscillates, "{fs} Hz, {res}: {hz:?}, {pp} Vpp");
+            }
+        }
+    }
+
+    #[test]
+    fn at_full_res_the_filter_rings_below_its_corner_at_1_15_vpp() {
+        for fs in RATES {
+            for corner_hz in [100.0, 1000.0, 10e3, 20e3] {
+                let (hz, pp) = oscillation(corner_hz, 1.0, 0.5, fs);
+                let hz = hz.expect("oscillates");
+                let ratio = hz / corner_hz;
+                assert!(
+                    (ratio / 0.985 - 1.0).abs() < 0.01,
+                    "{fs} Hz, {corner_hz} Hz: {ratio}"
+                );
+                assert!(
+                    (pp / 1.15 - 1.0).abs() < 0.05,
+                    "{fs} Hz, {corner_hz} Hz: {pp}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn freq_env_and_mod_set_the_corner() {
+        // FREQ, ENV, MOD and the envelope and the modulator at their tops
+        let cases = [
+            (&[(VCF_FREQ, 0.0)][..], 0.0, 0.0, 10.0),
+            (&[(VCF_FREQ, 0.5)], 0.0, 0.0, 320.0),
+            (&[(VCF_FREQ, 1.0)], 0.0, 0.0, 24355.0),
+            (&[(VCF_FREQ, 0.0), (VCF_ENV, 1.0)], 1.0, 0.0, 24355.0),
+            (&[(VCF_FREQ, 0.5), (VCF_MOD, 1.0)], 0.0, 1.0, 4305.0),
+        ];
+        for (params, e, l, expected) in cases {
+            let hz = module(params, 48000.0).corner.hz(60.0, e, l);
+            assert!((hz / expected - 1.0).abs() < 0.001, "{params:?}: {hz}");
+        }
+    }
+
+    /// Adjustment 3: RES and KYBD full, FREQ where A4 rings at 1 kHz; F5 then rings an octave
+    /// above F4.
+    #[test]
+    fn kybd_full_rings_an_octave_an_octave() {
+        for fs in RATES {
+            let module = module(&[(VCF_FREQ, 0.389), (VCF_KYBD, 1.0)], fs);
+            let ring = |key: f64| {
+                let (hz, _) = oscillation(module.corner.hz(key, 0.0, 0.0), 1.0, 0.5, fs);
+                hz.expect("oscillates")
+            };
+            let a4 = ring(69.0);
+            assert!((a4 / 1000.0 - 1.0).abs() < 0.01, "{fs} Hz: A4 {a4}");
+            let ratio = ring(77.0) / ring(65.0);
+            assert!((ratio / 2.0 - 1.0).abs() < 0.001, "{fs} Hz: {ratio}");
+        }
+    }
+
+    #[test]
+    fn silence_in_gives_exactly_0_below_the_onset() {
+        for fs in RATES {
+            for res in [0.0, 0.3, 0.7, 0.77] {
+                let params = [(SAW, 0.0), (VCA_MODE, 1.0), (VCF_RES, res)];
+                let len = (0.5 * fs) as usize;
+                let y = process(&mut module(&params, fs), len, BLOCK, &[(0, note(60, 100))]);
+                assert!(y.iter().all(|&x| x == 0.0), "{fs} Hz, RES {res}");
+            }
+        }
+    }
+
+    /// After RES falls the ring stops and C52 recharges to TR26's new operating point (a time
+    /// constant of 0.72 s): pin 15's peak halves each 0.5 s.
+    #[test]
+    fn the_ringing_decays_to_zero_after_res_falls() {
+        for fs in RATES {
+            let rate = 4.0 * fs;
+            let mut vcf = Vcf::new(rate, 1.0);
+            let mut peak = |seconds: f64, current: f64, res: f64| {
+                (0..(seconds * rate) as usize)
+                    .map(|_| vcf.tick(current, 1000.0, res).0.abs())
+                    .fold(0.0, f64::max)
+            };
+            let ringing = peak(0.5, 1e-6, 1.0);
+            assert!(ringing > 0.5, "{fs} Hz: {ringing}");
+            let peaks: Vec<f64> = (0..8).map(|_| peak(0.5, 0.0, 0.5)).collect();
+            for pair in peaks.windows(2) {
+                assert!(pair[1] < 0.6 * pair[0], "{fs} Hz: {peaks:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn c7s_saw_at_a_20_khz_corner_and_res_0_6_aliases_at_most_80_db_down() {
+        for fs in RATES {
+            let (mut low, mut high) = (0.0, 1.0);
+            for _ in 0..30 {
+                let mid = f32::midpoint(low, high);
+                if module(&[(VCF_FREQ, mid)], fs).corner.hz(0.0, 0.0, 0.0) < 20e3 {
+                    low = mid;
+                } else {
+                    high = mid;
+                }
+            }
+            let params = [(VCF_FREQ, low), (VCF_RES, 0.6), (VCA_MODE, 1.0)];
+            let len = 65536.0;
+            let y = process(
+                &mut module(&params, fs),
+                (1.01 * fs + len) as usize,
+                BLOCK,
+                &[(0, note(96, 100))],
+            );
+            let alias = alias_db(steady(&y, 1.0, fs), key_hz(96.0), fs);
+            assert!(alias <= -80.0, "{fs} Hz: {alias}");
         }
     }
 }

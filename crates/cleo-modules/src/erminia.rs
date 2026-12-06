@@ -5,15 +5,12 @@
 //! and a stereo chorus of two bucket brigades. The cited pages are the service notes' (first
 //! edition, 10 April 1983).
 
-use crate::circuit::{Ir3r01, Ir3r01Rates, high_pass, loaded, taper_a};
+use crate::circuit::{Ir3r01, Ir3r01Rates, Oversampled, high_pass, loaded, taper_a};
 use crate::note_block::{NotePattern, NotePlayer, Play, Slot, Turn, VoicePolicy};
 use crate::{PATTERNS, Pattern, State};
 use cleo_dsp::math::{exp, tanh};
 use cleo_dsp::nodal::VT;
-use cleo_dsp::{
-    BlepEdges, BlepTable, END_LEVEL, FirstNode, Ir3109, MAX_FACTOR, Noise, Oversampler, Response,
-    Svf, time,
-};
+use cleo_dsp::{BlepEdges, BlepTable, END_LEVEL, FirstNode, Ir3109, Noise, time};
 use cleo_module::{
     Block, EventKind, Kind, Midi, Module, ModuleType, ParamDesc, Setup, Steps, Unit,
 };
@@ -368,12 +365,6 @@ const FREQ_OCTAVES: f64 = 17.2;
 const LFO_OCTAVES: f64 = LOG2_10;
 /// ENV full from FREQ 0 oscillates at 30 kHz (8-9), `log2(30000 / 248) + 0.3 FREQ_OCTAVES`.
 const ENV_OCTAVES: f64 = 12.07847856988373;
-/// The VCF and the VCA run at this power of two times the rate.
-const OVERSAMPLE_LOG2: u32 = 2;
-/// The VCF's input is band-limited to `Oversampler`'s pass band by a fourth-order Butterworth low
-/// pass: no image of the band above it enters the nonlinear stages.
-const BAND_HZ: f64 = 20e3;
-const BUTTERWORTH_Q: [f64; 2] = [0.541_196_100_146_197, 1.306_562_964_876_376_5];
 /// C8 1 µF into R38 56k and GAIN (VR4, at 0) onto R40 470 Ω.
 const C8_TAU_S: f64 = 1e-6 * (56e3 + 470.0);
 const VCA_PIN: f64 = 470.0 / (56e3 + 470.0);
@@ -661,34 +652,32 @@ impl Vca {
 
 /// A voice's VCF and VCA at the oversampled rate; TP4 back at the rate over full scale.
 struct Filter {
-    band: [Svf; 2],
-    oversampler: Oversampler,
+    oversampled: Oversampled,
     vcf: Vcf,
     vca: Vca,
 }
 
 impl Filter {
     fn new(fs: f64) -> Self {
-        let oversampler = Oversampler::new(OVERSAMPLE_LOG2, fs);
-        let rate = oversampler.factor() as f64 * fs;
+        let oversampled = Oversampled::new(fs);
+        let rate = oversampled.rate(fs);
         Self {
-            band: BUTTERWORTH_Q.map(|q| Svf::new(Response::LowPass, BAND_HZ, q, fs)),
-            oversampler,
+            oversampled,
             vcf: Vcf::new(rate),
             vca: Vca::new(rate),
         }
     }
 
     fn tick(&mut self, v_in: f64, corner_hz: f64, res_a: f64, level: f64) -> f32 {
-        let mut high = [0.0; MAX_FACTOR];
-        let high = &mut high[..self.oversampler.factor()];
-        let v_in = (self.band.iter_mut()).fold(v_in, |x, svf| svf.tick(x));
-        self.oversampler.up(v_in as f32, high);
-        for x in high.iter_mut() {
-            let v4 = self.vcf.tick(f64::from(*x), corner_hz, res_a);
-            *x = (self.vca.tick(v4, level) / VCA_GAIN_V) as f32;
-        }
-        self.oversampler.down(high)
+        let Self {
+            oversampled,
+            vcf,
+            vca,
+        } = self;
+        oversampled.tick(v_in, |x| {
+            let v4 = vcf.tick(x, corner_hz, res_a);
+            vca.tick(v4, level) / VCA_GAIN_V
+        })
     }
 }
 
@@ -1329,7 +1318,9 @@ impl Module for Erminia {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::circuit;
     use crate::test_events::{BLOCK, note, note_off, process, process_stereo};
+    use cleo_dsp::Oversampler;
     use cleo_dsp::test_util::{RATES, alias_db, period_frequency, silent_from};
 
     fn module(params: &[(usize, f32)], fs: f64) -> Erminia {
@@ -1968,7 +1959,7 @@ mod tests {
     /// The VCF kicked by a 10 mV step and left alone: its pitch from `v4`, none below 0.01 Vpp,
     /// and TP4's peak-to-peak back at the rate, over the last 0.2 s.
     fn oscillation(corner_hz: f64, res: f64, seconds: f64, fs: f64) -> (Option<f64>, f64) {
-        let mut down = Oversampler::new(OVERSAMPLE_LOG2, fs);
+        let mut down = Oversampler::new(circuit::OVERSAMPLE_LOG2, fs);
         let rate = 4.0 * fs;
         let (mut vcf, mut vca) = (Vcf::new(rate), Vca::new(rate));
         let mut v4 = Vec::new();
