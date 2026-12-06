@@ -8,7 +8,7 @@
 //! (matched junctions, base currents left out). One Newton per sample over the loop's ten nodes,
 //! every capacitor by the trapezoidal rule, from the previous sample's solution.
 
-use crate::margutte_control::taper_a;
+use crate::circuit::taper_a;
 use cleo_dsp::math::{exp, tanh};
 use cleo_dsp::nodal::{BJT_IS, VT, gauss};
 use std::sync::LazyLock;

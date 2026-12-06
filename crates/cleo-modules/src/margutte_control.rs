@@ -9,6 +9,7 @@
 //! sample late, as injected currents or a held voltage: each is small against its node's drive or
 //! slow against the sample.
 
+use crate::circuit::taper_a;
 use crate::margutte_vcf::{MEG_DROP, cutoff_current};
 use cleo_dsp::nodal::{BJT_IS, GROUND, Network, Part, VT};
 
@@ -278,13 +279,6 @@ impl AccentPaths {
     fn c13(&self) -> f64 {
         self.network.v[usize::from(accent::C13)]
     }
-}
-
-/// An A (audio) taper's resistance share from the wiper to its low end: exponential, 15 % at the
-/// middle.
-pub(crate) fn taper_a(p: f64) -> f64 {
-    let k = (1.0_f64 / 0.15 - 1.0).powi(2);
-    (k.powf(p) - 1.0) / (k - 1.0)
 }
 
 /// DECAY's rheostat at its end or shorted: an ohm, so its conductance stays finite.

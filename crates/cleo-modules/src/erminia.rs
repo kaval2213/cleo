@@ -5,8 +5,7 @@
 //! and a stereo chorus of two bucket brigades. The cited pages are the service notes' (first
 //! edition, 10 April 1983).
 
-use crate::circuit::{Ir3r01, Ir3r01Rates};
-use crate::margutte_control::taper_a;
+use crate::circuit::{Ir3r01, Ir3r01Rates, loaded, taper_a};
 use crate::note_block::{NotePattern, NotePlayer, Play, Slot, Turn, VoicePolicy};
 use crate::{PATTERNS, Pattern, State};
 use cleo_dsp::math::{exp, tanh};
@@ -160,6 +159,8 @@ pub(crate) static ERMINIA: ModuleType = ModuleType {
 
 const BENDER: usize = 0;
 const BEND_DCO: usize = 1;
+const BEND_VCF: usize = 2;
+const OCTAVE: usize = 3;
 const LFO_TRIG: usize = 4;
 const LFO_RATE: usize = 5;
 const LFO_DELAY: usize = 6;
@@ -224,6 +225,14 @@ impl State for ErminiaState {
 
     fn build(&self, setup: &Setup) -> Box<dyn Module> {
         Box::new(Erminia::new(self, setup.fs))
+    }
+
+    fn module_controls(&self) -> &'static [&'static str] {
+        &["tune"]
+    }
+
+    fn bend_semitones(&self) -> f32 {
+        (bend_cents(1.0, self.params[BEND_DCO]) / 100.0) as f32
     }
 
     fn pattern(&self, index: u8) -> Option<Pattern> {
@@ -292,6 +301,11 @@ const DELAY_SILENT: f64 = 13.0 / 19.0;
 const VCA_TAU_S: f64 = 5.6e3 * 0.22e-6;
 /// The bender at its end with BEND SENS DCO full (adjustment 3).
 const BEND_CENTS: f64 = 700.0;
+/// IC1's swing at the lever's end (the bender board, p. 13): through R6 22k it gives the master
+/// clock 700 cents where the LFO's 10 V through R5 47k gives 300.
+const BENDER_V: f64 = 10.92;
+/// BEND SENS VCF full: the swing through R127 150k into IC20 against FREQ's 5 V through R125 22k.
+const BEND_OCTAVES: f64 = FREQ_OCTAVES * (BENDER_V / 150e3) / (5.0 / 22e3);
 
 // The VCF (the CPU board, p. 9): the IR3109's stages on 240 pF, each OTA's input a node of R6
 // 560 Ω to ground fed through 68k by the stage before and by its own buffer; at stage 1 the stage
@@ -404,9 +418,7 @@ fn divisor(key: u8, range: f64) -> f64 {
 
 /// The bender (−1 … 1) through BEND SENS DCO (VR4, 10k A) loaded by R6 22k and R4 1k, in cents.
 fn bend_cents(lever: f64, depth: f32) -> f64 {
-    let lower = 10e3 * taper_a(f64::from(depth));
-    let loaded = 1.0 / (1.0 / lower + 1.0 / 23e3);
-    BEND_CENTS * lever * loaded / (10e3 - lower + loaded)
+    BEND_CENTS * lever * loaded(taper_a(f64::from(depth)), 10e3, 23e3)
 }
 
 /// VCA LEVEL's gain at IC6 (R69 33k in, R78 33k back: 1 at 0 dB).
@@ -438,7 +450,9 @@ struct Controls {
     gate_mode: bool,
     rates: Ir3r01Rates,
     range: f64,
-    /// The corner's exponent from FREQ, and KYBD's, ENV's (with its polarity) and VCF LFO's
+    /// OCTAVE TRANSPOSE in keys.
+    transpose: i16,
+    /// The corner's exponent from FREQ and the bender, and KYBD's, ENV's (with its polarity) and VCF LFO's
     /// octaves at full.
     freq_octaves: f64,
     kybd: f64,
@@ -480,7 +494,9 @@ impl Controls {
                 fs,
             ),
             range: RANGES[(params[RANGE] as usize).min(2)],
-            freq_octaves: FREQ_OCTAVES * (f64::from(params[VCF_FREQ]) - 0.3),
+            transpose: 12 * ((params[OCTAVE] as i16).min(2) - 1),
+            freq_octaves: FREQ_OCTAVES * (f64::from(params[VCF_FREQ]) - 0.3)
+                + BEND_OCTAVES * bend * f64::from(params[BEND_VCF]),
             kybd: f64::from(params[VCF_KYBD]),
             env_octaves: if on(VCF_POLARITY) { -1.0 } else { 1.0 }
                 * ENV_OCTAVES
@@ -1161,7 +1177,9 @@ impl Erminia {
             for (slot, voice) in self.slots.iter_mut().zip(&mut self.voices) {
                 let share = match self.policy.tick(slot) {
                     Turn::Start => {
-                        voice.start(slot.note, c.range);
+                        // the CPU reads OCTAVE TRANSPOSE as it assigns the key
+                        let key = (i16::from(slot.note) + c.transpose).clamp(0, 127) as u8;
+                        voice.start(key, c.range);
                         1.0
                     }
                     Turn::Sound(share) => share,
@@ -1399,6 +1417,98 @@ mod tests {
             assert!((down + 700.0).abs() < 0.1, "{fs} Hz: {down}");
             assert!((up - 700.0 * 8191.0 / 8192.0).abs() < 0.1, "{fs} Hz: {up}");
         }
+    }
+
+    #[test]
+    fn bend_sens_dco_follows_the_loaded_a_taper() {
+        for (p, expected) in [(0.0, 0.0), (0.25, 30.5), (0.5, 99.5), (0.75, 254.4)] {
+            let off = bend_cents(1.0, p) - expected;
+            assert!(off.abs() < 0.1, "{p}: {off}");
+        }
+        assert!((bend_cents(1.0, 1.0) - 700.0).abs() < 0.01);
+        assert!((bend_cents(-1.0, 1.0) + 700.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn bend_sens_vcf_full_moves_the_corner_5_51_octaves_each_way() {
+        let octaves = |bend| {
+            let controls =
+                Controls::new(&module(&[(BEND_VCF, 1.0)], 48000.0).params, bend, 48000.0);
+            (controls.corner_hz(60, 0.0, 0.0) / F_248_HZ).log2() - FREQ_OCTAVES * 0.7
+        };
+        for (bend, expected) in [(1.0, 5.51), (-1.0, -5.51)] {
+            let got = octaves(bend);
+            assert!((got / expected - 1.0).abs() < 0.001, "{bend}: {got}");
+        }
+    }
+
+    #[test]
+    fn vca_level_is_db_linear_from_minus_30_to_plus_6() {
+        for (p, expected) in [(0.0, -30.0), (0.5, -12.0), (5.0 / 6.0, 0.0), (1.0, 6.0)] {
+            let db = 20.0 * level_gain(p).log10();
+            assert!((db - expected).abs() < 0.01, "{p}: {db}");
+        }
+    }
+
+    #[test]
+    fn octave_transpose_up_plays_the_key_an_octave_up_with_kybd_following() {
+        let fs = 48000.0;
+        let mut module = module(&[(OCTAVE, 2.0), (VCF_KYBD, 1.0)], fs);
+        process(&mut module, BLOCK, BLOCK, &[(0, note(60, 100))]);
+        let voice = (module.voices.iter())
+            .find(|voice| voice.key != 69)
+            .unwrap();
+        assert_eq!(voice.key, 72);
+        assert_eq!(voice.divisor, divisor(72, 1.0));
+        let corner = module.controls.corner_hz(voice.key, 0.0, 0.0);
+        let normal = module.controls.corner_hz(60, 0.0, 0.0);
+        assert!(
+            (corner / normal - 2.0).abs() < 1e-9,
+            "KYBD full follows the octave"
+        );
+    }
+
+    #[test]
+    fn lfo_trig_in_man_opens_the_delay_from_the_press_and_silences_the_lfo_on_release() {
+        for fs in RATES {
+            let mut module = module(&[(LFO_MODE, 1.0), (LFO_DELAY, 0.5), (LFO_RATE, 1.0)], fs);
+            let at = |s: f64| (s * fs).round() as usize;
+            let mut lfo: Vec<f64> = (0..at(1.0)).map(|_| module.lfo()).collect();
+            module.set_param(LFO_TRIG, 1.0);
+            lfo.extend((at(1.0)..at(3.0)).map(|_| module.lfo()));
+            module.set_param(LFO_TRIG, 0.0);
+            lfo.extend((at(3.0)..at(3.5)).map(|_| module.lfo()));
+            let peak = |range: std::ops::Range<usize>| {
+                lfo[range].iter().fold(0.0, |a: f64, b| a.max(b.abs()))
+            };
+            let opening_s = 1.0 + 1.5 * DELAY_SILENT;
+            assert_eq!(
+                peak(0..at(opening_s) - 1),
+                0.0,
+                "{fs} Hz: silent before the ramp opens"
+            );
+            let opening = peak(at(opening_s) + 1..at(opening_s + 0.1));
+            assert!(
+                (opening > 0.0) && (opening < 0.5),
+                "{fs} Hz: opening {opening}"
+            );
+            let full = peak(at(2.5)..at(3.0));
+            assert!((full - 1.0).abs() < 0.01, "{fs} Hz: full {full}");
+            assert_eq!(
+                peak(at(3.0)..at(3.5)),
+                0.0,
+                "{fs} Hz: silent from the release"
+            );
+        }
+    }
+
+    #[test]
+    fn freq_moves_continuously() {
+        let corner = |p: f32| {
+            let module = module(&[(VCF_FREQ, p)], 48000.0);
+            module.controls.corner_hz(60, 0.0, 0.0)
+        };
+        assert!(corner(0.5 + 1e-4) > corner(0.5));
     }
 
     #[test]

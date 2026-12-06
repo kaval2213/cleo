@@ -572,6 +572,16 @@ trait State {
         (line < self.lines().len()).then_some(line)
     }
 
+    /// The ids of the parameters a preset leaves out: tunings the machine does not store.
+    fn module_controls(&self) -> &'static [&'static str] {
+        &[]
+    }
+
+    /// The semitones MIDI pitch bend reaches at its ends.
+    fn bend_semitones(&self) -> f32 {
+        2.0
+    }
+
     /// A drum machine's, one a line of its patterns' `PatternHits::lines`.
     fn line_states(&self) -> &[LineState] {
         &[]
@@ -769,6 +779,16 @@ impl ModuleState {
     /// other parameter.
     pub fn param_line(&self, index: usize) -> Option<usize> {
         self.state().param_line(index)
+    }
+
+    /// The ids of the parameters a preset leaves out: tunings the machine does not store.
+    pub fn module_controls(&self) -> &'static [&'static str] {
+        self.state().module_controls()
+    }
+
+    /// The semitones MIDI pitch bend reaches at its ends, at the module's current values.
+    pub fn bend_semitones(&self) -> f32 {
+        self.state().bend_semitones()
     }
 
     /// A drum machine's line states, one a line of its patterns' `PatternHits::lines`; empty

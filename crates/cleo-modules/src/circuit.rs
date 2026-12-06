@@ -33,6 +33,19 @@ pub(crate) fn factor_log2(fs: f64) -> u32 {
     ((FITTED_RATE / fs).log2().ceil() as u32).clamp(1, 3)
 }
 
+/// An A (audio) taper's resistance share from the wiper to its low end: exponential, 15 % at the
+/// middle.
+pub(crate) fn taper_a(p: f64) -> f64 {
+    let k = (1.0_f64 / 0.15 - 1.0).powi(2);
+    (k.powf(p) - 1.0) / (k - 1.0)
+}
+
+/// An unbuffered pot's wiper, `share` of its `pot_ohms` from its low end, as a share of the
+/// voltage across it with `load_ohms` from the wiper to the low end.
+pub(crate) fn loaded(share: f64, pot_ohms: f64, load_ohms: f64) -> f64 {
+    share / (1.0 + pot_ohms * share * (1.0 - share) / load_ohms)
+}
+
 /// A circuit line as its machine states it.
 pub(crate) struct CircuitLine {
     pub voice: fn() -> Box<dyn Voice>,

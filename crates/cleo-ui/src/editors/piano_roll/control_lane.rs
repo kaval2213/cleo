@@ -25,14 +25,12 @@ const SIXTEENTHS: usize = 16;
 /// The chooser's highest controller: 120–127 are channel mode messages.
 pub(super) const CONTROLLERS: u8 = 119;
 
-/// Pitch bend's value text over its range.
+/// Pitch bend's value text, its range the module's.
 const BEND: ParamDesc = ParamDesc {
     id: "bend",
     name: keys::PIANO_BEND,
-    // shortcut: pitch bend reads as ±2 semitones, since no module states its bend range yet;
-    // read the module's once one has a bend range control.
-    min: -2.0,
-    max: 2.0,
+    min: -1.0,
+    max: 1.0,
     default: 0.0,
     steps: Steps::Continuous,
     unit: Some(Unit::Semitones),
@@ -199,11 +197,17 @@ impl Message {
         }
     }
 
-    fn text(self, strings: &Strings, value: u16) -> String {
+    /// The value's text, pitch bend in semitones over the module's `bend_semitones` each way.
+    fn text(self, strings: &Strings, value: u16, bend_semitones: f32) -> String {
         match self {
             Self::Bend => {
                 let share = (f32::from(value) - BEND_CENTRE) / BEND_CENTRE;
-                value_text(strings, &BEND, share * BEND.max)
+                let desc = ParamDesc {
+                    min: -bend_semitones,
+                    max: bend_semitones,
+                    ..BEND
+                };
+                value_text(strings, &desc, share * bend_semitones)
             }
             Self::Controller(_) | Self::Pressure => value.to_string(),
         }
@@ -258,7 +262,9 @@ impl Shown {
             Self::Lane(strip, control) => {
                 entry_text(strings, desc_of(song, strip, control), value as u8)
             }
-            Self::Messages { message, .. } => message.text(strings, value),
+            Self::Messages { uid, message, .. } => {
+                message.text(strings, value, song.track(uid).module.bend_semitones())
+            }
         }
     }
 
@@ -840,13 +846,36 @@ mod tests {
     }
 
     #[test]
-    fn pitch_bends_text_is_in_semitones() {
+    fn pitch_bends_text_is_in_semitones_over_the_modules_range() {
         let strings = Strings::english();
-        let text = |value| Message::Bend.text(&strings, value);
+        let text = |value| Message::Bend.text(&strings, value, 2.0);
         assert_eq!(text(0), "−2.0 st");
         assert_eq!(text(12288), "+1.0 st");
         assert_eq!(text(16383), "+2.0 st");
-        assert_eq!(Message::Controller(7).text(&strings, 100), "100");
+        assert_eq!(Message::Controller(7).text(&strings, 100, 2.0), "100");
+
+        let mut song = Song::new(120);
+        song.add(cleo_modules::ModuleState::new("erminia").unwrap(), "Poly");
+        let uid = song.tracks.last().unwrap().uid;
+        let shown = Shown::Messages {
+            uid,
+            first_bar: 0,
+            message: Message::Bend,
+        };
+        assert_eq!(
+            shown.text(&song, &strings, 0),
+            "−7.0 st",
+            "BEND SENS DCO full"
+        );
+        let bend_dco = (song.track(uid).module.module_type().params.iter())
+            .position(|desc| desc.id == "bend-dco")
+            .unwrap();
+        song.track_mut(uid).module.set_param(bend_dco, 0.5);
+        assert_eq!(
+            shown.text(&song, &strings, 0),
+            "−1.0 st",
+            "99.5 cents at half"
+        );
     }
 
     #[test]

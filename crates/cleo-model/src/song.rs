@@ -122,10 +122,13 @@ impl Track {
         self.preset.is_some() && (self.pattern_presets[usize::from(self.pattern)] == self.preset)
     }
 
-    /// The preset's values by parameter index; an id the module lacks is ignored.
+    /// The preset's values by parameter index; an id the module lacks and its module controls are
+    /// ignored.
     pub fn preset_values(&self, id: PresetId) -> Vec<(usize, f32)> {
         let params = self.module.module_type().params;
+        let module_controls = self.module.module_controls();
         (self.preset_of(id).values.iter())
+            .filter(|(id, _)| !module_controls.contains(&id.as_str()))
             .filter_map(|(id, &value)| Some((params.iter().position(|desc| desc.id == id)?, value)))
             .collect()
     }

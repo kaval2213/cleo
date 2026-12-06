@@ -1,7 +1,8 @@
 //! Margutte: a monophonic bass line synthesizer whose voice is a circuit model: a saw or a
 //! transistor-shaped square into a diode ladder low-pass, with an accent and an RC slide.
 
-use crate::margutte_control::{AccentPaths, Control, taper_a};
+use crate::circuit::taper_a;
+use crate::margutte_control::{AccentPaths, Control};
 use crate::margutte_vcf::{Vcf, cutoff_current};
 use crate::{Lane, PATTERNS, Pattern, PatternNote, PatternNotes, State};
 use cleo_dsp::nodal::VT;

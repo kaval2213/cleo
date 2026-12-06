@@ -1863,12 +1863,14 @@ impl Model {
         self.edits += 1;
     }
 
-    /// Adds the module's current values as a user preset and selects it.
+    /// Adds the module's current values but its module controls as a user preset and selects it.
     pub fn save_user_preset(&mut self, uid: NodeId, name: &str) {
         let track = self.song.track_mut(uid);
         let params = track.module.module_type().params;
+        let module_controls = track.module.module_controls();
         let values = (params.iter().map(|desc| desc.id.to_owned()))
             .zip(track.module.params().iter().copied())
+            .filter(|(id, _)| !module_controls.contains(&id.as_str()))
             .collect();
         track.presets.push(Preset {
             name: name.to_owned(),
@@ -3403,6 +3405,37 @@ mod tests {
         model.delete_preset(uid, 0);
         assert_eq!(presets(&model), (Vec::new(), None));
         assert_eq!(model.undo_name(), None, "not undo steps");
+    }
+
+    #[test]
+    fn a_preset_neither_holds_nor_moves_a_module_control() {
+        let mut song = Song::new(120);
+        song.add(cleo_modules::ModuleState::new("erminia").unwrap(), "Poly");
+        let uid = song.tracks.last().unwrap().uid;
+        // as a preset written by another program would hold it
+        song.track_mut(uid).presets.push(crate::song::Preset {
+            name: "Foreign".to_owned(),
+            values: BTreeMap::from([("tune".to_owned(), 40.0)]),
+        });
+        // Erminia's oversampler wants a device's rate
+        let setup = EngineSetup {
+            fs: 48000.0,
+            ..setup()
+        };
+        let (mut model, _engine) = Model::new(song, setup);
+        let tune = (model.song().track(uid).module.module_type().params.iter())
+            .position(|desc| desc.id == "tune")
+            .unwrap();
+        model.set_param(uid, tune, 30.0);
+        model.save_user_preset(uid, "Mine");
+        let values = &model.song().track(uid).presets[1].values;
+        assert!(!values.contains_key("tune"));
+        assert!(values.contains_key("vcf-freq"));
+        model.set_param(uid, tune, -20.0);
+        for preset in [PresetId::User(0), PresetId::User(1)] {
+            model.select_preset(uid, preset);
+            assert_eq!(model.song().track(uid).module.params()[tune], -20.0);
+        }
     }
 
     #[test]
