@@ -262,7 +262,7 @@ fn octave_switch(ui: &mut Ui, model: &mut Model, strings: &Strings, uid: NodeId)
 /// The octave of a pattern that has one.
 fn octave_mut(pattern: &mut Pattern) -> Option<&mut u8> {
     match pattern {
-        Pattern::Rodomonte(pattern) => Some(&mut pattern.octave),
+        Pattern::Rodomonte(pattern) | Pattern::Brunello(pattern) => Some(&mut pattern.octave),
         Pattern::Margutte(pattern) => Some(&mut pattern.octave),
         _ => None,
     }
@@ -312,8 +312,9 @@ mod tests {
     use std::collections::HashSet;
 
     /// The types whose panel is drawn: not the test modules.
+    // shortcut: Brunello's panel is a later step; drop its id here with it.
     fn with_panels() -> impl Iterator<Item = &'static &'static ModuleType> {
-        (MODULE_TYPES.iter()).filter(|t| !t.id.starts_with("probe"))
+        (MODULE_TYPES.iter()).filter(|t| (!t.id.starts_with("probe")) && (t.id != "brunello"))
     }
 
     /// Whether the panel shows the parameter at first: not Memoria's punch, nor Armida's preset

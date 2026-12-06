@@ -2,6 +2,7 @@
 
 mod attack_decay;
 mod blep;
+mod cem3340;
 mod denormal;
 pub mod dk;
 mod glide;
@@ -23,6 +24,7 @@ pub mod time;
 
 pub use attack_decay::{ATTACK_END, AttackDecay, AttackDecayRates, END_LEVEL};
 pub use blep::{BAND_EDGE, Blep, BlepEdges, BlepTable, LATENCY, Wave};
+pub use cem3340::{Cem3340, Cem3340Out};
 pub use denormal::DenormalGuard;
 pub use glide::Glide;
 pub use interpolator::{Interpolator, Kernel, fixed_point};

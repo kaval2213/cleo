@@ -5,7 +5,7 @@
 //! and a stereo chorus of two bucket brigades. The cited pages are the service notes' (first
 //! edition, 10 April 1983).
 
-use crate::circuit::{Ir3r01, Ir3r01Rates, loaded, taper_a};
+use crate::circuit::{Ir3r01, Ir3r01Rates, high_pass, loaded, taper_a};
 use crate::note_block::{NotePattern, NotePlayer, Play, Slot, Turn, VoicePolicy};
 use crate::{PATTERNS, Pattern, State};
 use cleo_dsp::math::{exp, tanh};
@@ -466,14 +466,6 @@ fn level_db(p: f32) -> f64 {
 /// VCA LEVEL's gain at IC6 (R69 33k in, R78 33k back: 1 at 0 dB).
 fn level_gain(p: f32) -> f64 {
     exp(level_db(p) / 20.0 * std::f64::consts::LN_10)
-}
-
-/// A first-order RC high pass of the pole `e^(−1 / RC fs)`; `state` its last input and output.
-fn high_pass(state: &mut (f64, f64), pole: f64, x: f64) -> f64 {
-    let (last, y) = state;
-    *y = pole * (*y + x - *last);
-    *last = x;
-    *y
 }
 
 /// What the voices read, from the panel.

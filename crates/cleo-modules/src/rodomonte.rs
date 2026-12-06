@@ -65,7 +65,7 @@ pub(crate) static RODOMONTE: ModuleType = ModuleType {
 
 pub const STEPS: usize = 16;
 /// A pattern's notes span three octaves from its lowest.
-const NOTES: u8 = 36;
+pub(crate) const NOTES: u8 = 36;
 const OCTAVES: u8 = 3;
 const LEVELS: u8 = 4;
 
@@ -107,7 +107,7 @@ fn level(velocity: u8) -> u8 {
 }
 
 impl RodomontePattern {
-    fn lowest(&self) -> u8 {
+    pub(crate) fn lowest(&self) -> u8 {
         12 + 12 * self.octave.min(OCTAVES)
     }
 

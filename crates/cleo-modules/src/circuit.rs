@@ -46,6 +46,14 @@ pub(crate) fn loaded(share: f64, pot_ohms: f64, load_ohms: f64) -> f64 {
     share / (1.0 + pot_ohms * share * (1.0 - share) / load_ohms)
 }
 
+/// A first-order RC high pass of the pole `e^(−1 / RC fs)`; `state` its last input and output.
+pub(crate) fn high_pass(state: &mut (f64, f64), pole: f64, x: f64) -> f64 {
+    let (last, y) = state;
+    *y = pole * (*y + x - *last);
+    *last = x;
+    *y
+}
+
 /// A circuit line as its machine states it.
 pub(crate) struct CircuitLine {
     pub voice: fn() -> Box<dyn Voice>,
