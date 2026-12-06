@@ -1,14 +1,14 @@
 //! Astolfo's panel in two rows: Pattern and Notes on top; Wave, Osc 1, Osc 2, Mix, Filter, the
 //! envelopes, LFO 1 and LFO 2 below, the bottom row folding by a button at its left.
 
-use super::{KNOB_COLUMN, Panels, ROLL_HEIGHT, group, indicator, knob, param, pattern_group};
+use super::{Panels, ROLL_HEIGHT, group, indicator, knob, named, param, pattern_group, slider};
 use crate::editors::note_roll;
 use crate::keys;
 use crate::strings::Strings;
-use crate::widgets::{self, Axis, Param};
+use crate::widgets;
 use cleo_engine::NodeId;
 use cleo_model::Model;
-use egui::{Align, Label, Layout, Ui, vec2};
+use egui::{Ui, vec2};
 
 const ROLL_WIDTH: f32 = 600.0;
 const PAD: f32 = 96.0;
@@ -131,7 +131,7 @@ fn bottom_row(ui: &mut Ui, model: &mut Model, strings: &Strings, uid: NodeId) {
             group(ui, &title, |ui| {
                 for stage in ["attack", "decay", "sustain", "release"] {
                     let param = param(model, uid, &format!("{prefix}-{stage}"), &title);
-                    slider(ui, model, strings, param);
+                    slider(ui, model, strings, param, SLIDER_LENGTH);
                 }
             });
         }
@@ -155,30 +155,6 @@ fn bottom_row(ui: &mut Ui, model: &mut Model, strings: &Strings, uid: NodeId) {
             });
         });
     }
-}
-
-/// A switch or a selector under its name.
-fn named(
-    ui: &mut Ui,
-    model: &mut Model,
-    strings: &Strings,
-    param: Param<'_>,
-    control: fn(&mut Ui, &mut Model, &Strings, Param<'_>) -> egui::Response,
-) {
-    let desc = widgets::desc_of(model.song(), param.strip, param.control);
-    ui.label(strings.get(desc.name));
-    control(ui, model, strings, param);
-}
-
-/// A vertical slider with its name under it, in a knob's column.
-fn slider(ui: &mut Ui, model: &mut Model, strings: &Strings, param: Param<'_>) {
-    let layout = Layout::top_down(Align::Center);
-    ui.allocate_ui_with_layout(vec2(KNOB_COLUMN, 0.0), layout, |ui| {
-        let size = vec2(widgets::SLIDER_WIDTH, SLIDER_LENGTH);
-        widgets::slider(ui, model, strings, param, Axis::Vertical, size);
-        let desc = widgets::desc_of(model.song(), param.strip, param.control);
-        ui.add(Label::new(strings.get(desc.name)).wrap());
-    });
 }
 
 #[cfg(test)]

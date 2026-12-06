@@ -111,6 +111,8 @@ pub enum Unit {
     Pan,
     /// A count of bars, 0 off.
     Bars,
+    /// A panel position 0–1 on a machine's scale, shown 0.0–10.0.
+    Position,
 }
 
 #[derive(Debug)]

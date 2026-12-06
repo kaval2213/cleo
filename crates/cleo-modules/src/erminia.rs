@@ -31,7 +31,7 @@ const fn position(id: &'static str, name: &'static str, default: f32) -> ParamDe
         max: 1.0,
         default,
         steps: Steps::Continuous,
-        unit: None,
+        unit: Some(Unit::Position),
         smoothing_ms: None,
         shown: None,
         automated: true,
@@ -48,11 +48,34 @@ const fn switch(
     ParamDesc {
         max: (labels.len() - 1) as f32,
         steps: Steps::Labels(labels),
+        unit: None,
         ..position(id, name, default)
     }
 }
 
-const OFF_ON: [&str; 2] = ["erminia-off", "erminia-on"];
+/// A position shown as the value its formula gives in `unit`.
+const fn shown(
+    id: &'static str,
+    name: &'static str,
+    default: f32,
+    unit: Unit,
+    shown: fn(f32) -> f32,
+) -> ParamDesc {
+    ParamDesc {
+        unit: Some(unit),
+        shown: Some(shown),
+        ..position(id, name, default)
+    }
+}
+
+/// An on and off button.
+const fn button(id: &'static str, name: &'static str, default: f32) -> ParamDesc {
+    ParamDesc {
+        steps: Steps::Count(2),
+        unit: None,
+        ..position(id, name, default)
+    }
+}
 
 pub(crate) static ERMINIA: ModuleType = ModuleType {
     id: "erminia",
@@ -63,7 +86,9 @@ pub(crate) static ERMINIA: ModuleType = ModuleType {
             min: -1.0,
             ..position("bender", "erminia-bender", 0.0)
         },
-        position("bend-dco", "erminia-bend-dco", 1.0),
+        shown("bend-dco", "erminia-bend-dco", 1.0, Unit::Cents, |p| {
+            bend_cents(1.0, p) as f32
+        }),
         position("bend-vcf", "erminia-bend-vcf", 0.0),
         switch(
             "octave",
@@ -75,9 +100,13 @@ pub(crate) static ERMINIA: ModuleType = ModuleType {
             ],
             1.0,
         ),
-        switch("lfo-trig", "erminia-lfo-trig", &OFF_ON, 0.0),
-        position("lfo-rate", "erminia-lfo-rate", 0.5),
-        position("lfo-delay", "erminia-lfo-delay", 0.0),
+        button("lfo-trig", "erminia-lfo-trig", 0.0),
+        shown("lfo-rate", "erminia-lfo-rate", 0.5, Unit::Hz, |p| {
+            sweep(p, LFO_HZ) as f32
+        }),
+        shown("lfo-delay", "erminia-lfo-delay", 0.0, Unit::Ms, |p| {
+            (1000.0 * DELAY_RAMP_S) as f32 * p
+        }),
         switch(
             "lfo-mode",
             "erminia-lfo-mode",
@@ -102,9 +131,9 @@ pub(crate) static ERMINIA: ModuleType = ModuleType {
             ],
             1.0,
         ),
-        switch("pulse", "erminia-pulse", &OFF_ON, 0.0),
-        switch("saw", "erminia-saw", &OFF_ON, 1.0),
-        switch("sub", "erminia-sub", &OFF_ON, 0.0),
+        button("pulse", "erminia-pulse", 0.0),
+        button("saw", "erminia-saw", 1.0),
+        button("sub", "erminia-sub", 0.0),
         position("sub-level", "erminia-sub-level", 0.0),
         position("noise", "erminia-noise", 0.0),
         switch(
@@ -136,13 +165,21 @@ pub(crate) static ERMINIA: ModuleType = ModuleType {
             0.0,
         ),
         // 0 dB
-        position("vca-level", "erminia-vca-level", 5.0 / 6.0),
-        position("attack", "erminia-attack", 0.0),
-        position("decay", "erminia-decay", 0.5),
+        shown("vca-level", "erminia-vca-level", 5.0 / 6.0, Unit::Db, |p| {
+            level_db(p) as f32
+        }),
+        shown("attack", "erminia-attack", 0.0, Unit::Ms, |p| {
+            (1000.0 * sweep(p, ATTACK_S)) as f32
+        }),
+        shown("decay", "erminia-decay", 0.5, Unit::Ms, |p| {
+            (1000.0 * sweep(p, FALL_S)) as f32
+        }),
         position("sustain", "erminia-sustain", 1.0),
-        position("release", "erminia-release", 0.3),
-        switch("chorus-1", "erminia-chorus-1", &OFF_ON, 0.0),
-        switch("chorus-2", "erminia-chorus-2", &OFF_ON, 0.0),
+        shown("release", "erminia-release", 0.3, Unit::Ms, |p| {
+            (1000.0 * sweep(p, FALL_S)) as f32
+        }),
+        button("chorus-1", "erminia-chorus-1", 0.0),
+        button("chorus-2", "erminia-chorus-2", 0.0),
         ParamDesc {
             min: -50.0,
             max: 50.0,
@@ -421,10 +458,14 @@ fn bend_cents(lever: f64, depth: f32) -> f64 {
     BEND_CENTS * lever * loaded(taper_a(f64::from(depth)), 10e3, 23e3)
 }
 
+/// VCA LEVEL's gain at IC6 in dB.
+fn level_db(p: f32) -> f64 {
+    LEVEL_DB[0] + (LEVEL_DB[1] - LEVEL_DB[0]) * f64::from(p)
+}
+
 /// VCA LEVEL's gain at IC6 (R69 33k in, R78 33k back: 1 at 0 dB).
 fn level_gain(p: f32) -> f64 {
-    let db = LEVEL_DB[0] + (LEVEL_DB[1] - LEVEL_DB[0]) * f64::from(p);
-    exp(db / 20.0 * std::f64::consts::LN_10)
+    exp(level_db(p) / 20.0 * std::f64::consts::LN_10)
 }
 
 /// A first-order RC high pass of the pole `e^(−1 / RC fs)`; `state` its last input and output.

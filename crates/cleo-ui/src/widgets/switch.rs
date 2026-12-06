@@ -1,5 +1,5 @@
 //! A switch: an on and off button with its LED, or up to five labelled positions as a row of
-//! segments. A click selects; a drag does nothing.
+//! segments. A click selects; a drag does nothing. A momentary switch is on only while pressed.
 
 use super::led::{Lit, blink};
 use super::{Param, Rules, at_step, count, step_of, value_text};
@@ -26,6 +26,23 @@ pub fn switch_lit(
     param: Param<'_>,
     lit: Option<Lit>,
 ) -> Response {
+    show(ui, model, strings, param, lit, false)
+}
+
+/// An off and on switch on only while pressed: the press touches the control, then sets it on;
+/// the release sets it off, then ends the touch, so a recording holds both.
+pub fn momentary(ui: &mut Ui, model: &mut Model, strings: &Strings, param: Param<'_>) -> Response {
+    show(ui, model, strings, param, None, true)
+}
+
+fn show(
+    ui: &mut Ui,
+    model: &mut Model,
+    strings: &Strings,
+    param: Param<'_>,
+    lit: Option<Lit>,
+    momentary: bool,
+) -> Response {
     let mut rules = Rules::new(ui, model, strings, param);
     let desc = rules.desc;
     let positions = count(desc).expect("a switch's parameter has steps");
@@ -35,6 +52,11 @@ pub fn switch_lit(
         desc.id,
     );
     let on_off = (positions == 2) && !matches!(desc.steps, Steps::Labels(_));
+    assert!(
+        (on_off) || (!momentary),
+        "a momentary switch is on and off: {}",
+        desc.id
+    );
     let texts: Vec<String> = if on_off {
         vec![strings.get(desc.name)]
     } else {
@@ -55,7 +77,11 @@ pub fn switch_lit(
     let height = ui.spacing().interact_size.y;
     let (_, rect) = ui.allocate_space(vec2(segment * galleys.len() as f32, height));
     let response = ui.interact(rect, rules.id, Sense::click_and_drag());
-    if response.clicked() && !rules.learning {
+    if momentary {
+        if rules.releasing(ui, &response) {
+            rules.edit(model, desc.min);
+        }
+    } else if response.clicked() && !rules.learning {
         let next = match response.interact_pointer_pos() {
             Some(pos) if !on_off => (((pos.x - rect.left()) / segment) as usize).min(positions - 1),
             // A key's click, or the on and off button: the next position.
@@ -64,6 +90,9 @@ pub fn switch_lit(
         rules.edit(model, at_step(desc, next as f32, positions));
     }
     rules.operate(ui, model, &response, None);
+    if (momentary) && (rules.held()) {
+        rules.edit(model, desc.max);
+    }
     if ui.is_rect_visible(rect) {
         let selected = step_of(desc, rules.value, positions);
         let lit = on_off.then(|| lit.unwrap_or(if selected == 1 { Lit::On } else { Lit::Off }));

@@ -116,13 +116,14 @@ pub(crate) fn show(
     asked
 }
 
-/// The name field, Astolfo's and Armida's Link and the preset chooser; the file dialog's mode the chooser
-/// asks for.
+/// The name field, Astolfo's and Armida's Link, the module controls and the preset chooser; the
+/// file dialog's mode the chooser asks for.
 fn header(ui: &mut Ui, model: &mut Model, strings: &Strings, uid: NodeId) -> Option<Mode> {
     let layout = Layout::right_to_left(Align::Center);
     let size = vec2(ui.available_width(), HEADER);
     let shown = ui.allocate_ui_with_layout(size, layout, |ui| {
         let (_, file) = widgets::preset_chooser(ui, model, strings, uid);
+        panels::module_controls(ui, model, strings, uid);
         let track = model.song().track(uid);
         if matches!(track.module.module_type().id, "astolfo" | "armida") {
             let linked = track.linked();

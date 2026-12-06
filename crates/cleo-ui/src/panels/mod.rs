@@ -6,6 +6,8 @@ mod armida;
 mod astolfo;
 mod baiardo;
 mod brigliadoro;
+mod circuit;
+mod erminia;
 mod ferrau;
 mod fortuna;
 mod marfisa;
@@ -28,7 +30,7 @@ use crate::editors::step_roll::StepRoll;
 use crate::editors::take_view::TakeView;
 use crate::keys;
 use crate::strings::Strings;
-use crate::widgets::{self, Param, Size};
+use crate::widgets::{self, Axis, Param, Size};
 use cleo_engine::{NodeId, StripId};
 use cleo_model::Model;
 use cleo_modules::Pattern;
@@ -72,6 +74,8 @@ pub(crate) struct Panels {
 
 /// The module's panel by its type's id, a type without one drawing nothing; whether a
 /// Shift+click asks for the module's current pattern in the piano roll.
+pub(crate) use circuit::module_controls;
+
 pub(crate) fn panel(
     ui: &mut Ui,
     model: &mut Model,
@@ -99,6 +103,7 @@ pub(crate) fn panel(
             "memoria" => &memoria,
             "ruscello" => &ruscello::panel,
             "fortuna" => &fortuna::panel,
+            "erminia" => &erminia::panel,
             _ => return false,
         };
     // Its own scope, so that the editors' ids differ between two modules' panels.
@@ -176,12 +181,46 @@ fn param<'a>(model: &Model, uid: NodeId, id: &str, group: &'a str) -> Param<'a> 
 
 /// A 32-point knob with its name under it.
 fn knob(ui: &mut Ui, model: &mut Model, strings: &Strings, param: Param<'_>) {
+    column(ui, model, strings, param, |ui, model| {
+        widgets::knob(ui, model, strings, param, Size::Medium);
+    });
+}
+
+/// A vertical slider `length` points with its name under it.
+fn slider(ui: &mut Ui, model: &mut Model, strings: &Strings, param: Param<'_>, length: f32) {
+    column(ui, model, strings, param, |ui, model| {
+        let size = vec2(widgets::SLIDER_WIDTH, length);
+        widgets::slider(ui, model, strings, param, Axis::Vertical, size);
+    });
+}
+
+/// A control drawn by `control` with the parameter's name under it, in a knob's column.
+fn column(
+    ui: &mut Ui,
+    model: &mut Model,
+    strings: &Strings,
+    param: Param<'_>,
+    control: impl FnOnce(&mut Ui, &mut Model),
+) {
     let layout = Layout::top_down(Align::Center);
     ui.allocate_ui_with_layout(vec2(KNOB_COLUMN, 0.0), layout, |ui| {
-        widgets::knob(ui, model, strings, param, Size::Medium);
+        control(ui, model);
         let desc = widgets::desc_of(model.song(), param.strip, param.control);
         ui.add(Label::new(strings.get(desc.name)).wrap());
     });
+}
+
+/// A switch or a selector under its name.
+fn named(
+    ui: &mut Ui,
+    model: &mut Model,
+    strings: &Strings,
+    param: Param<'_>,
+    control: fn(&mut Ui, &mut Model, &Strings, Param<'_>) -> egui::Response,
+) {
+    let desc = widgets::desc_of(model.song(), param.strip, param.control);
+    ui.label(strings.get(desc.name));
+    control(ui, model, strings, param);
 }
 
 /// The current pattern's octave, the highest on top, each position named by the keys it
@@ -270,11 +309,11 @@ mod tests {
     use egui::{Event, Modifiers, PointerButton, Pos2, Role, pos2, vec2};
     use egui_kittest::Harness;
     use egui_kittest::kittest::{NodeT, Queryable};
+    use std::collections::HashSet;
 
     /// The types whose panel is drawn: not the test modules.
-    // shortcut: Erminia's panel is a later step; drop its id here with it.
     fn with_panels() -> impl Iterator<Item = &'static &'static ModuleType> {
-        (MODULE_TYPES.iter()).filter(|t| (!t.id.starts_with("probe")) && (t.id != "erminia"))
+        (MODULE_TYPES.iter()).filter(|t| !t.id.starts_with("probe"))
     }
 
     /// Whether the panel shows the parameter at first: not Memoria's punch, nor Armida's preset
@@ -333,12 +372,14 @@ mod tests {
         harness
     }
 
-    /// The parameter's one control, under the group its label names; the label.
+    /// The parameter's one control, under the group its label names; namesakes on no line
+    /// (Erminia's two LFOs) each once, in groups of their own; a module control once in the
+    /// header, under no group.
     fn shows_once_under_its_group(
         harness: &Harness<'_, App>,
         module_type: &ModuleType,
         desc: &ParamDesc,
-    ) -> String {
+    ) {
         let strings = crate::Strings::english();
         let control = strings.get(desc.name);
         let module = ModuleState::new(module_type.id).unwrap();
@@ -362,18 +403,45 @@ mod tests {
         let found: Vec<_> = (harness.get_all_by_role(Role::Slider))
             .filter(|node| node.accesskit_node().label().is_some_and(|l| named(&l)))
             .collect();
-        assert_eq!(found.len(), 1, "{} {}", module_type.id, desc.id);
-        let label = found[0].accesskit_node().label().unwrap();
-        let group = label.split(" · ").nth(1).expect("a group");
-        let mut parent = found[0].parent();
-        while let Some(node) = parent.filter(|node| {
-            (node.accesskit_node().role() != Role::Group)
-                || (node.accesskit_node().label().as_deref() != Some(group))
-        }) {
-            parent = node.parent();
+        let labels: Vec<String> = (found.iter())
+            .map(|node| node.accesskit_node().label().unwrap())
+            .collect();
+        if module.module_controls().contains(&desc.id) {
+            let header = format!("{} · {control}", module_type.id);
+            assert_eq!(
+                labels,
+                [header],
+                "{} {} in the header",
+                module_type.id,
+                desc.id
+            );
+            return;
         }
-        assert!(parent.is_some(), "{label} under the group {group}");
-        label
+        let namesakes = if line.is_some() {
+            1
+        } else {
+            (module_type.params.iter().enumerate())
+                .filter(|(index, d)| {
+                    (strings.get(d.name) == control) && (module.param_line(*index).is_none())
+                })
+                .count()
+        };
+        assert_eq!(found.len(), namesakes, "{} {}", module_type.id, desc.id);
+        let groups: HashSet<&str> = (labels.iter())
+            .map(|label| label.split(" · ").nth(1).expect("a group"))
+            .collect();
+        assert_eq!(groups.len(), namesakes, "{labels:?} in groups of their own");
+        for (node, label) in found.iter().zip(&labels) {
+            let group = label.split(" · ").nth(1).expect("a group");
+            let mut parent = node.parent();
+            while let Some(node) = parent.filter(|node| {
+                (node.accesskit_node().role() != Role::Group)
+                    || (node.accesskit_node().label().as_deref() != Some(group))
+            }) {
+                parent = node.parent();
+            }
+            assert!(parent.is_some(), "{label} under the group {group}");
+        }
     }
 
     #[test]

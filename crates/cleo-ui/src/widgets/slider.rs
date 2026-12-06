@@ -33,6 +33,29 @@ pub fn slider(
     rules.finish(ui, model, response)
 }
 
+/// A pitch bend lever: a vertical slider `size` points that returns to its default as the press
+/// lets go, before the touch ends.
+// shortcut: it returns at once rather than gliding back; glide when a wheel's jump is heard.
+pub fn bend(
+    ui: &mut Ui,
+    model: &mut Model,
+    strings: &Strings,
+    param: Param<'_>,
+    size: Vec2,
+) -> Response {
+    let mut rules = Rules::new(ui, model, strings, param);
+    let (_, rect) = ui.allocate_space(size);
+    let response = ui.interact(rect, rules.id, Sense::click_and_drag());
+    if rules.releasing(ui, &response) {
+        rules.edit(model, rules.desc.default);
+    }
+    rules.operate(ui, model, &response, Some(Axis::Vertical));
+    if ui.is_rect_visible(rect) {
+        draw(ui, &response, rules.desc, rules.value, Axis::Vertical);
+    }
+    rules.finish(ui, model, response)
+}
+
 fn draw(ui: &Ui, response: &Response, desc: &ParamDesc, value: f32, axis: Axis) {
     let rect = response.rect;
     // The thumb's centre at `at` of the travel, 0 at the minimum's end.

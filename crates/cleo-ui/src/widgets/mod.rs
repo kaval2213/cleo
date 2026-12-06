@@ -32,10 +32,10 @@ pub use pattern_chooser::{Chooser, Layout, pattern_chooser, pattern_name};
 pub use preset_chooser::preset_chooser;
 pub use scope::{Channels, Scope, ScopeSettings, ScopeState, Trigger, View};
 pub use selector::selector;
-pub use slider::{WIDTH as SLIDER_WIDTH, slider};
+pub use slider::{WIDTH as SLIDER_WIDTH, bend, slider};
 pub use stepper::stepper;
 pub(crate) use strip::desc_of;
-pub use switch::{switch, switch_lit};
+pub use switch::{momentary, switch, switch_lit};
 pub use xy_pad::xy_pad;
 
 use crate::shortcuts::Repeat;
@@ -266,9 +266,7 @@ impl<'m> Rules<'m> {
             return;
         }
         let (strip, control) = (self.strip, self.control);
-        let pressed = response.is_pointer_button_down_on()
-            && ui.input(|input| input.pointer.button_down(PointerButton::Primary));
-        match (pressed, self.gesture.held) {
+        match (pressed(ui, response), self.gesture.held) {
             (true, None) => {
                 model.touch(strip, control, true);
                 self.gesture.held = Some(Held {
@@ -306,6 +304,17 @@ impl<'m> Rules<'m> {
         if response.double_clicked() {
             self.edit(model, self.desc.default);
         }
+    }
+
+    /// Whether the press holds the control.
+    pub(crate) fn held(&self) -> bool {
+        self.gesture.held.is_some()
+    }
+
+    /// Whether the primary button lets go of the control in this frame: true before `operate`,
+    /// which ends the touch.
+    pub(crate) fn releasing(&self, ui: &Ui, response: &Response) -> bool {
+        self.held() && !pressed(ui, response)
     }
 
     /// Takes the scroll delta from the rack, unless it just scrolled.
@@ -427,6 +436,12 @@ impl<'m> Rules<'m> {
         }
         ui.memory_mut(|memory| memory.request_focus(response.id));
     }
+}
+
+/// The primary button is down on the control.
+fn pressed(ui: &Ui, response: &Response) -> bool {
+    response.is_pointer_button_down_on()
+        && ui.input(|input| input.pointer.button_down(PointerButton::Primary))
 }
 
 /// Default, Enter value…, Learn MIDI…, and Forget MIDI when learned, over every control of
@@ -728,6 +743,8 @@ pub(crate) fn value_text(strings: &Strings, desc: &ParamDesc, value: f32) -> Str
             share => format!("R {share} %"),
         },
         Some(Unit::Bars) => strings.format(keys::VALUE_BARS, &[("count", value.round().into())]),
+        Some(Unit::Position) if bipolar(desc) => signed(10.0 * value, 1),
+        Some(Unit::Position) => format!("{:.1}", 10.0 * value),
         None if matches!(desc.steps, Steps::Count(128)) => desc.to_midi(value).to_string(),
         None if matches!(desc.steps, Steps::Count(2)) => strings.get(if value >= 0.5 {
             keys::SWITCH_ON
@@ -815,6 +832,7 @@ pub(crate) fn parse_number(text: &str, unit: Option<Unit>) -> Option<f64> {
         }
         Some(Unit::Bars) if text == "off" => return Some(0.0),
         Some(Unit::Bars) => &[("bars", 1.0), ("bar", 1.0)],
+        Some(Unit::Position) => return number_of(&text, &[]).map(|position| position / 10.0),
     };
     number_of(&text, symbols)
 }
@@ -1226,6 +1244,8 @@ mod tests {
         for (typed, value) in [("L 30 %", -30.0), ("r30", 30.0), ("-30", -30.0), ("C", 0.0)] {
             assert_eq!(parse_value(&pan, &strings, typed), Some(value), "{typed:?}");
         }
+        let position = desc(0.0, 1.0, Steps::Continuous, Some(Unit::Position));
+        assert_eq!(parse_value(&position, &strings, "5,0"), Some(0.5));
         let bars = desc(0.0, 16.0, Steps::Count(17), Some(Unit::Bars));
         for (typed, value) in [("Off", 0.0), ("4 bars", 4.0), ("1 bar", 1.0), ("8", 8.0)] {
             assert_eq!(
@@ -1279,6 +1299,14 @@ mod tests {
             Some(0.5),
             "continuous, through the curve"
         );
+    }
+
+    #[test]
+    fn position_shows_the_panel_s_scale() {
+        let strings = Strings::english();
+        let position = |min| desc(min, 1.0, Steps::Continuous, Some(Unit::Position));
+        assert_eq!(value_text(&strings, &position(0.0), 0.5), "5.0");
+        assert_eq!(value_text(&strings, &position(-1.0), -0.25), "−2.5");
     }
 
     #[test]
