@@ -1,18 +1,25 @@
 //! Erminia: a 6-voice polyphonic synthesizer whose voice is a circuit model: one master clock
 //! divided for each voice into a saw, a pulse and a square an octave down, mixed by resistors with
-//! one noise, under an envelope chip a voice and a delayed LFO. The cited pages are the service
-//! notes' (first edition, 10 April 1983).
+//! one noise, through an OTA ladder filter with its resonance OTA and an OTA VCA, under an
+//! envelope chip a voice and a delayed LFO; one high pass after the voices' sum. The cited pages
+//! are the service notes' (first edition, 10 April 1983).
 
 use crate::circuit::{Ir3r01, Ir3r01Rates};
 use crate::margutte_control::taper_a;
 use crate::note_block::{NotePattern, NotePlayer, Play, Slot, Turn, VoicePolicy};
 use crate::{PATTERNS, Pattern, State};
-use cleo_dsp::{BlepEdges, BlepTable, END_LEVEL, Noise, time};
+use cleo_dsp::math::{exp, tanh};
+use cleo_dsp::nodal::VT;
+use cleo_dsp::{
+    BlepEdges, BlepTable, END_LEVEL, FirstNode, Ir3109, MAX_FACTOR, Noise, Oversampler, Response,
+    Svf, time,
+};
 use cleo_module::{
     Block, EventKind, Kind, Midi, Module, ModuleType, ParamDesc, Setup, Steps, Unit,
 };
 use serde::{Deserialize, Serialize};
 use std::any::Any;
+use std::f64::consts::{LN_2, LOG2_10, PI};
 
 /// A panel position 0–1.
 const fn position(id: &'static str, name: &'static str, default: f32) -> ParamDesc {
@@ -164,6 +171,13 @@ const SAW: usize = 13;
 const SUB: usize = 14;
 const SUB_LEVEL: usize = 15;
 const NOISE: usize = 16;
+const HPF: usize = 17;
+const VCF_FREQ: usize = 18;
+const VCF_RES: usize = 19;
+const VCF_ENV: usize = 20;
+const VCF_POLARITY: usize = 21;
+const VCF_LFO: usize = 22;
+const VCF_KYBD: usize = 23;
 const VCA_MODE: usize = 24;
 const ATTACK: usize = 26;
 const DECAY: usize = 27;
@@ -274,6 +288,49 @@ const VCA_TAU_S: f64 = 5.6e3 * 0.22e-6;
 /// The bender at its end with BEND SENS DCO full (adjustment 3).
 const BEND_CENTS: f64 = 700.0;
 
+// The VCF (the CPU board, p. 9): the IR3109's stages on 240 pF, each OTA's input a node of R6
+// 560 Ω to ground fed through 68k by the stage before and by its own buffer; at stage 1 the stage
+// before is C5 through R14 10k.
+const R_STAGE: f64 = 68e3;
+const R_SHUNT: f64 = 560.0;
+const R_IN: f64 = 10e3;
+/// Each 68k's weight at stages 2 to 4.
+const STAGE_WEIGHT: f64 = 1.0 / (R_STAGE * (2.0 / R_STAGE + 1.0 / R_SHUNT));
+const G_FIRST: f64 = 1.0 / R_IN + 1.0 / R_STAGE + 1.0 / R_SHUNT;
+/// The resonance OTA's + input, R5 47k onto R2 1.5k from C5's side of R14, and its − input, R3
+/// 100k onto R1 1.5k from the output.
+const K_PLUS: f64 = 1.5e3 / (47e3 + 1.5e3);
+const K_MINUS: f64 = 1.5e3 / (100e3 + 1.5e3);
+/// The resonance OTA's `I_abc` at RESONANCE full: VR1 trimmed so FREQ 3 self-oscillates at 4 Vpp
+/// at TP4 (adjustment 8-1).
+const RES_MAX_A: f64 = 229.4e-6;
+/// The stages' corner that self-oscillates at 248 Hz (adjustment 8-2) at FREQ 3.
+const F_248_HZ: f64 = 277.81;
+/// FREQ's travel, putting FREQ 3.5 at the centre of adjustment 8-7's sweep.
+const FREQ_OCTAVES: f64 = 17.2;
+/// VCF LFO full: 45 Hz to 4.5 kHz from FREQ 3.5 (8-7), `log2(4500 / 45) / 2`.
+const LFO_OCTAVES: f64 = LOG2_10;
+/// ENV full from FREQ 0 oscillates at 30 kHz (8-9), `log2(30000 / 248) + 0.3 FREQ_OCTAVES`.
+const ENV_OCTAVES: f64 = 12.07847856988373;
+/// The VCF and the VCA run at this power of two times the rate.
+const OVERSAMPLE_LOG2: u32 = 2;
+/// The VCF's input is band-limited to `Oversampler`'s pass band by a fourth-order Butterworth low
+/// pass: no image of the band above it enters the nonlinear stages.
+const BAND_HZ: f64 = 20e3;
+const BUTTERWORTH_Q: [f64; 2] = [0.541_196_100_146_197, 1.306_562_964_876_376_5];
+/// C8 1 µF into R38 56k and GAIN (VR4, at 0) onto R40 470 Ω.
+const C8_TAU_S: f64 = 1e-6 * (56e3 + 470.0);
+const VCA_PIN: f64 = 470.0 / (56e3 + 470.0);
+/// TP4's volts at the VCA's full `tanh`: 4 Vpp for the pulse on C4 with the filter open (5-4).
+/// Also the output's full scale, so one voice never passes 0 dBFS.
+const VCA_GAIN_V: f64 = 5.660;
+/// The chorus board's HPF: C29, C28, C27 picked by IC5 into R69 33k at IC6's virtual ground, R66
+/// 470k and the two idle 1M branches; position 0 is a wire.
+const HPF_C: [Option<f64>; 4] = [None, Some(0.022e-6), Some(0.01e-6), Some(0.0047e-6)];
+const HPF_LOAD: f64 = 1.0 / (1.0 / 33e3 + 1.0 / 470e3 + 2.0 / 1e6);
+/// The HPF's state is written as 0 below this while its input is silent.
+const SETTLED: f64 = 1.0 / 16_777_216.0;
+
 /// `low` at `p` 0 to `high` at 1, exponential.
 fn sweep(p: f32, [low, high]: [f64; 2]) -> f64 {
     low * (high / low).powf(f64::from(p))
@@ -308,6 +365,14 @@ struct Controls {
     gate_mode: bool,
     rates: Ir3r01Rates,
     range: f64,
+    /// The corner's exponent from FREQ, and KYBD's, ENV's (with its polarity) and VCF LFO's
+    /// octaves at full.
+    freq_octaves: f64,
+    kybd: f64,
+    env_octaves: f64,
+    lfo_octaves: f64,
+    /// The resonance OTA's `I_abc`, linear in RESONANCE.
+    res_a: f64,
 }
 
 impl Controls {
@@ -338,7 +403,24 @@ impl Controls {
                 fs,
             ),
             range: RANGES[(params[RANGE] as usize).min(2)],
+            freq_octaves: FREQ_OCTAVES * (f64::from(params[VCF_FREQ]) - 0.3),
+            kybd: f64::from(params[VCF_KYBD]),
+            env_octaves: if on(VCF_POLARITY) { -1.0 } else { 1.0 }
+                * ENV_OCTAVES
+                * f64::from(params[VCF_ENV]),
+            lfo_octaves: LFO_OCTAVES * f64::from(params[VCF_LFO]),
+            res_a: RES_MAX_A * f64::from(params[VCF_RES]),
         }
+    }
+
+    /// The stages' corner (panel board A's IC20 sums the octaves): the key around C4 by KYBD,
+    /// the envelope `e` by ENV, the delayed LFO `l` by VCF LFO.
+    fn corner_hz(&self, key: u8, e: f64, l: f64) -> f64 {
+        let octaves = self.freq_octaves
+            + self.kybd * (f64::from(key) - 60.0) / 12.0
+            + self.env_octaves * e
+            + self.lfo_octaves * l;
+        F_248_HZ * exp(LN_2 * octaves)
     }
 }
 
@@ -400,6 +482,128 @@ impl Mixer {
     }
 }
 
+/// The IR3109 with Erminia's first node and the resonance OTA's current into it:
+/// `I_res tanh((K_PLUS v_in − K_MINUS v4) / 2 V_T)`.
+struct Vcf {
+    ladder: Ir3109,
+}
+
+impl Vcf {
+    fn new(rate: f64) -> Self {
+        Self {
+            ladder: Ir3109::new(STAGE_WEIGHT, rate),
+        }
+    }
+
+    /// `v4` (pin 15) for `v_in` after C5.
+    fn tick(&mut self, v_in: f64, corner_hz: f64, res_a: f64) -> f64 {
+        self.ladder.tick(corner_hz, |v1, v4| {
+            let resonance = tanh((K_PLUS * v_in - K_MINUS * v4) / (2.0 * VT));
+            FirstNode {
+                volts: (v_in / R_IN + v1 / R_STAGE + res_a * resonance) / G_FIRST,
+                d_v1: 1.0 / (R_STAGE * G_FIRST),
+                d_v4: -res_a * (1.0 - resonance * resonance) * K_MINUS / (2.0 * VT * G_FIRST),
+            }
+        })
+    }
+}
+
+/// TP4: `v4` through C8 onto R40, the VCA's OTA, its `I_abc` from C9.
+struct Vca {
+    c8_pole: f64,
+    /// C8's high pass: its last input and its output.
+    c8: (f64, f64),
+}
+
+impl Vca {
+    fn new(rate: f64) -> Self {
+        Self {
+            c8_pole: time::decay_multiplier(C8_TAU_S, rate),
+            c8: (0.0, 0.0),
+        }
+    }
+
+    fn tick(&mut self, v4: f64, level: f64) -> f64 {
+        let (last, y) = &mut self.c8;
+        *y = self.c8_pole * (*y + v4 - *last);
+        *last = v4;
+        VCA_GAIN_V * tanh(*y * VCA_PIN / (2.0 * VT)) * level
+    }
+}
+
+/// A voice's VCF and VCA at the oversampled rate; TP4 back at the rate over full scale.
+struct Filter {
+    band: [Svf; 2],
+    oversampler: Oversampler,
+    vcf: Vcf,
+    vca: Vca,
+}
+
+impl Filter {
+    fn new(fs: f64) -> Self {
+        let oversampler = Oversampler::new(OVERSAMPLE_LOG2, fs);
+        let rate = oversampler.factor() as f64 * fs;
+        Self {
+            band: BUTTERWORTH_Q.map(|q| Svf::new(Response::LowPass, BAND_HZ, q, fs)),
+            oversampler,
+            vcf: Vcf::new(rate),
+            vca: Vca::new(rate),
+        }
+    }
+
+    fn tick(&mut self, v_in: f64, corner_hz: f64, res_a: f64, level: f64) -> f32 {
+        let mut high = [0.0; MAX_FACTOR];
+        let high = &mut high[..self.oversampler.factor()];
+        let v_in = (self.band.iter_mut()).fold(v_in, |x, svf| svf.tick(x));
+        self.oversampler.up(v_in as f32, high);
+        for x in high.iter_mut() {
+            let v4 = self.vcf.tick(f64::from(*x), corner_hz, res_a);
+            *x = (self.vca.tick(v4, level) / VCA_GAIN_V) as f32;
+        }
+        self.oversampler.down(high)
+    }
+}
+
+/// The chorus board's HPF after the voices' sum: a wire, or a first-order high pass,
+/// trapezoidal prewarped at its corner.
+struct Hpf {
+    /// `g / (1 + g)` for `g = tan(π f / fs)`, `None` for the wire.
+    gain: Option<f64>,
+    state: f64,
+}
+
+impl Hpf {
+    fn new(position: usize, fs: f64) -> Self {
+        let mut hpf = Self {
+            gain: None,
+            state: 0.0,
+        };
+        hpf.set(position, fs);
+        hpf
+    }
+
+    fn set(&mut self, position: usize, fs: f64) {
+        self.gain = HPF_C[position.min(3)].map(|c| {
+            let hz = 1.0 / (2.0 * PI * c * HPF_LOAD);
+            let g = (PI * hz / fs).tan();
+            g / (1.0 + g)
+        });
+    }
+
+    fn tick(&mut self, x: f64) -> f64 {
+        let Some(gain) = self.gain else {
+            return x;
+        };
+        let v = (x - self.state) * gain;
+        let low = v + self.state;
+        self.state = low + v;
+        if (x == 0.0) && (self.state.abs() < SETTLED) {
+            self.state = 0.0;
+        }
+        x - low
+    }
+}
+
 struct Voice {
     key: u8,
     divisor: f64,
@@ -409,6 +613,7 @@ struct Voice {
     edges: BlepEdges,
     /// C5's high pass: its last input and its output.
     c5: (f64, f64),
+    filter: Filter,
     envelope: Ir3r01,
     c9: f64,
     /// Its note faded out since the last start.
@@ -416,7 +621,7 @@ struct Voice {
 }
 
 impl Voice {
-    fn new() -> Self {
+    fn new(fs: f64) -> Self {
         Self {
             key: 69,
             divisor: divisor(69, 1.0),
@@ -427,6 +632,7 @@ impl Voice {
             },
             edges: BlepEdges::new(),
             c5: (0.0, 0.0),
+            filter: Filter::new(fs),
             envelope: Ir3r01::default(),
             c9: 0.0,
             faded: false,
@@ -520,6 +726,23 @@ impl Voice {
         let naive = mixer.node(self.phase, self.branches, noise_v);
         f64::from(self.edges.push(naive as f32))
     }
+
+    /// The VCF's input: node M through C5's high pass.
+    fn node_m(
+        &mut self,
+        blep: &BlepTable,
+        mixer: &Mixer,
+        step: f64,
+        low_part: f64,
+        noise_v: f64,
+        c5_pole: f64,
+    ) -> f64 {
+        let m = self.dco(blep, mixer, step, low_part, noise_v);
+        let (last, y) = &mut self.c5;
+        *y = c5_pole * (*y + m - *last);
+        *last = m;
+        *y
+    }
 }
 
 struct Erminia {
@@ -543,6 +766,7 @@ struct Erminia {
     total_gate: bool,
     c5_pole: f64,
     c9_factor: f64,
+    hpf: Hpf,
 }
 
 impl Erminia {
@@ -560,13 +784,14 @@ impl Erminia {
             policy: VoicePolicy::new(fs),
             slots: std::array::from_fn(|_| Slot::new(69)),
             next: 0,
-            voices: std::array::from_fn(|_| Voice::new()),
+            voices: std::array::from_fn(|_| Voice::new(fs)),
             noise: Noise::new(NOISE_SEED),
             lfo_phase: 0.0,
             since_gate: None,
             total_gate: false,
             c5_pole: time::decay_multiplier(C5_TAU_S, fs),
             c9_factor: time::one_pole_factor(VCA_TAU_S, fs),
+            hpf: Hpf::new(params[HPF] as usize, fs),
         }
     }
 
@@ -580,6 +805,7 @@ impl Erminia {
 
     fn panel_moved(&mut self) {
         self.controls = Controls::new(&self.params, self.bend, self.fs);
+        self.hpf.set(self.params[HPF] as usize, self.fs);
         for voice in &mut self.voices {
             voice.divisor = divisor(voice.key, self.controls.range);
         }
@@ -621,8 +847,6 @@ impl Erminia {
         MASTER_HZ * ((c.cents + c.lfo_cents * l) / 1200.0).exp2()
     }
 
-    // shortcut: the output is node M's volts under C9, the filter passing it through, until the
-    // filter and the VCA's tanh give TP4's volts and the output's full scale.
     fn render(&mut self, outputs: &mut [&mut [f32]; 2], frames: std::ops::Range<usize>) {
         for i in frames {
             let l = self.lfo();
@@ -650,10 +874,8 @@ impl Erminia {
                 };
                 // a key past the machine's can pass the Nyquist frequency
                 let step = (clock / voice.divisor / self.fs).min(0.5);
-                let m = voice.dco(&self.blep, &c.mixer, step, 0.5 - 0.45 * x, noise_v);
-                let (last, y) = &mut voice.c5;
-                *y = self.c5_pole * (*y + m - *last);
-                *last = m;
+                let low_part = 0.5 - 0.45 * x;
+                let m = voice.node_m(&self.blep, &c.mixer, step, low_part, noise_v, self.c5_pole);
                 let target = if c.gate_mode {
                     f64::from(u8::from(slot.gate))
                 } else {
@@ -665,10 +887,12 @@ impl Erminia {
                     voice.c9 = 0.0;
                     slot.sounding = false;
                 }
-                sum += share * (voice.c5.1 * voice.c9) as f32;
+                let corner_hz = c.corner_hz(voice.key, e, l);
+                sum += share * voice.filter.tick(m, corner_hz, c.res_a, voice.c9);
             }
-            outputs[0][i] = sum;
-            outputs[1][i] = sum;
+            let y = self.hpf.tick(f64::from(sum)) as f32;
+            outputs[0][i] = y;
+            outputs[1][i] = y;
         }
     }
 
@@ -751,6 +975,7 @@ mod tests {
     use super::*;
     use crate::test_events::{BLOCK, note, note_off, process};
     use cleo_dsp::test_util::{RATES, alias_db, period_frequency, silent_from};
+    use realfft::num_complex::Complex64;
 
     fn module(params: &[(usize, f32)], fs: f64) -> Erminia {
         let mut state = ErminiaState::default();
@@ -764,6 +989,27 @@ mod tests {
     fn held(params: &[(usize, f32)], key: u8, seconds: f64, fs: f64) -> Vec<f32> {
         let len = (seconds * fs) as usize;
         process(&mut module(params, fs), len, BLOCK, &[(0, note(key, 100))])
+    }
+
+    /// Node M after C5 over `seconds`: the key's divisor at RANGE, PWM in MAN.
+    fn node_m(params: &[(usize, f32)], key: u8, seconds: f64, fs: f64) -> Vec<f32> {
+        let mut module = module(params, fs);
+        let Erminia {
+            controls: c,
+            noise,
+            blep,
+            c5_pole,
+            ..
+        } = &mut module;
+        let mut voice = Voice::new(fs);
+        let step = MASTER_HZ / divisor(key, c.range) / fs;
+        let low_part = 0.5 - 0.45 * c.pwm;
+        (0..(seconds * fs) as usize)
+            .map(|_| {
+                let noise_v = c.mixer.noise * f64::from(noise.next().expect("endless"));
+                voice.node_m(blep, &c.mixer, step, low_part, noise_v, *c5_pole) as f32
+            })
+            .collect()
     }
 
     /// The rising crossings of the middle between the signal's extremes, between samples
@@ -810,7 +1056,7 @@ mod tests {
         for fs in RATES {
             for (range, &factor) in RANGES.iter().enumerate() {
                 for key in 36..=96 {
-                    let y = held(&[(RANGE, range as f32)], key, 1.75, fs);
+                    let y = node_m(&[(RANGE, range as f32)], key, 1.75, fs);
                     let hz = saw_hz(steady(&y, 1.5, fs), fs);
                     let off = cents(hz, MASTER_HZ / divisor(key, factor));
                     assert!(off.abs() < 0.01, "{fs} Hz, range {range}, key {key}: {off}");
@@ -886,7 +1132,7 @@ mod tests {
                     let fundamental = if wave == 3 { hz / 2.0 } else { hz };
                     // alias_db parts harmonics 32 bins apart; C5's settling stays under 20 Hz
                     let len = (40.0 * fs / fundamental).log2().ceil().exp2().max(65536.0);
-                    let y = held(&params, key, 1.01 + len / fs, fs);
+                    let y = node_m(&params, key, 1.01 + len / fs, fs);
                     let alias = alias_db(steady(&y, 1.0, fs), fundamental, fs);
                     assert!(
                         alias <= -80.0,
@@ -901,7 +1147,7 @@ mod tests {
     fn the_pulse_is_high_for_half_to_95_percent_of_the_period() {
         for fs in RATES {
             for (pwm, expected) in [(0.0, 0.5), (0.5, 0.725), (1.0, 0.95)] {
-                let y = held(&[(SAW, 0.0), (PULSE, 1.0), (PWM, pwm)], 57, 1.1, fs);
+                let y = node_m(&[(SAW, 0.0), (PULSE, 1.0), (PWM, pwm)], 57, 1.1, fs);
                 let y = steady(&y, 1.0, fs);
                 let rises = crossings(y);
                 let falls = crossings(&y.iter().map(|&x| -x).collect::<Vec<_>>());
@@ -926,7 +1172,7 @@ mod tests {
         ];
         for fs in RATES {
             for (params, expected) in sources {
-                let y = held(params, 57, 2.0, fs);
+                let y = node_m(params, 57, 2.0, fs);
                 let y = steady(&y, 1.0, fs);
                 let top = y.iter().fold(f32::MIN, |a, &b| a.max(b));
                 let bottom = y.iter().fold(f32::MAX, |a, &b| a.min(b));
@@ -1137,7 +1383,10 @@ mod tests {
     #[test]
     fn a_released_note_ends_at_exactly_0() {
         for fs in RATES {
-            for params in [vec![(RELEASE, 1.0)], vec![(RELEASE, 1.0), (VCA_MODE, 1.0)]] {
+            for params in [
+                vec![(RELEASE, 1.0)],
+                vec![(RELEASE, 1.0), (VCA_MODE, 1.0), (HPF, 3.0)],
+            ] {
                 let len = (26.5 * fs) as usize;
                 let events = [(0, note(60, 100)), ((0.5 * fs) as usize, note_off(60))];
                 let y = process(&mut module(&params, fs), len, BLOCK, &events);
@@ -1151,14 +1400,15 @@ mod tests {
     }
 
     #[test]
-    fn no_nan_with_every_control_at_its_ends_and_six_voices_stolen_at_once() {
+    fn no_nan_with_every_control_at_its_ends_jumping_and_six_voices_stolen_at_once() {
         for fs in RATES {
             let ends = |pick: fn(&ParamDesc) -> f32| -> Vec<(usize, f32)> {
                 (ERMINIA.params.iter().enumerate())
                     .map(|(index, desc)| (index, pick(desc)))
                     .collect()
             };
-            for params in [ends(|desc| desc.min), ends(|desc| desc.max)] {
+            let (lows, highs) = (ends(|desc| desc.min), ends(|desc| desc.max));
+            for (params, others) in [(&lows, &highs), (&highs, &lows)] {
                 let mut events: Vec<(usize, EventKind)> =
                     (0..6).map(|i| (0, note(36 + 12 * i, 100))).collect();
                 events.extend((0..6).map(|i| (100, note(127 - i, 100))));
@@ -1169,17 +1419,241 @@ mod tests {
                         value: 16383,
                     }),
                 ));
-                let y = process(
-                    &mut module(&params, fs),
-                    (1.0 * fs) as usize,
-                    BLOCK,
-                    &events,
-                );
+                // every control to its other end for one sample
+                let half = (0.5 * fs) as usize;
+                for (&(index, value), &(_, other)) in params.iter().zip(others) {
+                    let param = |value| EventKind::Param {
+                        index: index as u16,
+                        value,
+                    };
+                    events.extend([(half, param(other)), (half + 1, param(value))]);
+                }
+                events.sort_by_key(|&(frame, _)| frame);
+                let y = process(&mut module(params, fs), (1.0 * fs) as usize, BLOCK, &events);
                 assert!(
                     y.iter().all(|x| x.abs() < 15.85),
                     "{fs} Hz: finite, under +24 dBFS"
                 );
             }
+        }
+    }
+
+    /// The amplitude of `tick`'s output for a sine of 1 at `hz` from rest, over the second half of
+    /// `seconds`.
+    fn sine_gain(mut tick: impl FnMut(f64) -> f64, hz: f64, rate: f64, seconds: f64) -> f64 {
+        let len = (seconds * rate) as usize;
+        let mut sum = Complex64::new(0.0, 0.0);
+        for n in 0..len {
+            let phase = 2.0 * PI * hz * n as f64 / rate;
+            let y = tick(phase.sin());
+            if n >= len / 2 {
+                sum += y * Complex64::from_polar(1.0, -phase);
+            }
+        }
+        2.0 * sum.norm() / (len - len / 2) as f64
+    }
+
+    /// The VCF's gain in dB from `v_in` to `v4` at 1 mV.
+    fn vcf_db(corner_hz: f64, res: f64, hz: f64, rate: f64) -> f64 {
+        let mut vcf = Vcf::new(rate);
+        let tick = |x: f64| vcf.tick(1e-3 * x, corner_hz, RES_MAX_A * res) / 1e-3;
+        20.0 * sine_gain(tick, hz, rate, (12.0 / hz).max(0.08)).log10()
+    }
+
+    /// The circuit's small-signal transfer function from `v_in` to `v4`, in dB.
+    fn linear_db(corner_hz: f64, res: f64, hz: f64) -> f64 {
+        let s = Complex64::new(0.0, 2.0 * PI * hz);
+        let omega = 2.0 * PI * corner_hz;
+        let stage = -omega / (s + omega);
+        let first_weight = 1.0 / (R_STAGE * G_FIRST);
+        // stage 1's output per ampere into its node
+        let first = -(omega / STAGE_WEIGHT) / (s + omega * first_weight / STAGE_WEIGHT) / G_FIRST;
+        let g_res = RES_MAX_A * res / (2.0 * VT);
+        let path = stage.powi(3) * first;
+        let h = path * (1.0 / R_IN + g_res * K_PLUS) / (1.0 + path * g_res * K_MINUS);
+        20.0 * h.norm().log10()
+    }
+
+    #[test]
+    fn response_at_1_mv_is_the_linear_function_within_0_1_db() {
+        for fs in RATES {
+            let rate = 4.0 * fs;
+            for (corner_hz, ratios) in [
+                (100.0, &[0.1, 0.5, 1.0, 2.0, 4.0][..]),
+                (1000.0, &[0.1, 0.5, 1.0, 2.0, 4.0]),
+                (10e3, &[0.1, 0.5]),
+            ] {
+                for res in [0.0, 0.5] {
+                    for &ratio in ratios {
+                        let hz = corner_hz * ratio;
+                        let off = vcf_db(corner_hz, res, hz, rate) - linear_db(corner_hz, res, hz);
+                        assert!(
+                            off.abs() < 0.1,
+                            "{fs} Hz, corner {corner_hz} × {ratio}, RESONANCE {res}: {off}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn pass_band_falls_from_16_6_db_to_9_6_db_toward_self_oscillation() {
+        for fs in RATES {
+            for (res, expected) in [(0.0, 16.6), (0.5, 11.0), (0.9, 9.6)] {
+                let db = vcf_db(1000.0, res, 30.0, 4.0 * fs);
+                assert!((db - expected).abs() < 0.1, "{fs} Hz, {res}: {db}");
+            }
+        }
+    }
+
+    /// The VCF kicked by a 10 mV step and left alone: its pitch from `v4`, none below 0.01 Vpp,
+    /// and TP4's peak-to-peak back at the rate, over the last 0.2 s.
+    fn oscillation(corner_hz: f64, res: f64, seconds: f64, fs: f64) -> (Option<f64>, f64) {
+        let mut down = Oversampler::new(OVERSAMPLE_LOG2, fs);
+        let rate = 4.0 * fs;
+        let (mut vcf, mut vca) = (Vcf::new(rate), Vca::new(rate));
+        let mut v4 = Vec::new();
+        let mut tp4 = Vec::new();
+        for n in 0..(seconds * fs) as usize {
+            let mut high = [0.0; 4];
+            for (k, x) in high.iter_mut().enumerate() {
+                let v_in = if 4 * n + k < 10 { 0.0 } else { 0.01 };
+                let y = vcf.tick(v_in, corner_hz, RES_MAX_A * res);
+                v4.push(y as f32);
+                *x = vca.tick(y, 1.0) as f32;
+            }
+            tp4.push(down.down(&high));
+        }
+        let pp = |y: &[f32]| {
+            let top = y.iter().fold(f32::MIN, |a, &b| a.max(b));
+            let bottom = y.iter().fold(f32::MAX, |a, &b| a.min(b));
+            f64::from(top - bottom)
+        };
+        let tail = &v4[v4.len() - (0.2 * rate) as usize..];
+        let hz = (pp(tail) >= 0.01)
+            .then(|| period_frequency(tail, rate))
+            .flatten();
+        (hz, pp(&tp4[tp4.len() - (0.2 * fs) as usize..]))
+    }
+
+    #[test]
+    fn self_oscillation_starts_at_resonance_0_896() {
+        for fs in RATES {
+            for (res, oscillates) in [(0.891, false), (0.901, true)] {
+                let (hz, pp) = oscillation(1000.0, res, 1.0, fs);
+                assert_eq!(hz.is_some(), oscillates, "{fs} Hz, {res}: {hz:?}, {pp} Vpp");
+            }
+        }
+    }
+
+    #[test]
+    fn the_adjustments_oscillate_at_their_pitches_and_levels() {
+        // FREQ, KYBD and key, VCF LFO and the LFO, ENV and the envelope
+        type Panel = (&'static [(usize, f32)], u8, f64, f64);
+        // the stages' corner, the self-oscillation and TP4's Vpp (None above 20 kHz)
+        let cases: [(Panel, f64, f64, Option<f64>); 6] = [
+            ((&[(VCF_FREQ, 0.3)], 60, 0.0, 0.0), 277.8, 248.0, Some(3.99)),
+            (
+                (&[(VCF_FREQ, 0.3), (VCF_KYBD, 1.0)], 84, 0.0, 0.0),
+                1111.2,
+                991.9,
+                Some(3.99),
+            ),
+            (
+                (&[(VCF_FREQ, 0.35), (VCF_LFO, 1.0)], 60, -1.0, 0.0),
+                50.4,
+                50.1,
+                Some(2.45),
+            ),
+            (
+                (&[(VCF_FREQ, 0.35), (VCF_LFO, 1.0)], 60, 1.0, 0.0),
+                5042.0,
+                4503.0,
+                Some(4.0),
+            ),
+            (
+                (&[(VCF_FREQ, 0.0), (VCF_ENV, 1.0)], 60, 0.0, 1.0),
+                33606.0,
+                30415.0,
+                None,
+            ),
+            (
+                (&[(VCF_FREQ, 0.5)], 60, 0.0, 0.0),
+                3015.0,
+                2692.0,
+                Some(3.99),
+            ),
+        ];
+        for fs in RATES {
+            for ((params, key, l, e), corner, pitch, vpp) in cases {
+                let corner_hz = module(params, fs).controls.corner_hz(key, e, l);
+                assert!(
+                    (corner_hz / corner - 1.0).abs() < 0.001,
+                    "{params:?}: {corner_hz}"
+                );
+                let (hz, pp) = oscillation(corner_hz, 1.0, 0.5, fs);
+                let hz = hz.expect("oscillates");
+                // the table's rate is 4 × 44100 Hz, where a 30 kHz ring is warped by 1 % against
+                // the higher rates'
+                let tolerance = if pitch > 20e3 { 0.012 } else { 0.002 };
+                assert!(
+                    (hz / pitch - 1.0).abs() < tolerance,
+                    "{fs} Hz, {params:?}: {hz}"
+                );
+                if let Some(vpp) = vpp {
+                    assert!((pp / vpp - 1.0).abs() < 0.03, "{fs} Hz, {params:?}: {pp}");
+                }
+            }
+        }
+    }
+
+    /// Patch 82's 4.00 Vpp at TP4 is the model's, through linear-phase resampling;
+    /// `Oversampler`'s phase near 20 kHz raises the pulse's peaks, so the test takes its RMS.
+    #[test]
+    fn the_pulse_on_c4_with_the_filter_open_is_1_656_v_rms_at_tp4() {
+        for fs in RATES {
+            let params = [(SAW, 0.0), (PULSE, 1.0), (VCF_KYBD, 1.0)];
+            let y = held(&params, 60, 2.5, fs);
+            let y = steady(&y, 2.0, fs);
+            let mean = y.iter().map(|&x| f64::from(x)).sum::<f64>() / y.len() as f64;
+            let power = (y.iter())
+                .map(|&x| (f64::from(x) - mean).powi(2))
+                .sum::<f64>()
+                / y.len() as f64;
+            let rms = power.sqrt() * VCA_GAIN_V;
+            assert!((rms / 1.656 - 1.0).abs() < 0.01, "{fs} Hz: {rms}");
+        }
+    }
+
+    #[test]
+    fn hpf_corners_are_249_548_and_1166_hz() {
+        for fs in RATES {
+            for (position, corner_hz) in [(1, 249.0), (2, 548.0), (3, 1166.0)] {
+                let gain = |hz: f64| {
+                    let mut hpf = Hpf::new(position, fs);
+                    sine_gain(|x| hpf.tick(x), hz, fs, 0.2)
+                };
+                let half_power = 0.5_f64.sqrt();
+                assert!(
+                    (gain(0.99 * corner_hz) < half_power) && (gain(1.01 * corner_hz) > half_power),
+                    "{fs} Hz, position {position}"
+                );
+            }
+            let mut wire = Hpf::new(0, fs);
+            assert_eq!(wire.tick(0.25), 0.25);
+        }
+    }
+
+    #[test]
+    fn c7s_saw_at_a_20_khz_corner_and_resonance_0_8_aliases_at_most_80_db_down() {
+        let freq = 0.3 + (20e3 / F_248_HZ).log2() / FREQ_OCTAVES;
+        let params = [(VCF_FREQ, freq as f32), (VCF_RES, 0.8)];
+        for fs in RATES {
+            let hz = MASTER_HZ / divisor(96, 1.0);
+            let y = held(&params, 96, 1.01 + 65536.0 / fs, fs);
+            let alias = alias_db(steady(&y, 1.0, fs), hz, fs);
+            assert!(alias <= -80.0, "{fs} Hz: {alias}");
         }
     }
 }
