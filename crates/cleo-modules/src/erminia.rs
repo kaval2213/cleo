@@ -303,9 +303,9 @@ const K_PLUS: f64 = 1.5e3 / (47e3 + 1.5e3);
 const K_MINUS: f64 = 1.5e3 / (100e3 + 1.5e3);
 /// The resonance OTA's `I_abc` at RESONANCE full: VR1 trimmed so FREQ 3 self-oscillates at 4 Vpp
 /// at TP4 (adjustment 8-1).
-const RES_MAX_A: f64 = 229.4e-6;
+const RES_MAX_A: f64 = 228.2e-6;
 /// The stages' corner that self-oscillates at 248 Hz (adjustment 8-2) at FREQ 3.
-const F_248_HZ: f64 = 277.81;
+const F_248_HZ: f64 = 276.60;
 /// FREQ's travel, putting FREQ 3.5 at the centre of adjustment 8-7's sweep.
 const FREQ_OCTAVES: f64 = 17.2;
 /// VCF LFO full: 45 Hz to 4.5 kHz from FREQ 3.5 (8-7), `log2(4500 / 45) / 2`.
@@ -323,7 +323,7 @@ const C8_TAU_S: f64 = 1e-6 * (56e3 + 470.0);
 const VCA_PIN: f64 = 470.0 / (56e3 + 470.0);
 /// TP4's volts at the VCA's full `tanh`: 4 Vpp for the pulse on C4 with the filter open (5-4).
 /// Also the output's full scale, so one voice never passes 0 dBFS.
-const VCA_GAIN_V: f64 = 5.660;
+const VCA_GAIN_V: f64 = 5.798;
 /// The chorus board's HPF: C29, C28, C27 picked by IC5 into R69 33k at IC6's virtual ground, R66
 /// 470k and the two idle 1M branches; position 0 is a wire.
 const HPF_C: [Option<f64>; 4] = [None, Some(0.022e-6), Some(0.01e-6), Some(0.0047e-6)];
@@ -1538,9 +1538,9 @@ mod tests {
     }
 
     #[test]
-    fn self_oscillation_starts_at_resonance_0_896() {
+    fn self_oscillation_starts_at_resonance_0_901() {
         for fs in RATES {
-            for (res, oscillates) in [(0.891, false), (0.901, true)] {
+            for (res, oscillates) in [(0.896, false), (0.906, true)] {
                 let (hz, pp) = oscillation(1000.0, res, 1.0, fs);
                 assert_eq!(hz.is_some(), oscillates, "{fs} Hz, {res}: {hz:?}, {pp} Vpp");
             }
@@ -1553,36 +1553,36 @@ mod tests {
         type Panel = (&'static [(usize, f32)], u8, f64, f64);
         // the stages' corner, the self-oscillation and TP4's Vpp (None above 20 kHz)
         let cases: [(Panel, f64, f64, Option<f64>); 6] = [
-            ((&[(VCF_FREQ, 0.3)], 60, 0.0, 0.0), 277.8, 248.0, Some(3.99)),
+            ((&[(VCF_FREQ, 0.3)], 60, 0.0, 0.0), 276.6, 248.0, Some(4.0)),
             (
                 (&[(VCF_FREQ, 0.3), (VCF_KYBD, 1.0)], 84, 0.0, 0.0),
-                1111.2,
-                991.9,
-                Some(3.99),
+                1106.4,
+                992.1,
+                Some(4.0),
             ),
             (
                 (&[(VCF_FREQ, 0.35), (VCF_LFO, 1.0)], 60, -1.0, 0.0),
-                50.4,
-                50.1,
-                Some(2.45),
+                50.2,
+                50.2,
+                Some(2.17),
             ),
             (
                 (&[(VCF_FREQ, 0.35), (VCF_LFO, 1.0)], 60, 1.0, 0.0),
-                5042.0,
-                4503.0,
+                5020.4,
+                4503.4,
                 Some(4.0),
             ),
             (
                 (&[(VCF_FREQ, 0.0), (VCF_ENV, 1.0)], 60, 0.0, 1.0),
-                33606.0,
-                30415.0,
+                33459.7,
+                30412.8,
                 None,
             ),
             (
                 (&[(VCF_FREQ, 0.5)], 60, 0.0, 0.0),
-                3015.0,
+                3001.9,
                 2692.0,
-                Some(3.99),
+                Some(4.0),
             ),
         ];
         for fs in RATES {
@@ -1611,7 +1611,7 @@ mod tests {
     /// Patch 82's 4.00 Vpp at TP4 is the model's, through linear-phase resampling;
     /// `Oversampler`'s phase near 20 kHz raises the pulse's peaks, so the test takes its RMS.
     #[test]
-    fn the_pulse_on_c4_with_the_filter_open_is_1_656_v_rms_at_tp4() {
+    fn the_pulse_on_c4_with_the_filter_open_is_1_696_v_rms_at_tp4() {
         for fs in RATES {
             let params = [(SAW, 0.0), (PULSE, 1.0), (VCF_KYBD, 1.0)];
             let y = held(&params, 60, 2.5, fs);
@@ -1622,7 +1622,7 @@ mod tests {
                 .sum::<f64>()
                 / y.len() as f64;
             let rms = power.sqrt() * VCA_GAIN_V;
-            assert!((rms / 1.656 - 1.0).abs() < 0.01, "{fs} Hz: {rms}");
+            assert!((rms / 1.696 - 1.0).abs() < 0.01, "{fs} Hz: {rms}");
         }
     }
 
