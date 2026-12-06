@@ -1,8 +1,9 @@
 //! Erminia: a 6-voice polyphonic synthesizer whose voice is a circuit model: one master clock
 //! divided for each voice into a saw, a pulse and a square an octave down, mixed by resistors with
 //! one noise, through an OTA ladder filter with its resonance OTA and an OTA VCA, under an
-//! envelope chip a voice and a delayed LFO; one high pass after the voices' sum. The cited pages
-//! are the service notes' (first edition, 10 April 1983).
+//! envelope chip a voice and a delayed LFO; one high pass after the voices' sum, then a gain cell
+//! and a stereo chorus of two bucket brigades. The cited pages are the service notes' (first
+//! edition, 10 April 1983).
 
 use crate::circuit::{Ir3r01, Ir3r01Rates};
 use crate::margutte_control::taper_a;
@@ -17,6 +18,7 @@ use cleo_dsp::{
 use cleo_module::{
     Block, EventKind, Kind, Midi, Module, ModuleType, ParamDesc, Setup, Steps, Unit,
 };
+use realfft::num_complex::Complex64;
 use serde::{Deserialize, Serialize};
 use std::any::Any;
 use std::f64::consts::{LN_2, LOG2_10, PI};
@@ -179,10 +181,13 @@ const VCF_POLARITY: usize = 21;
 const VCF_LFO: usize = 22;
 const VCF_KYBD: usize = 23;
 const VCA_MODE: usize = 24;
+const VCA_LEVEL: usize = 25;
 const ATTACK: usize = 26;
 const DECAY: usize = 27;
 const SUSTAIN: usize = 28;
 const RELEASE: usize = 29;
+const CHORUS_1: usize = 30;
+const CHORUS_2: usize = 31;
 const TUNE: usize = 32;
 const PARAMS: usize = 33;
 
@@ -328,8 +333,62 @@ const VCA_GAIN_V: f64 = 5.798;
 /// 470k and the two idle 1M branches; position 0 is a wire.
 const HPF_C: [Option<f64>; 4] = [None, Some(0.022e-6), Some(0.01e-6), Some(0.0047e-6)];
 const HPF_LOAD: f64 = 1.0 / (1.0 / 33e3 + 1.0 / 470e3 + 2.0 / 1e6);
-/// The HPF's state is written as 0 below this while its input is silent.
+/// VCA LEVEL's dB at 0 and 1 (IC6, dB linear in the slider: its law is not in the notes).
+const LEVEL_DB: [f64; 2] = [-30.0, 6.0];
+/// The HPF's and the chorus's states are written as 0 below this while their input is silent.
 const SETTLED: f64 = 1.0 / 16_777_216.0;
+
+/// The chorus (the chorus board, p. 11; its LFO on panel board B, p. 25), by Holters and Parker,
+/// "A Combined Model for a Bucket Brigade Device and its Input and Output Filters", DAFx-18:
+/// each MN3009's input and output filter as partial fractions, their Table 1 with the minus
+/// signs that make each a low pass of no zeros. The residue and the pole (rad/s) of the real
+/// pole and of one of each conjugate pair; `PAIR_WEIGHT` takes a pair's twice.
+const BBD_IN: [(Complex64, Complex64); 3] = [
+    (
+        Complex64::new(251_589.0, 0.0),
+        Complex64::new(-46580.0, 0.0),
+    ),
+    (
+        Complex64::new(-130_428.0, -4165.0),
+        Complex64::new(-55482.0, 25082.0),
+    ),
+    (
+        Complex64::new(4634.0, 22873.0),
+        Complex64::new(-26292.0, 59437.0),
+    ),
+];
+const BBD_OUT: [(Complex64, Complex64); 3] = [
+    (Complex64::new(5092.0, 0.0), Complex64::new(-176_261.0, 0.0)),
+    (
+        Complex64::new(11256.0, -99566.0),
+        Complex64::new(-51468.0, 21437.0),
+    ),
+    (
+        Complex64::new(-13802.0, 24606.0),
+        Complex64::new(-26276.0, 59699.0),
+    ),
+];
+const PAIR_WEIGHT: [f64; 3] = [1.0, 2.0, 2.0];
+const BBD_STAGES: f64 = 256.0;
+/// The BBD's own gain, +2.3 dB, as Holters and Parker measured in the machine.
+const BBD_GAIN: f64 = 1.303_166_778_452_299_3;
+/// The LFO's Hz off, in I, II and I+II (Harman's measurements of the machine, `Juno60`,
+/// `Chorus/README.md`; the notes give 2 s, 1.2 s and about 0.1 s). Off runs on at I's.
+const CHORUS_HZ: [f64; 4] = [0.513, 0.513, 0.863, 9.75];
+/// I+II: TR1 puts C2 1 µF behind R6 150k.
+const C2_TAU_S: f64 = 150e3 * 1e-6;
+/// The delay at the triangle's middle and its swing to either end (Harman's 1.66–5.35 ms, the
+/// clock's period linear in the triangle).
+const DELAY_MID_S: f64 = 3.505e-3;
+const DELAY_SWING_S: f64 = 1.845e-3;
+/// C6 into R4 before the BBDs; C12 into R27 after each.
+const C6_TAU_S: f64 = 0.1e-6 * 100e3;
+const C12_TAU_S: f64 = 1e-6 * 22e3;
+/// IC8: R95 100k over R86 47k (the direct signal) and over R89 39k (TR8's wet path).
+const DRY_GAIN: f64 = 100.0 / 47.0;
+const WET_GAIN: f64 = 100.0 / 39.0;
+/// CHORUS OFF's fade of the wet paths: R29 10k into C14 2.2 µF.
+const FADE_TAU_S: f64 = 10e3 * 2.2e-6;
 
 /// `low` at `p` 0 to `high` at 1, exponential.
 fn sweep(p: f32, [low, high]: [f64; 2]) -> f64 {
@@ -348,6 +407,20 @@ fn bend_cents(lever: f64, depth: f32) -> f64 {
     let lower = 10e3 * taper_a(f64::from(depth));
     let loaded = 1.0 / (1.0 / lower + 1.0 / 23e3);
     BEND_CENTS * lever * loaded / (10e3 - lower + loaded)
+}
+
+/// VCA LEVEL's gain at IC6 (R69 33k in, R78 33k back: 1 at 0 dB).
+fn level_gain(p: f32) -> f64 {
+    let db = LEVEL_DB[0] + (LEVEL_DB[1] - LEVEL_DB[0]) * f64::from(p);
+    exp(db / 20.0 * std::f64::consts::LN_10)
+}
+
+/// A first-order RC high pass of the pole `e^(−1 / RC fs)`; `state` its last input and output.
+fn high_pass(state: &mut (f64, f64), pole: f64, x: f64) -> f64 {
+    let (last, y) = state;
+    *y = pole * (*y + x - *last);
+    *last = x;
+    *y
 }
 
 /// What the voices read, from the panel.
@@ -373,6 +446,10 @@ struct Controls {
     lfo_octaves: f64,
     /// The resonance OTA's `I_abc`, linear in RESONANCE.
     res_a: f64,
+    /// IC6's gain.
+    level: f64,
+    /// CHORUS I and II as bits: 0 off, 3 I+II.
+    chorus: usize,
 }
 
 impl Controls {
@@ -410,6 +487,8 @@ impl Controls {
                 * f64::from(params[VCF_ENV]),
             lfo_octaves: LFO_OCTAVES * f64::from(params[VCF_LFO]),
             res_a: RES_MAX_A * f64::from(params[VCF_RES]),
+            level: level_gain(params[VCA_LEVEL]),
+            chorus: usize::from(on(CHORUS_1)) | (usize::from(on(CHORUS_2)) << 1),
         }
     }
 
@@ -604,6 +683,231 @@ impl Hpf {
     }
 }
 
+/// `e^(pT d)` for `pt` = pT.
+fn pole_power(pt: Complex64, d: f64) -> Complex64 {
+    let (sin, cos) = (pt.im * d).sin_cos();
+    Complex64::new(cos, sin) * exp(pt.re * d)
+}
+
+/// One filter's partial fractions as one poles `x(k) = e^(pT) x(k − 1) + u(k)` at the rate,
+/// read as `Re Σ weight · e^(pT d) · x`.
+struct OnePoles {
+    pt: [Complex64; 3],
+    decay: [Complex64; 3],
+    weight: [Complex64; 3],
+    state: [Complex64; 3],
+}
+
+impl OnePoles {
+    fn new(
+        fractions: &[(Complex64, Complex64); 3],
+        fs: f64,
+        weight: impl Fn(Complex64, Complex64) -> Complex64,
+    ) -> Self {
+        let pt = fractions.map(|(_, pole)| pole / fs);
+        Self {
+            pt,
+            decay: pt.map(|pt| pole_power(pt, 1.0)),
+            weight: std::array::from_fn(|m| {
+                let (residue, pole) = fractions[m];
+                weight(residue, pole) * PAIR_WEIGHT[m]
+            }),
+            state: [Complex64::default(); 3],
+        }
+    }
+
+    fn tick(&mut self, input: [Complex64; 3]) {
+        for ((x, decay), u) in self.state.iter_mut().zip(self.decay).zip(input) {
+            *x = decay * *x + u;
+        }
+    }
+
+    /// The output `d` samples after the last tick, `d` in 0 … 1.
+    fn at(&self, d: f64) -> f64 {
+        (0..3)
+            .map(|m| (self.weight[m] * pole_power(self.pt[m], d) * self.state[m]).re)
+            .sum()
+    }
+
+    fn read(&self) -> f64 {
+        (0..3).map(|m| (self.weight[m] * self.state[m]).re).sum()
+    }
+}
+
+/// An MN3009 of 256 stages between its filters at the rate, by Holters and Parker: at each even
+/// clock edge it takes the input filter's output at the edge's time; at each odd edge its output
+/// steps to the sample taken 255 edges before, a step the output filter's one poles take at
+/// their next sample from the edge's time. The machine's own filters resample between the rate
+/// and the clock.
+struct Bbd {
+    input: OnePoles,
+    output: OnePoles,
+    /// The output filter's input at its next tick: the steps since its last.
+    pending: [Complex64; 3],
+    held: [f64; 128],
+    /// The oldest held sample, the next to be replaced.
+    head: usize,
+    /// The BBD's output, held between odd edges.
+    level: f64,
+    /// The output filter's gain at DC.
+    dc: f64,
+    /// The next clock edge in samples from the last tick, and whether it is even.
+    edge: f64,
+    even: bool,
+}
+
+impl Bbd {
+    fn new(fs: f64) -> Self {
+        let output = OnePoles::new(&BBD_OUT, fs, |residue, pole| residue / pole);
+        Self {
+            input: OnePoles::new(&BBD_IN, fs, |residue, _| residue / fs),
+            dc: -output.weight.iter().map(|w| w.re).sum::<f64>(),
+            output,
+            pending: [Complex64::default(); 3],
+            held: [0.0; 128],
+            head: 0,
+            level: 0.0,
+            edge: 0.0,
+            even: true,
+        }
+    }
+
+    /// One sample of `u` through the path with the delay `N / (2 f_clock)` in samples, read at
+    /// the edges this sample holds.
+    fn tick(&mut self, u: f64, delay: f64) -> f64 {
+        self.input.tick([Complex64::from(u); 3]);
+        self.output.tick(std::mem::take(&mut self.pending));
+        let y = self.output.read() + self.dc * self.level;
+        while self.edge < 1.0 {
+            if self.even {
+                self.held[self.head] = self.input.at(self.edge);
+                self.head = (self.head + 1) % self.held.len();
+            } else {
+                let step = self.held[self.head] - self.level;
+                self.level += step;
+                for (pending, pt) in self.pending.iter_mut().zip(self.output.pt) {
+                    *pending += step * pole_power(pt, 1.0 - self.edge);
+                }
+            }
+            self.even = !self.even;
+            self.edge += delay / BBD_STAGES;
+        }
+        self.edge -= 1.0;
+        y * BBD_GAIN
+    }
+
+    fn quiet(&self) -> bool {
+        let small = |x: Complex64| x.norm_sqr() < SETTLED * SETTLED;
+        (self
+            .input
+            .state
+            .iter()
+            .chain(&self.output.state)
+            .chain(&self.pending))
+        .all(|&x| small(x))
+            && (self.level.abs() < SETTLED)
+            && self.held.iter().all(|x| x.abs() < SETTLED)
+    }
+
+    fn settle(&mut self) {
+        for x in (self.input.state.iter_mut())
+            .chain(&mut self.output.state)
+            .chain(&mut self.pending)
+        {
+            *x = Complex64::default();
+        }
+        self.held = [0.0; 128];
+        self.level = 0.0;
+    }
+}
+
+/// The BBDs' delays for pin 40 at `l`: the left one's clock follows it, the right one's its
+/// inverse at pin 39.
+fn delays_s(l: f64) -> [f64; 2] {
+    [
+        DELAY_MID_S + DELAY_SWING_S * l,
+        DELAY_MID_S - DELAY_SWING_S * l,
+    ]
+}
+
+/// The chorus board after the HPF and IC6: the direct signal and two BBDs, their delays swept in
+/// antiphase by one LFO, mixed by IC8 into two outputs (IC8 inverts both, left out).
+struct Chorus {
+    fs: f64,
+    lfo_phase: f64,
+    /// C2's volts over 10 V, kept while TR1 is off.
+    c2: f64,
+    c2_factor: f64,
+    /// The wet paths' share, 0 … 1.
+    fade: f64,
+    fade_factor: f64,
+    c6: (f64, f64),
+    c6_pole: f64,
+    bbds: [Bbd; 2],
+    c12: [(f64, f64); 2],
+    c12_pole: f64,
+}
+
+impl Chorus {
+    fn new(mode: usize, fs: f64) -> Self {
+        Self {
+            fs,
+            lfo_phase: 0.0,
+            c2: 0.0,
+            c2_factor: time::one_pole_factor(C2_TAU_S, fs),
+            fade: if mode == 0 { 0.0 } else { 1.0 },
+            fade_factor: time::one_pole_factor(FADE_TAU_S, fs),
+            c6: (0.0, 0.0),
+            c6_pole: time::decay_multiplier(C6_TAU_S, fs),
+            bbds: std::array::from_fn(|_| Bbd::new(fs)),
+            c12: [(0.0, 0.0); 2],
+            c12_pole: time::decay_multiplier(C12_TAU_S, fs),
+        }
+    }
+
+    /// Pin 40 over 10 V, −1 … 1: IC2's triangle at the mode's rate, its phase running on through
+    /// a mode change; in I+II rounded by C2.
+    fn lfo(&mut self, mode: usize) -> f64 {
+        self.lfo_phase = (self.lfo_phase + CHORUS_HZ[mode] / self.fs).fract();
+        let triangle = 1.0 - 4.0 * ((self.lfo_phase + 0.25).fract() - 0.5).abs();
+        if mode != 3 {
+            return triangle;
+        }
+        self.c2 += (triangle - self.c2) * self.c2_factor;
+        self.c2
+    }
+
+    /// The two outputs for IC7's `x`; `mode` CHORUS I and II as bits.
+    fn tick(&mut self, x: f64, mode: usize) -> [f64; 2] {
+        let l = self.lfo(mode);
+        let target = if mode == 0 { 0.0 } else { 1.0 };
+        self.fade += (target - self.fade) * self.fade_factor;
+        if (self.fade - target).abs() < SETTLED {
+            self.fade = target;
+        }
+        let u = high_pass(&mut self.c6, self.c6_pole, x);
+        let mut out = [DRY_GAIN * x; 2];
+        for ((y, delay_s), (bbd, c12)) in
+            (out.iter_mut().zip(delays_s(l))).zip(self.bbds.iter_mut().zip(&mut self.c12))
+        {
+            let w = high_pass(c12, self.c12_pole, bbd.tick(u, delay_s * self.fs));
+            *y += WET_GAIN * self.fade * w;
+        }
+        if (x == 0.0) && self.quiet() {
+            self.c6 = (0.0, 0.0);
+            self.c12 = [(0.0, 0.0); 2];
+            self.bbds.iter_mut().for_each(Bbd::settle);
+        }
+        out
+    }
+
+    fn quiet(&self) -> bool {
+        (self.c6.1.abs() < SETTLED)
+            && self.c12.iter().all(|c12| c12.1.abs() < SETTLED)
+            && self.bbds.iter().all(Bbd::quiet)
+    }
+}
+
 struct Voice {
     key: u8,
     divisor: f64,
@@ -738,10 +1042,7 @@ impl Voice {
         c5_pole: f64,
     ) -> f64 {
         let m = self.dco(blep, mixer, step, low_part, noise_v);
-        let (last, y) = &mut self.c5;
-        *y = c5_pole * (*y + m - *last);
-        *last = m;
-        *y
+        high_pass(&mut self.c5, c5_pole, m)
     }
 }
 
@@ -767,12 +1068,14 @@ struct Erminia {
     c5_pole: f64,
     c9_factor: f64,
     hpf: Hpf,
+    chorus: Chorus,
 }
 
 impl Erminia {
     fn new(state: &ErminiaState, fs: f64) -> Self {
         let params = state.params;
         let bend = f64::from(params[BENDER]);
+        let controls = Controls::new(&params, bend, fs);
         Self {
             fs,
             blep: BlepTable::new(),
@@ -780,7 +1083,8 @@ impl Erminia {
             player: NotePlayer::new(),
             params,
             bend,
-            controls: Controls::new(&params, bend, fs),
+            chorus: Chorus::new(controls.chorus, fs),
+            controls,
             policy: VoicePolicy::new(fs),
             slots: std::array::from_fn(|_| Slot::new(69)),
             next: 0,
@@ -890,9 +1194,10 @@ impl Erminia {
                 let corner_hz = c.corner_hz(voice.key, e, l);
                 sum += share * voice.filter.tick(m, corner_hz, c.res_a, voice.c9);
             }
-            let y = self.hpf.tick(f64::from(sum)) as f32;
-            outputs[0][i] = y;
-            outputs[1][i] = y;
+            let x = self.hpf.tick(f64::from(sum)) * c.level;
+            let [left, right] = self.chorus.tick(x, c.chorus);
+            outputs[0][i] = left as f32;
+            outputs[1][i] = right as f32;
         }
     }
 
@@ -973,9 +1278,8 @@ impl Module for Erminia {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_events::{BLOCK, note, note_off, process};
+    use crate::test_events::{BLOCK, note, note_off, process, process_stereo};
     use cleo_dsp::test_util::{RATES, alias_db, period_frequency, silent_from};
-    use realfft::num_complex::Complex64;
 
     fn module(params: &[(usize, f32)], fs: f64) -> Erminia {
         let mut state = ErminiaState::default();
@@ -1385,12 +1689,22 @@ mod tests {
         for fs in RATES {
             for params in [
                 vec![(RELEASE, 1.0)],
-                vec![(RELEASE, 1.0), (VCA_MODE, 1.0), (HPF, 3.0)],
+                vec![
+                    (RELEASE, 1.0),
+                    (VCA_MODE, 1.0),
+                    (HPF, 3.0),
+                    (CHORUS_1, 1.0),
+                    (CHORUS_2, 1.0),
+                ],
             ] {
                 let len = (26.5 * fs) as usize;
                 let events = [(0, note(60, 100)), ((0.5 * fs) as usize, note_off(60))];
-                let y = process(&mut module(&params, fs), len, BLOCK, &events);
-                let silent = silent_from(&y).expect("the tail ends") as f64 / fs;
+                let y = process_stereo(&mut module(&params, fs), len, BLOCK, &events);
+                let silent = (y.iter())
+                    .map(|y| silent_from(y).expect("the tail ends"))
+                    .max()
+                    .expect("two channels") as f64
+                    / fs;
                 assert!(
                     silent < 0.5 + 2.0 * 12.0 + 1.0,
                     "{fs} Hz, {params:?}: {silent}"
@@ -1429,9 +1743,10 @@ mod tests {
                     events.extend([(half, param(other)), (half + 1, param(value))]);
                 }
                 events.sort_by_key(|&(frame, _)| frame);
-                let y = process(&mut module(params, fs), (1.0 * fs) as usize, BLOCK, &events);
+                let y =
+                    process_stereo(&mut module(params, fs), (1.0 * fs) as usize, BLOCK, &events);
                 assert!(
-                    y.iter().all(|x| x.abs() < 15.85),
+                    y.iter().flatten().all(|x| x.abs() < 15.85),
                     "{fs} Hz: finite, under +24 dBFS"
                 );
             }
@@ -1621,7 +1936,7 @@ mod tests {
                 .map(|&x| (f64::from(x) - mean).powi(2))
                 .sum::<f64>()
                 / y.len() as f64;
-            let rms = power.sqrt() * VCA_GAIN_V;
+            let rms = power.sqrt() * VCA_GAIN_V / DRY_GAIN;
             assert!((rms / 1.696 - 1.0).abs() < 0.01, "{fs} Hz: {rms}");
         }
     }
@@ -1654,6 +1969,159 @@ mod tests {
             let y = held(&params, 96, 1.01 + 65536.0 / fs, fs);
             let alias = alias_db(steady(&y, 1.0, fs), hz, fs);
             assert!(alias <= -80.0, "{fs} Hz: {alias}");
+        }
+    }
+
+    /// `tick`'s output for a sine of 1 at `hz` from rest over the second half of `seconds`: its
+    /// complex amplitude against the sine and the energy left after it, in dB under the output's.
+    fn sine_fit(
+        mut tick: impl FnMut(f64) -> f64,
+        hz: f64,
+        rate: f64,
+        seconds: f64,
+    ) -> (Complex64, f64) {
+        let len = (seconds * rate) as usize;
+        let phase = |n: usize| 2.0 * PI * hz * n as f64 / rate;
+        let y: Vec<f64> = (0..len).map(|n| tick(phase(n).sin())).collect();
+        let half = len / 2..len;
+        let sum: Complex64 = half
+            .clone()
+            .map(|n| y[n] * Complex64::from_polar(1.0, -phase(n)))
+            .sum();
+        let z = Complex64::new(0.0, 2.0) * sum / half.len() as f64;
+        let (rest, all) = half.fold((0.0, 0.0), |(rest, all), n| {
+            let fit = (z * Complex64::from_polar(1.0, phase(n))).im;
+            (rest + (y[n] - fit).powi(2), all + y[n].powi(2))
+        });
+        (z, 10.0 * (rest / all).log10())
+    }
+
+    /// `Σ r / (s − p)` over the fractions and their conjugates.
+    fn fractions_at(fractions: &[(Complex64, Complex64); 3], s: Complex64) -> Complex64 {
+        (fractions.iter().zip(PAIR_WEIGHT))
+            .map(|(&(r, p), weight)| {
+                let h = r / (s - p);
+                if weight > 1.0 {
+                    h + (r.conj() / (s - p.conj()))
+                } else {
+                    h
+                }
+            })
+            .sum()
+    }
+
+    #[test]
+    fn the_bbd_path_at_a_held_delay_is_the_formula_and_its_spurs_at_1_66_ms_stay_75_db_down() {
+        for fs in RATES {
+            // the spurs' bound at the shortest delay only
+            for (delay_s, spurs_bound_db) in [(1.66e-3, -75.0), (3.5e-3, 0.0), (5.35e-3, 0.0)] {
+                let clock_hz = BBD_STAGES / (2.0 * delay_s);
+                for hz in [100.0, 1000.0, 5000.0, 10000.0] {
+                    let mut bbd = Bbd::new(fs);
+                    let (z, spurs_db) = sine_fit(|x| bbd.tick(x, delay_s * fs), hz, fs, 0.5);
+                    let s = Complex64::new(0.0, 2.0 * PI * hz);
+                    let sinc = (PI * hz / clock_hz).sin() / (PI * hz / clock_hz);
+                    let formula = BBD_GAIN
+                        * sinc
+                        * (-s * delay_s).exp()
+                        * fractions_at(&BBD_IN, s)
+                        * fractions_at(&BBD_OUT, s);
+                    let ratio = z / formula;
+                    let (db, degrees) = (20.0 * ratio.norm().log10(), ratio.arg().to_degrees());
+                    assert!(
+                        (db.abs() < 0.05) && (degrees.abs() < 0.1),
+                        "{fs} Hz, {delay_s} s, {hz} Hz: {db} dB, {degrees}°"
+                    );
+                    assert!(
+                        spurs_db <= spurs_bound_db,
+                        "{fs} Hz, {delay_s} s, {hz} Hz: {spurs_db} dB"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_chorus_lfo_runs_at_its_three_rates_and_i_ii_swings_1_70_vpp() {
+        for fs in RATES {
+            for (mode, hz, vpp) in [(1, 0.513, 20.0), (2, 0.863, 20.0), (3, 9.75, 1.70)] {
+                let mut chorus = Chorus::new(mode, fs);
+                let l: Vec<f32> = (0..(20.0 * fs) as usize)
+                    .map(|_| chorus.lfo(mode) as f32)
+                    .skip((5.0 * fs) as usize)
+                    .collect();
+                let rate = period_frequency(&l, fs).expect("swings");
+                assert!(
+                    (rate / hz - 1.0).abs() < 0.001,
+                    "{fs} Hz, mode {mode}: {rate}"
+                );
+                let top = l.iter().fold(f32::MIN, |a, &b| a.max(b));
+                let bottom = l.iter().fold(f32::MAX, |a, &b| a.min(b));
+                let pp = 10.0 * f64::from(top - bottom);
+                assert!(
+                    (pp / vpp - 1.0).abs() < 0.01,
+                    "{fs} Hz, mode {mode}: {pp} Vpp"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_left_and_right_delays_sum_to_7_01_ms_at_every_sample() {
+        let mut chorus = Chorus::new(1, 44100.0);
+        for n in 0..100_000 {
+            let [left, right] = delays_s(chorus.lfo(n / 25_000));
+            assert!(
+                (left + right - 7.01e-3).abs() < 1e-15,
+                "{n}: {left} + {right}"
+            );
+            assert!(
+                (1.66e-3 - 1e-15..=5.35e-3 + 1e-15).contains(&left),
+                "{n}: {left}"
+            );
+        }
+    }
+
+    #[test]
+    fn chorus_off_gives_2_128_x_on_both_outputs_and_its_fade_reaches_1_percent_in_101_ms() {
+        assert!((DRY_GAIN - 2.128).abs() < 0.0005);
+        for fs in RATES {
+            let mut off = Chorus::new(0, fs);
+            for n in 0..(0.5 * fs) as usize {
+                let x = (2.0 * PI * 440.0 * n as f64 / fs).sin();
+                assert_eq!(off.tick(x, 0), [DRY_GAIN * x; 2], "{fs} Hz, {n}");
+            }
+            let mut on = Chorus::new(2, fs);
+            let at_1_percent = (1..fs as u32)
+                .find(|_| {
+                    on.tick(0.0, 0);
+                    on.fade <= 0.01
+                })
+                .map(f64::from)
+                .expect("fades")
+                / fs;
+            assert!(
+                (0.101..0.102).contains(&at_1_percent),
+                "{fs} Hz: {at_1_percent} s"
+            );
+        }
+    }
+
+    #[test]
+    fn no_nan_in_the_chorus_with_a_mode_change_every_sample_and_the_delay_jumping_end_to_end() {
+        for fs in RATES {
+            let mut chorus = Chorus::new(0, fs);
+            let mut bbd = Bbd::new(fs);
+            for n in 0..fs as usize {
+                let x = (2.0 * PI * 5000.0 * n as f64 / fs).sin();
+                let ends = [1.66e-3, 5.35e-3][n % 2] * fs;
+                let y = bbd.tick(x, ends);
+                let [left, right] = chorus.tick(x, n % 4);
+                assert!(
+                    [y, left, right].iter().all(|y| y.abs() < 15.85),
+                    "{fs} Hz, {n}: {y}, {left}, {right}"
+                );
+            }
         }
     }
 }
