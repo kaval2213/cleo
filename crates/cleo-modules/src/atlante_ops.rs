@@ -202,10 +202,10 @@ impl Tuning {
         (RATIO_OFFSET + coarse + fine) & 0xFFFE
     }
 
-    /// The 14-bit frequency the chip takes: the operator's word with DETUNE, plus the voice's
-    /// in RATIO, 16384 an octave, so `>> 2`.
-    pub(crate) fn f(self, voice_word: i32) -> i32 {
-        let mut word = self.word() + DETUNE_STEP * (self.detune - 7);
+    /// The 14-bit frequency the chip takes: the operator's word with DETUNE and the pitch
+    /// modulation word (16384 an octave, so `>> 2`), plus the voice's in RATIO.
+    pub(crate) fn f(self, voice_word: i32, pitch: i32) -> i32 {
+        let mut word = self.word() + DETUNE_STEP * (self.detune - 7) + (pitch >> 2);
         if !self.fixed {
             word += voice_word;
         }
@@ -218,7 +218,8 @@ impl Tuning {
 pub(crate) struct Voice {
     phase: [i32; OPERATORS],
     increment: [i32; OPERATORS],
-    /// Each operator's 12-bit envelope attenuation (1/256 octave, 0 the loudest).
+    /// Each operator's attenuation from the envelope chip: its envelope's 12 bits with the
+    /// amplitude modulation's term (1/256 octave, 0 the loudest).
     pub(crate) attenuation: [i32; OPERATORS],
     m: i32,
     f_last: i32,
@@ -417,10 +418,10 @@ mod tests {
             tuning.word()
         });
         assert_eq!(fixed, [5804, 19410, 33016, 46624]);
-        let a4 = ratio(1).f(at_rest(69));
+        let a4 = ratio(1).f(at_rest(69), 0);
         assert_eq!(a4, 10443);
         assert!((frequency(a4) - 440.123).abs() < 0.0005);
-        assert!((frequency(ratio(1).f(at_rest(60))) - 261.639).abs() < 0.0005);
+        assert!((frequency(ratio(1).f(at_rest(60), 0)) - 261.639).abs() < 0.0005);
     }
 
     #[test]
@@ -431,8 +432,8 @@ mod tests {
                 fine,
                 ..ratio(coarse)
             };
-            assert_eq!(tuning.f(at_rest(30)), tuning.f(at_rest(90)));
-            frequency(tuning.f(at_rest(69)))
+            assert_eq!(tuning.f(at_rest(30), 0), tuning.f(at_rest(90), 0));
+            frequency(tuning.f(at_rest(69), 0))
         });
         for (hz, expected) in fixed.iter().zip([0.99496, 9.99641, 316.0458, 9762.864]) {
             assert!(
@@ -441,8 +442,8 @@ mod tests {
             );
         }
         let cents = [0, 8, 14].map(|detune| {
-            let f = Tuning { detune, ..ratio(1) }.f(at_rest(69));
-            1200.0 * (frequency(f) / frequency(ratio(1).f(at_rest(69)))).log2()
+            let f = Tuning { detune, ..ratio(1) }.f(at_rest(69), 0);
+            1200.0 * (frequency(f) / frequency(ratio(1).f(at_rest(69), 0))).log2()
         });
         for (cents, expected) in cents.iter().zip([-7.383, 0.0, 5.884]) {
             assert!(
@@ -455,7 +456,7 @@ mod tests {
     #[test]
     fn every_key_from_12_at_ratio_1_is_within_0_09_to_1_37_cents_above_equal_temperament() {
         for key in 12..=127 {
-            let hz = frequency(ratio(1).f(at_rest(key)));
+            let hz = frequency(ratio(1).f(at_rest(key), 0));
             let cents = 1200.0 * (hz / (440.0 * ((f64::from(key) - 69.0) / 12.0).exp2())).log2();
             assert!((0.089..1.361).contains(&cents), "key {key}: {cents} cents");
         }
@@ -652,7 +653,7 @@ mod tests {
     fn every_operator_at_full_in_algorithm_32_at_feedback_7_never_overflows() {
         for key in [24, 60, 108] {
             let mut voice = Voice::default();
-            let tunings = [1, 2, 3, 4, 5, 6].map(|coarse| ratio(coarse).f(at_rest(key)));
+            let tunings = [1, 2, 3, 4, 5, 6].map(|coarse| ratio(coarse).f(at_rest(key), 0));
             voice.set_f(tunings);
             voice.start(true);
             for _ in 0..FS_CHIP as usize {

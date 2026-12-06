@@ -16,6 +16,7 @@ mod astolfo_waves;
 mod astolfo_presets;
 mod atlante;
 mod atlante_egs;
+mod atlante_mod;
 mod atlante_ops;
 mod baiardo;
 mod brigliadoro;

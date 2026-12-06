@@ -1,8 +1,12 @@
 //! Atlante: a 16-voice FM synthesizer whose voice is a bit-level model of an operator chip
 //! (`atlante_ops`): each voice's stream at the chip's 49096 Hz, the voices summed after their
-//! DACs, the output's two-pole low pass at 16 kHz, read at the device's rate.
+//! DACs, the output's two-pole low pass at 16 kHz, read at the device's rate; the control CPU's
+//! modulation (`atlante_mod`) on its timer.
 
 use crate::atlante_egs::{Envelopes, HOLD, LevelByte, Registers, key_group};
+use crate::atlante_mod::{
+    Cpu, LfoRegisters, PitchEg, PitchRegisters, Source, Wave, pitch_bend, scale99,
+};
 use crate::atlante_ops::{
     DAC_FULL, FS_CHIP, OPERATORS, PITCH_EG_REST, ROMS, Tuning, Voice, dac, voice_word,
 };
@@ -49,6 +53,11 @@ macro_rules! op {
     };
 }
 
+/// An off and on switch.
+const fn switch(id: &'static str, name: &'static str, default: f32) -> ParamDesc {
+    integer(id, name, 1, default)
+}
+
 const CURVES: Steps = Steps::Labels(&[
     "atlante-minus-lin",
     "atlante-minus-exp",
@@ -75,6 +84,7 @@ macro_rules! params {
                 ParamDesc { steps: CURVES, ..op!($k, "left-curve", 3, 0.0) },
                 ParamDesc { steps: CURVES, ..op!($k, "right-curve", 3, 0.0) },
                 op!($k, "rate-scaling", 7, 0.0),
+                op!($k, "ams", 3, 0.0),
                 op!($k, "key-velocity", 7, 0.0),
                 op!($k, "output-level", 99, if $k == 1 { 99.0 } else { 0.0 }),
                 ParamDesc {
@@ -85,17 +95,60 @@ macro_rules! params {
                 op!($k, "fine", 99, 0.0),
                 ParamDesc { shown: Some(|p| p - 7.0), ..op!($k, "detune", 14, 7.0) },
             )*
+            integer("pitch-eg-r1", "atlante-pitch-eg-r1", 99, 99.0),
+            integer("pitch-eg-r2", "atlante-pitch-eg-r2", 99, 99.0),
+            integer("pitch-eg-r3", "atlante-pitch-eg-r3", 99, 99.0),
+            integer("pitch-eg-r4", "atlante-pitch-eg-r4", 99, 99.0),
+            integer("pitch-eg-l1", "atlante-pitch-eg-l1", 99, 50.0),
+            integer("pitch-eg-l2", "atlante-pitch-eg-l2", 99, 50.0),
+            integer("pitch-eg-l3", "atlante-pitch-eg-l3", 99, 50.0),
+            integer("pitch-eg-l4", "atlante-pitch-eg-l4", 99, 50.0),
             ParamDesc {
                 shown: Some(|p| p + 1.0),
                 ..integer("algorithm", "atlante-algorithm", 31, 0.0)
             },
             integer("feedback", "atlante-feedback", 7, 0.0),
-            integer("osc-key-sync", "atlante-osc-key-sync", 1, 1.0),
+            switch("osc-key-sync", "atlante-osc-key-sync", 1.0),
+            integer("lfo-speed", "atlante-lfo-speed", 99, 35.0),
+            integer("lfo-delay", "atlante-lfo-delay", 99, 0.0),
+            integer("lfo-pmd", "atlante-lfo-pmd", 99, 0.0),
+            integer("lfo-amd", "atlante-lfo-amd", 99, 0.0),
+            switch("lfo-key-sync", "atlante-lfo-key-sync", 1.0),
+            ParamDesc {
+                steps: Steps::Labels(&[
+                    "atlante-triangle",
+                    "atlante-saw-down",
+                    "atlante-saw-up",
+                    "atlante-square",
+                    "atlante-sine",
+                    "atlante-sample-and-hold",
+                ]),
+                ..integer("lfo-wave", "atlante-lfo-wave", 5, 0.0)
+            },
+            integer("lfo-pms", "atlante-lfo-pms", 7, 3.0),
             ParamDesc {
                 unit: Some(Unit::Cents),
                 shown: Some(master_tune_cents),
                 ..integer("master-tune", "atlante-master-tune", 255, 128.0)
             },
+            integer("bend-range", "atlante-bend-range", 12, 2.0),
+            integer("bend-step", "atlante-bend-step", 12, 0.0),
+            integer("wheel-range", "atlante-wheel-range", 99, 99.0),
+            switch("wheel-pitch", "atlante-wheel-pitch", 1.0),
+            switch("wheel-amp", "atlante-wheel-amp", 0.0),
+            switch("wheel-eg-bias", "atlante-wheel-eg-bias", 0.0),
+            integer("foot-range", "atlante-foot-range", 99, 0.0),
+            switch("foot-pitch", "atlante-foot-pitch", 0.0),
+            switch("foot-amp", "atlante-foot-amp", 0.0),
+            switch("foot-eg-bias", "atlante-foot-eg-bias", 0.0),
+            integer("breath-range", "atlante-breath-range", 99, 0.0),
+            switch("breath-pitch", "atlante-breath-pitch", 0.0),
+            switch("breath-amp", "atlante-breath-amp", 0.0),
+            switch("breath-eg-bias", "atlante-breath-eg-bias", 0.0),
+            integer("aftertouch-range", "atlante-aftertouch-range", 99, 0.0),
+            switch("aftertouch-pitch", "atlante-aftertouch-pitch", 0.0),
+            switch("aftertouch-amp", "atlante-aftertouch-amp", 0.0),
+            switch("aftertouch-eg-bias", "atlante-aftertouch-eg-bias", 0.0),
         ]
     };
 }
@@ -112,7 +165,7 @@ pub(crate) static ATLANTE: ModuleType = ModuleType {
     presets: &[],
 };
 
-const OPERATOR_PARAMS: usize = 20;
+const OPERATOR_PARAMS: usize = 21;
 const R1: usize = 0;
 const L1: usize = 4;
 const BREAKPOINT: usize = 8;
@@ -121,17 +174,31 @@ const RIGHT_DEPTH: usize = 10;
 const LEFT_CURVE: usize = 11;
 const RIGHT_CURVE: usize = 12;
 const RATE_SCALING: usize = 13;
-const KEY_VELOCITY: usize = 14;
-const OUTPUT_LEVEL: usize = 15;
-const MODE: usize = 16;
-const COARSE: usize = 17;
-const FINE: usize = 18;
-const DETUNE: usize = 19;
-const ALGORITHM: usize = OPERATORS * OPERATOR_PARAMS;
+const AMS: usize = 14;
+const KEY_VELOCITY: usize = 15;
+const OUTPUT_LEVEL: usize = 16;
+const MODE: usize = 17;
+const COARSE: usize = 18;
+const FINE: usize = 19;
+const DETUNE: usize = 20;
+const PITCH_EG_R1: usize = OPERATORS * OPERATOR_PARAMS;
+const PITCH_EG_L1: usize = PITCH_EG_R1 + 4;
+const ALGORITHM: usize = PITCH_EG_R1 + 8;
 const FEEDBACK: usize = ALGORITHM + 1;
 const OSC_KEY_SYNC: usize = ALGORITHM + 2;
-const MASTER_TUNE: usize = ALGORITHM + 3;
-const PARAMS: usize = ALGORITHM + 4;
+const LFO_SPEED: usize = ALGORITHM + 3;
+const LFO_DELAY: usize = ALGORITHM + 4;
+const LFO_PMD: usize = ALGORITHM + 5;
+const LFO_AMD: usize = ALGORITHM + 6;
+const LFO_KEY_SYNC: usize = ALGORITHM + 7;
+const LFO_WAVE: usize = ALGORITHM + 8;
+const LFO_PMS: usize = ALGORITHM + 9;
+const MASTER_TUNE: usize = ALGORITHM + 10;
+const BEND_RANGE: usize = MASTER_TUNE + 1;
+const BEND_STEP: usize = MASTER_TUNE + 2;
+/// The wheel's, foot's, breath's and aftertouch's RANGE, PITCH, AMP and EG BIAS.
+const SOURCES: usize = MASTER_TUNE + 3;
+const PARAMS: usize = SOURCES + 16;
 
 /// Operator `k`'s control `field`.
 const fn operator_param(k: usize, field: usize) -> usize {
@@ -175,7 +242,36 @@ impl State for AtlanteState {
     }
 
     fn module_controls(&self) -> &'static [&'static str] {
-        &["master-tune"]
+        &[
+            "master-tune",
+            "bend-range",
+            "bend-step",
+            "wheel-range",
+            "wheel-pitch",
+            "wheel-amp",
+            "wheel-eg-bias",
+            "foot-range",
+            "foot-pitch",
+            "foot-amp",
+            "foot-eg-bias",
+            "breath-range",
+            "breath-pitch",
+            "breath-amp",
+            "breath-eg-bias",
+            "aftertouch-range",
+            "aftertouch-pitch",
+            "aftertouch-amp",
+            "aftertouch-eg-bias",
+        ]
+    }
+
+    /// STEP spans an octave each way; RANGE its semitones.
+    fn bend_semitones(&self) -> f32 {
+        if self.params[BEND_STEP] >= 0.5 {
+            12.0
+        } else {
+            self.params[BEND_RANGE].round()
+        }
     }
 
     fn pattern(&self, index: u8) -> Option<Pattern> {
@@ -206,11 +302,18 @@ struct Key {
     velocity: u8,
 }
 
-/// The controls as the chips take them.
+/// The controls as the chips and the CPU take them.
 struct Controls {
     tunings: [Tuning; OPERATORS],
     registers: [Registers; OPERATORS],
     levels: [LevelByte; OPERATORS],
+    /// Each operator's AMS, the amplitude byte's shift into its attenuation (none at 0).
+    ams: [i32; OPERATORS],
+    pitch_eg: PitchRegisters,
+    lfo: LfoRegisters,
+    bend_range: i32,
+    bend_step: i32,
+    sources: [Source; 4],
     /// MASTER TUNE's offset of the voice word.
     tune: i32,
     algorithm: usize,
@@ -242,10 +345,40 @@ impl Controls {
             curves: [field(i, LEFT_CURVE), field(i, RIGHT_CURVE)],
             sensitivity: field(i, KEY_VELOCITY),
         });
+        let wave = [
+            Wave::Triangle,
+            Wave::SawDown,
+            Wave::SawUp,
+            Wave::Square,
+            Wave::Sine,
+            Wave::SampleAndHold,
+        ][param(LFO_WAVE) as usize];
         Self {
             tunings,
             registers,
             levels,
+            ams: std::array::from_fn(|i| field(i, AMS)),
+            pitch_eg: PitchRegisters::new(
+                std::array::from_fn(|stage| param(PITCH_EG_R1 + stage)),
+                std::array::from_fn(|stage| param(PITCH_EG_L1 + stage)),
+            ),
+            lfo: LfoRegisters::new(
+                [LFO_SPEED, LFO_DELAY, LFO_PMD, LFO_AMD].map(param),
+                param(LFO_KEY_SYNC) == 1,
+                wave,
+                param(LFO_PMS),
+            ),
+            bend_range: param(BEND_RANGE),
+            bend_step: param(BEND_STEP),
+            sources: std::array::from_fn(|i| {
+                let switch = |offset: usize| param(SOURCES + 4 * i + offset) == 1;
+                Source {
+                    range: scale99(param(SOURCES + 4 * i)),
+                    pitch: switch(1),
+                    amp: switch(2),
+                    bias: switch(3),
+                }
+            }),
             tune: param(MASTER_TUNE) << 1,
             algorithm: param(ALGORITHM) as usize,
             feedback: param(FEEDBACK) as u32,
@@ -253,10 +386,9 @@ impl Controls {
         }
     }
 
-    /// Sets the voice's words for `key`.
-    fn set(&self, voice: &mut Voice, key: u8) {
-        let word = voice_word(key, PITCH_EG_REST, self.tune);
-        voice.set_f(self.tunings.map(|tuning| tuning.f(word)));
+    /// Sets the voice's frequencies from its word and the pitch modulation word.
+    fn set(&self, voice: &mut Voice, word: i32, pitch: i32) {
+        voice.set_f(self.tunings.map(|tuning| tuning.f(word, pitch)));
     }
 
     /// A key on: each operator's level byte from the key and velocity, its envelope from
@@ -280,6 +412,10 @@ struct Atlante {
     slots: [Slot<Key>; VOICES],
     voices: [Voice; VOICES],
     envelopes: [Envelopes; VOICES],
+    pitch_egs: [PitchEg; VOICES],
+    /// Each voice's word as the CPU last wrote it.
+    words: [i32; VOICES],
+    cpu: Cpu,
     /// The envelope chip's sample count, shared by every operator.
     count: u32,
     lowpass: Svf,
@@ -310,6 +446,9 @@ impl Atlante {
             }),
             voices: std::array::from_fn(|_| Voice::default()),
             envelopes: [Envelopes::default(); VOICES],
+            pitch_egs: [PitchEg::default(); VOICES],
+            words: [0; VOICES],
+            cpu: Cpu::default(),
             count: 0,
             lowpass: Svf::new(Response::LowPass, LOWPASS_HZ, FRAC_1_SQRT_2, FS_CHIP),
             kernel,
@@ -317,54 +456,84 @@ impl Atlante {
             position: 0,
             increment: fixed_point(ratio),
         };
+        atlante.words = [voice_word(69, PITCH_EG_REST, atlante.controls.tune); VOICES];
         atlante.retune();
         atlante
     }
 
-    /// Every voice's words from the controls and its key.
+    /// Every voice's frequencies from its word and the pitch modulation word.
     fn retune(&mut self) {
-        for (slot, voice) in self.slots.iter().zip(&mut self.voices) {
-            self.controls.set(voice, slot.note.key);
+        for (voice, &word) in self.voices.iter_mut().zip(&self.words) {
+            self.controls.set(voice, word, self.cpu.pitch);
         }
     }
 
-    /// One sample of the chip's stream: the voices' DAC outputs summed, through the low pass.
-    /// A released voice sounds until every operator's envelope is at the hold.
+    /// One sample of the chip's stream: the voices' turns, the CPU's tick if one falls here, the
+    /// voices' DAC outputs summed, through the low pass. A released voice sounds until every
+    /// operator's envelope is at the hold.
     fn chip_sample(&mut self) -> f32 {
         let roms = &*ROMS;
         let c = &self.controls;
         let algorithm = &roms.algorithms[c.algorithm];
         let count = self.count;
         self.count = count.wrapping_add(1);
-        let mut sum = 0.0;
-        let voices = self
-            .slots
-            .iter_mut()
-            .zip(&mut self.voices)
-            .zip(&mut self.envelopes);
-        for ((slot, voice), envelopes) in voices {
-            let share = match self.policy.tick(slot) {
+        let mut shares = [0.0; VOICES];
+        for (v, (slot, voice)) in self.slots.iter_mut().zip(&mut self.voices).enumerate() {
+            let pitch_eg = &mut self.pitch_egs[v];
+            shares[v] = match self.policy.tick(slot) {
                 Turn::Start => {
-                    c.set(voice, slot.note.key);
+                    pitch_eg.key_on(&c.pitch_eg);
+                    self.words[v] = voice_word(slot.note.key, pitch_eg.level, c.tune);
+                    c.set(voice, self.words[v], self.cpu.pitch);
                     voice.start(c.sync);
-                    c.key_on(envelopes, slot.note);
+                    c.key_on(&mut self.envelopes[v], slot.note);
+                    self.cpu.lfo.key_on(&c.lfo);
                     1.0
                 }
                 Turn::Sound(share) => share,
             };
+            if !slot.gate {
+                pitch_eg.key_off();
+            }
+        }
+        if let Some(parity) = self.cpu.sample(&c.lfo, &c.sources) {
+            let voices = (self.slots.iter())
+                .zip(&mut self.voices)
+                .zip(&mut self.pitch_egs);
+            for (v, ((slot, voice), pitch_eg)) in voices.enumerate() {
+                if parity == 0 {
+                    pitch_eg.update(&c.pitch_eg);
+                }
+                if v / 8 == parity {
+                    self.words[v] = voice_word(slot.note.key, pitch_eg.level, c.tune);
+                }
+                c.set(voice, self.words[v], self.cpu.pitch);
+            }
+        }
+        let amplitude = self.cpu.amplitude;
+        let mut sum = 0.0;
+        let voices = (self.slots.iter_mut())
+            .zip(&mut self.voices)
+            .zip(&mut self.envelopes)
+            .zip(shares);
+        for (((slot, voice), envelopes), share) in voices {
             if !slot.sounding {
                 voice.advance();
                 continue;
             }
-            for ((envelope, registers), e) in
-                (envelopes.iter_mut().zip(&c.registers)).zip(&mut voice.attenuation)
-            {
+            let mut held = true;
+            let operators = (envelopes.iter_mut().zip(&c.registers))
+                .zip(&mut voice.attenuation)
+                .zip(c.ams);
+            for (((envelope, registers), attenuation), ams) in operators {
                 if !slot.gate {
                     envelope.key_off(registers);
                 }
-                *e = envelope.tick(count, registers);
+                let e = envelope.tick(count, registers);
+                held &= e == HOLD;
+                *attenuation = e + if ams == 0 { 0 } else { amplitude << ams };
             }
-            if !slot.gate && voice.attenuation.iter().all(|&e| e == HOLD) {
+            if !slot.gate && held {
                 slot.sounding = false;
             }
             sum += f64::from(share) * f64::from(dac(voice.tick(roms, algorithm, c.feedback)));
@@ -398,6 +567,31 @@ impl Atlante {
         self.params[index] = value;
         self.controls = Controls::new(&self.params);
         self.retune();
+    }
+
+    /// MIDI's pitch bend (its 7 most significant bits, through BEND RANGE and STEP as they are
+    /// now), the wheel, foot and breath controllers and channel aftertouch.
+    fn midi(&mut self, midi: Midi) {
+        let c = &self.controls;
+        let cpu = &mut self.cpu;
+        match midi {
+            Midi::PitchBend { value, .. } => {
+                cpu.bend = pitch_bend((value >> 7) as u8, c.bend_range, c.bend_step);
+            }
+            Midi::Control {
+                controller, value, ..
+            } => {
+                let source = match controller {
+                    1 => 0,
+                    4 => 1,
+                    2 => 2,
+                    _ => return,
+                };
+                cpu.inputs[source] = 2 * i32::from(value);
+            }
+            Midi::ChannelPressure { pressure, .. } => cpu.inputs[3] = 2 * i32::from(pressure),
+            _ => {}
+        }
     }
 
     fn end_all(&mut self) {
@@ -437,6 +631,7 @@ impl Module for Atlante {
                     balance: 64,
                 }),
                 EventKind::Midi(Midi::NoteOff { key, .. }) => on_voices(Play::Off { key }),
+                EventKind::Midi(midi) => self.midi(midi),
                 EventKind::Param { index, value } => self.set_param(usize::from(index), value),
                 EventKind::Step {
                     sixteenth,
@@ -449,7 +644,7 @@ impl Module for Atlante {
                 EventKind::Pattern { index, since } => player.pattern(index, since, &mut on_voices),
                 EventKind::Chord(chord) => player.chord(chord),
                 EventKind::Play | EventKind::Stop => self.end_all(),
-                EventKind::Midi(_) | EventKind::Step { .. } => {}
+                EventKind::Step { .. } => {}
             }
         }
         let frames = block.frames();
@@ -472,7 +667,7 @@ impl Module for Atlante {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_events::{BLOCK, note, note_off, process};
+    use crate::test_events::{BLOCK, atlante_vectors, note, note_off, process};
     use cleo_dsp::test_util::{RATES, alias_db, period_frequency, silent_from};
 
     fn module(params: &[(usize, f32)], fs: f64) -> Atlante {
@@ -628,6 +823,144 @@ mod tests {
             (1.0..1.25).contains(&end),
             "silent {end} s after the key off"
         );
+    }
+
+    /// A modulation vectors' case: the settings, the MIDI messages at their samples, and voice
+    /// 0's six frequencies and attenuations (while it sounds) as runs.
+    fn modulation_case(name: &str) {
+        let text = atlante_vectors(name);
+        let mut lines =
+            (text.lines())
+                .filter(|line| !line.starts_with('#'))
+                .map(|line| -> Vec<i32> {
+                    line.split_whitespace()
+                        .map(|x| x.parse().unwrap())
+                        .collect()
+                });
+        let mut line = || lines.next().unwrap();
+        let [key, samples, off] = line()[..] else {
+            panic!("{name}: the key line")
+        };
+        let pitch_eg = line();
+        let lfo = line();
+        let bend = line();
+        let mut params: Vec<(usize, i32)> =
+            (0..8).map(|i| (PITCH_EG_R1 + i, pitch_eg[i])).collect();
+        let lfo_params = [
+            LFO_SPEED,
+            LFO_DELAY,
+            LFO_PMD,
+            LFO_AMD,
+            LFO_KEY_SYNC,
+            LFO_WAVE,
+            LFO_PMS,
+        ];
+        params.extend(lfo_params.into_iter().zip(lfo));
+        params.extend([(BEND_RANGE, bend[0]), (BEND_STEP, bend[1])]);
+        for source in 0..4 {
+            let settings = line();
+            params.extend((0..4).map(|i| (SOURCES + 4 * source + i, settings[i])));
+        }
+        let fields = [OUTPUT_LEVEL, MODE, COARSE, FINE, DETUNE, AMS];
+        for k in 1..=OPERATORS {
+            let settings = line();
+            params.push((operator_param(k, BREAKPOINT), 39));
+            params.extend(
+                fields
+                    .map(|field| operator_param(k, field))
+                    .into_iter()
+                    .zip(settings),
+            );
+        }
+        let count = line()[0];
+        let messages: Vec<Vec<i32>> = (0..count).map(|_| line()).collect();
+        let params: Vec<(usize, f32)> = params.into_iter().map(|(i, v)| (i, v as f32)).collect();
+        let mut atlante = module(&params, 44100.0);
+        let note = Key {
+            key: key as u8,
+            velocity: 100,
+        };
+        atlante.policy.note_on(&mut atlante.slots, note);
+        let mut messages = messages.iter().peekable();
+        let mut sample = 0;
+        for run in lines {
+            for _ in 0..run[12] {
+                while let Some(m) = messages.next_if(|m| m[0] == sample) {
+                    let bytes = [m[1], m[2], m[3]].map(|b| b as u8);
+                    atlante.midi(Midi::decode(&bytes).unwrap());
+                }
+                if sample == off {
+                    VoicePolicy::release_all(&mut atlante.slots);
+                }
+                atlante.chip_sample();
+                let (word, pitch) = (atlante.words[0], atlante.cpu.pitch);
+                let f = atlante.controls.tunings.map(|tuning| tuning.f(word, pitch));
+                assert_eq!(f[..], run[..6], "{name}, sample {sample}: F14");
+                if atlante.slots[0].sounding {
+                    let attenuation = &atlante.voices[0].attenuation;
+                    assert_eq!(attenuation[..], run[6..12], "{name}, sample {sample}");
+                }
+                sample += 1;
+            }
+        }
+        assert_eq!(sample, samples, "{name}");
+        assert!(!atlante.slots[0].sounding, "{name}: released to the hold");
+    }
+
+    #[test]
+    fn the_modulation_streams_equal_the_model_s_vectors() {
+        let cases = [
+            "mod-pitch-eg",
+            "mod-pitch-eg-extremes",
+            "mod-vibrato-delay-tremolo",
+            "mod-saw-down-free",
+            "mod-sample-and-hold",
+            "mod-bend-range",
+            "mod-bend-step",
+            "mod-wheel-everywhere",
+            "mod-aftertouch-eg-bias",
+        ];
+        for name in cases {
+            modulation_case(name);
+        }
+    }
+
+    #[test]
+    fn a_bend_at_range_12_moves_a4_an_octave() {
+        let fs = 48000.0;
+        let len = fs as usize;
+        let top = EventKind::Midi(Midi::PitchBend {
+            channel: 0,
+            value: 16383,
+        });
+        let events = [(0, note(69, 100)), (0, top)];
+        let y = process(&mut module(&[(BEND_RANGE, 12.0)], fs), len, BLOCK, &events);
+        let hz = period_frequency(&y[len / 2..], fs).unwrap();
+        // 0x3FFF of 16384 an octave: 1023 or 1024 steps of F above A4, the increment's rounding
+        let cents = 1200.0 * (hz / 440.123).log2();
+        assert!((cents - 1200.0).abs() < 2.0, "{cents} cents");
+    }
+
+    #[test]
+    fn voices_8_to_15_take_their_word_a_tick_after_voices_0_to_7() {
+        let params = [(PITCH_EG_R1, 99.0), (PITCH_EG_L1, 99.0)];
+        let mut atlante = module(&params, 44100.0);
+        for key in 60..69 {
+            let note = Key { key, velocity: 100 };
+            atlante.policy.note_on(&mut atlante.slots, note);
+        }
+        let tune = atlante.controls.tune;
+        let stepped = voice_word(68, PITCH_EG_REST + 255, tune);
+        // the first tick falls on the first sample: every pitch EG steps, voices 0–7 written
+        atlante.chip_sample();
+        assert_eq!(atlante.words[0], voice_word(60, PITCH_EG_REST + 255, tune));
+        assert_eq!(atlante.words[8], voice_word(68, PITCH_EG_REST, tune));
+        for _ in 1..128 {
+            atlante.chip_sample();
+        }
+        assert_eq!(atlante.words[8], voice_word(68, PITCH_EG_REST, tune));
+        atlante.chip_sample();
+        assert_eq!(atlante.words[8], stepped, "the second tick, 128 samples on");
     }
 
     #[test]
