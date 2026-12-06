@@ -89,3 +89,143 @@ pub(crate) fn module_controls(ui: &mut Ui, model: &mut Model, strings: &Strings,
         ui.label(strings.get(params[index].name));
     }
 }
+
+#[cfg(test)]
+pub(super) mod tests {
+    use crate::App;
+    use crate::app::tests::{model, process};
+    use crate::state::UiState;
+    use cleo_engine::{Command, Control, Engine, NodeId};
+    use cleo_model::FilePreferences;
+    use cleo_modules::{MODULE_TYPES, ModuleState};
+    use egui::{Event, Modifiers, PointerButton, Pos2, Role, vec2};
+    use egui_kittest::Harness;
+    use egui_kittest::kittest::Queryable;
+
+    /// The track holding the module under test.
+    pub(in crate::panels) const TRACK: &str = "Synth";
+    /// Blocks of 256 frames past a sixteenth at 120 BPM and 48 kHz.
+    const SIXTEENTH_BLOCKS: usize = 24;
+
+    /// The app with one track of `module`, its engine in `engine`.
+    pub(in crate::panels) fn harness(
+        engine: &mut Option<Engine>,
+        module: &str,
+    ) -> Harness<'static, App> {
+        let (model, built) = model(|song| {
+            song.add(ModuleState::new(module).unwrap(), TRACK);
+        });
+        *engine = Some(built);
+        let preferences = FilePreferences {
+            tempo: 120,
+            autoplay: false,
+            save_mode: None,
+        };
+        let mut state = UiState::default();
+        state.bottom.shown = false;
+        state.rack.size = 2400.0;
+        let mut harness = Harness::builder()
+            .with_size(vec2(2600.0, 1400.0))
+            .build_eframe(|cc| App::new(&cc.egui_ctx, model, preferences, state));
+        harness.run();
+        harness
+    }
+
+    fn track(harness: &mut Harness<'static, App>) -> NodeId {
+        let song = harness.state_mut().model_mut().song();
+        (song.tracks.iter())
+            .find(|track| track.name == TRACK)
+            .unwrap()
+            .uid
+    }
+
+    pub(in crate::panels) fn index(module: &str, id: &str) -> usize {
+        let module_type = MODULE_TYPES.iter().find(|t| t.id == module).unwrap();
+        (module_type.params.iter())
+            .position(|desc| desc.id == id)
+            .unwrap()
+    }
+
+    pub(in crate::panels) fn param(
+        harness: &mut Harness<'static, App>,
+        module: &str,
+        id: &str,
+    ) -> f32 {
+        let uid = track(harness);
+        harness
+            .state_mut()
+            .model_mut()
+            .song()
+            .track(uid)
+            .module
+            .params()[index(module, id)]
+    }
+
+    pub(in crate::panels) fn button(harness: &mut Harness<'static, App>, pos: Pos2, pressed: bool) {
+        harness.hover_at(pos);
+        harness.event(Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        });
+        harness.run();
+    }
+
+    /// The engine past a sixteenth, its recorded entries in the song.
+    fn sixteenth(harness: &mut Harness<'static, App>, engine: &mut Option<Engine>) {
+        for _ in 0..SIXTEENTH_BLOCKS {
+            process(engine);
+        }
+        harness.run();
+    }
+
+    /// The entries recorded on the lane of `module`'s `id`.
+    fn recorded(harness: &mut Harness<'static, App>, module: &str, id: &str) -> Vec<u8> {
+        let uid = track(harness);
+        let control = Control::Param(index(module, id) as u16);
+        let lanes = &harness.state_mut().model_mut().song().track(uid).lanes;
+        (lanes.iter())
+            .find(|(held, _)| *held == control)
+            .map_or_else(Vec::new, |(_, lane)| {
+                lane.iter().flatten().copied().collect()
+            })
+    }
+
+    /// The momentary `id` of `module`, labelled `label` in the Controller group: on and recorded
+    /// while pressed, off and no more entries after release.
+    pub(in crate::panels) fn momentary_is_on_and_recorded_only_while_pressed(
+        module: &str,
+        id: &str,
+        label: &str,
+    ) {
+        let mut engine = None;
+        let mut harness = harness(&mut engine, module);
+        let remote = harness.state_mut().model_mut().remote();
+        remote.send(Command::Record(true));
+        remote.send(Command::Play);
+        let label = format!("{TRACK} · Controller · {label}");
+        let at = (harness.get_by_role_and_label(Role::Slider, &label))
+            .rect()
+            .center();
+        button(&mut harness, at, true);
+        assert_eq!(param(&mut harness, module, id), 1.0, "on while pressed");
+        sixteenth(&mut harness, &mut engine);
+        sixteenth(&mut harness, &mut engine);
+        let held = recorded(&mut harness, module, id);
+        assert!(
+            (!held.is_empty()) && (held.iter().all(|&entry| entry == 127)),
+            "touched, then on: {held:?}"
+        );
+        button(&mut harness, at, false);
+        assert_eq!(param(&mut harness, module, id), 0.0, "off on release");
+        sixteenth(&mut harness, &mut engine);
+        let released = recorded(&mut harness, module, id);
+        sixteenth(&mut harness, &mut engine);
+        assert_eq!(
+            recorded(&mut harness, module, id),
+            released,
+            "the touch ended"
+        );
+    }
+}

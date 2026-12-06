@@ -80,7 +80,9 @@ pub(crate) static BRUNELLO: ModuleType = ModuleType {
             ],
             1.0,
         ),
-        position("vco-mod", "brunello-vco-mod", 0.0),
+        shown("vco-mod", "brunello-vco-mod", 0.0, Unit::Cents, |p| {
+            (1200.0 * vco_mod_octaves(1.0, p)) as f32
+        }),
         position("pulse-width", "brunello-pulse-width", 0.0),
         switch(
             "pwm-mode",
@@ -178,9 +180,13 @@ pub(crate) static BRUNELLO: ModuleType = ModuleType {
             min: -1.0,
             ..position("bender", "brunello-bender", 0.0)
         },
-        position("bend-vco", "brunello-bend-vco", 1.0),
+        shown("bend-vco", "brunello-bend-vco", 1.0, Unit::Cents, |p| {
+            (1200.0 * bend_octaves(1.0, p)) as f32
+        }),
         position("bend-vcf", "brunello-bend-vcf", 0.0),
-        position("lfo-mod", "brunello-lfo-mod", 0.0),
+        shown("lfo-mod", "brunello-lfo-mod", 0.0, Unit::Cents, |p| {
+            lfo_mod_cents(p) as f32
+        }),
         ParamDesc {
             steps: Steps::Count(2),
             unit: None,
@@ -438,6 +444,11 @@ fn vco_mod_octaves(l: f64, p: f32) -> f64 {
 /// VR6's wiper's share of `IC2a`'s output.
 fn lfo_mod_share(p: f32) -> f64 {
     loaded(taper_a(f64::from(p)), POT_OHMS, R_LFO_MOD)
+}
+
+/// LFO MOD at `p` on the pitch, in cents, with the lever full at the triangle's top.
+fn lfo_mod_cents(p: f32) -> f64 {
+    1200.0 * LFO_MOD_VCO_OCTAVES_PER_V * lfo_mod_share(p) * lever_v(LEVER_SUPPLY_V, 1.0)
 }
 
 /// `IC2a`'s output for C9 at `c9` volts and the triangle `t` (−1 … 1): TR2's pair rounds its peaks.
@@ -2134,7 +2145,7 @@ mod tests {
             (0.5, 379.349_711_435_075_3, 0.323_309_413_154_893_64),
             (1.0, 2_890.529_846_677_263, 2.463_519_755_690_85),
         ] {
-            let vco = 1200.0 * LFO_MOD_VCO_OCTAVES_PER_V * lfo_mod_share(p) * full;
+            let vco = lfo_mod_cents(p);
             assert!((vco / cents - 1.0).abs() < 1e-3, "{p}: {vco}");
             let corner = module(&[(LFO_MOD, p)], 48000.0).corner;
             let moved =

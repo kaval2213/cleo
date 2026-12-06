@@ -6,6 +6,7 @@ mod armida;
 mod astolfo;
 mod baiardo;
 mod brigliadoro;
+mod brunello;
 mod circuit;
 mod erminia;
 mod ferrau;
@@ -35,8 +36,8 @@ use cleo_engine::{NodeId, StripId};
 use cleo_model::Model;
 use cleo_modules::Pattern;
 use egui::{
-    Align, Frame, Label, Layout, Role, ScrollArea, Sense, Shape, Stroke, TextWrapMode, Ui,
-    UiBuilder, pos2, vec2,
+    Align, Frame, Label, Layout, Role, ScrollArea, Sense, Shape, Stroke, TextStyle, TextWrapMode,
+    Ui, UiBuilder, pos2, vec2,
 };
 use std::collections::{HashMap, HashSet};
 
@@ -104,6 +105,7 @@ pub(crate) fn panel(
             "ruscello" => &ruscello::panel,
             "fortuna" => &fortuna::panel,
             "erminia" => &erminia::panel,
+            "brunello" => &brunello::panel,
             _ => return false,
         };
     // Its own scope, so that the editors' ids differ between two modules' panels.
@@ -238,15 +240,31 @@ fn octave_switch(ui: &mut Ui, model: &mut Model, strings: &Strings, uid: NodeId)
         .layout(Layout::top_down_justified(Align::Min))
         .accessibility_role(Role::RadioGroup)
         .accessibility_label(strings.get(keys::PATTERN_OCTAVE));
-    let chosen = ui.scope_builder(builder, |ui| {
-        let mut chosen = None;
-        for octave in (0..OCTAVES).rev() {
+    let octaves: Vec<(u8, Pattern, String)> = ((0..OCTAVES).rev())
+        .map(|octave| {
             let mut pattern = current.clone();
             if let Some(at) = octave_mut(&mut pattern) {
                 *at = octave;
             }
             let keys = (pattern.notes().expect("an octave's pattern holds notes")).keys();
             let text = format!("{}–{}", note_name(*keys.start()), note_name(*keys.end()));
+            (octave, pattern, text)
+        })
+        .collect();
+    let font = TextStyle::Button.resolve(ui.style());
+    let widest = (octaves.iter())
+        .map(|(_, _, text)| {
+            (ui.painter())
+                .layout_no_wrap(text.clone(), font.clone(), ui.visuals().text_color())
+                .size()
+                .x
+        })
+        .fold(0.0, f32::max);
+    let chosen = ui.scope_builder(builder, |ui| {
+        // Justified fills the row to its end unless held to the widest label.
+        ui.set_max_width(widest + 2.0 * ui.spacing().button_padding.x);
+        let mut chosen = None;
+        for (octave, pattern, text) in octaves {
             let selected = now.min(OCTAVES - 1) == octave;
             if ui.selectable_label(selected, text).clicked() && !selected {
                 chosen = Some(pattern);
@@ -312,9 +330,8 @@ mod tests {
     use std::collections::HashSet;
 
     /// The types whose panel is drawn: not the test modules.
-    // shortcut: Brunello's panel is a later step; drop its id here with it.
     fn with_panels() -> impl Iterator<Item = &'static &'static ModuleType> {
-        (MODULE_TYPES.iter()).filter(|t| (!t.id.starts_with("probe")) && (t.id != "brunello"))
+        (MODULE_TYPES.iter()).filter(|t| !t.id.starts_with("probe"))
     }
 
     /// Whether the panel shows the parameter at first: not Memoria's punch, nor Armida's preset
