@@ -791,19 +791,9 @@ impl Model {
                         (old.map(|old| (index, old)), edit)
                     })
                     .unzip();
-                let after = module.sample_ids();
-                if (matches!(module, ModuleState::Ruscello(_)))
-                    && (after.iter().any(|id| !before.contains(id)))
-                {
-                    // The samples it played stay, so a sounding cell removed here plays on.
-                    let ids: Vec<u32> = (before.into_iter().chain(after))
-                        .collect::<BTreeSet<_>>()
-                        .into_iter()
-                        .collect();
-                    let (samples, settings) =
-                        (self.song.samples_of(&ids), self.song.settings_of(&ids));
-                    let edit = RuscelloState::samples_edit(&ids, &samples, &settings);
-                    self.remote.send(Command::Edit { node: uid, edit });
+                if matches!(module, ModuleState::Ruscello(_)) {
+                    let after = module.sample_ids();
+                    self.send_ruscello_samples(uid, before, after);
                 }
                 for edit in edits {
                     self.remote.send(Command::Edit { node: uid, edit });
@@ -871,6 +861,11 @@ impl Model {
                     takes,
                 }
             }
+            Edit::Deck { uid, deck, sample } => Edit::Deck {
+                uid,
+                deck,
+                sample: self.write_deck(uid, deck, sample),
+            },
             Edit::Several(edits) => {
                 let mut inverses: Vec<Edit> =
                     edits.into_iter().map(|edit| self.apply(edit)).collect();
@@ -878,6 +873,37 @@ impl Model {
                 Edit::Several(inverses)
             }
         }
+    }
+
+    /// Sends Ruscello `uid` the slots of its samples before and after a pattern edit when it
+    /// gained one: the samples it played stay, so a sounding cell removed by the edit plays on.
+    fn send_ruscello_samples(&mut self, uid: NodeId, before: Vec<u32>, after: Vec<u32>) {
+        if after.iter().all(|id| before.contains(id)) {
+            return;
+        }
+        let ids: Vec<u32> = (before.into_iter().chain(after))
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        let (samples, settings) = (self.song.samples_of(&ids), self.song.settings_of(&ids));
+        let edit = RuscelloState::samples_edit(&ids, &samples, &settings);
+        self.remote.send(Command::Edit { node: uid, edit });
+    }
+
+    /// Puts the sample on Fortuna `uid`'s deck, song and engine; gives the one it had.
+    fn write_deck(&mut self, uid: NodeId, deck: usize, sample: Option<u32>) -> Option<u32> {
+        let ModuleState::Fortuna(state) = &mut self.song.track_mut(uid).module else {
+            unreachable!("only Fortuna has decks");
+        };
+        let old = state.set_deck(deck, sample);
+        let loaded = sample.map(|id| {
+            let (mut data, mut settings) =
+                (self.song.samples_of(&[id]), self.song.settings_of(&[id]));
+            (id, data.remove(0), settings.remove(0))
+        });
+        let edit = FortunaState::deck_edit(deck, loaded);
+        self.remote.send(Command::Edit { node: uid, edit });
+        old
     }
 
     /// The UI offers the pattern steps for a pattern module only.
@@ -1573,6 +1599,16 @@ impl Model {
         };
         let patterns = vec![(index, Pattern::Ruscello(pattern))];
         self.named_step(name, Edit::Patterns { uid, patterns });
+    }
+
+    /// Puts the sample on Fortuna `uid`'s deck, as one step.
+    pub fn load_deck(&mut self, uid: NodeId, deck: usize, id: u32) {
+        let key = match deck {
+            0 => undo::LOAD_LEFT_DECK,
+            _ => undo::LOAD_RIGHT_DECK,
+        };
+        let sample = Some(id);
+        self.step(key, Edit::Deck { uid, deck, sample });
     }
 
     /// Starts static mode on `target`, or ends it with `None`; the UI keeps the target its
@@ -4276,6 +4312,37 @@ mod tests {
             "{} against {expected}",
             left[BAR - 1]
         );
+    }
+
+    #[test]
+    fn deck_without_sample_after_load_is_empty_and_silent() {
+        let mut song = Song::new(120);
+        let tone: Vec<f32> = (0..8000).map(|i| (i as f32 * 0.05).sin() * 0.5).collect();
+        let planes = Samples::F32([tone.into()].into());
+        let id = song.create_sample("Tone", SampleData::new(FS, Depth::Float, planes));
+        let uid = song.add(ModuleState::new("fortuna").unwrap(), "Fortuna");
+        let (mut model, mut engine) = Model::new(song, setup());
+        let strip = StripId::Node(uid);
+        let silent = |left: &[f32]| left.iter().all(|&x| x == 0.0);
+        model.load_deck(uid, 1, id);
+        assert_eq!(model.undo_name().unwrap().key, undo::LOAD_RIGHT_DECK);
+        let loaded = play(&mut model, &mut engine, strip);
+        assert!(!silent(&loaded), "the loaded deck sounds without a rebuild");
+        assert_eq!(loaded, played(model.song().clone(), strip));
+        model.undo();
+        assert!(silent(&play(&mut model, &mut engine, strip)), "undone");
+        model.redo();
+        assert_eq!(play(&mut model, &mut engine, strip), loaded, "redone");
+        model.undo();
+        let dir = TempDir::new();
+        let path = dir.0.join("song.cleo");
+        crate::save_song(&path, &mut model.song().clone(), SaveMode::Include).unwrap();
+        let (opened, _) = crate::open_song(&path).unwrap();
+        let ModuleState::Fortuna(state) = &opened.track(uid).module else {
+            unreachable!("the track is Fortuna's");
+        };
+        assert_eq!(state.decks(), [None, None]);
+        assert!(silent(&played(opened, strip)), "the opened song's deck");
     }
 
     #[test]

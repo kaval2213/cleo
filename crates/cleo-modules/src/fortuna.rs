@@ -241,6 +241,29 @@ impl FortunaState {
         self.decks
     }
 
+    /// Puts the song sample `id` on deck `deck`, or none; gives the one it had.
+    pub fn set_deck(&mut self, deck: usize, id: Option<u32>) -> Option<u32> {
+        std::mem::replace(&mut self.decks[deck], id)
+    }
+
+    /// The module's edit putting a sample with its data and settings on deck `deck`, or none,
+    /// built off the audio thread: the record starts at rest at the sample's beginning.
+    pub fn deck_edit(
+        deck: usize,
+        sample: Option<(u32, Arc<SampleData>, SampleSettings)>,
+    ) -> Box<dyn Any + Send> {
+        let (id, data, settings) = match sample {
+            Some((id, data, settings)) => (Some(id), Some(data), settings),
+            None => (None, None, SampleSettings::default()),
+        };
+        Box::new(DeckEdit {
+            deck,
+            id,
+            data,
+            settings,
+        })
+    }
+
     pub fn score(&self) -> &ScratchScore {
         &self.score
     }
@@ -360,6 +383,14 @@ struct SampleEdit {
 
 struct SettingsEdit {
     id: u32,
+    settings: SampleSettings,
+}
+
+/// A deck's sample in, the old one back out in the same box.
+struct DeckEdit {
+    deck: usize,
+    id: Option<u32>,
+    data: Option<Arc<SampleData>>,
     settings: SampleSettings,
 }
 
@@ -823,6 +854,24 @@ impl Module for Fortuna {
                     deck.settings = *settings;
                 }
             }
+        } else if let Some(DeckEdit {
+            deck,
+            id,
+            data,
+            settings,
+        }) = edit.downcast_mut()
+            && let Some(deck) = self.decks.get_mut(*deck)
+        {
+            std::mem::swap(id, &mut deck.id);
+            std::mem::swap(data, &mut deck.data);
+            std::mem::swap(settings, &mut deck.settings);
+            deck.hand = deck.hand.map(|grabbed| grabbed - deck.p);
+            deck.x = 0.0;
+            deck.v = 0.0;
+            deck.p = 0.0;
+            deck.cc = None;
+            deck.scored = false;
+            deck.fade = None;
         } else if let Some(recorded) = edit.downcast_mut::<Option<Producer<ScratchEntry>>>() {
             std::mem::swap(recorded, &mut self.recorded);
         } else if let Some(&Hand { deck, turns }) = edit.downcast_ref()
@@ -1340,6 +1389,26 @@ mod tests {
                 "{fs} Hz: silent samples"
             );
         }
+    }
+
+    #[test]
+    fn deck_edit_loads_and_empties_a_deck() {
+        let fs = 44100.0;
+        let sample = || plain(mono(fs, noise(LEFT_SEED, 30000, 0.5)));
+        let built = Play::new(fs, true).render(
+            &mut fortuna(fs, &[], [Some(sample()), None]),
+            10000,
+            &[],
+            |_, _| {},
+        );
+        let mut module = fortuna(fs, &[], [None, None]);
+        let (data, settings) = sample();
+        module.edit(FortunaState::deck_edit(0, Some((1, data, settings))));
+        let loaded = Play::new(fs, true).render(&mut module, 10000, &[], |_, _| {});
+        assert_eq!(loaded, built, "as if built with it");
+        module.edit(FortunaState::deck_edit(0, None));
+        let out = Play::new(fs, true).render(&mut module, 10000, &[], |_, _| {});
+        assert!(out.iter().flatten().all(|&x| x == 0.0), "emptied");
     }
 
     #[test]

@@ -557,6 +557,8 @@ undo-add-samples = Add { $count ->
     [one] 1 sample
    *[other] { $count } samples
 }
+undo-load-left-deck = Load sample on left deck
+undo-load-right-deck = Load sample on right deck
 
 ## Modules
 

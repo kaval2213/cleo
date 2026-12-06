@@ -38,6 +38,9 @@ pub const CELL_VOLUME: &str = "undo-cell-volume";
 pub const REMOVE_CELL: &str = "undo-remove-cell";
 /// Samples dropped on Ruscello's grid, named with their `$count`.
 pub const ADD_SAMPLES: &str = "undo-add-samples";
+/// A sample loaded on Fortuna's deck.
+pub const LOAD_LEFT_DECK: &str = "undo-load-left-deck";
+pub const LOAD_RIGHT_DECK: &str = "undo-load-right-deck";
 
 /// An undo step's name: its catalogue key, the pattern the key's `$pattern` names, the
 /// items its `$count` counts, the drum line its `$line` names (a catalogue key) and the key its
@@ -82,6 +85,12 @@ pub enum Edit {
         start: u32,
         entries: Vec<Option<MemoriaEntry>>,
         takes: BTreeMap<u32, u32>,
+    },
+    /// Fortuna's deck's song sample, or none.
+    Deck {
+        uid: NodeId,
+        deck: usize,
+        sample: Option<u32>,
     },
     /// Edits applied in order.
     Several(Vec<Edit>),

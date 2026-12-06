@@ -476,4 +476,6 @@ pub const UNDO: &[&str] = &[
     undo::CELL_VOLUME,
     undo::REMOVE_CELL,
     undo::ADD_SAMPLES,
+    undo::LOAD_LEFT_DECK,
+    undo::LOAD_RIGHT_DECK,
 ];

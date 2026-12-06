@@ -1,6 +1,7 @@
 //! Fortuna's panel: the left deck, the crossfader, then the right deck mirrored.
 
 use super::{Panels, group, indicator, param};
+use crate::editors::drops::{self, Drops, Place};
 use crate::keys;
 use crate::strings::Strings;
 use crate::theme;
@@ -12,6 +13,8 @@ use egui::accesskit::Action;
 use egui::{PointerButton, Response, Sense, Stroke, Ui, Vec2, WidgetInfo, vec2};
 use std::f32::consts::TAU;
 
+/// Each deck's parameters' and indicators' id prefix.
+const PREFIX: [&str; 2] = ["left", "right"];
 const PITCH_LENGTH: f32 = 96.0;
 const CROSSFADER_LENGTH: f32 = 128.0;
 const RECORD: f32 = 72.0;
@@ -58,9 +61,10 @@ fn deck(
     uid: NodeId,
     deck: usize,
 ) {
-    let (prefix, title) = match deck {
-        0 => ("left", strings.get(keys::FORTUNA_LEFT_DECK)),
-        _ => ("right", strings.get(keys::FORTUNA_RIGHT_DECK)),
+    let prefix = PREFIX[deck];
+    let title = match deck {
+        0 => strings.get(keys::FORTUNA_LEFT_DECK),
+        _ => strings.get(keys::FORTUNA_RIGHT_DECK),
     };
     group(ui, &title, |ui| {
         let pitch = |ui: &mut Ui, model: &mut Model| {
@@ -79,11 +83,11 @@ fn deck(
         };
         if deck == 0 {
             pitch(ui, model);
-            record(ui, model, strings, uid, &title, prefix, deck);
+            record(ui, model, strings, &mut panels.drops, uid, &title, deck);
             controls(ui, model, panels);
         } else {
             controls(ui, model, panels);
-            record(ui, model, strings, uid, &title, prefix, deck);
+            record(ui, model, strings, &mut panels.drops, uid, &title, deck);
             pitch(ui, model);
         }
     });
@@ -123,21 +127,27 @@ fn sample_name(
 }
 
 /// The deck's record: a press grabs it, a drag up turns it and right moves the crossfader, the
-/// release lets go of both; Mod+click learns its turntable. To AccessKit a slider of the deck's
-/// position in seconds, a step a point of a drag.
+/// release lets go of both; Mod+click learns its turntable; the first file or browser entry
+/// dropped on it loads the deck. To AccessKit a slider of the deck's position in seconds, a
+/// step a point of a drag.
 fn record(
     ui: &mut Ui,
     model: &mut Model,
     strings: &Strings,
+    drops: &mut Drops,
     uid: NodeId,
     title: &str,
-    prefix: &str,
     deck: usize,
 ) {
+    let prefix = PREFIX[deck];
     let turntable = param(model, uid, &format!("{prefix}-turntable"), title);
     let learning = widgets::learning(ui);
     let (_, response) = ui.allocate_exact_size(Vec2::splat(RECORD), Sense::click_and_drag());
     let held = hand(ui, model, &response, uid, deck, learning);
+    if let Some((mut files, _, true)) = drops::dragged_files(ui, response.rect) {
+        files.truncate(1);
+        drops.drop(uid, Place::Deck(deck), files);
+    }
     let steps = ui.input(|input| {
         input.num_accesskit_action_requests(response.id, Action::Increment) as f64
             - input.num_accesskit_action_requests(response.id, Action::Decrement) as f64
@@ -262,13 +272,17 @@ fn draw(
 mod tests {
     use crate::App;
     use crate::app::tests::{model, process};
+    use crate::browser::tests::{Dropped, TempDir, write_wav};
     use crate::state::UiState;
     use cleo_engine::{Control, Engine, NodeId};
-    use cleo_model::FilePreferences;
+    use cleo_model::{FilePreferences, undo};
     use cleo_modules::{FortunaState, ModuleState};
     use egui::{Event, Modifiers, PointerButton, Pos2, Role, vec2};
     use egui_kittest::Harness;
     use egui_kittest::kittest::{NodeT, Queryable};
+    use std::path::PathBuf;
+    use std::sync::Arc;
+    use std::time::Duration;
 
     const CROSSFADER: &str = "Decks · Mixer · Crossfader";
 
@@ -397,6 +411,71 @@ mod tests {
             .center();
         drag(&mut harness, motor, Modifiers::NONE);
         assert_eq!(crossfader(&mut harness, uid), moved);
+    }
+
+    fn decks(harness: &mut Harness<'static, App>, uid: NodeId) -> [Option<String>; 2] {
+        let song = harness.state_mut().model_mut().song();
+        let ModuleState::Fortuna(state) = &song.track(uid).module else {
+            unreachable!("the track is Fortuna's");
+        };
+        state
+            .decks()
+            .map(|id| Some(song.samples[&id?].name.clone()))
+    }
+
+    /// Drops the files on the deck's record and waits until `done`.
+    fn drop_on(
+        harness: &mut Harness<'static, App>,
+        deck: &str,
+        files: &[PathBuf],
+        done: impl Fn(&mut Harness<'static, App>) -> bool,
+    ) {
+        let centre = (harness.get_by_role_and_label(Role::Slider, &record(deck)))
+            .rect()
+            .center();
+        harness.hover_at(centre);
+        let files = files
+            .iter()
+            .map(|file| Arc::new(Dropped(file.clone())) as _);
+        harness.input_mut().dropped_files.extend(files);
+        for _ in 0..200 {
+            harness.step();
+            if done(harness) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        harness.run();
+    }
+
+    #[test]
+    fn dropped_file_loads_the_deck_it_falls_on() {
+        let dir = TempDir::new();
+        for name in ["one.wav", "two.wav"] {
+            write_wav(&dir.0.join(name), 0.0, 0.25);
+        }
+        std::fs::write(dir.0.join("bad.wav"), b"not audio").unwrap();
+        let mut engine = None;
+        let (mut harness, uid) = harness(&mut engine);
+        let shown = |harness: &mut Harness<'static, App>| {
+            harness.query_by_label_contains("bad.wav").is_some()
+        };
+        drop_on(&mut harness, "Right", &[dir.0.join("bad.wav")], shown);
+        assert_eq!(decks(&mut harness, uid), [None, None]);
+        harness.get_by_label_contains("bad.wav");
+
+        let files = [dir.0.join("one.wav"), dir.0.join("two.wav")];
+        let loaded = |harness: &mut Harness<'static, App>| decks(harness, uid) != [None, None];
+        drop_on(&mut harness, "Right", &files, loaded);
+        assert_eq!(
+            decks(&mut harness, uid),
+            [None, Some("one".into())],
+            "the first"
+        );
+        let model = harness.state_mut().model_mut();
+        assert_eq!(model.undo_name().unwrap().key, undo::LOAD_RIGHT_DECK);
+        model.undo();
+        assert_eq!(decks(&mut harness, uid), [None, None]);
     }
 
     #[test]

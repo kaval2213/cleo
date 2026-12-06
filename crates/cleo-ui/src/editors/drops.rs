@@ -1,4 +1,4 @@
-//! Sample files dropped on Memoria's take view or Ruscello's grid: read by the sample worker
+//! Sample files dropped on Memoria's take view, Ruscello's grid or Fortuna's records: read by the sample worker
 //! while hovered over the take view, for the preview's length, and placed once every file of a
 //! drop is read.
 
@@ -57,6 +57,8 @@ pub(crate) enum Place {
         step: usize,
         row: usize,
     },
+    /// Fortuna's deck.
+    Deck(usize),
 }
 
 /// Files dropped on module `uid`.
@@ -187,6 +189,7 @@ impl Drops {
                 (false, Place::Cells { pattern, step, row }) => {
                     model.add_cells(pending.uid, pattern, step, row, &ids);
                 }
+                (false, Place::Deck(deck)) => model.load_deck(pending.uid, deck, ids[0]),
             }
             false
         });
