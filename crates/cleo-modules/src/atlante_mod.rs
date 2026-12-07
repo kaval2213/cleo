@@ -45,7 +45,7 @@ pub(crate) fn scale99(value: i32) -> i32 {
 
 /// The timer on the chip's sample count.
 #[derive(Clone, Copy, Debug, Default)]
-struct Timer {
+pub(crate) struct Timer {
     due: i64,
 }
 

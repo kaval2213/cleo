@@ -816,6 +816,7 @@ impl Module for Atlante {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::atlante_mod::Timer;
     use crate::atlante_ops::key_word;
     use crate::test_events::{BLOCK, atlante_vectors, note, note_off, process};
     use cleo_dsp::test_util::{RATES, alias_db, period_frequency, silent_from};
@@ -1488,5 +1489,62 @@ mod tests {
                 assert!(y != unchanged, "{} sounds at once", desc.id);
             }
         }
+    }
+
+    /// Every control at its top or bottom on a tick: each flips every 1, 2, 4 or 8 ticks, so
+    /// the controls meet in many combinations.
+    fn at_top(tick: usize, index: usize) -> bool {
+        ((tick >> (index % 4)) + index) % 2 == 1
+    }
+
+    #[test]
+    fn every_control_jumping_end_to_end_each_tick_with_16_voices_held_stays_finite_under_24_dbfs() {
+        let mut atlante = module(&[], 44100.0);
+        let keys: Vec<u8> = (0..16).map(|i| 24 + 5 * i).collect();
+        for &key in &keys {
+            press(&mut atlante, key);
+        }
+        for controller in [1, 4, 2] {
+            atlante.midi(Midi::Control {
+                channel: 0,
+                controller,
+                value: 127,
+            });
+        }
+        atlante.midi(Midi::ChannelPressure {
+            channel: 0,
+            pressure: 127,
+        });
+        // POLY MONO stays POLY: a mode change releases every voice; the name does not sound
+        let jumping: Vec<usize> = (0..PARAMS)
+            .filter(|&index| (index != POLY_MONO) && !(NAME..NAME + 10).contains(&index))
+            .collect();
+        let mut timer = Timer::default();
+        let mut tick = 0;
+        let mut peak = 0.0_f32;
+        for _ in 0..FS_CHIP as usize {
+            if timer.sample() {
+                for &index in &jumping {
+                    let desc = &ATLANTE.params[index];
+                    let end = if at_top(tick, index) {
+                        desc.max
+                    } else {
+                        desc.min
+                    };
+                    atlante.set_param(index, end);
+                }
+                atlante.midi(Midi::PitchBend {
+                    channel: 0,
+                    value: if tick % 2 == 0 { 16383 } else { 0 },
+                });
+                // a key played again takes the key on's controls
+                let key = keys[tick % keys.len()];
+                lift(&mut atlante, key);
+                press(&mut atlante, key);
+                tick += 1;
+            }
+            peak = peak.max(atlante.chip_sample().abs());
+        }
+        assert!(peak.is_finite() && (peak < 15.85), "peak {peak}");
     }
 }
