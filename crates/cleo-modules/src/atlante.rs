@@ -3,7 +3,7 @@
 //! DACs, the output's two-pole low pass at 16 kHz, read at the device's rate; the control CPU's
 //! modulation (`atlante_mod`) and voice rules (`atlante_voices`) on its timer.
 
-use crate::atlante_egs::{Envelopes, HOLD, LevelByte, Registers, key_group};
+use crate::atlante_egs::{Envelopes, HOLD, LARGEST_BYTE, LevelByte, Registers, key_group};
 use crate::atlante_mod::{
     Cpu, LfoRegisters, PitchEg, PitchRegisters, Source, Wave, pitch_bend, scale99,
 };
@@ -52,6 +52,16 @@ macro_rules! op {
             $default,
         )
     };
+}
+
+/// A character of the voice's name, as the LCD takes them; set by a preset, not automated.
+const fn name_character(id: &'static str, name: &'static str, default: u8) -> ParamDesc {
+    ParamDesc {
+        min: 32.0,
+        steps: Steps::Count(96),
+        automated: false,
+        ..integer(id, name, 127, default as f32)
+    }
 }
 
 /// An off and on switch.
@@ -132,6 +142,16 @@ macro_rules! params {
                 shown: Some(|p| p - 24.0),
                 ..integer("transpose", "atlante-transpose", 48, 24.0)
             },
+            name_character("name-1", "atlante-name-1", b'I'),
+            name_character("name-2", "atlante-name-2", b'N'),
+            name_character("name-3", "atlante-name-3", b'I'),
+            name_character("name-4", "atlante-name-4", b'T'),
+            name_character("name-5", "atlante-name-5", b' '),
+            name_character("name-6", "atlante-name-6", b'V'),
+            name_character("name-7", "atlante-name-7", b'O'),
+            name_character("name-8", "atlante-name-8", b'I'),
+            name_character("name-9", "atlante-name-9", b'C'),
+            name_character("name-10", "atlante-name-10", b'E'),
             ParamDesc {
                 unit: Some(Unit::Cents),
                 shown: Some(master_tune_cents),
@@ -165,6 +185,7 @@ macro_rules! params {
             switch("aftertouch-pitch", "atlante-aftertouch-pitch", 0.0),
             switch("aftertouch-amp", "atlante-aftertouch-amp", 0.0),
             switch("aftertouch-eg-bias", "atlante-aftertouch-eg-bias", 0.0),
+            $(switch(concat!("op", $k, "-on"), concat!("atlante-op", $k, "-on"), 1.0),)*
         ]
     };
 }
@@ -210,7 +231,9 @@ const LFO_KEY_SYNC: usize = ALGORITHM + 7;
 const LFO_WAVE: usize = ALGORITHM + 8;
 const LFO_PMS: usize = ALGORITHM + 9;
 const TRANSPOSE: usize = ALGORITHM + 10;
-const MASTER_TUNE: usize = ALGORITHM + 11;
+/// The name's ten characters.
+const NAME: usize = TRANSPOSE + 1;
+const MASTER_TUNE: usize = NAME + 10;
 const POLY_MONO: usize = MASTER_TUNE + 1;
 const BEND_RANGE: usize = MASTER_TUNE + 2;
 const BEND_STEP: usize = MASTER_TUNE + 3;
@@ -219,7 +242,9 @@ const GLISSANDO: usize = MASTER_TUNE + 5;
 const PORTAMENTO_TIME: usize = MASTER_TUNE + 6;
 /// The wheel's, foot's, breath's and aftertouch's RANGE, PITCH, AMP and EG BIAS.
 const SOURCES: usize = MASTER_TUNE + 7;
-const PARAMS: usize = SOURCES + 16;
+/// The operator switches, operator 6 first.
+const ON: usize = SOURCES + 16;
+const PARAMS: usize = ON + OPERATORS;
 
 /// Operator `k`'s control `field`.
 const fn operator_param(k: usize, field: usize) -> usize {
@@ -287,6 +312,12 @@ impl State for AtlanteState {
             "aftertouch-pitch",
             "aftertouch-amp",
             "aftertouch-eg-bias",
+            "op6-on",
+            "op5-on",
+            "op4-on",
+            "op3-on",
+            "op2-on",
+            "op1-on",
         ]
     }
 
@@ -331,6 +362,8 @@ struct Controls {
     tunings: [Tuning; OPERATORS],
     registers: [Registers; OPERATORS],
     levels: [LevelByte; OPERATORS],
+    /// Each operator's switch: an operator off takes the largest level byte at key on.
+    on: [bool; OPERATORS],
     /// Each operator's AMS, the amplitude byte's shift into its attenuation (none at 0).
     ams: [i32; OPERATORS],
     pitch_eg: PitchRegisters,
@@ -381,6 +414,7 @@ impl Controls {
             tunings,
             registers,
             levels,
+            on: std::array::from_fn(|i| param(ON + OPERATORS - 1 - i) == 1),
             ams: std::array::from_fn(|i| field(i, AMS)),
             pitch_eg: PitchRegisters::new(
                 std::array::from_fn(|stage| param(PITCH_EG_R1 + stage)),
@@ -419,10 +453,16 @@ impl Controls {
     /// where it stands.
     fn key_on(&self, envelopes: &mut Envelopes, key: Key) {
         let group = key_group(key.key);
-        for ((envelope, registers), level) in
-            envelopes.iter_mut().zip(&self.registers).zip(&self.levels)
-        {
-            envelope.key_on(registers, level.byte(group, key.velocity), group);
+        let operators = (envelopes.iter_mut().zip(&self.registers))
+            .zip(&self.levels)
+            .zip(self.on);
+        for (((envelope, registers), level), on) in operators {
+            let byte = if on {
+                level.byte(group, key.velocity)
+            } else {
+                LARGEST_BYTE
+            };
+            envelope.key_on(registers, byte, group);
         }
     }
 }
@@ -1151,5 +1191,131 @@ mod tests {
         assert!(gliding < 800.0, "{gliding} Hz while gliding");
         let landed = period_frequency(&y[at(600)..], fs).unwrap();
         assert!((landed - 880.246).abs() < 0.05, "{landed} Hz");
+    }
+
+    /// `tools/atlante.py`'s `INIT_VOICE`, the firmware's VOICE INIT, in the dump's order.
+    fn init_voice() -> Vec<f32> {
+        let operator: [u8; OPERATOR_PARAMS] = [
+            99, 99, 99, 99, 99, 99, 99, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1, 0, 7,
+        ];
+        let mut voice = operator.repeat(OPERATORS);
+        voice[operator_param(1, OUTPUT_LEVEL)] = 99;
+        voice.extend([99; 4]);
+        voice.extend([50; 4]);
+        voice.extend([0, 0, 1, 35, 0, 0, 0, 1, 0, 3, 24]);
+        voice.extend(b"INIT VOICE");
+        voice.into_iter().map(f32::from).collect()
+    }
+
+    #[test]
+    fn the_controls_are_the_dump_s_155_values_then_the_29_module_controls() {
+        let params = ATLANTE.params;
+        let ids: std::collections::HashSet<_> = params.iter().map(|desc| desc.id).collect();
+        assert_eq!(ids.len(), PARAMS, "every control once");
+        let module_ids: Vec<_> = params[MASTER_TUNE..].iter().map(|desc| desc.id).collect();
+        assert_eq!(AtlanteState::default().module_controls(), module_ids);
+        assert_eq!((MASTER_TUNE, module_ids.len()), (155, 29));
+        // tools/atlante.py's FIELDS and MODULE_CONTROLS: (top, default) where the voice's
+        // defaults are VOICE INIT's
+        let operator = [
+            99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 99, 3, 3, 7, 3, 7, 99, 1, 31, 99, 14,
+        ];
+        let voice = [
+            99, 99, 99, 99, 99, 99, 99, 99, 31, 7, 1, 99, 99, 99, 99, 1, 5, 7, 48,
+        ];
+        let mut tops = operator.repeat(OPERATORS);
+        tops.extend(voice);
+        tops.extend([127; 10]);
+        let mut module = vec![
+            (255, 128),
+            (1, 0),
+            (12, 2),
+            (12, 0),
+            (1, 0),
+            (1, 0),
+            (99, 0),
+        ];
+        module.extend([(99, 99), (1, 1), (1, 0), (1, 0)]);
+        for _ in 0..3 {
+            module.extend([(99, 0), (1, 0), (1, 0), (1, 0)]);
+        }
+        module.extend([(1, 1); OPERATORS]);
+        tops.extend(module.iter().map(|&(top, _)| top));
+        let mut defaults = init_voice();
+        defaults.extend(module.iter().map(|&(_, default)| f32::from(default as u8)));
+        for ((desc, top), default) in params.iter().zip(tops).zip(defaults) {
+            let bottom = if desc.id.starts_with("name-") { 32 } else { 0 };
+            let count = match desc.steps {
+                Steps::Count(count) => usize::from(count),
+                Steps::Labels(labels) => labels.len(),
+                Steps::Continuous => 0,
+            };
+            assert_eq!(
+                (desc.min, desc.max, count),
+                (bottom as f32, top as f32, top - bottom + 1),
+                "{}",
+                desc.id,
+            );
+            assert_eq!(desc.default, default, "{}", desc.id);
+            assert!(desc.smoothing_ms.is_none(), "{}", desc.id);
+        }
+    }
+
+    #[test]
+    fn a_lane_entry_or_a_learned_controller_sets_an_integer_step() {
+        for desc in ATLANTE.params {
+            for midi in 0..=127 {
+                let value = desc.from_midi(midi);
+                assert_eq!(value, value.round(), "{} at {midi}", desc.id);
+            }
+        }
+    }
+
+    #[test]
+    fn the_panel_table_s_figures() {
+        let cents = [0.0, 127.0, 128.0, 255.0].map(master_tune_cents);
+        for (got, want) in cents.into_iter().zip([-75.0, -0.59, 0.0, 74.41]) {
+            assert!((got - want).abs() < 0.01, "MASTER TUNE {got} cents");
+        }
+        let attenuation = |output_level| {
+            let byte = LevelByte {
+                output_level,
+                ..LevelByte::default()
+            };
+            f64::from(16 * byte.byte(key_group(60), 100))
+        };
+        let db = [99, 90, 50, 20, 0]
+            .map(|level| (attenuation(level) - attenuation(99)) * 6.0206 / 256.0);
+        for (got, want) in db.into_iter().zip([0.0, 6.8, 36.9, 59.5, 90.3]) {
+            assert!((got - want).abs() < 0.1, "OUTPUT LEVEL {got} dB");
+        }
+        let a4 = voice_word(key_word(69), PITCH_EG_REST, 0x100);
+        let hz = [(0, 0), (1, 0), (2, 0), (31, 0), (1, 50), (1, 99)].map(|(coarse, fine)| {
+            let tuning = Tuning {
+                fixed: false,
+                coarse,
+                fine,
+                detune: 7,
+            };
+            f64::from(ROMS.increment(tuning.f(a4, 0))) * FS_CHIP / f64::from(1 << 23)
+        });
+        let want = [220.06, 440.12, 880.25, 13640.44, 660.18, 875.38];
+        for (got, want) in hz.into_iter().zip(want) {
+            assert!((got - want).abs() < 0.01, "{got} Hz against {want} Hz");
+        }
+    }
+
+    #[test]
+    fn an_operator_switched_off_is_silent_from_the_next_key_on_not_the_held_note() {
+        let samples = 4096;
+        let on = chip(&[], 69, 2 * samples);
+        let mut atlante = module(&[], 44100.0);
+        press(&mut atlante, 69);
+        let mut y: Vec<_> = (0..samples).map(|_| atlante.chip_sample()).collect();
+        atlante.set_param(ON + OPERATORS - 1, 0.0);
+        y.extend((0..samples).map(|_| atlante.chip_sample()));
+        assert_eq!(y, on, "the held note sounds on");
+        let off = chip(&[(ON + OPERATORS - 1, 0.0)], 69, samples);
+        assert!(off.iter().all(|&x| x == 0.0), "operator 1 alone, off");
     }
 }

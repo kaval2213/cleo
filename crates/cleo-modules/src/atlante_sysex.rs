@@ -245,9 +245,9 @@ pub fn name(voice: &Voice) -> String {
     shown.trim_end_matches(' ').to_owned()
 }
 
-/// The voice's controls as a preset's values by parameter id.
+/// The voice's controls and its name's characters as a preset's values by parameter id.
 pub fn values(voice: &Voice) -> impl Iterator<Item = (&'static str, f32)> {
-    (ATLANTE.params[..CONTROLS].iter())
+    (ATLANTE.params[..VOICE_BYTES].iter())
         .zip(voice)
         .map(|(desc, &value)| (desc.id, f32::from(value)))
 }
@@ -518,10 +518,12 @@ mod tests {
     }
 
     #[test]
-    fn the_controls_are_atlante_s_first_145_parameters_and_their_ranges() {
+    fn the_values_are_atlante_s_first_155_parameters_and_their_ranges() {
         let voice = voices()[0];
         let values: Vec<_> = values(&voice).collect();
-        assert_eq!(values.len(), CONTROLS);
+        assert_eq!(values.len(), VOICE_BYTES);
+        assert_eq!(values[NAME], ("name-1", f32::from(voice[NAME])));
+        assert_eq!(values[VOICE_BYTES - 1].0, "name-10");
         assert_eq!(values[0], ("op6-r1", f32::from(voice[0])));
         assert_eq!(
             values[ALGORITHM],

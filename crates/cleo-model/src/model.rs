@@ -3553,7 +3553,16 @@ mod tests {
             .unwrap();
         assert_eq!(track.module.params()[algorithm], 0.0, "algorithm 1 loaded");
         assert_eq!(track.presets[2].values["algorithm"], 1.0);
-        assert_eq!(track.presets[2].values.len(), 145);
+        assert_eq!(
+            track.presets[2].values.len(),
+            155,
+            "the controls and the name"
+        );
+        let voices = atlante_sysex::read(&bulk).voices;
+        assert_eq!(
+            track.presets[2].values["name-1"],
+            f32::from(voices[1].0[145])
+        );
     }
 
     #[test]

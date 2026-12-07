@@ -25,7 +25,7 @@ const VELOCITY: [i32; 32] = [
 const STAGES: usize = 4;
 const RELEASE: usize = 3;
 const LARGEST_QRATE: i32 = 63;
-const LARGEST_BYTE: i32 = 255;
+pub(crate) const LARGEST_BYTE: i32 = 255;
 const SMALLEST_BYTE: i32 = 4;
 /// The curves' attenuation and a scaled level are held here, in 1/32 octave.
 const LARGEST_SCALED: i32 = 127;

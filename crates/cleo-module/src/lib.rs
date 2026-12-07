@@ -75,12 +75,13 @@ impl ParamDesc {
     /// A lane entry or a controller's value 0–127 over the range, on its steps.
     pub fn from_midi(&self, value: u8) -> f32 {
         let t = f32::from(value.min(127)) / 127.0;
-        let t = match self.steps {
-            Steps::Continuous => t,
+        let (step, last) = match self.steps {
+            Steps::Continuous => return self.min + (self.max - self.min) * t,
             Steps::Count(count) => on_steps(t, usize::from(count)),
             Steps::Labels(labels) => on_steps(t, labels.len()),
         };
-        self.min + (self.max - self.min) * t
+        // the step's index divided last, so an integer range's steps are exact
+        self.min + (self.max - self.min) * step / last
     }
 
     /// The lane entry 0–127 nearest `value`, which `from_midi` maps back onto it.
@@ -90,9 +91,10 @@ impl ParamDesc {
     }
 }
 
-fn on_steps(t: f32, steps: usize) -> f32 {
+/// The step nearest `t` (0–1) and the last step's index.
+fn on_steps(t: f32, steps: usize) -> (f32, f32) {
     let last = steps.saturating_sub(1).max(1) as f32;
-    (t * last).round() / last
+    ((t * last).round(), last)
 }
 
 /// What a value is in; the widgets' value text and typed value read it.

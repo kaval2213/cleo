@@ -772,6 +772,16 @@ mod tests {
     }
 
     #[test]
+    fn a_controller_at_full_on_range_99_takes_the_lfo_to_its_panel_figures() {
+        let factor = 253;
+        let deepest = LfoRegisters::new([0, 0, 0, 0], true, Wave::Triangle, 7);
+        let cents = f64::from(pitch_mod(127, 0, &deepest, factor, 0)) * 1200.0 / 16384.0;
+        assert!((cents - 1167.4).abs() < 0.05, "{cents} cents at PMS 7");
+        let trough = f64::from(amp_mod(-128, 0, &deepest, factor, 0) << 3) * 6.0206 / 256.0;
+        assert!((trough - 38.6).abs() < 0.05, "{trough} dB at AMS 3");
+    }
+
+    #[test]
     fn the_bend_s_values_per_range_and_step() {
         let msbs = [0, 32, 63, 64, 65, 96, 127];
         let words = |range, step| msbs.map(|msb| pitch_bend(msb, range, step));
