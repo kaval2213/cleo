@@ -134,7 +134,7 @@ fn step(count: u32, q: i32) -> i32 {
 
 /// One operator's envelope: its 12-bit attenuation (1/256 octave, 0 the loudest) and stage,
 /// with the byte and the key's group as its key on set them.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Envelope {
     e: i32,
     stage: usize,

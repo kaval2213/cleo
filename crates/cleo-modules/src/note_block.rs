@@ -492,6 +492,13 @@ impl VoicePolicy {
         Self::release(slots, |_| true);
     }
 
+    /// Silences every sounding and waiting note at once, its voice free.
+    pub(crate) fn silence_all<N>(slots: &mut [Slot<N>]) {
+        for slot in slots {
+            (slot.gate, slot.sounding, slot.next) = (false, false, None);
+        }
+    }
+
     /// Fades every sounding and waiting note out over 1 ms to silence, its voice free after it.
     pub(crate) fn free_all<N>(&self, slots: &mut [Slot<N>]) {
         for slot in slots

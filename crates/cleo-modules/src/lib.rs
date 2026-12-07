@@ -534,6 +534,14 @@ fn exp_curve(t: f64, k: f64) -> f64 {
     (k * t).exp_m1() / k.exp_m1()
 }
 
+/// What a module does on a preset's load beside setting the preset's values.
+pub struct PresetLoad {
+    /// The module's edit for `Command::Edit`, sent before the values.
+    pub edit: Box<dyn Any + Send>,
+    /// Module controls set with the values, by index.
+    pub module_controls: &'static [(usize, f32)],
+}
+
 /// What every module's state type does; the pattern methods are a pattern module's.
 trait State {
     fn module_type(&self) -> &'static ModuleType;
@@ -603,6 +611,10 @@ trait State {
     /// The semitones MIDI pitch bend reaches at its ends.
     fn bend_semitones(&self) -> f32 {
         2.0
+    }
+
+    fn preset_load(&self) -> Option<PresetLoad> {
+        None
     }
 
     /// A drum machine's, one a line of its patterns' `PatternHits::lines`.
@@ -818,6 +830,11 @@ impl ModuleState {
     /// The semitones MIDI pitch bend reaches at its ends, at the module's current values.
     pub fn bend_semitones(&self) -> f32 {
         self.state().bend_semitones()
+    }
+
+    /// What a preset's load does beside setting its values, if anything.
+    pub fn preset_load(&self) -> Option<PresetLoad> {
+        self.state().preset_load()
     }
 
     /// A drum machine's line states, one a line of its patterns' `PatternHits::lines`; empty

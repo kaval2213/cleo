@@ -12,7 +12,7 @@ use crate::atlante_ops::{
 };
 use crate::atlante_voices::{VOICES, Voices, porta_rate, transposed};
 use crate::note_block::{NotePattern, NotePlayer, Play, Slot, Turn, VoicePolicy};
-use crate::{PATTERNS, Pattern, State};
+use crate::{PATTERNS, Pattern, PresetLoad, State};
 use cleo_dsp::{Interpolator, Kernel, Response, Svf, fixed_point};
 use cleo_module::{
     Block, EventKind, Kind, Midi, Module, ModuleType, ParamDesc, Setup, Steps, Unit,
@@ -330,6 +330,22 @@ impl State for AtlanteState {
         }
     }
 
+    /// Every voice silenced and every operator on, as the firmware loads a voice.
+    fn preset_load(&self) -> Option<PresetLoad> {
+        const EVERY_OPERATOR_ON: [(usize, f32); OPERATORS] = [
+            (ON, 1.0),
+            (ON + 1, 1.0),
+            (ON + 2, 1.0),
+            (ON + 3, 1.0),
+            (ON + 4, 1.0),
+            (ON + 5, 1.0),
+        ];
+        Some(PresetLoad {
+            edit: Box::new(Silence),
+            module_controls: &EVERY_OPERATOR_ON,
+        })
+    }
+
     fn pattern(&self, index: u8) -> Option<Pattern> {
         Some(Pattern::Atlante(self.patterns[usize::from(index)].clone()))
     }
@@ -346,6 +362,9 @@ impl State for AtlanteState {
         Box::new((index, pattern))
     }
 }
+
+/// The edit of a preset's load: every voice silent at once.
+struct Silence;
 
 const LOWPASS_HZ: f64 = 16000.0;
 /// The low pass's states are written as 0 below this while no voice sounds.
@@ -699,6 +718,13 @@ impl Atlante {
         }
     }
 
+    /// Every operator level at the largest byte, then key off, so every voice is at the hold and
+    /// not sounding from the next chip sample.
+    fn silence(&mut self) {
+        self.envelopes = [Envelopes::default(); VOICES];
+        VoicePolicy::silence_all(&mut self.slots);
+    }
+
     fn end_all(&mut self) {
         self.player.end_all(&mut |_| {});
         self.rules.release_all();
@@ -771,10 +797,13 @@ impl Module for Atlante {
         self.render(&mut block.outputs, start..frames);
     }
 
-    /// The edit is the state's `(index, pattern)`; it goes back holding the pattern it replaced.
+    /// The edit is the state's `(index, pattern)`, going back holding the pattern it replaced,
+    /// or a preset load's `Silence`.
     fn edit(&mut self, mut edit: Box<dyn Any + Send>) -> Option<Box<dyn Any + Send>> {
         if let Some((index, pattern)) = edit.downcast_mut::<(u8, NotePattern)>() {
             std::mem::swap(pattern, &mut self.patterns[usize::from(*index)]);
+        } else if edit.is::<Silence>() {
+            self.silence();
         }
         Some(edit)
     }
@@ -1317,5 +1346,147 @@ mod tests {
         assert_eq!(y, on, "the held note sounds on");
         let off = chip(&[(ON + OPERATORS - 1, 0.0)], 69, samples);
         assert!(off.iter().all(|&x| x == 0.0), "operator 1 alone, off");
+    }
+
+    #[test]
+    fn a_preset_load_puts_every_voice_at_the_hold_in_the_same_sample() {
+        let mut atlante = module(&[], 44100.0);
+        for key in 50..67 {
+            press(&mut atlante, key);
+            atlante.chip_sample();
+        }
+        let silence = atlante.edit(Box::new(Silence));
+        assert!(
+            silence.is_some_and(|edit| edit.is::<Silence>()),
+            "goes back as garbage"
+        );
+        let free = |slot: &Slot<Key>| (!slot.sounding) && (!slot.held());
+        assert!(atlante.slots.iter().all(free));
+        assert_eq!(
+            atlante.envelopes,
+            [Envelopes::default(); VOICES],
+            "at the hold"
+        );
+        let mut tail: Vec<_> = (0..4096).map(|_| atlante.chip_sample()).collect();
+        assert!(
+            silent_from(&tail).is_some_and(|end| end < 4096),
+            "only the low pass's tail"
+        );
+        press(&mut atlante, 69);
+        tail = (0..4096).map(|_| atlante.chip_sample()).collect();
+        assert!(silent_from(&tail).is_none(), "a key on sounds again");
+    }
+
+    /// The base the edit rule's test changes one control of: voices in every stage of a slow
+    /// envelope and pitch envelope, one released, the last gliding, every operator a carrier with
+    /// AMS, the LFO in its delay, every controller at work, a bend held.
+    fn edit_rule_base() -> Atlante {
+        let mut params = vec![
+            (ALGORITHM, 31.0),
+            (FEEDBACK, 4.0),
+            (LFO_PMD, 50.0),
+            (LFO_AMD, 50.0),
+            (LFO_SPEED, 70.0),
+            (LFO_DELAY, 5.0),
+            (PORTAMENTO_TIME, 60.0),
+        ];
+        for k in 1..=OPERATORS {
+            let field = |field: usize, value: f32| (operator_param(k, field), value);
+            params.extend([
+                field(OUTPUT_LEVEL, 90.0),
+                field(AMS, 1.0),
+                field(COARSE, k as f32),
+                field(RATE_SCALING, 3.0),
+                field(L1 + 1, 80.0),
+                field(L1 + 2, 60.0),
+            ]);
+            params.extend((R1..R1 + 4).map(|stage| field(stage, 60.0)));
+        }
+        for stage in 0..4 {
+            params.push((PITCH_EG_R1 + stage, [85.0, 80.0, 50.0, 60.0][stage]));
+            params.push((PITCH_EG_L1 + stage, [60.0, 40.0, 55.0, 45.0][stage]));
+        }
+        for source in 0..4 {
+            params.push((SOURCES + 4 * source, 50.0));
+        }
+        // the wheel on PITCH already; the foot on PITCH, breath on EG BIAS, aftertouch on AMP
+        params.extend(
+            [(1, 1), (2, 3), (3, 2)].map(|(source, switch)| (SOURCES + 4 * source + switch, 1.0)),
+        );
+        let mut atlante = module(&params, 44100.0);
+        for controller in [1, 4, 2] {
+            atlante.midi(Midi::Control {
+                channel: 0,
+                controller,
+                value: 100,
+            });
+        }
+        atlante.midi(Midi::ChannelPressure {
+            channel: 0,
+            pressure: 100,
+        });
+        atlante.midi(Midi::PitchBend {
+            channel: 0,
+            value: 12000,
+        });
+        for (key, samples) in [(84, 20000), (72, 12000), (79, 3000), (91, 600)] {
+            press(&mut atlante, key);
+            for _ in 0..samples {
+                atlante.chip_sample();
+            }
+        }
+        lift(&mut atlante, 84);
+        press(&mut atlante, 88);
+        for _ in 0..30 {
+            atlante.chip_sample();
+        }
+        atlante
+    }
+
+    #[test]
+    fn an_edit_sounds_at_once_or_from_the_next_key_on_bend_or_never_by_the_panel_table() {
+        // the operator level byte's controls
+        let mut later: Vec<usize> = (1..=OPERATORS)
+            .flat_map(|k| {
+                [
+                    OUTPUT_LEVEL,
+                    BREAKPOINT,
+                    LEFT_DEPTH,
+                    RIGHT_DEPTH,
+                    LEFT_CURVE,
+                    RIGHT_CURVE,
+                    KEY_VELOCITY,
+                ]
+                .map(|field| operator_param(k, field))
+            })
+            .collect();
+        later.extend([OSC_KEY_SYNC, LFO_KEY_SYNC, TRANSPOSE, BEND_RANGE, BEND_STEP]);
+        later.extend(
+            [PORTAMENTO_MODE]
+                .into_iter()
+                .chain(NAME..NAME + 10)
+                .chain(ON..PARAMS),
+        );
+        let samples = 4096;
+        let mut base = edit_rule_base();
+        let unchanged: Vec<_> = (0..samples).map(|_| base.chip_sample()).collect();
+        for (index, desc) in ATLANTE.params.iter().enumerate() {
+            let mut atlante = edit_rule_base();
+            let value = atlante.params[index];
+            // the end farther away: a stage's target crossed turns its direction
+            let other = if value - desc.min > desc.max - value {
+                desc.min
+            } else {
+                desc.max
+            };
+            atlante.set_param(index, other);
+            let y: Vec<_> = (0..samples).map(|_| atlante.chip_sample()).collect();
+            // no key on and no bend in the window
+            if later.contains(&index) {
+                assert!(y == unchanged, "{} waits", desc.id);
+            } else {
+                assert!(y != unchanged, "{} sounds at once", desc.id);
+            }
+        }
     }
 }

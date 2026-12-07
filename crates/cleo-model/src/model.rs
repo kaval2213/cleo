@@ -1846,9 +1846,19 @@ impl Model {
         self.record_static(Row::Track(uid), |bars, _| bars.patterns.fill(Some(pattern)));
     }
 
-    /// Sets the preset's values (an id the module lacks is ignored); not an undo step.
+    /// Sets the preset's values (an id the module lacks is ignored) and the module's load
+    /// (`ModuleState::preset_load`); not an undo step.
     pub fn select_preset(&mut self, uid: NodeId, id: PresetId) {
-        for (index, value) in self.song.track(uid).preset_values(id) {
+        let track = self.song.track(uid);
+        let mut values = track.preset_values(id);
+        if let Some(load) = track.module.preset_load() {
+            self.remote.send(Command::Edit {
+                node: uid,
+                edit: load.edit,
+            });
+            values.extend_from_slice(load.module_controls);
+        }
+        for (index, value) in values {
             self.set_param(uid, index, value);
         }
         self.song.track_mut(uid).preset = Some(id);
@@ -3563,6 +3573,25 @@ mod tests {
             track.presets[2].values["name-1"],
             f32::from(voices[1].0[145])
         );
+    }
+
+    #[test]
+    fn an_atlante_preset_s_load_turns_every_operator_on() {
+        let (mut model, uid, _) = atlante_model();
+        model.save_user_preset(uid, "Mine");
+        let params = model.song().track(uid).module.module_type().params;
+        let switches: Vec<usize> = (params.iter().enumerate())
+            .filter(|(_, desc)| desc.id.ends_with("-on"))
+            .map(|(index, _)| index)
+            .collect();
+        assert_eq!(switches.len(), 6);
+        for &index in &switches {
+            model.set_param(uid, index, 0.0);
+        }
+        model.select_preset(uid, PresetId::User(0));
+        let values = model.song().track(uid).module.params();
+        let on: Vec<f32> = switches.iter().map(|&index| values[index]).collect();
+        assert_eq!(on, [1.0; 6]);
     }
 
     #[test]
