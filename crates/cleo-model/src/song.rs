@@ -143,6 +143,7 @@ impl Track {
                     values: (preset.values.iter())
                         .map(|&(id, value)| (id.to_owned(), value))
                         .collect(),
+                    group: None,
                 }
             }
             PresetId::User(index) => self.presets[index].clone(),
@@ -155,6 +156,8 @@ impl Track {
 pub struct Preset {
     pub name: String,
     pub values: BTreeMap<String, f32>,
+    /// The preset chooser's submenu holding it (an imported bulk's file name), `None` for none.
+    pub group: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

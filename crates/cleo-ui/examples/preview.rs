@@ -10,6 +10,7 @@ use cleo_engine::{Engine, EngineSetup, StripId, TapPoint};
 use cleo_model::clipboard::Owner;
 use cleo_model::{FilePreferences, Info, Model, Song};
 use cleo_modules::ModuleState;
+use cleo_ui::file_dialog::FileKind;
 use cleo_ui::widgets::{self, Axis, Chooser, Layout, Lit, Param, Size};
 use cleo_ui::{App, Strings, UiState};
 use std::collections::BTreeSet;
@@ -91,7 +92,7 @@ impl eframe::App for Preview {
                 widgets::name_field(ui, model, strings, uid);
             });
             if let Some((uid, mode)) = preset_file {
-                self.app.preset_file(frame, uid, mode);
+                self.app.preset_file(frame, uid, FileKind::Preset, mode);
             }
         });
         self.app.ui(ui, frame);

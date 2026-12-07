@@ -28,6 +28,8 @@ pub enum FileKind {
     /// A song sample exported.
     SampleExport,
     Preset,
+    /// Atlante's voices.
+    SysEx,
     /// The song's picture.
     Picture,
 }
@@ -41,6 +43,7 @@ impl FileKind {
             Self::Export => &["wav", "aif", "mp3"],
             Self::SampleExport => &["wav"],
             Self::Preset => &["cleopreset"],
+            Self::SysEx => &["syx"],
             Self::Picture => &["png", "jpg", "jpeg", "gif"],
         }
     }
@@ -49,6 +52,7 @@ impl FileKind {
         match self {
             Self::Song => keys::FILES_SONG,
             Self::Preset => keys::FILES_PRESET,
+            Self::SysEx => keys::FILES_SYSEX,
             Self::Picture => keys::FILES_PICTURE,
             Self::Sample | Self::Export | Self::SampleExport => keys::FILES_AUDIO,
         }
@@ -58,7 +62,7 @@ impl FileKind {
     /// pictures.
     fn first_folder(self) -> Option<PathBuf> {
         match self {
-            Self::Song | Self::Preset => dirs::document_dir(),
+            Self::Song | Self::Preset | Self::SysEx => dirs::document_dir(),
             Self::Sample | Self::Export | Self::SampleExport => dirs::audio_dir(),
             Self::Picture => dirs::picture_dir(),
         }

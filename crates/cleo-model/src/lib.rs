@@ -106,6 +106,11 @@ pub enum Error {
     NoFreePattern {
         bar: u16,
     },
+    /// Atlante's import of a file without a voice it could read, with what it read differently.
+    NoVoice {
+        path: PathBuf,
+        warnings: Vec<cleo_modules::atlante_sysex::Warning>,
+    },
 }
 
 impl fmt::Display for Error {
@@ -148,6 +153,9 @@ impl fmt::Display for Error {
             Self::NoFreePattern { bar } => {
                 write!(f, "no free Beatrice pattern for the 4 bars from bar {bar}")
             }
+            Self::NoVoice { path, warnings } => {
+                write!(f, "{}: no voice read: {warnings:?}", path.display())
+            }
         }
     }
 }
@@ -166,7 +174,8 @@ impl std::error::Error for Error {
             | Self::NoNotes
             | Self::FifthVoice { .. }
             | Self::BelowC0 { .. }
-            | Self::NoFreePattern { .. } => None,
+            | Self::NoFreePattern { .. }
+            | Self::NoVoice { .. } => None,
         }
     }
 }

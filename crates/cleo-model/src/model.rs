@@ -14,6 +14,7 @@ use cleo_engine::{
     StripId, StripSettings, StripValues, Timeline,
 };
 use cleo_module::{Depth, Midi, SampleData, Samples, Setup};
+use cleo_modules::atlante_sysex::{self, Warning};
 use cleo_modules::{
     FortunaState, LineState, MemoriaEntry, MemoriaState, ModuleState, PATTERNS, Pattern,
     RUSCELLO_ROWS, RUSCELLO_STEPS, RuscelloCell, RuscelloState, ScratchEntry, TAKE_BLOCK, Takes,
@@ -1875,6 +1876,7 @@ impl Model {
         track.presets.push(Preset {
             name: name.to_owned(),
             values,
+            group: None,
         });
         track.preset = Some(PresetId::User(track.presets.len() - 1));
         self.edits += 1;
@@ -1910,10 +1912,50 @@ impl Model {
         let module = self.song.track(uid).module.module_type().id;
         let (name, values) = open_preset(path, module)?;
         let track = self.song.track_mut(uid);
-        track.presets.push(Preset { name, values });
+        track.presets.push(Preset {
+            name,
+            values,
+            group: None,
+        });
         let id = PresetId::User(track.presets.len() - 1);
         self.select_preset(uid, id);
         Ok(())
+    }
+
+    /// Atlante's import: each voice of the system exclusive file a user preset, a bulk's in a submenu named
+    /// by the file, the first selected; the import's warnings. A file with no voice adds none.
+    pub fn import_sysex(&mut self, uid: NodeId, path: &Path) -> Result<Vec<Warning>, Error> {
+        let bytes = std::fs::read(path).map_err(|source| Error::Read {
+            path: path.to_owned(),
+            source,
+        })?;
+        let import = atlante_sysex::read(&bytes);
+        if import.voices.is_empty() {
+            return Err(Error::NoVoice {
+                path: path.to_owned(),
+                warnings: import.warnings,
+            });
+        }
+        let file =
+            (path.file_stem()).map_or_else(String::new, |stem| stem.to_string_lossy().into());
+        let track = self.song.track_mut(uid);
+        let first = track.presets.len();
+        for (number, (voice, bulk)) in (1..).zip(&import.voices) {
+            let name = atlante_sysex::name(voice);
+            track.presets.push(Preset {
+                name: if name.is_empty() {
+                    format!("{file} {number}")
+                } else {
+                    name
+                },
+                values: (atlante_sysex::values(voice))
+                    .map(|(id, value)| (id.to_owned(), value))
+                    .collect(),
+                group: bulk.then(|| file.clone()),
+            });
+        }
+        self.select_preset(uid, PresetId::User(first));
+        Ok(import.warnings)
     }
 
     /// Save preset file: writes the selected preset, its extension added to a name without one.
@@ -3416,6 +3458,7 @@ mod tests {
         song.track_mut(uid).presets.push(crate::song::Preset {
             name: "Foreign".to_owned(),
             values: BTreeMap::from([("tune".to_owned(), 40.0)]),
+            group: None,
         });
         // Erminia's oversampler wants a device's rate
         let setup = EngineSetup {
@@ -3467,6 +3510,75 @@ mod tests {
         );
         assert_eq!(model.song().track(uid).presets, Vec::new());
         assert!(!model.modified());
+    }
+
+    /// An Atlante track and the 32 test voices' bulk.
+    fn atlante_model() -> (Model, NodeId, Vec<u8>) {
+        let mut song = Song::new(120);
+        song.add(ModuleState::new("atlante").unwrap(), "FM");
+        let uid = song.tracks.last().unwrap().uid;
+        let (model, _engine) = Model::new(song, setup());
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../cleo-modules/tests/data/atlante/sysex-bulk.syx",
+        );
+        (model, uid, std::fs::read(path).unwrap())
+    }
+
+    #[test]
+    fn a_bulk_imports_as_32_user_presets_in_its_file_s_submenu_the_first_selected() {
+        let dir = crate::writing::tests::TempDir::new();
+        let (mut model, uid, mut bulk) = atlante_model();
+        model.save_user_preset(uid, "Mine");
+        let at = bulk.len() - 2;
+        bulk[at] ^= 1;
+        let path = dir.0.join("rom1a.syx");
+        std::fs::write(&path, &bulk).unwrap();
+        let warnings = model.import_sysex(uid, &path).unwrap();
+        assert!(
+            matches!(warnings[..], [Warning::Checksum { .. }]),
+            "{warnings:?}"
+        );
+        let track = model.song().track(uid);
+        assert_eq!(track.presets.len(), 33);
+        assert_eq!(track.presets[1].name, "ALG 01  →¥");
+        assert!(
+            track.presets[1..]
+                .iter()
+                .all(|p| p.group.as_deref() == Some("rom1a"))
+        );
+        assert_eq!(track.preset, Some(PresetId::User(1)));
+        let algorithm = (track.module.module_type().params.iter())
+            .position(|desc| desc.id == "algorithm")
+            .unwrap();
+        assert_eq!(track.module.params()[algorithm], 0.0, "algorithm 1 loaded");
+        assert_eq!(track.presets[2].values["algorithm"], 1.0);
+        assert_eq!(track.presets[2].values.len(), 145);
+    }
+
+    #[test]
+    fn a_single_voice_goes_last_unnamed_by_the_file_and_its_number_a_refused_one_adds_none() {
+        let dir = crate::writing::tests::TempDir::new();
+        let (mut model, uid, bulk) = atlante_model();
+        let mut voice = atlante_sysex::read(&bulk).voices[0].0;
+        voice[145..].fill(b' ');
+        let check = voice.iter().fold(0u8, |sum, &byte| sum.wrapping_sub(byte)) & 0x7F;
+        let mut single = vec![0xF0, 0x43, 0x00, 0x00, 0x01, 0x1B];
+        single.extend(voice);
+        single.extend([check, 0xF7]);
+        let path = dir.0.join("blank.syx");
+        std::fs::write(&path, &single).unwrap();
+        assert_eq!(model.import_sysex(uid, &path).unwrap(), []);
+        let preset = &model.song().track(uid).presets[0];
+        assert_eq!((preset.name.as_str(), &preset.group), ("blank 1", &None));
+        std::fs::write(&path, &single[..100]).unwrap();
+        let error = model.import_sysex(uid, &path).unwrap_err();
+        assert!(
+            matches!(&error, Error::NoVoice { warnings, .. }
+                if matches!(warnings[..], [Warning::Truncated { voices: 0, .. }])),
+            "{error:?}",
+        );
+        assert_eq!(model.song().track(uid).presets.len(), 1);
     }
 
     #[test]

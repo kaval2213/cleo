@@ -45,30 +45,20 @@ pub fn preset_chooser(
     );
     let mut chosen = None;
     let menu = ui.menu_button(name, |ui| {
-        let mut start = 0;
-        while start < factory.len() {
-            let group = factory[start].group;
-            let end = start
-                + (factory[start..].iter())
-                    .take_while(|preset| preset.group == group)
-                    .count();
-            ui.menu_button(group, |ui| {
-                for (index, preset) in factory.iter().enumerate().take(end).skip(start) {
-                    if ui.button(preset.name).clicked() {
-                        chosen = Some(Item::Select(PresetId::Factory(index)));
-                    }
-                }
-            });
-            start = end;
-        }
+        let factory_items: Vec<_> = (factory.iter().enumerate())
+            .map(|(index, preset)| (Some(preset.group), preset.name, PresetId::Factory(index)))
+            .collect();
+        presets(ui, &factory_items, &mut chosen);
         if !factory.is_empty() {
             ui.separator();
         }
-        for (index, preset) in track.presets.iter().enumerate() {
-            if ui.button(&preset.name).clicked() {
-                chosen = Some(Item::Select(PresetId::User(index)));
-            }
-        }
+        let user_items: Vec<_> = (track.presets.iter().enumerate())
+            .map(|(index, preset)| {
+                let id = PresetId::User(index);
+                (preset.group.as_deref(), preset.name.as_str(), id)
+            })
+            .collect();
+        presets(ui, &user_items, &mut chosen);
         if !track.presets.is_empty() {
             ui.separator();
         }
@@ -118,6 +108,25 @@ pub fn preset_chooser(
         ask_name(ui, model, strings, uid, id, naming);
     }
     (menu.response, file)
+}
+
+/// The presets in their order, each run of neighbours with a group in a submenu named by it.
+fn presets(ui: &mut Ui, items: &[(Option<&str>, &str, PresetId)], chosen: &mut Option<Item>) {
+    for run in items.chunk_by(|a, b| a.0 == b.0) {
+        let mut buttons = |ui: &mut Ui| {
+            for &(_, name, id) in run {
+                if ui.button(name).clicked() {
+                    *chosen = Some(Item::Select(id));
+                }
+            }
+        };
+        match run[0].0 {
+            Some(group) => {
+                ui.menu_button(group, buttons);
+            }
+            None => buttons(ui),
+        }
+    }
 }
 
 /// The name dialog over a new or renamed user preset, kept in egui's data while it shows; a

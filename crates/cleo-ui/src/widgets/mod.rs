@@ -949,8 +949,17 @@ mod tests {
     }
 
     fn harness_showing(show: fn(&mut Ui, &mut Bench)) -> Harness<'static, Bench> {
+        harness_showing_with(|_| {}, show)
+    }
+
+    /// The Probe track changed before the model opens it.
+    fn harness_showing_with(
+        track_with: impl FnOnce(&mut cleo_model::Track),
+        show: fn(&mut Ui, &mut Bench),
+    ) -> Harness<'static, Bench> {
         let mut song = Song::new(120);
         song.add(ModuleState::new("probe").unwrap(), "Probe");
+        track_with(&mut song.tracks[0]);
         let setup = EngineSetup {
             fs: 48000.0,
             max_block: 256,
@@ -2035,6 +2044,42 @@ mod tests {
         assert_eq!(track.presets[0].name, "Mine");
         assert_eq!(track.preset, Some(cleo_model::PresetId::User(0)));
         assert!(harness.query_by_label("Mine").is_some());
+    }
+
+    #[test]
+    fn preset_menu_shows_a_group_of_user_presets_as_a_submenu() {
+        let preset = |name: &str, group: Option<&str>| cleo_model::Preset {
+            name: name.to_owned(),
+            values: std::collections::BTreeMap::new(),
+            group: group.map(str::to_owned),
+        };
+        let presets = vec![
+            preset("Mine", None),
+            preset("Bell", Some("bank")),
+            preset("Pad", Some("bank")),
+        ];
+        let mut harness = harness_showing_with(
+            |track| track.presets = presets,
+            |ui, bench| {
+                let uid = bench.uid();
+                preset_chooser(ui, &mut bench.model, &bench.strings, uid);
+            },
+        );
+        let uid = harness.state().uid();
+        harness.run();
+        harness.get_by_label("No preset").click();
+        harness.run();
+        assert!(harness.query_by_label("Mine").is_some());
+        assert!(
+            harness.query_by_label("Pad").is_none(),
+            "inside the submenu"
+        );
+        harness.get_by_label("bank").hover();
+        harness.run();
+        harness.get_by_label("Pad").click();
+        harness.run();
+        let track = harness.state().model.song().track(uid);
+        assert_eq!(track.preset, Some(cleo_model::PresetId::User(2)));
     }
 
     #[test]

@@ -117,6 +117,13 @@ impl App {
     pub fn new(ctx: &Context, model: Model, preferences: FilePreferences, state: UiState) -> Self {
         ctx.set_theme(state.theme);
         ctx.set_zoom_factor(state.zoom);
+        let mut fonts = egui::FontDefinitions::default();
+        // The proportional font lacks → and ←, which an imported Atlante voice's name shows; the
+        // monospace font has them.
+        (fonts.families.get_mut(&egui::FontFamily::Proportional))
+            .expect("egui's proportional family")
+            .push("Hack".to_owned());
+        ctx.set_fonts(fonts);
         let wake = ctx.clone();
         let saved = state.scopes.clone();
         let mut app = Self {
@@ -255,9 +262,10 @@ impl App {
         self.file_dialog = Some(dialog);
     }
 
-    /// The preset chooser's Save preset file or Load preset file for the track.
-    pub fn preset_file(&mut self, frame: &eframe::Frame, uid: NodeId, mode: Mode) {
-        let dialog = FileDialog::new(&self.strings, &self.state, frame, FileKind::Preset, mode);
+    /// The preset chooser's Save preset file or Load preset file, or Atlante's Import…, for the
+    /// track.
+    pub fn preset_file(&mut self, frame: &eframe::Frame, uid: NodeId, kind: FileKind, mode: Mode) {
+        let dialog = FileDialog::new(&self.strings, &self.state, frame, kind, mode);
         self.file_dialog = Some(dialog);
         self.preset_track = Some(uid);
     }
@@ -1025,6 +1033,18 @@ impl App {
                     self.notices.push(Notice::failure(&self.strings, &error));
                 }
             }
+            ((FileKind::SysEx, _), Some(path)) => {
+                let uid = self.preset_track.expect("an import dialog's track");
+                match self.model.import_sysex(uid, &path) {
+                    Ok(warnings) if warnings.is_empty() => {}
+                    Ok(warnings) => self.notices.push(Notice {
+                        kind: Kind::Warning,
+                        text: self.strings.get(keys::SYSEX_WARNINGS),
+                        reason: Some(dialogs::sysex_warnings(&self.strings, &warnings)),
+                    }),
+                    Err(error) => self.notices.push(Notice::failure(&self.strings, &error)),
+                }
+            }
             (_, _) => {}
         }
     }
@@ -1539,8 +1559,8 @@ impl eframe::App for App {
         side(ui, Panel::right("rack"), &mut state.rack, &label, |ui| {
             asked = rack::show(ui, model, strings, rack, selected, overviews);
         });
-        if let Some((uid, mode)) = asked.preset_file {
-            self.preset_file(frame, uid, mode);
+        if let Some((uid, kind, mode)) = asked.preset_file {
+            self.preset_file(frame, uid, kind, mode);
         }
         if let Some((module_type, index)) = asked.dropped {
             self.add_module(module_type, index);
@@ -2680,5 +2700,62 @@ pub(crate) mod tests {
         let notice = &harness.state().notices[0];
         assert_eq!(notice.kind, Kind::Information);
         assert_eq!(notice.text, "2 notes moved to the nearest sixteenth");
+    }
+
+    #[test]
+    fn atlante_s_import_of_a_bulk_adds_32_presets_and_one_warning_dialog_a_refused_voice_none() {
+        let dir = crate::browser::tests::TempDir::new();
+        let mut bulk = std::fs::read(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../cleo-modules/tests/data/atlante/sysex-bulk.syx",
+        ))
+        .unwrap();
+        let at = bulk.len() - 2;
+        bulk[at] ^= 1;
+        let path = dir.0.join("bank.syx");
+        std::fs::write(&path, &bulk).unwrap();
+        let mut engine = None;
+        let mut harness = harness_with(&mut engine, UiState::default(), |song| {
+            song.add(ModuleState::new("atlante").unwrap(), "FM");
+        });
+        harness.run();
+        let uid = harness.state().model.song().tracks[1].uid;
+        let import = "FM · Import voices from a SysEx file";
+        assert!(
+            harness.query_by_label(import).is_some(),
+            "Import… in the header"
+        );
+        let app = harness.state_mut();
+        app.preset_track = Some(uid);
+        app.file_chosen((FileKind::SysEx, Mode::Open), Some(path.clone()));
+        harness.run();
+        let notices = &harness.state().notices;
+        assert_eq!(notices.len(), 1, "{notices:?}");
+        assert_eq!(notices[0].kind, Kind::Warning);
+        let reason = notices[0].reason.as_deref().unwrap();
+        assert!(reason.starts_with("Message 1: checksum"), "{reason}");
+        let track = harness.state().model.song().track(uid);
+        assert_eq!(track.presets.len(), 32);
+        assert!(
+            track
+                .presets
+                .iter()
+                .all(|p| p.group.as_deref() == Some("bank"))
+        );
+        assert_eq!(track.preset, Some(cleo_model::PresetId::User(0)));
+        harness.get_by_label("OK").click();
+        harness.run();
+
+        std::fs::write(&path, &bulk[..100]).unwrap();
+        let app = harness.state_mut();
+        app.file_chosen((FileKind::SysEx, Mode::Open), Some(path));
+        let notices = &harness.state().notices;
+        assert_eq!(notices.len(), 1);
+        assert_eq!(notices[0].kind, Kind::Error, "{notices:?}");
+        assert_eq!(
+            harness.state().model.song().track(uid).presets.len(),
+            32,
+            "none added"
+        );
     }
 }

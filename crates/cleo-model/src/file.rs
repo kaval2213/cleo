@@ -182,6 +182,7 @@ struct TrackFile<S> {
 struct PresetFile {
     name: String,
     values: BTreeMap<String, f32>,
+    group: Option<String>,
 }
 
 /// `Song::add`'s track, of no module.
@@ -649,6 +650,7 @@ fn fill_track(track: &mut Track, file: &TrackFile<StateIn>) {
         .map(|preset| Preset {
             name: preset.name.clone(),
             values: preset.values.clone(),
+            group: preset.group.clone(),
         })
         .collect();
     let preset = |name: &str| preset_id(name, module.presets.len(), track.presets.len());
@@ -719,6 +721,7 @@ fn track_file(track: &Track) -> TrackFile<StateOut<'_>> {
             .map(|preset| PresetFile {
                 name: preset.name.clone(),
                 values: preset.values.clone(),
+                group: preset.group.clone(),
             })
             .collect(),
         preset: track.preset.map(preset_name),
@@ -1063,10 +1066,12 @@ pub(crate) mod tests {
             Preset {
                 name: "Soft \"pad\"".to_owned(),
                 values: BTreeMap::from([("level".to_owned(), 0.2)]),
+                group: None,
             },
             Preset {
                 name: "Full".to_owned(),
                 values: BTreeMap::from([("level".to_owned(), 1.0), ("shape".to_owned(), 1.0)]),
+                group: None,
             },
         ];
         track.preset = Some(PresetId::User(1));
@@ -1197,6 +1202,7 @@ pub(crate) mod tests {
         track.presets.push(Preset {
             name: "Low".to_owned(),
             values,
+            group: Some("bank".to_owned()),
         });
         track.preset = Some(PresetId::User(0));
         assert!(!track.linked());

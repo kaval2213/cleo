@@ -6,6 +6,7 @@ use crate::strings::Strings;
 use crate::theme;
 use crate::widgets;
 use cleo_model::Error;
+use cleo_modules::atlante_sysex::{self, Warning};
 use cleo_theory::romantext::{SkipReason, Skipped};
 use egui::os::OperatingSystem;
 use egui::{
@@ -367,7 +368,94 @@ fn failure(strings: &Strings, error: &Error) -> (String, Option<String>) {
             ),
             None,
         ),
+        Error::NoVoice {
+            path: file,
+            warnings,
+        } => (
+            text(keys::ERROR_NO_VOICE, &[path(file)]),
+            Some(sysex_warnings(strings, warnings)),
+        ),
     }
+}
+
+/// Atlante's import's warnings, a line each.
+pub(crate) fn sysex_warnings(strings: &Strings, warnings: &[Warning]) -> String {
+    let lines: Vec<String> = (warnings.iter())
+        .map(|warning| {
+            let (key, args): (_, Vec<(&str, FluentValue<'_>)>) = match warning {
+                Warning::BareData { bytes } => {
+                    (keys::SYSEX_BARE_DATA, vec![("bytes", bytes.into())])
+                }
+                Warning::Skipped { message } => {
+                    (keys::SYSEX_SKIPPED, vec![("message", message.into())])
+                }
+                Warning::TrailingBytes { message, bytes } => (
+                    keys::SYSEX_TRAILING_BYTES,
+                    vec![("message", message.into()), ("bytes", bytes.into())],
+                ),
+                Warning::Truncated {
+                    message,
+                    bytes,
+                    size,
+                    voices,
+                } => (
+                    keys::SYSEX_TRUNCATED,
+                    vec![
+                        ("message", message.into()),
+                        ("bytes", bytes.into()),
+                        ("size", size.into()),
+                        ("voices", voices.into()),
+                    ],
+                ),
+                Warning::NoChecksum { message } => {
+                    (keys::SYSEX_NO_CHECKSUM, vec![("message", message.into())])
+                }
+                Warning::Checksum {
+                    message,
+                    found,
+                    expected,
+                } => (
+                    keys::SYSEX_CHECKSUM,
+                    vec![
+                        ("message", message.into()),
+                        ("found", found.into()),
+                        ("expected", expected.into()),
+                    ],
+                ),
+                Warning::Clamped {
+                    message,
+                    voice,
+                    index,
+                    value,
+                    range,
+                } => {
+                    let parameter = atlante_sysex::control(*index).map_or_else(
+                        || {
+                            let character = index - atlante_sysex::CONTROLS + 1;
+                            strings
+                                .format(keys::SYSEX_NAME_CHARACTER, &[("index", character.into())])
+                        },
+                        |desc| strings.get(desc.name),
+                    );
+                    let set = (*value).clamp(*range.start(), *range.end());
+                    (
+                        keys::SYSEX_CLAMPED,
+                        vec![
+                            ("message", message.into()),
+                            ("voice", voice.into()),
+                            ("parameter", parameter.into()),
+                            ("value", value.into()),
+                            ("low", range.start().into()),
+                            ("high", range.end().into()),
+                            ("set", set.into()),
+                        ],
+                    )
+                }
+            };
+            strings.format(key, &args)
+        })
+        .collect();
+    lines.join("\n")
 }
 
 fn format_failure(strings: &Strings, error: &cleo_formats::Error) -> (String, Option<String>) {

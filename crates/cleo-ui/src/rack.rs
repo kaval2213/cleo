@@ -1,7 +1,7 @@
 //! The rack: every track's panel in the song's order, stacked and scrolled vertically.
 
 use crate::editors::overviews::Overviews;
-use crate::file_dialog::Mode;
+use crate::file_dialog::{FileKind, Mode};
 use crate::panels::{self, Panels};
 use crate::strings::Strings;
 use crate::theme;
@@ -27,7 +27,7 @@ pub(crate) struct Rack {
 /// What the window does for the rack.
 #[derive(Default)]
 pub(crate) struct Asked {
-    pub(crate) preset_file: Option<(NodeId, Mode)>,
+    pub(crate) preset_file: Option<(NodeId, FileKind, Mode)>,
     /// A module type dropped before the track at the index.
     pub(crate) dropped: Option<(&'static ModuleType, usize)>,
     /// The module whose current pattern a Shift+click asks for in the piano roll.
@@ -70,7 +70,9 @@ pub(crate) fn show(
                 let frame = Frame::group(ui.style()).stroke(stroke).show(ui, |ui| {
                     ui.set_width(ui.available_width());
                     let file = header(ui, model, strings, uid);
-                    asked.preset_file = asked.preset_file.or(file.map(|mode| (uid, mode)));
+                    asked.preset_file = asked
+                        .preset_file
+                        .or(file.map(|(kind, mode)| (uid, kind, mode)));
                     if panels::panel(ui, model, strings, &mut rack.panels, overviews, uid) {
                         asked.piano_roll = Some(uid);
                     }
@@ -116,13 +118,32 @@ pub(crate) fn show(
     asked
 }
 
-/// The name field, Astolfo's and Armida's Link, the module controls and the preset chooser; the
-/// file dialog's mode the chooser asks for.
-fn header(ui: &mut Ui, model: &mut Model, strings: &Strings, uid: NodeId) -> Option<Mode> {
+/// The name field, Astolfo's and Armida's Link, the module controls, Atlante's Import… and the
+/// preset chooser; the file dialog the chooser or Import… asks for.
+fn header(
+    ui: &mut Ui,
+    model: &mut Model,
+    strings: &Strings,
+    uid: NodeId,
+) -> Option<(FileKind, Mode)> {
     let layout = Layout::right_to_left(Align::Center);
     let size = vec2(ui.available_width(), HEADER);
     let shown = ui.allocate_ui_with_layout(size, layout, |ui| {
         let (_, file) = widgets::preset_chooser(ui, model, strings, uid);
+        let mut file = file.map(|mode| (FileKind::Preset, mode));
+        let track = model.song().track(uid);
+        if track.module.module_type().id == "atlante" {
+            let label = format!(
+                "{} · {}",
+                track.name,
+                strings.get(keys::PRESET_IMPORT_LABEL)
+            );
+            let button = ui.button(strings.get(keys::PRESET_IMPORT));
+            (ui.ctx()).accesskit_node_builder(button.id, |node| node.set_label(label.as_str()));
+            if button.on_hover_text(label).clicked() {
+                file = Some((FileKind::SysEx, Mode::Open));
+            }
+        }
         panels::module_controls(ui, model, strings, uid);
         let track = model.song().track(uid);
         if matches!(track.module.module_type().id, "astolfo" | "armida") {
