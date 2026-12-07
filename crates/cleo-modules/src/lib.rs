@@ -18,6 +18,7 @@ mod atlante;
 mod atlante_egs;
 mod atlante_mod;
 mod atlante_ops;
+mod atlante_voices;
 mod baiardo;
 mod brigliadoro;
 mod brunello;

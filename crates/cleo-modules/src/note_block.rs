@@ -443,7 +443,7 @@ impl VoicePolicy {
 
     /// Gives the voice at `index` the note: a voice fading to silence keeps its fade; a stolen
     /// voice's note fades out first, and the other notes of this instant wait with it.
-    fn take<N>(&mut self, slots: &mut [Slot<N>], index: usize, note: N, stolen: bool) {
+    pub(crate) fn take<N>(&mut self, slots: &mut [Slot<N>], index: usize, note: N, stolen: bool) {
         self.taken += 1;
         slots[index].taken = self.taken;
         if let Some(next) = (slots[index].next.as_mut()).filter(|next| next.note.is_none()) {

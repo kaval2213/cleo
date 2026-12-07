@@ -1,7 +1,7 @@
 //! Atlante: a 16-voice FM synthesizer whose voice is a bit-level model of an operator chip
 //! (`atlante_ops`): each voice's stream at the chip's 49096 Hz, the voices summed after their
 //! DACs, the output's two-pole low pass at 16 kHz, read at the device's rate; the control CPU's
-//! modulation (`atlante_mod`) on its timer.
+//! modulation (`atlante_mod`) and voice rules (`atlante_voices`) on its timer.
 
 use crate::atlante_egs::{Envelopes, HOLD, LevelByte, Registers, key_group};
 use crate::atlante_mod::{
@@ -10,6 +10,7 @@ use crate::atlante_mod::{
 use crate::atlante_ops::{
     DAC_FULL, FS_CHIP, OPERATORS, PITCH_EG_REST, ROMS, Tuning, Voice, dac, voice_word,
 };
+use crate::atlante_voices::{VOICES, Voices, porta_rate, transposed};
 use crate::note_block::{NotePattern, NotePlayer, Play, Slot, Turn, VoicePolicy};
 use crate::{PATTERNS, Pattern, State};
 use cleo_dsp::{Interpolator, Kernel, Response, Svf, fixed_point};
@@ -127,12 +128,27 @@ macro_rules! params {
             },
             integer("lfo-pms", "atlante-lfo-pms", 7, 3.0),
             ParamDesc {
+                unit: Some(Unit::Semitones),
+                shown: Some(|p| p - 24.0),
+                ..integer("transpose", "atlante-transpose", 48, 24.0)
+            },
+            ParamDesc {
                 unit: Some(Unit::Cents),
                 shown: Some(master_tune_cents),
                 ..integer("master-tune", "atlante-master-tune", 255, 128.0)
             },
+            ParamDesc {
+                steps: Steps::Labels(&["atlante-poly", "atlante-mono"]),
+                ..switch("poly-mono", "atlante-poly-mono", 0.0)
+            },
             integer("bend-range", "atlante-bend-range", 12, 2.0),
             integer("bend-step", "atlante-bend-step", 12, 0.0),
+            ParamDesc {
+                steps: Steps::Labels(&["atlante-retain-fingered", "atlante-follow-full-time"]),
+                ..switch("portamento-mode", "atlante-portamento-mode", 0.0)
+            },
+            switch("glissando", "atlante-glissando", 0.0),
+            integer("portamento-time", "atlante-portamento-time", 99, 0.0),
             integer("wheel-range", "atlante-wheel-range", 99, 99.0),
             switch("wheel-pitch", "atlante-wheel-pitch", 1.0),
             switch("wheel-amp", "atlante-wheel-amp", 0.0),
@@ -193,11 +209,16 @@ const LFO_AMD: usize = ALGORITHM + 6;
 const LFO_KEY_SYNC: usize = ALGORITHM + 7;
 const LFO_WAVE: usize = ALGORITHM + 8;
 const LFO_PMS: usize = ALGORITHM + 9;
-const MASTER_TUNE: usize = ALGORITHM + 10;
-const BEND_RANGE: usize = MASTER_TUNE + 1;
-const BEND_STEP: usize = MASTER_TUNE + 2;
+const TRANSPOSE: usize = ALGORITHM + 10;
+const MASTER_TUNE: usize = ALGORITHM + 11;
+const POLY_MONO: usize = MASTER_TUNE + 1;
+const BEND_RANGE: usize = MASTER_TUNE + 2;
+const BEND_STEP: usize = MASTER_TUNE + 3;
+const PORTAMENTO_MODE: usize = MASTER_TUNE + 4;
+const GLISSANDO: usize = MASTER_TUNE + 5;
+const PORTAMENTO_TIME: usize = MASTER_TUNE + 6;
 /// The wheel's, foot's, breath's and aftertouch's RANGE, PITCH, AMP and EG BIAS.
-const SOURCES: usize = MASTER_TUNE + 3;
+const SOURCES: usize = MASTER_TUNE + 7;
 const PARAMS: usize = SOURCES + 16;
 
 /// Operator `k`'s control `field`.
@@ -244,8 +265,12 @@ impl State for AtlanteState {
     fn module_controls(&self) -> &'static [&'static str] {
         &[
             "master-tune",
+            "poly-mono",
             "bend-range",
             "bend-step",
+            "portamento-mode",
+            "glissando",
+            "portamento-time",
             "wheel-range",
             "wheel-pitch",
             "wheel-amp",
@@ -291,11 +316,10 @@ impl State for AtlanteState {
     }
 }
 
-const VOICES: usize = 16;
 const LOWPASS_HZ: f64 = 16000.0;
 /// The low pass's states are written as 0 below this while no voice sounds.
 const SETTLED: f64 = 1.0 / 16_777_216.0;
-/// A voice's note: its key and velocity.
+/// A voice's note: its key (transposed) and velocity.
 #[derive(Clone, Copy, Debug)]
 struct Key {
     key: u8,
@@ -408,6 +432,7 @@ struct Atlante {
     player: NotePlayer,
     params: [f32; PARAMS],
     controls: Controls,
+    rules: Voices,
     policy: VoicePolicy,
     slots: [Slot<Key>; VOICES],
     voices: [Voice; VOICES],
@@ -437,6 +462,7 @@ impl Atlante {
             player: NotePlayer::new(),
             params: *state.params,
             controls: Controls::new(&state.params),
+            rules: Voices::default(),
             policy: VoicePolicy::new(FS_CHIP),
             slots: std::array::from_fn(|_| {
                 Slot::new(Key {
@@ -456,7 +482,18 @@ impl Atlante {
             position: 0,
             increment: fixed_point(ratio),
         };
-        atlante.words = [voice_word(69, PITCH_EG_REST, atlante.controls.tune); VOICES];
+        for index in [
+            POLY_MONO,
+            PORTAMENTO_MODE,
+            GLISSANDO,
+            PORTAMENTO_TIME,
+            TRANSPOSE,
+        ] {
+            atlante.set_rule(index);
+        }
+        let tune = atlante.controls.tune;
+        atlante.words =
+            std::array::from_fn(|v| voice_word(atlante.rules.word(v), PITCH_EG_REST, tune));
         atlante.retune();
         atlante
     }
@@ -483,7 +520,7 @@ impl Atlante {
             shares[v] = match self.policy.tick(slot) {
                 Turn::Start => {
                     pitch_eg.key_on(&c.pitch_eg);
-                    self.words[v] = voice_word(slot.note.key, pitch_eg.level, c.tune);
+                    self.words[v] = voice_word(self.rules.word(v), pitch_eg.level, c.tune);
                     c.set(voice, self.words[v], self.cpu.pitch);
                     voice.start(c.sync);
                     c.key_on(&mut self.envelopes[v], slot.note);
@@ -497,15 +534,15 @@ impl Atlante {
             }
         }
         if let Some(parity) = self.cpu.sample(&c.lfo, &c.sources) {
-            let voices = (self.slots.iter())
-                .zip(&mut self.voices)
-                .zip(&mut self.pitch_egs);
-            for (v, ((slot, voice), pitch_eg)) in voices.enumerate() {
+            self.rules.step(parity);
+            for (v, (voice, pitch_eg)) in
+                self.voices.iter_mut().zip(&mut self.pitch_egs).enumerate()
+            {
                 if parity == 0 {
                     pitch_eg.update(&c.pitch_eg);
                 }
                 if v / 8 == parity {
-                    self.words[v] = voice_word(slot.note.key, pitch_eg.level, c.tune);
+                    self.words[v] = voice_word(self.rules.word(v), pitch_eg.level, c.tune);
                 }
                 c.set(voice, self.words[v], self.cpu.pitch);
             }
@@ -566,11 +603,33 @@ impl Atlante {
     fn set_param(&mut self, index: usize, value: f32) {
         self.params[index] = value;
         self.controls = Controls::new(&self.params);
+        self.set_rule(index);
         self.retune();
     }
 
+    /// The voice rules' settings from the control at `index`, if it is one.
+    fn set_rule(&mut self, index: usize) {
+        let value = self.params[index].round() as i32;
+        match index {
+            POLY_MONO if (value == 1) != self.rules.mono => self.switch_mode(value == 1),
+            PORTAMENTO_MODE => self.rules.follow = value == 1,
+            GLISSANDO => self.rules.glissando = value == 1,
+            PORTAMENTO_TIME => self.rules.rate = porta_rate(value),
+            TRANSPOSE => self.rules.transpose = value,
+            _ => {}
+        }
+    }
+
+    /// POLY or MONO: every note released, the words reset.
+    fn switch_mode(&mut self, mono: bool) {
+        self.rules.reset(mono);
+        VoicePolicy::release_all(&mut self.slots);
+    }
+
     /// MIDI's pitch bend (its 7 most significant bits, through BEND RANGE and STEP as they are
-    /// now), the wheel, foot and breath controllers and channel aftertouch.
+    /// now), the wheel, foot and breath controllers, channel aftertouch, PORTAMENTO TIME (CC 5),
+    /// the sustain pedal (64), the portamento switch (65), all notes off (123), MONO (126) and
+    /// POLY (127).
     fn midi(&mut self, midi: Midi) {
         let c = &self.controls;
         let cpu = &mut self.cpu;
@@ -580,15 +639,21 @@ impl Atlante {
             }
             Midi::Control {
                 controller, value, ..
-            } => {
-                let source = match controller {
-                    1 => 0,
-                    4 => 1,
-                    2 => 2,
-                    _ => return,
-                };
-                cpu.inputs[source] = 2 * i32::from(value);
-            }
+            } => match controller {
+                1 => cpu.inputs[0] = 2 * i32::from(value),
+                4 => cpu.inputs[1] = 2 * i32::from(value),
+                2 => cpu.inputs[2] = 2 * i32::from(value),
+                5 => self.rules.rate = porta_rate(200 * i32::from(value) / 256),
+                64 => {
+                    let slots = &mut self.slots;
+                    self.rules
+                        .sustain_pedal(value >= 64, &mut |v| release(slots, v));
+                }
+                65 => self.rules.pedals.portamento = value >= 64,
+                123 => self.end_all(),
+                126 | 127 => self.switch_mode(controller == 126),
+                _ => {}
+            },
             Midi::ChannelPressure { pressure, .. } => cpu.inputs[3] = 2 * i32::from(pressure),
             _ => {}
         }
@@ -596,15 +661,29 @@ impl Atlante {
 
     fn end_all(&mut self) {
         self.player.end_all(&mut |_| {});
+        self.rules.release_all();
         VoicePolicy::release_all(&mut self.slots);
     }
 }
 
-/// A pattern's or a MIDI note on the voices.
-fn play(policy: &mut VoicePolicy, slots: &mut [Slot<Key>], play: Play) {
+/// Keys off voice `v`.
+fn release(slots: &mut [Slot<Key>], v: usize) {
+    VoicePolicy::release(&mut slots[v..=v], |_| true);
+}
+
+/// A pattern's or a MIDI note through the voice rules onto the voices; a stolen voice's note
+/// fades out over 1 ms first.
+// shortcut: a timer tick inside a stolen voice's 1 ms fade gives the fading note the new note's
+// word already; hold its word until the new note starts if that jump is ever heard.
+fn play(rules: &mut Voices, policy: &mut VoicePolicy, slots: &mut [Slot<Key>], play: Play) {
     match play {
-        Play::On { key, velocity, .. } => policy.note_on(slots, Key { key, velocity }),
-        Play::Off { key } => VoicePolicy::release(slots, |note| note.key == key),
+        Play::On { key, velocity, .. } => {
+            if let Some((v, stolen)) = rules.note_on(key) {
+                let key = transposed(key, rules.transpose);
+                policy.take(slots, v, Key { key, velocity }, stolen);
+            }
+        }
+        Play::Off { key } => rules.note_off(key, &mut |v| release(slots, v)),
     }
 }
 
@@ -618,11 +697,12 @@ impl Module for Atlante {
             let Self {
                 player,
                 patterns,
+                rules,
                 policy,
                 slots,
                 ..
             } = self;
-            let mut on_voices = |kind: Play| play(policy, slots, kind);
+            let mut on_voices = |kind: Play| play(rules, policy, slots, kind);
             match event.kind {
                 EventKind::Midi(Midi::NoteOn { key, velocity, .. }) => on_voices(Play::On {
                     key,
@@ -667,6 +747,7 @@ impl Module for Atlante {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::atlante_ops::key_word;
     use crate::test_events::{BLOCK, atlante_vectors, note, note_off, process};
     use cleo_dsp::test_util::{RATES, alias_db, period_frequency, silent_from};
 
@@ -690,12 +771,36 @@ mod tests {
         process(&mut module(params, fs), len, BLOCK, &events)
     }
 
+    /// A note on at velocity 100, between chip samples.
+    fn press(atlante: &mut Atlante, key: u8) {
+        let on = Play::On {
+            key,
+            velocity: 100,
+            cutoff: 64,
+            balance: 64,
+        };
+        play(
+            &mut atlante.rules,
+            &mut atlante.policy,
+            &mut atlante.slots,
+            on,
+        );
+    }
+
+    fn lift(atlante: &mut Atlante, key: u8) {
+        let off = Play::Off { key };
+        play(
+            &mut atlante.rules,
+            &mut atlante.policy,
+            &mut atlante.slots,
+            off,
+        );
+    }
+
     /// The chip's stream (through the low pass) with `key` held from the start.
     fn chip(params: &[(usize, f32)], key: u8, samples: usize) -> Vec<f32> {
         let mut atlante = module(params, 44100.0);
-        atlante
-            .policy
-            .note_on(&mut atlante.slots, Key { key, velocity: 100 });
+        press(&mut atlante, key);
         (0..samples).map(|_| atlante.chip_sample()).collect()
     }
 
@@ -750,14 +855,10 @@ mod tests {
         for (sync, alike) in [(1.0, true), (0.0, false)] {
             let mut atlante = module(&[(OSC_KEY_SYNC, sync)], 44100.0);
             let mut take = || {
-                let a4 = Key {
-                    key: 69,
-                    velocity: 100,
-                };
-                atlante.policy.note_on(&mut atlante.slots, a4);
+                press(&mut atlante, 69);
                 // 2048 samples a take: the envelopes' tick patterns at the same phase
                 let y: Vec<f32> = (0..1024).map(|_| atlante.chip_sample()).collect();
-                VoicePolicy::release_all(&mut atlante.slots);
+                lift(&mut atlante, 69);
                 for _ in 0..1024 {
                     atlante.chip_sample();
                 }
@@ -876,11 +977,7 @@ mod tests {
         let messages: Vec<Vec<i32>> = (0..count).map(|_| line()).collect();
         let params: Vec<(usize, f32)> = params.into_iter().map(|(i, v)| (i, v as f32)).collect();
         let mut atlante = module(&params, 44100.0);
-        let note = Key {
-            key: key as u8,
-            velocity: 100,
-        };
-        atlante.policy.note_on(&mut atlante.slots, note);
+        press(&mut atlante, key as u8);
         let mut messages = messages.iter().peekable();
         let mut sample = 0;
         for run in lines {
@@ -890,7 +987,7 @@ mod tests {
                     atlante.midi(Midi::decode(&bytes).unwrap());
                 }
                 if sample == off {
-                    VoicePolicy::release_all(&mut atlante.slots);
+                    lift(&mut atlante, key as u8);
                 }
                 atlante.chip_sample();
                 let (word, pitch) = (atlante.words[0], atlante.cpu.pitch);
@@ -946,19 +1043,27 @@ mod tests {
         let params = [(PITCH_EG_R1, 99.0), (PITCH_EG_L1, 99.0)];
         let mut atlante = module(&params, 44100.0);
         for key in 60..69 {
-            let note = Key { key, velocity: 100 };
-            atlante.policy.note_on(&mut atlante.slots, note);
+            press(&mut atlante, key);
         }
         let tune = atlante.controls.tune;
-        let stepped = voice_word(68, PITCH_EG_REST + 255, tune);
+        let stepped = voice_word(key_word(68), PITCH_EG_REST + 255, tune);
         // the first tick falls on the first sample: every pitch EG steps, voices 0–7 written
         atlante.chip_sample();
-        assert_eq!(atlante.words[0], voice_word(60, PITCH_EG_REST + 255, tune));
-        assert_eq!(atlante.words[8], voice_word(68, PITCH_EG_REST, tune));
+        assert_eq!(
+            atlante.words[0],
+            voice_word(key_word(60), PITCH_EG_REST + 255, tune)
+        );
+        assert_eq!(
+            atlante.words[8],
+            voice_word(key_word(68), PITCH_EG_REST, tune)
+        );
         for _ in 1..128 {
             atlante.chip_sample();
         }
-        assert_eq!(atlante.words[8], voice_word(68, PITCH_EG_REST, tune));
+        assert_eq!(
+            atlante.words[8],
+            voice_word(key_word(68), PITCH_EG_REST, tune)
+        );
         atlante.chip_sample();
         assert_eq!(atlante.words[8], stepped, "the second tick, 128 samples on");
     }
@@ -976,5 +1081,75 @@ mod tests {
         let y = held(&params, &keys, 1.0, 44100.0);
         let peak = y.iter().fold(0.0_f32, |peak, x| peak.max(x.abs()));
         assert!(peak.is_finite() && (peak < 15.85), "peak {peak}");
+    }
+
+    fn control(controller: u8, value: u8) -> EventKind {
+        EventKind::Midi(Midi::Control {
+            channel: 0,
+            controller,
+            value,
+        })
+    }
+
+    #[test]
+    fn the_sustain_pedal_holds_a_released_note_until_it_goes_up() {
+        let fs = 48000.0;
+        let len = fs as usize;
+        let events = [
+            (0, control(64, 127)),
+            (0, note(60, 100)),
+            (len / 4, note_off(60)),
+            (len / 2, control(64, 0)),
+        ];
+        let y = process(&mut module(&[], fs), len, BLOCK, &events);
+        let end = silent_from(&y).expect("silent at the end");
+        assert!(
+            (len / 2..len / 2 + (0.01 * fs) as usize).contains(&end),
+            "silent from {end}"
+        );
+    }
+
+    #[test]
+    fn mono_by_cc_126_releases_every_held_note() {
+        let fs = 48000.0;
+        let len = fs as usize;
+        let mut events: Vec<_> = [60, 64, 67].map(|key| (0, note(key, 100))).to_vec();
+        events.push((len / 2, control(126, 0)));
+        let y = process(&mut module(&[], fs), len, BLOCK, &events);
+        let end = silent_from(&y).expect("silent at the end");
+        assert!(
+            (len / 2..len / 2 + (0.01 * fs) as usize).contains(&end),
+            "silent from {end}"
+        );
+    }
+
+    #[test]
+    fn transpose_moves_the_key_and_the_note_off_matches_the_note_played() {
+        let fs = 48000.0;
+        let len = fs as usize;
+        let events = [(0, note(69, 100)), (len / 2, note_off(69))];
+        let y = process(&mut module(&[(TRANSPOSE, 36.0)], fs), len, BLOCK, &events);
+        let hz = period_frequency(&y[len / 8..len / 2], fs).unwrap();
+        assert!((hz - 880.246).abs() < 0.05, "{hz} Hz");
+        assert!(silent_from(&y).unwrap() < len / 2 + (0.01 * fs) as usize);
+    }
+
+    #[test]
+    fn portamento_glides_from_the_last_note_to_the_new_one() {
+        let fs = 48000.0;
+        let len = fs as usize;
+        let at = |ms: usize| ms * len / 1000;
+        let events = [
+            (0, note(57, 100)),
+            (at(100), note_off(57)),
+            (at(200), note(81, 100)),
+        ];
+        let params = [(PORTAMENTO_TIME, 40.0)];
+        let y = process(&mut module(&params, fs), len, BLOCK, &events);
+        // +24 semitones at TIME 40 take 232 ms
+        let gliding = period_frequency(&y[at(220)..at(260)], fs).unwrap();
+        assert!(gliding < 800.0, "{gliding} Hz while gliding");
+        let landed = period_frequency(&y[at(600)..], fs).unwrap();
+        assert!((landed - 880.246).abs() < 0.05, "{landed} Hz");
     }
 }

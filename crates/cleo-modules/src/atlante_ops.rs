@@ -169,10 +169,10 @@ pub(crate) fn key_word(key: u8) -> i32 {
     (code << 8) | (low << 6) | (low << 4) | (low << 2)
 }
 
-/// The voice's word: the key's with the pitch envelope's level, `tune` MASTER TUNE's (0x100 its
-/// middle).
-pub(crate) fn voice_word(key: u8, pitch_eg: i32, tune: i32) -> i32 {
-    (key_word(key) + pitch_eg - KEY_OFFSET).max(0) + tune
+/// The voice's word: the key's word (the portamento's or glissando's) with the pitch envelope's
+/// level, `tune` MASTER TUNE's (0x100 its middle).
+pub(crate) fn voice_word(key_word: i32, pitch_eg: i32, tune: i32) -> i32 {
+    (key_word + pitch_eg - KEY_OFFSET).max(0) + tune
 }
 
 /// An operator's frequency settings, as stored.
@@ -307,7 +307,7 @@ mod tests {
     }
 
     fn at_rest(key: u8) -> i32 {
-        voice_word(key, PITCH_EG_REST, 0x100)
+        voice_word(key_word(key), PITCH_EG_REST, 0x100)
     }
 
     /// The die's rows of 32 for each output bit but `skip`: 256 groups as 8 rows of 32, the row
