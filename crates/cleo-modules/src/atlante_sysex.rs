@@ -235,14 +235,30 @@ fn unpack(packed: &[u8; PACKED_BYTES]) -> Voice {
 /// dropped.
 pub fn name(voice: &Voice) -> String {
     let shown: String = (voice[CONTROLS..].iter())
-        .map(|&byte| match byte {
-            0x5C => '¥',
-            0x7E => '→',
-            0x7F => '←',
-            byte => char::from(byte),
-        })
+        .map(|&byte| lcd_char(byte))
         .collect();
     shown.trim_end_matches(' ').to_owned()
+}
+
+/// The LCD's character for a name's byte, 32–127.
+pub fn lcd_char(byte: u8) -> char {
+    match byte {
+        0x5C => '¥',
+        0x7E => '→',
+        0x7F => '←',
+        byte => char::from(byte),
+    }
+}
+
+/// The name's byte showing `c` on the LCD, a space for a character it lacks.
+pub fn lcd_byte(c: char) -> u8 {
+    match c {
+        '¥' => 0x5C,
+        '→' => 0x7E,
+        '←' => 0x7F,
+        ' '..='}' if (c != '\\') && (c != '~') => c as u8,
+        _ => b' ',
+    }
 }
 
 /// The voice's controls and its name's characters as a preset's values by parameter id.
@@ -515,6 +531,8 @@ mod tests {
         let mut voice = voices()[0];
         voice[NAME..].copy_from_slice(b"E.PIANO\x7f  ");
         assert_eq!(name(&voice), "E.PIANO←");
+        let typed: Vec<u8> = "Ünï¥→\\~←".chars().map(lcd_byte).collect();
+        assert_eq!(typed, b" n \x5C\x7E  \x7F");
     }
 
     #[test]

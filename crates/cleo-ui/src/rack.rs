@@ -118,8 +118,8 @@ pub(crate) fn show(
     asked
 }
 
-/// The name field, Astolfo's and Armida's Link, the module controls, Atlante's Import… and the
-/// preset chooser; the file dialog the chooser or Import… asks for.
+/// The name field, Astolfo's and Armida's Link, the module controls (Atlante's NAME, POLY MONO
+/// and TRANSPOSE: the others are on its page), Atlante's Import… and the preset chooser; the file dialog the chooser or Import… asks for.
 fn header(
     ui: &mut Ui,
     model: &mut Model,
@@ -144,7 +144,11 @@ fn header(
                 file = Some((FileKind::SysEx, Mode::Open));
             }
         }
-        panels::module_controls(ui, model, strings, uid);
+        if model.song().track(uid).module.module_type().id == "atlante" {
+            panels::atlante_header(ui, model, strings, uid);
+        } else {
+            panels::module_controls(ui, model, strings, uid);
+        }
         let track = model.song().track(uid);
         if matches!(track.module.module_type().id, "astolfo" | "armida") {
             let linked = track.linked();

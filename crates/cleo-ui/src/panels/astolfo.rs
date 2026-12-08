@@ -1,7 +1,9 @@
 //! Astolfo's panel in two rows: Pattern and Notes on top; Wave, Osc 1, Osc 2, Mix, Filter, the
 //! envelopes, LFO 1 and LFO 2 below, the bottom row folding by a button at its left.
 
-use super::{Panels, ROLL_HEIGHT, group, indicator, knob, named, param, pattern_group, slider};
+use super::{
+    Panels, ROLL_HEIGHT, foldable, group, indicator, knob, named, param, pattern_group, slider,
+};
 use crate::editors::note_roll;
 use crate::keys;
 use crate::strings::Strings;
@@ -32,23 +34,8 @@ pub(super) fn panel(
                 })
             })
             .inner;
-        ui.horizontal_top(|ui| {
-            let folded = panels.folded.contains(&uid);
-            let text = strings.get(if folded {
-                keys::PANEL_UNFOLD
-            } else {
-                keys::PANEL_FOLD
-            });
-            if ui.button(text).clicked() {
-                if folded {
-                    panels.folded.remove(&uid);
-                } else {
-                    panels.folded.insert(uid);
-                }
-            }
-            if !folded {
-                bottom_row(ui, model, strings, uid);
-            }
+        foldable(ui, strings, panels, uid, |ui| {
+            bottom_row(ui, model, strings, uid);
         });
         piano_roll
     })

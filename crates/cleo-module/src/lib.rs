@@ -115,6 +115,8 @@ pub enum Unit {
     Bars,
     /// A panel position 0–1 on a machine's scale, shown 0.0–10.0.
     Position,
+    /// A MIDI key, named in Yamaha's octaves (key 60 C3).
+    Key,
 }
 
 #[derive(Debug)]

@@ -33,14 +33,14 @@ pub use preset_chooser::preset_chooser;
 pub use scope::{Channels, Scope, ScopeSettings, ScopeState, Trigger, View};
 pub use selector::selector;
 pub use slider::{WIDTH as SLIDER_WIDTH, bend, slider};
-pub use stepper::stepper;
+pub use stepper::{field, stepper};
 pub(crate) use strip::desc_of;
 pub use switch::{momentary, switch, switch_lit};
 pub use xy_pad::xy_pad;
 
 use crate::shortcuts::Repeat;
 use crate::strings::Strings;
-use crate::{keys, theme};
+use crate::{dialogs, keys, theme};
 use cleo_engine::{Control, NodeId, StripId};
 use cleo_model::Model;
 use cleo_module::{ModuleType, ParamDesc, Steps, Unit};
@@ -745,6 +745,7 @@ pub(crate) fn value_text(strings: &Strings, desc: &ParamDesc, value: f32) -> Str
         Some(Unit::Bars) => strings.format(keys::VALUE_BARS, &[("count", value.round().into())]),
         Some(Unit::Position) if bipolar(desc) => signed(10.0 * value, 1),
         Some(Unit::Position) => format!("{:.1}", 10.0 * value),
+        Some(Unit::Key) => key_name(value.round() as i32),
         None if matches!(desc.steps, Steps::Count(128)) => desc.to_midi(value).to_string(),
         None if matches!(desc.steps, Steps::Count(2)) => strings.get(if value >= 0.5 {
             keys::SWITCH_ON
@@ -833,8 +834,31 @@ pub(crate) fn parse_number(text: &str, unit: Option<Unit>) -> Option<f64> {
         Some(Unit::Bars) if text == "off" => return Some(0.0),
         Some(Unit::Bars) => &[("bars", 1.0), ("bar", 1.0)],
         Some(Unit::Position) => return number_of(&text, &[]).map(|position| position / 10.0),
+        Some(Unit::Key) => return parse_key(&text).or_else(|| number_of(&text, &[])),
     };
     number_of(&text, symbols)
+}
+
+/// A key in Yamaha's octaves, key 60 C3 and 21 A−1.
+fn key_name(key: i32) -> String {
+    let pitch = dialogs::pitch_name(key.rem_euclid(12) as u8);
+    let octave = key.div_euclid(12) - 2;
+    if octave < 0 {
+        format!("{pitch}−{}", -octave)
+    } else {
+        format!("{pitch}{octave}")
+    }
+}
+
+/// A lower-case key name in Yamaha's octaves (`c3`, `c#3`, `a-1`), its key.
+fn parse_key(text: &str) -> Option<f64> {
+    const PITCHES: [&str; 12] = [
+        "c", "c#", "d", "d#", "e", "f", "f#", "g", "g#", "a", "a#", "b",
+    ];
+    let (pitch, octave) = (PITCHES.iter().zip(0..12).rev())
+        .find_map(|(name, pitch)| Some((pitch, text.strip_prefix(name)?)))?;
+    let octave: i32 = octave.trim().parse().ok()?;
+    Some(f64::from(12 * (octave + 2) + pitch))
 }
 
 /// A lower-case number with any of `symbols` after it, each its scale, and `k` for thousands.
@@ -1255,6 +1279,16 @@ mod tests {
         }
         let position = desc(0.0, 1.0, Steps::Continuous, Some(Unit::Position));
         assert_eq!(parse_value(&position, &strings, "5,0"), Some(0.5));
+        let key = desc(0.0, 127.0, Steps::Count(128), Some(Unit::Key));
+        for (typed, value) in [
+            ("C3", 60.0),
+            ("c#3", 61.0),
+            ("A−1", 21.0),
+            ("a-2", 9.0),
+            ("64", 64.0),
+        ] {
+            assert_eq!(parse_value(&key, &strings, typed), Some(value), "{typed:?}");
+        }
         let bars = desc(0.0, 16.0, Steps::Count(17), Some(Unit::Bars));
         for (typed, value) in [("Off", 0.0), ("4 bars", 4.0), ("1 bar", 1.0), ("8", 8.0)] {
             assert_eq!(

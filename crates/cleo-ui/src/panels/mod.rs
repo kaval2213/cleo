@@ -4,6 +4,7 @@
 mod angelica;
 mod armida;
 mod astolfo;
+mod atlante;
 mod baiardo;
 mod brigliadoro;
 mod brunello;
@@ -75,6 +76,7 @@ pub(crate) struct Panels {
 
 /// The module's panel by its type's id, a type without one drawing nothing; whether a
 /// Shift+click asks for the module's current pattern in the piano roll.
+pub(crate) use atlante::header as atlante_header;
 pub(crate) use circuit::module_controls;
 
 pub(crate) fn panel(
@@ -106,6 +108,7 @@ pub(crate) fn panel(
             "fortuna" => &fortuna::panel,
             "erminia" => &erminia::panel,
             "brunello" => &brunello::panel,
+            "atlante" => &atlante::panel,
             _ => return false,
         };
     // Its own scope, so that the editors' ids differ between two modules' panels.
@@ -135,6 +138,34 @@ fn group<R>(ui: &mut Ui, title: &str, content: impl FnOnce(&mut Ui) -> R) -> R {
             .inner
     })
     .inner
+}
+
+/// The bottom row after its fold button, drawn unless folded.
+fn foldable(
+    ui: &mut Ui,
+    strings: &Strings,
+    panels: &mut Panels,
+    uid: NodeId,
+    bottom: impl FnOnce(&mut Ui),
+) {
+    ui.horizontal_top(|ui| {
+        let folded = panels.folded.contains(&uid);
+        let text = strings.get(if folded {
+            keys::PANEL_UNFOLD
+        } else {
+            keys::PANEL_FOLD
+        });
+        if ui.button(text).clicked() {
+            if folded {
+                panels.folded.remove(&uid);
+            } else {
+                panels.folded.insert(uid);
+            }
+        }
+        if !folded {
+            bottom(ui);
+        }
+    });
 }
 
 /// An instrument's first group: the 64 layout of the pattern chooser.
@@ -330,9 +361,18 @@ mod tests {
     use std::collections::HashSet;
 
     /// The types whose panel is drawn: not the test modules.
-    // shortcut: Atlante's panel is a later step; drop its id here with it.
     fn with_panels() -> impl Iterator<Item = &'static &'static ModuleType> {
-        (MODULE_TYPES.iter()).filter(|t| (!t.id.starts_with("probe")) && (t.id != "atlante"))
+        (MODULE_TYPES.iter()).filter(|t| !t.id.starts_with("probe"))
+    }
+
+    /// Whether the parameter's control is in the rack header: the module controls, but
+    /// Atlante's own two there and none of its others, which are on its page.
+    fn in_header(module_type: &ModuleType, desc: &ParamDesc) -> bool {
+        if module_type.id == "atlante" {
+            return matches!(desc.id, "transpose" | "poly-mono");
+        }
+        let module = ModuleState::new(module_type.id).unwrap();
+        module.module_controls().contains(&desc.id)
     }
 
     /// Whether the panel shows the parameter at first: not Memoria's punch, nor Armida's preset
@@ -352,6 +392,10 @@ mod tests {
         if module_type.id == "memoria" {
             // The punch is drawn in the take view, not as controls.
             return !desc.id.starts_with("punch");
+        }
+        if module_type.id == "atlante" {
+            // The name is one text field.
+            return !desc.id.starts_with("name-");
         }
         let hidden_pages = super::armida::PAGES[1..].iter().flat_map(|(_, ids)| ids);
         (module_type.id != "armida")
@@ -425,7 +469,7 @@ mod tests {
         let labels: Vec<String> = (found.iter())
             .map(|node| node.accesskit_node().label().unwrap())
             .collect();
-        if module.module_controls().contains(&desc.id) {
+        if in_header(module_type, desc) {
             let header = format!("{} · {control}", module_type.id);
             assert_eq!(
                 labels,

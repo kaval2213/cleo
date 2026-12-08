@@ -47,6 +47,7 @@ pub use angelica::{
 pub use armida::{ArmidaChord, ArmidaPattern, ArmidaState, ChordMode};
 pub use astolfo::AstolfoState;
 pub use atlante::AtlanteState;
+pub use atlante_ops::shown_frequency as atlante_frequency;
 pub use baiardo::{BaiardoKit, BaiardoState};
 pub use brigliadoro::{BrigliadoroKit, BrigliadoroState};
 pub use brunello::BrunelloState;

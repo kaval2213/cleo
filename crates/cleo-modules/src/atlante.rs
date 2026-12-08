@@ -89,7 +89,7 @@ macro_rules! params {
                 op!($k, "l2", 99, 99.0),
                 op!($k, "l3", 99, 99.0),
                 op!($k, "l4", 99, 0.0),
-                op!($k, "breakpoint", 99, 0.0),
+                ParamDesc { unit: Some(Unit::Key), shown: Some(|p| p + 21.0), ..op!($k, "breakpoint", 99, 0.0) },
                 op!($k, "left-depth", 99, 0.0),
                 op!($k, "right-depth", 99, 0.0),
                 ParamDesc { steps: CURVES, ..op!($k, "left-curve", 3, 0.0) },
@@ -138,8 +138,8 @@ macro_rules! params {
             },
             integer("lfo-pms", "atlante-lfo-pms", 7, 3.0),
             ParamDesc {
-                unit: Some(Unit::Semitones),
-                shown: Some(|p| p - 24.0),
+                unit: Some(Unit::Key),
+                shown: Some(|p| p + 36.0),
                 ..integer("transpose", "atlante-transpose", 48, 24.0)
             },
             name_character("name-1", "atlante-name-1", b'I'),

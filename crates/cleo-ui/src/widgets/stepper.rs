@@ -1,5 +1,6 @@
 //! A stepper: the value text in a monospaced box between a − and a + button. A button press
-//! steps once; held, it repeats as a held arrow does.
+//! steps once; held, it repeats as a held arrow does. A field: the box alone, a vertical drag,
+//! the wheel, the arrows and Enter value setting it.
 
 use super::{Axis, Param, Rules, value_text};
 use crate::shortcuts::Repeat;
@@ -69,8 +70,41 @@ pub fn stepper(ui: &mut Ui, model: &mut Model, strings: &Strings, param: Param<'
     rules.finish(ui, model, response)
 }
 
+pub fn field(ui: &mut Ui, model: &mut Model, strings: &Strings, param: Param<'_>) -> Response {
+    let mut rules = Rules::new(ui, model, strings, param);
+    let desc = rules.desc;
+    let font = TextStyle::Monospace.resolve(ui.style());
+    let colour = ui.visuals().text_color();
+    let digits = "0".repeat(widest(strings, desc));
+    let text_width = (ui.painter())
+        .layout_no_wrap(digits, font.clone(), colour)
+        .size()
+        .x;
+    let size = vec2(
+        text_width + 2.0 * ui.spacing().button_padding.x,
+        ui.spacing().interact_size.y,
+    );
+    let (_, rect) = ui.allocate_space(size);
+    let response = ui.interact(rect, rules.id, Sense::click_and_drag());
+    rules.operate(ui, model, &response, Some(Axis::Vertical));
+    if ui.is_rect_visible(rect) {
+        let painter = ui.painter();
+        painter.rect_filled(rect, 2.0, ui.visuals().extreme_bg_color);
+        let text = value_text(strings, desc, rules.value);
+        painter.text(rect.center(), Align2::CENTER_CENTER, text, font, colour);
+        focus_ring(ui, &response);
+    }
+    rules.finish(ui, model, response)
+}
+
+fn focus_ring(ui: &Ui, response: &Response) {
+    if response.has_focus() {
+        let focus = ui.visuals().selection.stroke;
+        (ui.painter()).rect_stroke(response.rect, 2.0, focus, StrokeKind::Outside);
+    }
+}
+
 fn draw(ui: &Ui, response: &Response, [minus, plus]: [Rect; 2], text: &str, font: FontId) {
-    let rect = response.rect;
     let colour = ui.visuals().text_color();
     let painter = ui.painter();
     let hover = response.hover_pos();
@@ -93,10 +127,7 @@ fn draw(ui: &Ui, response: &Response, [minus, plus]: [Rect; 2], text: &str, font
     let field = Rect::from_min_max(minus.right_top(), plus.left_bottom());
     painter.rect_filled(field, 0.0, ui.visuals().extreme_bg_color);
     painter.text(field.center(), Align2::CENTER_CENTER, text, font, colour);
-    if response.has_focus() {
-        let focus = ui.visuals().selection.stroke;
-        painter.rect_stroke(rect, 2.0, focus, StrokeKind::Outside);
-    }
+    focus_ring(ui, response);
 }
 
 /// The longest value text, in characters.

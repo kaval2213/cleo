@@ -213,6 +213,17 @@ impl Tuning {
     }
 }
 
+/// The operator page's frequency: RATIO's multiple of the key's, `c (1 + f / 100)` with `c` 0.5
+/// at COARSE 0, or FIXED's Hz, `10^(c mod 4) · 2^(136 f / 4096)`.
+pub fn shown_frequency(fixed: bool, coarse: u8, fine: u8) -> f64 {
+    if fixed {
+        let fine = f64::from(FIXED_FINE * i32::from(fine)) / 4096.0;
+        return 10f64.powi(i32::from(coarse % 4)) * fine.exp2();
+    }
+    let ratio = if coarse == 0 { 0.5 } else { f64::from(coarse) };
+    ratio * (1.0 + f64::from(fine) / 100.0)
+}
+
 /// One voice of the chip: six phases and the M, F and F′ registers.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Voice {
@@ -422,6 +433,28 @@ mod tests {
         assert_eq!(a4, 10443);
         assert!((frequency(a4) - 440.123).abs() < 0.0005);
         assert!((frequency(ratio(1).f(at_rest(60), 0)) - 261.639).abs() < 0.0005);
+    }
+
+    #[test]
+    fn the_shown_frequency_is_the_word_s_within_a_step() {
+        let tuning = |fixed, coarse: u8, fine: u8| Tuning {
+            fixed,
+            coarse: i32::from(coarse),
+            fine: i32::from(fine),
+            detune: 7,
+        };
+        for (fixed, coarse, fine) in [
+            (false, 0, 0),
+            (false, 1, 50),
+            (false, 31, 99),
+            (true, 3, 99),
+        ] {
+            let octaves =
+                f64::from(tuning(fixed, coarse, fine).word() - tuning(fixed, 1, 0).word());
+            let shown = shown_frequency(fixed, coarse, fine) / shown_frequency(fixed, 1, 0);
+            let off = (shown.log2() - octaves / 4096.0).abs();
+            assert!(off < 2.0 / 4096.0, "{fixed} {coarse} {fine}: {off} octaves");
+        }
     }
 
     #[test]
