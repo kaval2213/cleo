@@ -2,9 +2,12 @@
 //! with their triangle, shark tooth or reverse saw, saw and three rectangles; a passive mixer with
 //! white or pink noise onto the filter's input pair, whose `tanh` is the overload; the transistor
 //! ladder with its buffer and EMPHASIS's loop; two contour generators on 10 µF; a VCA linear in the
-//! loudness contour; the keyboard's lowest key with single trigger and its RC glide. The parts are the R. A. Moog drawings': the oscillator board 100-90,
-//! the waveform switching 1448, the keyboard circuit 1436, the contour generator 1437, the random
-//! signal generator 1431, the VCF and audio mixer 1446 and the dual VCA 1445.
+//! loudness contour; the keyboard's lowest key with single trigger and its RC glide; the
+//! modulation mix of oscillator 3 and noise through the MODULATION wheel into the oscillators and
+//! the filter, and the PITCH wheel. The parts are the R. A. Moog drawings': the oscillator board
+//! 100-90, the waveform switching 1448, the keyboard circuit 1436, the contour generator 1437, the
+//! random signal generator 1431, the VCF and audio mixer 1446, the dual VCA 1445, the modulation
+//! mix amplifier 1444 and the left-hand controller 1443.
 
 use crate::circuit::{LowestKey, Oversampled, VT_25C, high_pass, taper_a};
 use crate::rabicano::{Analog, Section};
@@ -165,6 +168,9 @@ pub(crate) static GRADASSO: ModuleType = ModuleType {
         position("contour-amount", "gradasso-contour-amount", 0.0),
         button("keyboard-1", "gradasso-keyboard-1", 0.0),
         button("keyboard-2", "gradasso-keyboard-2", 0.0),
+        position("mod-mix", "gradasso-mod-mix", 0.0),
+        button("osc-mod", "gradasso-osc-mod", 0.0),
+        button("filter-mod", "gradasso-filter-mod", 0.0),
     ],
     indicators: &[],
     uses_patterns: true,
@@ -197,7 +203,10 @@ const EMPHASIS: usize = 28;
 const CONTOUR_AMOUNT: usize = 29;
 const KEYBOARD_1: usize = 30;
 const KEYBOARD_2: usize = 31;
-const PARAMS: usize = 32;
+const MOD_MIX: usize = 32;
+const OSC_MOD: usize = 33;
+const FILTER_MOD: usize = 34;
+const PARAMS: usize = 35;
 
 /// Each oscillator's RANGE and WAVEFORM.
 const RANGES: [usize; 3] = [OSC1_RANGE, OSC2_RANGE, OSC3_RANGE];
@@ -379,28 +388,52 @@ const LADDER_ITERATIONS: usize = 40;
 /// Newton stops after a step under this, in units of `2 V_T`.
 const LADDER_TOLERANCE: f64 = 1e-10;
 
+// The modulation mix (1444): oscillator 3 through R023 and the noise through R024 onto MOD MIX's
+// ends, its wiper grounded; each end through R1502 or R1501 into a discrete amplifier's summing
+// node, R1503 back; its output Q1503 only sources, R1507 to −10 V its only pull-down.
+const R_MOD_MIX: f64 = 25e3;
+const R_MOD_IN: f64 = 24e3;
+const R_MOD_SUM: f64 = 43e3;
+const R1503: f64 = 91e3;
+const R1507: f64 = 10e3;
+/// Q1503 saturated against +10 V.
+const MOD_SATURATION_V: f64 = 9.8;
+// The MODULATION wheel (1443): the output through R1508 onto R1402, a 50k audio pot wired as a
+// rheostat from its wiper to ground.
+const R1508: f64 = 1e3;
+const R1402: f64 = 50e3;
+/// The wheel's travel on R1402's A taper, solved for its "~1.2K when fully FWD".
+const WHEEL_TRAVEL: f64 = 0.160_760_080_230_683_7;
+/// The summers' MOD inputs, R32 and its kin: 1 V an octave.
+const R_OSC_MOD: f64 = 51.1e3;
+/// The PITCH wheel's ends: "as much as half an octave up or down".
+const BEND_SEMITONES: f64 = 6.0;
+/// The red output (1431): the pink's emitter through R914 onto C908, the "100 Hz lowpass filter".
+const RED_TAU_S: f64 = 10e3 * 0.15e-6;
+
 fn key_cv(key: u8) -> f64 {
     (f64::from(key) - KEY_LOW) / 12.0
 }
 
-/// `cv` volts over the bottom F at RANGE `range` and `octaves` more, held at 20 kHz.
-fn oscillator_hz(cv: f64, range: usize, octaves: f64) -> f64 {
-    let octaves = cv + (KEY_LOW - 69.0) / 12.0 + RANGE_OCTAVES[range] + octaves;
+/// The core's frequency at `octaves` over A4, held at 20 kHz.
+fn hz(octaves: f64) -> f64 {
     (A4_HZ * octaves.exp2()).min(F_MAX_HZ)
 }
 
-/// The three oscillators' frequencies on the glided CV `cv`.
-fn pitches(params: &[f32; PARAMS], cv: f64) -> [f64; 3] {
+/// The three summers' octaves over A4 on the glided CV `cv`, before the bend and the modulation.
+fn octaves(params: &[f32; PARAMS], cv: f64) -> [f64; 3] {
     let knob = |index: usize, span: f64| span * (2.0 * f64::from(params[index]) - 1.0);
-    let range = |index: usize| params[RANGES[index]] as usize;
+    let summed = |cv: f64, oscillator: usize, knob: f64| {
+        cv + (KEY_LOW - 69.0) / 12.0 + RANGE_OCTAVES[params[RANGES[oscillator]] as usize] + knob
+    };
     let three = if params[OSC3_KEYBOARD] >= 0.5 {
-        oscillator_hz(cv, range(2), knob(OSC3_FREQUENCY, FREQUENCY_OCTAVES))
+        summed(cv, 2, knob(OSC3_FREQUENCY, FREQUENCY_OCTAVES))
     } else {
-        oscillator_hz(0.0, range(2), knob(OSC3_FREQUENCY, FREE_OCTAVES))
+        summed(0.0, 2, knob(OSC3_FREQUENCY, FREE_OCTAVES))
     };
     [
-        oscillator_hz(cv, range(0), 0.0),
-        oscillator_hz(cv, range(1), knob(OSC2_FREQUENCY, FREQUENCY_OCTAVES)),
+        summed(cv, 0, 0.0),
+        summed(cv, 1, knob(OSC2_FREQUENCY, FREQUENCY_OCTAVES)),
         three,
     ]
 }
@@ -423,6 +456,16 @@ fn wave(out: Cem3340Out, position: usize, reverse: bool) -> f64 {
         SAW => saw,
         _ => RECTANGLE_V * f64::from(out.pulse),
     }
+}
+
+/// Oscillator 3's naive wave at the core's `phase`, as `wave` takes it from the core.
+fn naive_wave(phase: f64, position: usize) -> f64 {
+    let out = Cem3340Out {
+        saw: (CORE_SAW_V * phase) as f32,
+        triangle: (CORE_TRIANGLE_V * (1.0 - 2.0 * (phase - 0.5).abs())) as f32,
+        pulse: f32::from(u8::from(phase >= 1.0 - width(position))),
+    };
+    wave(out, position, true)
 }
 
 /// The audio node's volts per source volt for each closed branch, by each wiper's Thevenin onto
@@ -467,25 +510,17 @@ fn power_gain((b, a): Analog, hz: f64, fs: f64) -> f64 {
     (at(b) / at(a)).powi(2)
 }
 
-/// The rms over `BAND_HZ` of unit-variance white noise at `fs` through `analog` by the bilinear
-/// transform.
-fn band_rms(analog: Analog, fs: f64) -> f64 {
+/// The rms over `BAND_HZ` of unit-variance white noise at `fs` through a filter of the power
+/// gain `power` at each frequency.
+fn band_rms(power: impl Fn(f64) -> f64, fs: f64) -> f64 {
     const POINTS: usize = 4000;
     let [low, high] = BAND_HZ;
     let power = (0..POINTS)
-        .map(|k| {
-            power_gain(
-                analog,
-                low + (high - low) * k as f64 / (POINTS - 1) as f64,
-                fs,
-            )
-        })
+        .map(|k| power(low + (high - low) * k as f64 / (POINTS - 1) as f64))
         .sum::<f64>()
         / POINTS as f64;
     (power * (high - low) / (fs / 2.0)).sqrt()
 }
-
-const WHITE: Analog = ([0.0, 0.0, 1.0], [0.0, 0.0, 1.0]);
 
 /// The "−3 dB/octave filter": R907 into the two shunt branches.
 const fn pink_network() -> Analog {
@@ -500,31 +535,43 @@ const fn pink_network() -> Analog {
     )
 }
 
-/// Q901's noise, white and pink from the one source, each 0.489 V rms over `BAND_HZ`.
+/// Q901's noise, white and pink from the one source, each 0.489 V rms over `BAND_HZ`, and red,
+/// the pink through C908's pole.
 struct NoiseSource {
     uniform: Noise,
     white_gain: f64,
     pink_gain: f64,
     pink: Section,
+    /// C908's pole by the bilinear transform, `y = b (x + x₁) − a y₁`: `[b, a]`.
+    red_factors: [f64; 2],
+    /// The pink's and the red's last volts.
+    red_last: (f64, f64),
 }
 
 impl NoiseSource {
     fn new(fs: f64) -> Self {
+        let k = 2.0 * fs * RED_TAU_S;
         Self {
             uniform: Noise::new(NOISE_SEED),
-            white_gain: NOISE_RMS_V / band_rms(WHITE, fs),
-            pink_gain: NOISE_RMS_V / band_rms(pink_network(), fs),
+            white_gain: NOISE_RMS_V / band_rms(|_| 1.0, fs),
+            pink_gain: NOISE_RMS_V / band_rms(|hz| power_gain(pink_network(), hz, fs), fs),
             pink: Section::new(pink_network(), 1.0 / fs),
+            red_factors: [1.0 / (1.0 + k), (1.0 - k) / (1.0 + k)],
+            red_last: (0.0, 0.0),
         }
     }
 
-    /// White and pink, in volts.
-    fn tick(&mut self) -> (f64, f64) {
+    /// White, pink and red, in volts.
+    fn tick(&mut self) -> (f64, f64, f64) {
         // shortcut: four uniforms' sum stands for a Gaussian (Q901's spectrum and spread are not
         // drawn), exact on every platform without a logarithm; upgrade if a test needs its tails.
         let sum: f64 = (self.uniform.by_ref().take(4)).map(f64::from).sum();
         let x = sum * 0.75f64.sqrt();
-        (self.white_gain * x, self.pink_gain * self.pink.tick(x))
+        let pink = self.pink_gain * self.pink.tick(x);
+        let ([b, a], (last_pink, last_red)) = (self.red_factors, self.red_last);
+        let red = b * (pink + last_pink) - a * last_red;
+        self.red_last = (pink, red);
+        (self.white_gain * x, pink, red)
     }
 }
 
@@ -606,6 +653,53 @@ impl Contour {
             self.v -= self.v * rates.release[usize::from(!decay_on)];
         }
         self.v
+    }
+}
+
+/// R1402 from its wiper to ground at the wheel's `wheel`, 0–1.
+fn wheel_ohms(wheel: f64) -> f64 {
+    R1402 * taper_a(WHEEL_TRAVEL * wheel)
+}
+
+/// The modulation from the amplifier to the destinations: MOD MIX's gains, the bus's share at the
+/// wheel's rheostat loaded by the destinations switched on, and the output's upward limit, R1507's
+/// current into that load.
+struct ModBus {
+    /// Volts out a volt of oscillator 3 and of the noise, the amplifier's inversion undone (the
+    /// owner's "upward glissandi" from 100-90's rising saw).
+    gains: [f64; 2],
+    share: f64,
+    limit_v: f64,
+}
+
+impl ModBus {
+    /// At the MODULATION wheel's `wheel`, 0–1.
+    fn new(params: &[f32; PARAMS], wheel: f64) -> Self {
+        let leg = |ohms: f64| {
+            let parallel = ohms * R_MOD_SUM / (ohms + R_MOD_SUM);
+            R1503 / R_MOD_SUM * parallel / (R_MOD_IN + parallel)
+        };
+        let p = f64::from(params[MOD_MIX]);
+        let on = |index: usize| params[index] >= 0.5;
+        // shortcut: R52 taken to ground (the control node stands within ±0.2 V) and the class A
+        // limit hard (its knee is a few tens of millivolts); upgrade if a take shows either.
+        let g_destinations = if on(OSC_MOD) { 3.0 / R_OSC_MOD } else { 0.0 }
+            + if on(FILTER_MOD) { 1.0 / R52 } else { 0.0 };
+        let wheel_ohms = wheel_ohms(wheel);
+        let loaded_ohms = wheel_ohms / (1.0 + wheel_ohms * g_destinations);
+        let load_ohms = 1.0 / (1.0 / (R1508 + loaded_ohms) + 1.0 / R1503);
+        Self {
+            gains: [leg(R_MOD_MIX * (1.0 - p)), leg(R_MOD_MIX * p)],
+            share: loaded_ohms / (R1508 + loaded_ohms),
+            limit_v: 10.0 * load_ohms / (load_ohms + R1507),
+        }
+    }
+
+    /// The volts at the destinations for oscillator 3's `osc3_v` and the noise's `noise_v`;
+    /// exactly 0 with the wheel at 0.
+    fn volts(&self, osc3_v: f64, noise_v: f64) -> f64 {
+        let out_v = self.gains[0] * osc3_v + self.gains[1] * noise_v;
+        out_v.clamp(-MOD_SATURATION_V, self.limit_v) * self.share
     }
 }
 
@@ -787,6 +881,10 @@ struct Gradasso {
     /// CC 64 and CC 65: the DECAY and GLIDE foot switches.
     decay_pedal: bool,
     glide_pedal: bool,
+    /// The MODULATION wheel 0–1 (CC 1) and the PITCH wheel's octaves (pitch bend).
+    wheel: f64,
+    bend_octaves: f64,
+    mod_bus: ModBus,
     /// C102's volts.
     cv: f64,
     oscillators: [Cem3340; 3],
@@ -823,6 +921,9 @@ impl Gradasso {
             keys: LowestKey::default(),
             decay_pedal: false,
             glide_pedal: false,
+            wheel: 0.0,
+            bend_octaves: 0.0,
+            mod_bus: ModBus::new(&params, 0.0),
             cv: key_cv(START_KEY),
             oscillators: [Cem3340::new(), Cem3340::new(), Cem3340::new()],
             noise: NoiseSource::new(fs),
@@ -846,6 +947,12 @@ impl Gradasso {
         self.filter_rates = ContourRates::new(params, FILTER_ATTACK, filter_sustain_v, fs);
         self.loudness_rates = ContourRates::new(params, LOUDNESS_ATTACK, loudness_sustain_v, fs);
         self.glide_factors = Self::glide_factors(params, fs);
+        self.mod_bus = ModBus::new(params, self.wheel);
+    }
+
+    fn set_wheel(&mut self, wheel: f64) {
+        self.wheel = wheel;
+        self.mod_bus = ModBus::new(&self.params, wheel);
     }
 
     /// A step's note: it triggers the contours only with the gate down, and a linked step holds
@@ -885,10 +992,19 @@ impl Gradasso {
                 }
             }
             Midi::Control {
+                controller: 1,
+                value,
+                ..
+            } => self.set_wheel(f64::from(value) / 127.0),
+            Midi::Control {
                 controller: 64,
                 value,
                 ..
             } => self.decay_pedal = value >= 64,
+            Midi::PitchBend { value, .. } => {
+                let bend = ((f64::from(value) - 8192.0) / 8192.0).clamp(-1.0, 1.0);
+                self.bend_octaves = BEND_SEMITONES / 12.0 * bend;
+            }
             Midi::Control {
                 controller: 65,
                 value,
@@ -900,9 +1016,14 @@ impl Gradasso {
 
     /// The buffer's volts times the VCA's gain, full scale at the buffer's swing.
     fn sample(&mut self) -> f32 {
-        let (node, filter_v, gain) = self.voice();
+        let (node, filter_v, modulation_v, gain) = self.voice();
         // the CV at `fs`, held over the circuit's instants
-        let corner_hz = corner_hz(cutoff_octaves(&self.params, self.cv, filter_v, None));
+        let corner_hz = corner_hz(cutoff_octaves(
+            &self.params,
+            self.cv,
+            filter_v,
+            modulation_v,
+        ));
         let (ladder, feedback) = (&mut self.ladder, &self.feedback);
         let buffer_v = (self.oversampled).tick([node], |[v]| ladder.tick(v, corner_hz, feedback));
         if gain < FLOOR {
@@ -913,8 +1034,8 @@ impl Gradasso {
     }
 
     /// The voice before the input pair: the audio node after C605 in volts, the filter contour in
-    /// volts and the VCA's gain.
-    fn voice(&mut self) -> (f64, f64, f64) {
+    /// volts, the modulation's volts while FILTER MODULATION is on and the VCA's gain.
+    fn voice(&mut self) -> (f64, f64, Option<f64>, f64) {
         match &mut self.gate {
             Gate::Step(Some(0)) => self.gate = Gate::Down,
             Gate::Step(Some(left)) => *left -= 1,
@@ -929,22 +1050,54 @@ impl Gradasso {
             let factor = self.glide_factors[usize::from(!glides)];
             self.cv += (key_cv(self.key) - self.cv) * factor;
         }
-        let hz = pitches(params, self.cv);
+        let (white, pink, red) = self.noise.tick();
+        // the NOISE switch's second pole: the modulation takes pink with white audio, red with pink
+        let (audio_noise, mod_noise) = if params[NOISE] >= 0.5 {
+            (pink, red)
+        } else {
+            (white, pink)
+        };
+        let osc_mod = params[OSC_MOD] >= 0.5;
+        let octaves = octaves(params, self.cv).map(|octaves| octaves + self.bend_octaves);
+        // oscillator 3 first: its own modulation from the phase the last sample left, the loop's
+        // wave naive (shortcut: aliased self-FM at the range's top; upgrade if a take shows it)
+        let positions = WAVEFORMS.map(|index| params[index] as usize);
+        let own_v = if osc_mod {
+            let own = naive_wave(self.oscillators[2].phase(), positions[2]);
+            self.mod_bus.volts(own, mod_noise)
+        } else {
+            0.0
+        };
+        let three = (self.oscillators[2]).tick(
+            &self.table,
+            hz(octaves[2] + own_v) / self.fs,
+            width(positions[2]),
+            None,
+        );
+        let three_v = wave(three, positions[2], true);
+        let modulation_v = self.mod_bus.volts(three_v, mod_noise);
+        let oscillator_v = if osc_mod { modulation_v } else { 0.0 };
         let mut node = 0.0;
-        for (source, oscillator) in self.oscillators.iter_mut().enumerate() {
-            let position = params[WAVEFORMS[source]] as usize;
-            let out = oscillator.tick(&self.table, hz[source] / self.fs, width(position), None);
-            node += self.mixer.gains[source] * wave(out, position, source == 2);
+        for source in 0..2 {
+            let increment = hz(octaves[source] + oscillator_v) / self.fs;
+            let out = self.oscillators[source].tick(
+                &self.table,
+                increment,
+                width(positions[source]),
+                None,
+            );
+            node += self.mixer.gains[source] * wave(out, positions[source], false);
         }
-        let (white, pink) = self.noise.tick();
-        node += self.mixer.gains[3] * if params[NOISE] >= 0.5 { pink } else { white };
+        node += self.mixer.gains[2] * three_v;
+        node += self.mixer.gains[3] * audio_noise;
         let node = high_pass(&mut self.c605, self.mixer.pole, node);
         let decay_on = (params[DECAY] >= 0.5) || self.decay_pedal;
         let filter_v = (self.filter_contour).tick(&self.filter_rates, gate, trigger, decay_on);
         let loudness_v =
             (self.loudness_contour).tick(&self.loudness_rates, gate, trigger, decay_on);
         let gain = (loudness_v / self.loudness_rates.peak_v).max(0.0);
-        (node, filter_v, gain)
+        let filter_modulation_v = (params[FILTER_MOD] >= 0.5).then_some(modulation_v);
+        (node, filter_v, filter_modulation_v, gain)
     }
 }
 
@@ -1014,6 +1167,11 @@ mod tests {
             state.params[index] = value;
         }
         Gradasso::new(&state, fs)
+    }
+
+    /// The three oscillators' frequencies on the glided CV `cv`, unbent and unmodulated.
+    fn pitches(params: &[f32; PARAMS], cv: f64) -> [f64; 3] {
+        octaves(params, cv).map(hz)
     }
 
     fn key_hz(key: u8) -> f64 {
@@ -1153,7 +1311,10 @@ mod tests {
         let waves: Vec<(usize, bool)> = waves.collect();
         for fs in RATES {
             for (range, key) in [(1, 41), (3, 60), (3, 69), (5, 72), (5, 84)] {
-                let hz = oscillator_hz(key_cv(key), range, 0.0);
+                let hz = pitches(
+                    &module(&[(OSC1_RANGE, range as f32)], fs).params,
+                    key_cv(key),
+                )[0];
                 // alias_db parts harmonics 32 bins apart
                 let len = (40.0 * fs / hz).log2().ceil().exp2().max(65536.0) as usize;
                 for &(position, reverse) in &waves {
@@ -1309,8 +1470,10 @@ mod tests {
     fn white_and_pink_noise_stand_at_0_489_v_rms_and_pink_falls_3_2_db_an_octave() {
         for fs in RATES {
             let mut noise = NoiseSource::new(fs);
-            let (white, pink): (Vec<f64>, Vec<f64>) =
-                (0..(8.0 * fs) as usize).map(|_| noise.tick()).unzip();
+            let (white, pink): (Vec<f64>, Vec<f64>) = (0..(8.0 * fs) as usize)
+                .map(|_| noise.tick())
+                .map(|(w, p, _)| (w, p))
+                .unzip();
             for (name, signal) in [("white", &white), ("pink", &pink)] {
                 let got = spectrum_band_rms(signal, fs);
                 assert!((got / 0.489 - 1.0).abs() < 0.02, "{fs} Hz {name}: {got}");
@@ -1923,7 +2086,10 @@ mod tests {
                     len,
                     BLOCK,
                     &[
+                        (0, EventKind::Midi(cc(1, 127))),
+                        (0, bend(16383)),
                         (0, note(0, 100)),
+                        (len / 8, bend(0)),
                         (len / 4, note(127, 100)),
                         (len / 2, note_off(0)),
                         (3 * len / 4, note_off(127)),
@@ -1935,6 +2101,229 @@ mod tests {
                     "{fs} Hz, {params:?}: {peak}"
                 );
             }
+        }
+    }
+
+    fn bend(value: u16) -> EventKind {
+        EventKind::Midi(Midi::PitchBend { channel: 0, value })
+    }
+
+    fn mod_bus(pairs: &[(usize, f32)], wheel: f64) -> ModBus {
+        ModBus::new(&module(pairs, 48000.0).params, wheel)
+    }
+
+    #[test]
+    fn mod_mix_trades_oscillator_3_for_the_noise() {
+        let expected = [
+            0.840_413_742_149_981_5,
+            0.745_657_161_586_365_2,
+            0.608_451_457_608_986_4,
+            0.392_038_600_723_763_6,
+            0.0,
+        ];
+        for (k, p) in [0.0, 0.25, 0.5, 0.75, 1.0].into_iter().enumerate() {
+            let [osc3, noise] = mod_bus(&[(MOD_MIX, p)], 1.0).gains;
+            for (name, got, want) in [
+                ("osc 3", osc3, expected[k]),
+                ("noise", noise, expected[4 - k]),
+            ] {
+                assert!((got - want).abs() <= 1e-3 * want, "{p} {name}: {got}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_wheel_shares_the_bus_through_its_rheostat_and_the_output_limits_the_rise() {
+        let osc_mod = [(OSC_MOD, 1.0)];
+        let both = [(OSC_MOD, 1.0), (FILTER_MOD, 1.0)];
+        for (wheel, ohms, share, limit_v) in [
+            (0.25, 240.453, 0.191_662, 1.086_444),
+            (0.5, 516.882, 0.334_070, 1.281_612),
+            (0.75, 834.668, 0.443_107, 1.484_224),
+            (1.0, 1200.0, 0.528_530, 1.692_646),
+        ] {
+            let within = |got: f64, want: f64, share: f64| (got / want - 1.0).abs() < share;
+            assert!(
+                within(wheel_ohms(wheel), ohms, 0.005),
+                "{wheel}: {}",
+                wheel_ohms(wheel)
+            );
+            let got = mod_bus(&osc_mod, wheel).share;
+            assert!(within(got, share, 0.005), "{wheel}: {got}");
+            let got = mod_bus(&both, wheel).limit_v;
+            assert!(within(got, limit_v, 0.01), "{wheel}: {got}");
+        }
+        let still = mod_bus(&both, 0.0);
+        assert_eq!(still.share, 0.0);
+        assert_eq!(still.volts(RECTANGLE_V, -1.0).abs(), 0.0);
+    }
+
+    #[test]
+    fn a_full_wheel_trills_the_rectangle_up_10_9_semitones_and_sweeps_the_triangle() {
+        let semitones = |v: f64| 12.0 * mod_bus(&[(OSC_MOD, 1.0)], 1.0).volts(v, 0.0);
+        let rectangle = semitones(RECTANGLE_V);
+        assert!((rectangle - 10.889).abs() < 0.05, "{rectangle}");
+        for sign in [-1.0, 1.0] {
+            let triangle = semitones(sign * WAVE_PP / 2.0);
+            assert!((triangle - sign * 9.061).abs() < 0.05, "{triangle}");
+        }
+        let both = [(OSC_MOD, 1.0), (FILTER_MOD, 1.0), (CUTOFF, 0.5)];
+        let bus = mod_bus(&both, 1.0);
+        let params = module(&both, 48000.0).params;
+        for sign in [-1.0, 1.0] {
+            let v = bus.volts(sign * WAVE_PP / 2.0, 0.0);
+            let octaves = cutoff_octaves(&params, 0.0, 0.0, Some(v))
+                - cutoff_octaves(&params, 0.0, 0.0, Some(0.0));
+            assert!((octaves - sign * 2.174).abs() < 0.05, "{octaves}");
+        }
+    }
+
+    #[test]
+    fn red_noise_falls_8_7_db_an_octave_at_0_244_v_rms() {
+        for fs in RATES {
+            let mut noise = NoiseSource::new(fs);
+            let [b, a] = noise.red_factors;
+            let red_gain = |hz: f64| {
+                let (sin, cos) = (TAU * hz / fs).sin_cos();
+                let pole = b * b * ((1.0 + cos).powi(2) + sin * sin)
+                    / ((1.0 + a * cos).powi(2) + (a * sin).powi(2));
+                power_gain(pink_network(), hz, fs) * pole
+            };
+            // the networks' rms, free of the noise's spread, and the draw's
+            let expected = noise.pink_gain * band_rms(red_gain, fs);
+            assert!((expected / 0.244 - 1.0).abs() < 0.02, "{fs} Hz: {expected}");
+            let red: Vec<f64> = (0..(8.0 * fs) as usize).map(|_| noise.tick().2).collect();
+            let drawn = spectrum_band_rms(&red, fs);
+            assert!((drawn / expected - 1.0).abs() < 0.05, "{fs} Hz: {drawn}");
+            // the mean power gain over 100–125 Hz and 4–5 kHz
+            let band = |low: f64| {
+                let gains = (0..200).map(|k| red_gain(low * (1.0 + 0.25 * f64::from(k) / 199.0)));
+                gains.sum::<f64>() / 200.0
+            };
+            let slope = 10.0 * (band(4000.0) / band(100.0)).log10() / 40f64.log2();
+            assert!((slope + 8.7).abs() < 0.2, "{fs} Hz: {slope}");
+        }
+    }
+
+    /// Oscillator 3 in LO at FREQUENCY's middle without the keyboard, modulating itself at the
+    /// wheel's `wheel`: its rate and the share of each period its phase spends in the upper half.
+    fn self_modulated(position: f32, wheel: f64, fs: f64) -> (f64, f64) {
+        let params = [
+            (OSC3_RANGE, 0.0),
+            (OSC3_KEYBOARD, 0.0),
+            (OSC3_WAVEFORM, position),
+            (OSC_MOD, 1.0),
+        ];
+        let mut module = module(&params, fs);
+        module.set_wheel(wheel);
+        // each wrap's sample and the samples in the upper half before it
+        let (mut wraps, mut upper, mut last) = (Vec::new(), 0usize, 0.0);
+        for i in 0..(4.0 * fs) as usize {
+            module.voice();
+            let phase = module.oscillators[2].phase();
+            if phase < last {
+                wraps.push((i, upper));
+            }
+            upper += usize::from(phase >= 0.5);
+            last = phase;
+        }
+        let ((first, upper_first), (end, upper_end)) = (wraps[0], wraps[wraps.len() - 1]);
+        let samples = (end - first) as f64;
+        (
+            (wraps.len() - 1) as f64 * fs / samples,
+            (upper_end - upper_first) as f64 / samples,
+        )
+    }
+
+    #[test]
+    fn oscillator_3_modulating_itself_slows_its_triangle_and_bends_its_saw() {
+        for fs in RATES {
+            for (wheel, expected) in [(0.5, 5.355), (1.0, 5.215)] {
+                let (hz, _) = self_modulated(TRIANGLE as f32, wheel, fs);
+                assert!(
+                    (hz / expected - 1.0).abs() < 0.002,
+                    "{fs} Hz, {wheel}: {hz}"
+                );
+            }
+            let (_, upper) = self_modulated(SAW as f32, 1.0, fs);
+            assert!((upper - 0.372).abs() < 0.005, "{fs} Hz: {upper}");
+        }
+    }
+
+    #[test]
+    fn the_pitch_wheel_bends_all_three_oscillators_6_semitones() {
+        let mut module = module(&[], 48000.0);
+        module.midi(Midi::PitchBend {
+            channel: 0,
+            value: 0,
+        });
+        assert!(
+            (1200.0 * module.bend_octaves + 600.0).abs() < 0.001,
+            "{}",
+            module.bend_octaves
+        );
+        module.midi(Midi::PitchBend {
+            channel: 0,
+            value: 16383,
+        });
+        let top = 1200.0 * module.bend_octaves;
+        assert!((top - 600.0 * 8191.0 / 8192.0).abs() < 0.001, "{top}");
+        // oscillator 3 alone without the keyboard, at the bottom F of 8'
+        let fs = 48000.0;
+        let params = [
+            (MIX_OSC1 + 1, 0.0),
+            (MIX_OSC3 + 1, 1.0),
+            (OSC3_KEYBOARD, 0.0),
+        ];
+        let mut module = self::module(&params, fs);
+        module.midi(Midi::PitchBend {
+            channel: 0,
+            value: 0,
+        });
+        let node: Vec<f32> = (0..(2.0 * fs) as usize)
+            .map(|_| module.voice().0 as f32)
+            .skip((0.5 * fs) as usize)
+            .collect();
+        let got = period_frequency(&node, fs).unwrap();
+        let bent = cents(got, key_hz(41));
+        assert!((bent + 600.0).abs() < 0.1, "{bent}");
+    }
+
+    #[test]
+    fn the_wheel_at_0_or_both_switches_off_with_the_bend_centred_change_nothing() {
+        let voice = [
+            (MIX_OSC2 + 1, 1.0),
+            (MIX_OSC3 + 1, 1.0),
+            (MIX_NOISE + 1, 1.0),
+            (OSC3_RANGE, 0.0),
+            (CUTOFF, 0.6),
+            (EMPHASIS, 0.5),
+        ];
+        let with = |extra: &[(usize, f32)]| [&voice[..], extra].concat();
+        for fs in RATES {
+            let len = fs as usize;
+            let render = |params: &[(usize, f32)], wheel: u8| {
+                let mut module = module(params, fs);
+                let events = [
+                    (0, EventKind::Midi(cc(1, wheel))),
+                    (0, bend(8192)),
+                    (10, note(48, 100)),
+                    (len / 3, note(55, 100)),
+                    (len / 2, note_off(48)),
+                ];
+                process(&mut module, len, BLOCK, &events)
+            };
+            let still = render(&voice, 0);
+            let wheel_at_0 = render(&with(&[(MOD_MIX, 0.7), (OSC_MOD, 1.0)]), 0);
+            let switches_off = render(&with(&[(MOD_MIX, 0.3)]), 127);
+            let same = |other: &[f32]| {
+                still
+                    .iter()
+                    .zip(other)
+                    .all(|(a, b)| a.to_bits() == b.to_bits())
+            };
+            assert!(same(&wheel_at_0), "{fs} Hz: the wheel at 0");
+            assert!(same(&switches_off), "{fs} Hz: both switches off");
         }
     }
 }

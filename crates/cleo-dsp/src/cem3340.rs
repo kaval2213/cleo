@@ -77,6 +77,11 @@ impl Cem3340 {
     pub fn wrap(&self) -> Option<f64> {
         self.saw.wrap()
     }
+
+    /// The phase from the period's start, 0 to 1, at the last sample's end, as [`Blep::phase`].
+    pub fn phase(&self) -> f64 {
+        self.saw.phase()
+    }
 }
 
 #[cfg(test)]

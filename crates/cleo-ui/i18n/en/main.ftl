@@ -1434,3 +1434,6 @@ gradasso-emphasis = EMPHASIS
 gradasso-contour-amount = AMOUNT OF CONTOUR
 gradasso-keyboard-1 = KEYBOARD CONTROL 1
 gradasso-keyboard-2 = KEYBOARD CONTROL 2
+gradasso-mod-mix = MODULATION MIX
+gradasso-osc-mod = OSCILLATOR MODULATION
+gradasso-filter-mod = FILTER MODULATION

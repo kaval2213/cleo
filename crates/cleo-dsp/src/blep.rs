@@ -327,6 +327,11 @@ impl Blep {
     pub fn wrap(&self) -> Option<f64> {
         self.wrap
     }
+
+    /// The phase, 0 to 1, at the last sample's end; the output lags it by `LATENCY`.
+    pub fn phase(&self) -> f64 {
+        self.phase
+    }
 }
 
 #[cfg(test)]
