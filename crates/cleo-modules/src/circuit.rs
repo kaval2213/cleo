@@ -547,6 +547,34 @@ impl Ir3r01 {
     }
 }
 
+/// A monophonic keyboard's rule: the lowest held key sounds, and only a key struck with none held
+/// triggers (single trigger).
+#[derive(Default)]
+pub(crate) struct LowestKey {
+    held: u128,
+}
+
+impl LowestKey {
+    /// Whether the key triggers.
+    pub(crate) const fn press(&mut self, key: u8) -> bool {
+        let triggers = self.held == 0;
+        self.held |= 1 << key;
+        triggers
+    }
+
+    pub(crate) const fn release(&mut self, key: u8) {
+        self.held &= !(1 << key);
+    }
+
+    pub(crate) fn lowest(&self) -> Option<u8> {
+        (self.held != 0).then(|| self.held.trailing_zeros() as u8)
+    }
+
+    pub(crate) const fn clear(&mut self) {
+        self.held = 0;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
