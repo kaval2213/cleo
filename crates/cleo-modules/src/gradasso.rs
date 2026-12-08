@@ -1,8 +1,8 @@
 //! Gradasso: a monophonic synthesizer whose voice is a circuit model: three saw-core oscillators
 //! with their triangle, shark tooth or reverse saw, saw and three rectangles; a passive mixer with
-//! white or pink noise onto the filter's input pair, whose `tanh` is the overload; two contour
-//! generators on 10 µF; a VCA linear in the loudness contour; the keyboard's lowest key with single
-//! trigger and its RC glide. The parts are the R. A. Moog drawings': the oscillator board 100-90,
+//! white or pink noise onto the filter's input pair, whose `tanh` is the overload; the transistor
+//! ladder with its buffer and EMPHASIS's loop; two contour generators on 10 µF; a VCA linear in the
+//! loudness contour; the keyboard's lowest key with single trigger and its RC glide. The parts are the R. A. Moog drawings': the oscillator board 100-90,
 //! the waveform switching 1448, the keyboard circuit 1436, the contour generator 1437, the random
 //! signal generator 1431, the VCF and audio mixer 1446 and the dual VCA 1445.
 
@@ -11,13 +11,13 @@ use crate::rabicano::{Analog, Section};
 use crate::rodomonte::{NOTES, RodomontePattern, STEPS};
 use crate::{PATTERNS, Pattern, State};
 use cleo_dsp::math::tanh;
-use cleo_dsp::{BlepTable, Cem3340, Cem3340Out, Noise, time};
+use cleo_dsp::{BlepTable, Cem3340, Cem3340Out, Noise, solve_ladder, time};
 use cleo_module::{
     Block, EventKind, Kind, Midi, Module, ModuleType, ParamDesc, Setup, Steps, Unit,
 };
 use serde::{Deserialize, Serialize};
 use std::any::Any;
-use std::f64::consts::{PI, TAU};
+use std::f64::consts::{LN_2, PI, TAU};
 
 /// A panel position 0–1.
 const fn position(id: &'static str, name: &'static str, default: f32) -> ParamDesc {
@@ -160,6 +160,11 @@ pub(crate) static GRADASSO: ModuleType = ModuleType {
             (1000.0 * glide_tau_s(p)) as f32
         }),
         button("glide-on", "gradasso-glide-on", 0.0),
+        position("cutoff", "gradasso-cutoff", 1.0),
+        position("emphasis", "gradasso-emphasis", 0.0),
+        position("contour-amount", "gradasso-contour-amount", 0.0),
+        button("keyboard-1", "gradasso-keyboard-1", 0.0),
+        button("keyboard-2", "gradasso-keyboard-2", 0.0),
     ],
     indicators: &[],
     uses_patterns: true,
@@ -187,7 +192,12 @@ const LOUDNESS_ATTACK: usize = 21;
 const DECAY: usize = 24;
 const GLIDE: usize = 25;
 const GLIDE_ON: usize = 26;
-const PARAMS: usize = 27;
+const CUTOFF: usize = 27;
+const EMPHASIS: usize = 28;
+const CONTOUR_AMOUNT: usize = 29;
+const KEYBOARD_1: usize = 30;
+const KEYBOARD_2: usize = 31;
+const PARAMS: usize = 32;
 
 /// Each oscillator's RANGE and WAVEFORM.
 const RANGES: [usize; 3] = [OSC1_RANGE, OSC2_RANGE, OSC3_RANGE];
@@ -322,6 +332,52 @@ const START_KEY: u8 = 60;
 const FLOOR: f64 = 1e-4;
 /// A step's gate is high for half a step.
 const GATE_SIXTEENTHS: f64 = 0.5;
+
+// The VCF (1446, with the later Filter Board's values): five matched pairs stacked on Q602's
+// collector, 0.068 µF across each rung's collectors, the tail exponential in the control node.
+const C_LADDER: f64 = 0.068e-6;
+/// Q602's base-emitter step for an octave of its current.
+const OCTAVE_V: f64 = VT_25C * LN_2;
+/// RANGE's trim: the corner at the control node's 0 V.
+const CUTOFF_ZERO_HZ: f64 = 625.0;
+/// Q602 saturates when R606 680 drops the input pair's emitters, 0.6 V under the bias string's
+/// 1.96 V tap, to 0.2 V.
+const TAIL_MAX_A: f64 = (10.0 * 200.0 / (220.0 + 4.0 * 150.0 + 200.0) - 0.6 - 0.2) / 680.0;
+// The control node: CUTOFF (±10 V) and AMOUNT OF CONTOUR, linear 5k pots, through R55 and R601;
+// the keyboard's CV through R53 and R54; R51 to J2's shorted contact; R52 from the modulation.
+const CONTROL_POT: f64 = 5e3;
+const R55: f64 = 200e3;
+const R601: f64 = 47e3;
+const R53: f64 = 300e3;
+const R54: f64 = 150e3;
+const R51: f64 = 100e3;
+const R52: f64 = 33e3;
+/// R602 as trimmed (R70 1.8k with SCALE R49 500 Ω): both KEYBOARD CONTROLs track an octave a
+/// volt with the modulation's branch open.
+const G602: f64 = 1.0 / (R53 * R54 / (R53 + R54) * OCTAVE_V)
+    - (1.0 / R55 + 1.0 / R53 + 1.0 / R54 + 1.0 / R51 + 1.0 / R601);
+/// The buffer: R617 180 Ω at Q614's collector, half of R621's 8.8 mA tail, swings
+/// `BUFFER_SWING_V tanh(v / 2 V_T)`.
+const BUFFER_SWING_V: f64 = 180.0 * (10.0 - 2.0 * 0.6) / 1e3 / 2.0;
+/// Its small-signal gain on the top capacitor's volts.
+const BUFFER_GAIN: f64 = BUFFER_SWING_V / (2.0 * VT_25C);
+/// C607, C608 0.22 µF onto R619, R623 47k.
+const C607_TAU_S: f64 = 47e3 * 0.22e-6;
+// EMPHASIS: the output through C609, R14 (50k reverse audio), R609 1k (REGEN CAL, Q604's base on
+// its wiper) and R608 150 to the bias tap.
+const C609: f64 = 10e-6;
+const R14: f64 = 50e3;
+const R609: f64 = 1e3;
+const R608: f64 = 150.0;
+/// REGEN CAL is set so the loop's gain is 4 here: the filter "breaks into oscillation" at 10.
+const EMPHASIS_ONSET: f64 = 0.9;
+/// The transistors' noise at Q604's base, rms ("check": not drawn), so the filter oscillates from
+/// silence.
+const LADDER_NOISE_V: f64 = 1e-6;
+const LADDER_SEED: u32 = 13;
+const LADDER_ITERATIONS: usize = 40;
+/// Newton stops after a step under this, in units of `2 V_T`.
+const LADDER_TOLERANCE: f64 = 1e-10;
 
 fn key_cv(key: u8) -> f64 {
     (f64::from(key) - KEY_LOW) / 12.0
@@ -553,6 +609,150 @@ impl Contour {
     }
 }
 
+/// The ladder's corner for the tail current `amps`: `I / 8π V_T C` (Stinchcombe 2008, the Moog
+/// ladder).
+fn tail_hz(amps: f64) -> f64 {
+    amps / (8.0 * PI * VT_25C * C_LADDER)
+}
+
+/// The control node's octaves of Q602's current against `CUTOFF_ZERO_HZ`, a passive sum onto
+/// R602: CUTOFF's `20 p − 10` V, the glided keyboard CV `cv` through each closed KEYBOARD CONTROL,
+/// the filter contour's `contour_v` through AMOUNT OF CONTOUR, and `modulation_v` through R52 while
+/// FILTER MODULATION is on; each pot's Thevenin resistance in its branch.
+fn cutoff_octaves(
+    params: &[f32; PARAMS],
+    cv: f64,
+    contour_v: f64,
+    modulation_v: Option<f64>,
+) -> f64 {
+    let thevenin = |p: f64| CONTROL_POT * p * (1.0 - p);
+    let (cutoff, amount) = (f64::from(params[CUTOFF]), f64::from(params[CONTOUR_AMOUNT]));
+    let r_cutoff = R55 + thevenin(cutoff);
+    let r_amount = R601 + thevenin(amount);
+    let g_keys: f64 = [(KEYBOARD_1, R53), (KEYBOARD_2, R54)]
+        .into_iter()
+        .filter(|&(index, _)| params[index] >= 0.5)
+        .map(|(_, r)| 1.0 / r)
+        .sum();
+    let (g_modulation, modulation_amps) = modulation_v.map_or((0.0, 0.0), |v| (1.0 / R52, v / R52));
+    let g = G602 + 1.0 / R51 + 1.0 / r_cutoff + 1.0 / r_amount + g_keys + g_modulation;
+    let amps = (20.0 * cutoff - 10.0) / r_cutoff
+        + amount * contour_v / r_amount
+        + cv * g_keys
+        + modulation_amps;
+    amps / g / OCTAVE_V
+}
+
+/// The corner at the control node's `octaves`, held where Q602 saturates.
+fn corner_hz(octaves: f64) -> f64 {
+    (CUTOFF_ZERO_HZ * octaves.exp2()).min(tail_hz(TAIL_MAX_A))
+}
+
+/// R14 in the loop: the wiper to its cw end, a reverse audio taper's share, 0 at 10.
+fn emphasis_ohms(p: f64) -> f64 {
+    R14 * taper_a(1.0 - p)
+}
+
+/// EMPHASIS's share `β` of the output at Q604's base, through R14, REGEN CAL and R608, and C609's
+/// factor an instant at `rate`.
+struct Feedback {
+    beta: f64,
+    c609: f64,
+}
+
+impl Feedback {
+    fn new(p: f32, rate: f64) -> Self {
+        let loop_ohms = |p: f64| emphasis_ohms(p) + R608 + R609;
+        let regen = (4.0 / BUFFER_GAIN * loop_ohms(EMPHASIS_ONSET) - R608) / R609;
+        let ohms = loop_ohms(f64::from(p));
+        Self {
+            beta: (R608 + regen * R609) / ohms,
+            c609: time::one_pole_factor(C609 * ohms, rate),
+        }
+    }
+}
+
+/// The ladder (1446): the four capacitors' volts over `2 V_T` obey `dx_k/dt = ω (tanh x_(k−1) −
+/// tanh x_k)`, `ω = I / 4 V_T C`, `x_0` the input pair's bases' difference (Huovilainen 2004, with
+/// matched pairs and base currents left out); the top capacitor through C607–C608 into the buffer,
+/// the buffer through C609 and EMPHASIS's divider to Q604's base, both high passes from the last
+/// instant. Trapezoidal, prewarped at the corner; Newton on all four.
+struct Ladder {
+    x: [f64; 4],
+    /// Each `ẋ_k` at the last instant, the trapezoid's history.
+    slopes: [f64; 4],
+    /// C607–C608's charge as the top `x` it follows, C609's as the buffer's volts.
+    c607: f64,
+    c609: f64,
+    c607_factor: f64,
+    noise: Option<Noise>,
+    rate: f64,
+}
+
+impl Ladder {
+    /// At `rate`, the transistors' noise from `seed`, or none.
+    fn new(rate: f64, seed: Option<u32>) -> Self {
+        Self {
+            x: [0.0; 4],
+            slopes: [0.0; 4],
+            c607: 0.0,
+            c609: 0.0,
+            c607_factor: time::one_pole_factor(C607_TAU_S, rate),
+            noise: seed.map(Noise::new),
+            rate,
+        }
+    }
+
+    /// The buffer's volts one instant on, the input pair's base at `base_v`.
+    fn tick(&mut self, base_v: f64, corner_hz: f64, feedback: &Feedback) -> f64 {
+        // the uniform's rms is 1 / √3
+        let hiss = (self.noise.as_mut()).map_or(0.0, |noise| {
+            3.0f64.sqrt() * LADDER_NOISE_V * f64::from(noise.next().expect("endless"))
+        });
+        let base_v = base_v + hiss;
+        let omega = TAU * corner_hz;
+        let g = (PI * corner_hz / self.rate).tan();
+        let start: [f64; 4] = std::array::from_fn(|k| self.x[k] + g / omega * self.slopes[k]);
+        let beta = feedback.beta;
+        // the stages' tanh, the input pair's first, and the buffer's
+        let tanhs = |x: &[f64; 4], c607: f64, c609: f64| {
+            let top = tanh(x[3] - c607);
+            let x0 = (base_v - beta * (BUFFER_SWING_V * top - c609)) / (2.0 * VT_25C);
+            (
+                [tanh(x0), tanh(x[0]), tanh(x[1]), tanh(x[2]), tanh(x[3])],
+                top,
+            )
+        };
+        let mut x = self.x;
+        for _ in 0..LADDER_ITERATIONS {
+            let (t, top) = tanhs(&x, self.c607, self.c609);
+            let residual: [f64; 4] =
+                std::array::from_fn(|k| x[k] - start[k] - g * (t[k] - t[k + 1]));
+            let sech = t.map(|t| 1.0 - t * t);
+            let d_x0 = -beta * BUFFER_SWING_V * (1.0 - top * top) / (2.0 * VT_25C);
+            let step = solve_ladder(
+                residual,
+                std::array::from_fn(|k| 1.0 + g * sech[k + 1]),
+                std::array::from_fn(|k| -g * sech[k + 1]),
+                -g * sech[0] * d_x0,
+            );
+            for (x, e) in x.iter_mut().zip(step) {
+                *x += e.clamp(-1.0, 1.0);
+            }
+            if step.iter().all(|e| e.abs() < LADDER_TOLERANCE) {
+                break;
+            }
+        }
+        let (t, top) = tanhs(&x, self.c607, self.c609);
+        self.slopes = std::array::from_fn(|k| omega * (t[k] - t[k + 1]));
+        self.x = x;
+        let out = BUFFER_SWING_V * top;
+        self.c607 += (x[3] - self.c607) * self.c607_factor;
+        self.c609 += (out - self.c609) * feedback.c609;
+        out
+    }
+}
+
 /// What holds the gate up.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Gate {
@@ -572,6 +772,7 @@ struct Gradasso {
     chord: u8,
     params: [f32; PARAMS],
     mixer: Mixer,
+    feedback: Feedback,
     filter_rates: ContourRates,
     loudness_rates: ContourRates,
     /// C102's factors a sample through GLIDE and through R110 alone.
@@ -591,7 +792,9 @@ struct Gradasso {
     oscillators: [Cem3340; 3],
     noise: NoiseSource,
     c605: (f64, f64),
-    input_pair: Oversampled<1>,
+    /// The ladder at 4 × `fs`, the input pair its first stage.
+    oversampled: Oversampled<1>,
+    ladder: Ladder,
     filter_contour: Contour,
     loudness_contour: Contour,
 }
@@ -599,6 +802,8 @@ struct Gradasso {
 impl Gradasso {
     fn new(state: &GradassoState, fs: f64) -> Self {
         let params = state.params;
+        let oversampled = Oversampled::new(fs);
+        let rate = oversampled.rate(fs);
         Self {
             fs,
             table: BlepTable::new(),
@@ -607,6 +812,7 @@ impl Gradasso {
             chord: 0,
             params,
             mixer: Mixer::new(&params, fs),
+            feedback: Feedback::new(params[EMPHASIS], rate),
             filter_rates: ContourRates::new(&params, FILTER_ATTACK, filter_sustain_v, fs),
             loudness_rates: ContourRates::new(&params, LOUDNESS_ATTACK, loudness_sustain_v, fs),
             glide_factors: Self::glide_factors(&params, fs),
@@ -621,7 +827,8 @@ impl Gradasso {
             oscillators: [Cem3340::new(), Cem3340::new(), Cem3340::new()],
             noise: NoiseSource::new(fs),
             c605: (0.0, 0.0),
-            input_pair: Oversampled::new(fs),
+            oversampled,
+            ladder: Ladder::new(rate, Some(LADDER_SEED)),
             filter_contour: Contour::default(),
             loudness_contour: Contour::default(),
         }
@@ -635,6 +842,7 @@ impl Gradasso {
         self.params[index] = value;
         let (params, fs) = (&self.params, self.fs);
         self.mixer = Mixer::new(params, fs);
+        self.feedback = Feedback::new(params[EMPHASIS], self.ladder.rate);
         self.filter_rates = ContourRates::new(params, FILTER_ATTACK, filter_sustain_v, fs);
         self.loudness_rates = ContourRates::new(params, LOUDNESS_ATTACK, loudness_sustain_v, fs);
         self.glide_factors = Self::glide_factors(params, fs);
@@ -690,13 +898,17 @@ impl Gradasso {
         }
     }
 
+    /// The buffer's volts times the VCA's gain, full scale at the buffer's swing.
     fn sample(&mut self) -> f32 {
-        let (node, _filter_v, gain) = self.voice();
-        let pair = self.input_pair.tick([node], |[v]| tanh(v / (2.0 * VT_25C)));
+        let (node, filter_v, gain) = self.voice();
+        // the CV at `fs`, held over the circuit's instants
+        let corner_hz = corner_hz(cutoff_octaves(&self.params, self.cv, filter_v, None));
+        let (ladder, feedback) = (&mut self.ladder, &self.feedback);
+        let buffer_v = (self.oversampled).tick([node], |[v]| ladder.tick(v, corner_hz, feedback));
         if gain < FLOOR {
             0.0
         } else {
-            (f64::from(pair) * gain) as f32
+            (f64::from(buffer_v) / BUFFER_SWING_V * gain) as f32
         }
     }
 
@@ -791,9 +1003,10 @@ mod tests {
     use super::*;
     use crate::rodomonte::Step;
     use crate::test_events::{BLOCK, note, note_off, process, step};
-    use cleo_dsp::DenormalGuard;
     use cleo_dsp::test_util::{RATES, alias_db, period_frequency, silent_from};
+    use cleo_dsp::{DenormalGuard, MAX_FACTOR, Oversampler};
     use realfft::RealFftPlanner;
+    use realfft::num_complex::Complex64;
 
     fn module(params: &[(usize, f32)], fs: f64) -> Gradasso {
         let mut state = GradassoState::default();
@@ -1411,6 +1624,279 @@ mod tests {
             process(&mut module, 4096, BLOCK, &[(0, note(60, velocity))])
         };
         assert_eq!(render(1), render(127));
+    }
+
+    /// The buffer's gain in dB re `BUFFER_GAIN` for a 10 µV sine at `hz` on the input pair's base,
+    /// the ladder alone at 4 × `fs` without its noise.
+    fn ladder_gain_db(corner_hz: f64, p: f32, hz: f64, fs: f64) -> f64 {
+        let rate = 4.0 * fs;
+        let level = 1e-5;
+        let feedback = Feedback::new(p, rate);
+        let mut ladder = Ladder::new(rate, None);
+        let len = ((0.4f64).max(12.0 / hz) * rate) as usize;
+        let y: Vec<f64> = (0..len)
+            .map(|n| {
+                let x = level * (TAU * hz * n as f64 / rate).sin();
+                ladder.tick(x, corner_hz, &feedback)
+            })
+            .skip(len / 2)
+            .collect();
+        let mean = y.iter().sum::<f64>() / y.len() as f64;
+        let sum: Complex64 = (y.iter().enumerate())
+            .map(|(n, &y)| {
+                let phase = TAU * hz * (n + len / 2) as f64 / rate;
+                (y - mean) * Complex64::from_polar(1.0, -phase)
+            })
+            .sum();
+        db(2.0 * sum.norm() / y.len() as f64 / (level * BUFFER_GAIN))
+    }
+
+    /// The linearised ladder's gain in dB re `BUFFER_GAIN`: four stages `1 / (1 + s / ω)`, the
+    /// loop through C607–C608's and C609's high passes.
+    fn linear_response_db(corner_hz: f64, p: f32, hz: f64) -> f64 {
+        let s = Complex64::new(0.0, hz / corner_hz);
+        let h = (1.0 + s).powi(-4);
+        let high_pass = |corner_hz: f64| Complex64::new(0.0, hz) / Complex64::new(corner_hz, hz);
+        let c607 = high_pass(1.0 / (TAU * C607_TAU_S));
+        let ohms = emphasis_ohms(f64::from(p)) + R608 + R609;
+        let c609 = high_pass(1.0 / (TAU * C609 * ohms));
+        let k = BUFFER_GAIN * Feedback::new(p, 192e3).beta;
+        db((c607 * h / (1.0 + k * c607 * c609 * h)).norm())
+    }
+
+    #[test]
+    fn the_small_signal_response_is_the_linear_ladders_to_twice_the_corner() {
+        // the measured table's brackets
+        for (p, ratio, expected) in [(0.0, 1.0, -11.73), (0.5, 0.1, -5.39), (0.8, 1.0, -2.73)] {
+            let got = linear_response_db(1000.0, p, 1000.0 * ratio);
+            assert!((got - expected).abs() < 0.01, "{p}, {ratio}: {got}");
+        }
+        for fs in RATES {
+            for corner_hz in [100.0, 1000.0] {
+                for p in [0.0, 0.5, 0.8] {
+                    for ratio in [0.1, 0.5, 1.0, 2.0] {
+                        let hz = corner_hz * ratio;
+                        let got = ladder_gain_db(corner_hz, p, hz, fs);
+                        let expected = linear_response_db(corner_hz, p, hz);
+                        assert!(
+                            (got - expected).abs() < 0.1,
+                            "{fs} Hz, {corner_hz} Hz, {p}, {ratio}: {got} against {expected}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_control_node_reads_cutoff_keyboard_contour_and_modulation_in_octaves() {
+        let params = |pairs: &[(usize, f32)]| module(pairs, 48000.0).params;
+        let both = [(KEYBOARD_1, 1.0), (KEYBOARD_2, 1.0)];
+        let within_cent = |got: f64, expected: f64| (got - expected).abs() * 1200.0 < 0.01;
+        for (cutoff, off, on, on_at_2_5_v) in [
+            (0.0, -5.090_684_862_185_11, -5.0, -2.5),
+            (0.5, 0.0, 0.0, 2.500_138_314_193_365),
+            (1.0, 5.090_684_862_185_11, 5.0, 7.5),
+        ] {
+            let off_got = cutoff_octaves(&params(&[(CUTOFF, cutoff)]), 1.0, 0.0, None);
+            let p = params(&[(CUTOFF, cutoff), both[0], both[1]]);
+            let (on_got, at_2_5_v) = (
+                cutoff_octaves(&p, 0.0, 0.0, None),
+                cutoff_octaves(&p, 2.5, 0.0, None),
+            );
+            assert!(within_cent(off_got, off), "{cutoff} off: {off_got}");
+            assert!(within_cent(on_got, on), "{cutoff} on: {on_got}");
+            assert!(
+                within_cent(at_2_5_v, on_at_2_5_v),
+                "{cutoff} at 2.5 V: {at_2_5_v}"
+            );
+        }
+        for (switches, expected) in [(&both[..1], 0.337), (&both[1..], 0.671), (&both[..], 1.000)] {
+            let p = params(switches);
+            let slope = cutoff_octaves(&p, 1.0, 0.0, None) - cutoff_octaves(&p, 0.0, 0.0, None);
+            assert!((slope - expected).abs() < 0.001, "{switches:?}: {slope}");
+        }
+        let peak_v = filter_sustain_v(1.0);
+        for (amount, expected) in [(0.25, 1.981), (0.5, 3.938), (0.75, 5.944), (1.0, 8.077)] {
+            let p = params(&[(CONTOUR_AMOUNT, amount)]);
+            let octaves =
+                cutoff_octaves(&p, 0.0, peak_v, None) - cutoff_octaves(&p, 0.0, 0.0, None);
+            assert!(
+                (octaves / expected - 1.0).abs() < 0.01,
+                "{amount}: {octaves}"
+            );
+        }
+        let modulated = cutoff_octaves(&params(&[(CUTOFF, 0.0)]), 0.0, 0.0, Some(0.0));
+        assert!((modulated + 4.825_474).abs() < 1e-5, "{modulated}");
+    }
+
+    #[test]
+    fn the_corner_is_held_at_38_9_khz() {
+        assert!((tail_hz(1e-6) - 22.77).abs() < 0.005, "{}", tail_hz(1e-6));
+        let held = corner_hz(10.0);
+        assert!((held - 38_865.18).abs() < 0.1, "{held}");
+        assert_eq!(corner_hz(5.0), CUTOFF_ZERO_HZ * 32.0);
+    }
+
+    /// The ladder from its noise alone at EMPHASIS `p`: the pitch over the last 0.2 s, or 0 when
+    /// it does not oscillate, and the buffer's peak-to-peak.
+    fn oscillation(corner_hz: f64, p: f32, seconds: f64, fs: f64) -> (f64, f64) {
+        let rate = 4.0 * fs;
+        let feedback = Feedback::new(p, rate);
+        let mut ladder = Ladder::new(rate, Some(LADDER_SEED));
+        let len = (seconds * rate) as usize;
+        let y: Vec<f64> = (0..len)
+            .map(|_| ladder.tick(0.0, corner_hz, &feedback))
+            .skip(len - (0.2 * rate) as usize)
+            .collect();
+        let mean = y.iter().sum::<f64>() / y.len() as f64;
+        let (low, high) = (y.iter()).fold((f64::MAX, f64::MIN), |(l, h), &y| (l.min(y), h.max(y)));
+        let ups: Vec<usize> = (1..y.len())
+            .filter(|&n| (y[n] - mean > 0.0) && (y[n - 1] - mean <= 0.0))
+            .collect();
+        if (ups.len() < 3) || (high - low < 0.01) {
+            return (0.0, high - low);
+        }
+        let hz = (ups.len() - 1) as f64 * rate / (ups[ups.len() - 1] - ups[0]) as f64;
+        (hz, high - low)
+    }
+
+    #[test]
+    fn the_filter_oscillates_from_emphasis_9_just_below_the_corner() {
+        for fs in RATES {
+            assert_eq!(oscillation(1000.0, 0.89, 2.0, fs).0, 0.0, "{fs} Hz at 0.89");
+            assert!(
+                oscillation(1000.0, 0.91, 2.0, fs).0 > 0.0,
+                "{fs} Hz at 0.91"
+            );
+            for (corner_hz, ratio) in [(1000.0, 0.9588), (10e3, 0.9436), (20e3, 0.944_95)] {
+                let (hz, pp) = oscillation(corner_hz, 1.0, 0.8, fs);
+                let off = hz / corner_hz / ratio - 1.0;
+                assert!(off.abs() < 0.005, "{fs} Hz, {corner_hz} Hz: {hz}");
+                assert!(
+                    (pp / 0.40 - 1.0).abs() < 0.05,
+                    "{fs} Hz, {corner_hz} Hz: {pp} Vpp"
+                );
+            }
+            assert_eq!(oscillation(50.0, 1.0, 6.0, fs).0, 0.0, "{fs} Hz at 50 Hz");
+        }
+    }
+
+    #[test]
+    fn emphasis_thins_the_pass_band() {
+        for fs in RATES {
+            for (p, expected) in [(0.0, -1.28), (0.5, -5.30), (0.75, -9.96), (0.9, -13.96)] {
+                let got = ladder_gain_db(2000.0, p, 200.0, fs);
+                assert!((got - expected).abs() < 0.1, "{fs} Hz, {p}: {got}");
+            }
+        }
+    }
+
+    #[test]
+    fn one_and_three_full_saws_overload_the_open_filter() {
+        for fs in RATES {
+            let rate = 4.0 * fs;
+            let feedback = Feedback::new(0.0, rate);
+            for (count, expected) in [(1, -0.25), (3, -1.84)] {
+                let switches: Vec<(usize, f32)> =
+                    (0..count).map(|i| (VOLUMES[i] + 1, 1.0)).collect();
+                let gain = Mixer::new(&module(&switches, fs).params, fs).gains[0];
+                let saw = wave_alone(SAW, false, 220.0, fs, (0.5 * fs) as usize);
+                let x: Vec<f64> = saw
+                    .iter()
+                    .map(|&v| count as f64 * gain * f64::from(v))
+                    .collect();
+                let mean = x.iter().sum::<f64>() / x.len() as f64;
+                let through = |scale: f64| -> Vec<f64> {
+                    let mut oversampled = Oversampled::<1>::new(fs);
+                    let mut ladder = Ladder::new(rate, None);
+                    (x.iter())
+                        .map(|&x| {
+                            let y = oversampled
+                                .tick([scale * (x - mean)], |[v]| ladder.tick(v, 20e3, &feedback));
+                            f64::from(y) / scale
+                        })
+                        .skip((0.25 * fs) as usize)
+                        .collect()
+                };
+                let got = db(rms(&through(1.0)) / rms(&through(1e-3)));
+                assert!((got - expected).abs() < 0.05, "{fs} Hz, {count}: {got}");
+            }
+        }
+    }
+
+    /// Oscillator 1's saw at C7 2' into a 20 kHz corner at EMPHASIS 0.6, through the band limit at
+    /// `2^factor_log2` times the rate and back, from 0.15 s on; without the ladder's noise.
+    fn c7_through_the_vcf(factor_log2: u32, fs: f64) -> Vec<f32> {
+        let gain = Mixer::new(&module(&[], fs).params, fs).gains[0];
+        let (mut up, mut down) = (
+            Oversampler::new(factor_log2, fs),
+            Oversampler::new(factor_log2, fs),
+        );
+        let factor = up.factor();
+        let rate = factor as f64 * fs;
+        let feedback = Feedback::new(0.6, rate);
+        let mut ladder = Ladder::new(rate, None);
+        let mut band = crate::circuit::band_limit(fs);
+        let skip = (0.15 * fs) as usize;
+        let mut high = [0.0; MAX_FACTOR];
+        let y: Vec<f32> = wave_alone(SAW, false, C7_2_HZ, fs, skip + 65536)
+            .into_iter()
+            .map(|x| {
+                let x = (band.iter_mut()).fold(gain * f64::from(x), |x, svf| svf.tick(x));
+                up.up(x as f32, &mut high[..factor]);
+                for x in &mut high[..factor] {
+                    *x = ladder.tick(f64::from(*x), 20e3, &feedback) as f32;
+                }
+                down.down(&high[..factor])
+            })
+            .collect();
+        y[skip..].to_vec()
+    }
+
+    const C7_2_HZ: f64 = 4_186.009_044_809_578;
+
+    #[test]
+    fn four_times_is_within_30_db_of_eight_and_aliases_80_db_down_on_c7s_saw() {
+        for fs in RATES {
+            let (four, eight) = (c7_through_the_vcf(2, fs), c7_through_the_vcf(3, fs));
+            let alias = alias_db(&four, C7_2_HZ, fs);
+            assert!(alias <= -80.0, "{fs} Hz: {alias}");
+            // the harmonics' levels below 20 kHz: the resamplers' phases differ
+            let level = |y: &[f32], m: f64| {
+                let sum: Complex64 = (y.iter().enumerate())
+                    .map(|(n, &y)| {
+                        let phase = TAU * m * C7_2_HZ * n as f64 / fs;
+                        f64::from(y) * Complex64::from_polar(1.0, -phase)
+                    })
+                    .sum();
+                sum.norm()
+            };
+            let harmonics = (1..).map(f64::from).take_while(|m| m * C7_2_HZ < 20e3);
+            let (mut off, mut total) = (0.0, 0.0);
+            for m in harmonics {
+                let (l4, l8) = (level(&four, m), level(&eight, m));
+                off += (l4 - l8).powi(2);
+                total += l8 * l8;
+            }
+            let db = 10.0 * (off / total).log10();
+            assert!(db <= -30.0, "{fs} Hz: {db}");
+        }
+    }
+
+    #[test]
+    fn no_source_below_the_onset_is_silence_but_the_noise() {
+        for fs in RATES {
+            let params = [(MIX_OSC1 + 1, 0.0), (CUTOFF, 0.5), (EMPHASIS, 0.85)];
+            let mut module = module(&params, fs);
+            press(&mut module, 60);
+            let len = (2.0 * fs) as usize;
+            let peak = (0..len)
+                .map(|_| module.sample())
+                .skip(len / 4)
+                .fold(0.0f32, |a, y| a.max(y.abs()));
+            assert!(peak < 1e-3, "{fs} Hz: {peak}");
+        }
     }
 
     #[test]
