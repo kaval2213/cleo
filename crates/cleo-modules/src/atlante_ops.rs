@@ -299,6 +299,91 @@ pub(crate) fn dac(m: i32) -> i32 {
     ((v << shift) & !7) >> shift
 }
 
+/// An algorithm as its picture shows it, bit `k − 1` of a set operator `k`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Graph {
+    /// Each operator's modulators, operator 1 first; the feedback's target has none.
+    pub modulators: [u8; OPERATORS],
+    /// The feedback's sources and its target operator.
+    pub feedback: Option<(u8, usize)>,
+    pub carriers: u8,
+}
+
+/// Algorithm `algorithm`'s (0–31) graph: the ROM's words run on sets of operators instead of
+/// samples, two passes, so column 1's SEL reaches operator 6.
+pub fn algorithm_graph(algorithm: usize) -> Graph {
+    let (mut m, mut f_last, mut f_prev, mut modulation) = (0_u8, 0_u8, 0_u8, 0_u8);
+    let mut modulators = [0; OPERATORS];
+    let mut feedback = None;
+    for _ in 0..2 {
+        for k in (1..=OPERATORS).rev() {
+            modulators[k - 1] = modulation;
+            let y = 1 << (k - 1);
+            let column = ROMS.algorithms[algorithm][k - 1];
+            let total = if column.c { m } else { 0 } | if column.d { y } else { 0 };
+            modulation = match column.sel {
+                1 => y,
+                2 => total,
+                3 => m,
+                4 => f_last,
+                5 => f_last | f_prev,
+                _ => 0,
+            };
+            if column.sel == 5 {
+                feedback = Some((modulation, if k > 1 { k - 1 } else { 6 }));
+            }
+            if column.a {
+                (f_prev, f_last) = (f_last, y);
+            }
+            m = total;
+        }
+    }
+    if let Some((_, target)) = feedback {
+        modulators[target - 1] = 0;
+    }
+    Graph {
+        modulators,
+        feedback,
+        carriers: m,
+    }
+}
+
+/// Each operator's cell (column, row) in algorithm `algorithm`'s (0–31) picture, operator 1
+/// first: the carriers on row 0 left to right, each modulator a row above its highest target,
+/// in the first free column from its leftmost target's.
+pub fn algorithm_layout(algorithm: usize) -> [(usize, usize); OPERATORS] {
+    let graph = algorithm_graph(algorithm);
+    let targets = |j: usize| (0..OPERATORS).filter(move |&k| (graph.modulators[k] >> j) & 1 == 1);
+    let mut rows: [Option<usize>; OPERATORS] =
+        std::array::from_fn(|k| ((graph.carriers >> k) & 1 == 1).then_some(0));
+    while rows.contains(&None) {
+        for j in 0..OPERATORS {
+            let below: Option<Vec<usize>> = targets(j).map(|k| rows[k]).collect();
+            if rows[j].is_none() {
+                rows[j] = below
+                    .and_then(|below| below.into_iter().max())
+                    .map(|row| row + 1);
+            }
+        }
+    }
+    let rows = rows.map(Option::unwrap_or_default);
+    let mut order: [usize; OPERATORS] = std::array::from_fn(|k| k);
+    order.sort_by_key(|&k| (rows[k], k));
+    let mut cells = [None; OPERATORS];
+    for k in order {
+        let leftmost = targets(k)
+            .filter_map(|t| cells[t])
+            .map(|(column, _)| column)
+            .min();
+        let mut column = leftmost.unwrap_or(0);
+        while cells.contains(&Some((column, rows[k]))) {
+            column += 1;
+        }
+        cells[k] = Some((column, rows[k]));
+    }
+    cells.map(Option::unwrap_or_default)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -495,42 +580,6 @@ mod tests {
         }
     }
 
-    /// The ROM's words run on sets of operators (bit `k − 1` operator `k`): each operator's
-    /// modulators, the feedback's sources and target, the carriers. Two passes, so column 1's
-    /// SEL reaches operator 6.
-    fn graph(algorithm: &Algorithm) -> ([u8; OPERATORS], Option<(u8, usize)>, u8) {
-        let (mut m, mut f_last, mut f_prev, mut modulation) = (0_u8, 0_u8, 0_u8, 0_u8);
-        let mut modulators = [0; OPERATORS];
-        let mut feedback = None;
-        for _ in 0..2 {
-            for k in (1..=OPERATORS).rev() {
-                modulators[k - 1] = modulation;
-                let y = 1 << (k - 1);
-                let column = algorithm[k - 1];
-                let total = if column.c { m } else { 0 } | if column.d { y } else { 0 };
-                modulation = match column.sel {
-                    1 => y,
-                    2 => total,
-                    3 => m,
-                    4 => f_last,
-                    5 => f_last | f_prev,
-                    _ => 0,
-                };
-                if column.sel == 5 {
-                    feedback = Some((modulation, if k > 1 { k - 1 } else { 6 }));
-                }
-                if column.a {
-                    (f_prev, f_last) = (f_last, y);
-                }
-                m = total;
-            }
-        }
-        if let Some((_, target)) = feedback {
-            modulators[target - 1] = 0;
-        }
-        (modulators, feedback, m)
-    }
-
     fn set(operators: &[usize]) -> u8 {
         operators.iter().map(|k| 1 << (k - 1)).sum()
     }
@@ -538,30 +587,115 @@ mod tests {
     #[test]
     fn the_rom_s_graphs_give_each_carrier_its_com_and_the_chart_s_algorithms() {
         for (n, algorithm) in ROMS.algorithms.iter().enumerate() {
-            let (_, feedback, carriers) = graph(algorithm);
+            let Graph {
+                feedback, carriers, ..
+            } = algorithm_graph(n);
             assert!(feedback.is_some(), "algorithm {}: one feedback", n + 1);
             for k in (1..=OPERATORS).filter(|k| (carriers >> (k - 1)) & 1 == 1) {
                 let com = u32::from(algorithm[k % OPERATORS].com);
                 assert_eq!(com + 1, carriers.count_ones(), "algorithm {}", n + 1);
             }
         }
-        let graph_of = |n: usize| graph(&ROMS.algorithms[n - 1]);
+        let graph_of = |n: usize| algorithm_graph(n - 1);
+        let graph = |modulators, carriers| Graph {
+            modulators,
+            feedback: Some((set(&[6]), 6)),
+            carriers,
+        };
         let one = [set(&[2]), 0, set(&[4]), set(&[5]), set(&[6]), 0];
-        assert_eq!(graph_of(1), (one, Some((set(&[6]), 6)), set(&[1, 3])));
+        assert_eq!(graph_of(1), graph(one, set(&[1, 3])));
         assert_eq!(
-            graph_of(4).1,
+            graph_of(4).feedback,
             Some((set(&[4]), 6)),
             "the loop 6, 5, 4 back to 6"
         );
         assert_eq!(
-            graph_of(6).1,
+            graph_of(6).feedback,
             Some((set(&[5]), 6)),
             "the loop 6, 5 back to 6"
         );
         let sixteen = [set(&[2, 3, 5]), 0, set(&[4]), 0, set(&[6]), 0];
-        assert_eq!(graph_of(16), (sixteen, Some((set(&[6]), 6)), set(&[1])));
+        assert_eq!(graph_of(16), graph(sixteen, set(&[1])));
         let all = set(&[1, 2, 3, 4, 5, 6]);
-        assert_eq!(graph_of(32), ([0; OPERATORS], Some((set(&[6]), 6)), all));
+        assert_eq!(graph_of(32), graph([0; OPERATORS], all));
+    }
+
+    #[test]
+    fn every_layout_fits_six_columns_and_four_rows_one_operator_a_cell_modulators_above() {
+        for n in 0..ALGORITHMS {
+            let cells = algorithm_layout(n);
+            let graph = algorithm_graph(n);
+            for (k, &(column, row)) in cells.iter().enumerate() {
+                assert!(
+                    (column < 6) && (row < 4),
+                    "algorithm {}: OP{}",
+                    n + 1,
+                    k + 1
+                );
+                assert_eq!(
+                    cells.iter().filter(|&&cell| cell == (column, row)).count(),
+                    1,
+                    "algorithm {}: one operator a cell",
+                    n + 1
+                );
+                for j in (0..OPERATORS).filter(|j| (graph.modulators[k] >> j) & 1 == 1) {
+                    assert!(cells[j].1 > row, "algorithm {}: OP{} above", n + 1, j + 1);
+                }
+            }
+            let (sources, target) = graph.feedback.unwrap();
+            let highest = (0..OPERATORS)
+                .filter(|j| (sources >> j) & 1 == 1)
+                .map(|j| cells[j].1);
+            assert!(
+                highest.max() <= Some(cells[target - 1].1),
+                "algorithm {}: the loop runs up",
+                n + 1
+            );
+        }
+        let cell = |k: usize, column, row| (k, (column, row));
+        let chart = |n: usize, expected: &[(usize, (usize, usize))]| {
+            let cells = algorithm_layout(n - 1);
+            for &(k, at) in expected {
+                assert_eq!(cells[k - 1], at, "algorithm {n}: OP{k}");
+            }
+        };
+        let sixteen = [
+            cell(1, 0, 0),
+            cell(2, 0, 1),
+            cell(3, 1, 1),
+            cell(5, 2, 1),
+            cell(4, 1, 2),
+            cell(6, 2, 2),
+        ];
+        chart(16, &sixteen);
+        let one = [
+            cell(1, 0, 0),
+            cell(2, 0, 1),
+            cell(3, 1, 0),
+            cell(4, 1, 1),
+            cell(5, 1, 2),
+            cell(6, 1, 3),
+        ];
+        chart(1, &one);
+        let four = [
+            cell(1, 0, 0),
+            cell(2, 0, 1),
+            cell(3, 0, 2),
+            cell(4, 1, 0),
+            cell(5, 1, 1),
+            cell(6, 1, 2),
+        ];
+        chart(4, &four);
+        let six = [
+            cell(1, 0, 0),
+            cell(2, 0, 1),
+            cell(3, 1, 0),
+            cell(4, 1, 1),
+            cell(5, 2, 0),
+            cell(6, 2, 1),
+        ];
+        chart(6, &six);
+        chart(32, &std::array::from_fn::<_, 6, _>(|k| cell(k + 1, k, 0)));
     }
 
     /// A vectors' case: the voice's inputs and each sample's M and DAC output.

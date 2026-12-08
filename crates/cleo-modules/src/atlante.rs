@@ -3,7 +3,7 @@
 //! DACs, the output's two-pole low pass at 16 kHz, read at the device's rate; the control CPU's
 //! modulation (`atlante_mod`) and voice rules (`atlante_voices`) on its timer.
 
-use crate::atlante_egs::{Envelopes, HOLD, LARGEST_BYTE, LevelByte, Registers, key_group};
+use crate::atlante_egs::{Envelopes, FULL, HOLD, LARGEST_BYTE, LevelByte, Registers, key_group};
 use crate::atlante_mod::{
     Cpu, LfoRegisters, PitchEg, PitchRegisters, Source, Wave, pitch_bend, scale99,
 };
@@ -398,7 +398,7 @@ struct Controls {
 }
 
 impl Controls {
-    fn new(params: &[f32; PARAMS]) -> Self {
+    fn new(params: &[f32]) -> Self {
         let param = |index: usize| params[index].round() as i32;
         let field = |i: usize, field: usize| param(operator_param(i + 1, field));
         let tunings = std::array::from_fn(|i| Tuning {
@@ -486,6 +486,34 @@ impl Controls {
     }
 }
 
+/// One octave in dB.
+const OCTAVE_DB: f64 = 6.020_599_913_279_624;
+
+/// The page's drawing of operator `k`'s (1–6) envelope from the module's controls: the stages
+/// to L1, L2, L3 and L4, each as (seconds from the stage's start, dB under the full scale) at
+/// the key 60 with the operator's RATE SCALING.
+pub fn drawn_envelope(params: &[f32], k: usize) -> [Vec<(f64, f64)>; 4] {
+    let stages = Controls::new(params).registers[k - 1].drawn();
+    stages.map(|points| {
+        let db = |e: i32| f64::from(e - FULL) * OCTAVE_DB / 256.0;
+        points.into_iter().map(|(t, e)| (t, db(e))).collect()
+    })
+}
+
+/// The page's drawing of the pitch envelope from the module's controls: the stages to L1, L2,
+/// L3 and L4, each as (seconds from the stage's start, cents) at its start and its end.
+pub fn drawn_pitch_envelope(params: &[f32]) -> [Vec<(f64, f64)>; 4] {
+    let cents = |level: i32| f64::from(level - PITCH_EG_REST) * 1200.0 / 4096.0;
+    (Controls::new(params).pitch_eg.drawn())
+        .map(|points| points.into_iter().map(|(t, l)| (t, cents(l))).collect())
+}
+
+/// The page's drawing of operator `k`'s (1–6) level scaling from the module's controls: each
+/// MIDI key's attenuation in dB, OUTPUT LEVEL's included.
+pub fn drawn_scaling(params: &[f32], k: usize) -> [f64; 128] {
+    (Controls::new(params).levels[k - 1].drawn()).map(|level| f64::from(level) * OCTAVE_DB / 16.0)
+}
+
 struct Atlante {
     patterns: Vec<NotePattern>,
     player: NotePlayer,
@@ -520,7 +548,7 @@ impl Atlante {
             patterns: state.patterns.clone(),
             player: NotePlayer::new(),
             params: *state.params,
-            controls: Controls::new(&state.params),
+            controls: Controls::new(&*state.params),
             rules: Voices::default(),
             policy: VoicePolicy::new(FS_CHIP),
             slots: std::array::from_fn(|_| {

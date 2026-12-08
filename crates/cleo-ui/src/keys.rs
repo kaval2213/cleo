@@ -216,6 +216,7 @@ keys! {
     GROUP_SOURCE_MIXER = "group-source-mixer",
     GROUP_VOICE = "group-voice",
     GROUP_OPERATOR = "group-operator",
+    GROUP_ALGORITHM = "group-algorithm",
     GROUP_FUNCTION = "group-function",
     SWITCH_OFF = "switch-off",
     SWITCH_ON = "switch-on",

@@ -133,6 +133,7 @@ group-vco = VCO
 group-source-mixer = Source mixer
 group-voice = Voice
 group-operator = OP{ $number }
+group-algorithm = Algorithm { $number }
 group-function = Function
 switch-off = Off
 switch-on = On

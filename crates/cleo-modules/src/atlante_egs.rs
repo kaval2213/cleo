@@ -4,9 +4,11 @@
 //! chip's 12-bit counter by Raph Levien's measurements of a real DX7 (MSFA's wiki page
 //! `Dx7Envelope`): the tick patterns, the attack's factor and jump, the stages, rate scaling.
 
-use crate::atlante_ops::OPERATORS;
+use crate::atlante_ops::{FS_CHIP, OPERATORS};
 
-/// The attenuation the envelope holds at (1/256 octave): 3824 below the full scale of 256.
+/// The full scale's attenuation (1/256 octave): L 99 at OUTPUT LEVEL 99 and velocity's 15.
+pub(crate) const FULL: i32 = 256;
+/// The attenuation the envelope holds at: 3824 below the full scale.
 pub(crate) const HOLD: i32 = 4080;
 /// An attack starts at most this far above the hold: 39.98 dB.
 const ATTACK_JUMP: i32 = 1700;
@@ -31,6 +33,8 @@ const SMALLEST_BYTE: i32 = 4;
 const LARGEST_SCALED: i32 = 127;
 /// Below this many groups an EXP curve is linear.
 const EXP_LINEAR: i32 = 10;
+/// The key the page draws envelopes at.
+const DRAWN_KEY: u8 = 60;
 
 /// A level 0–99 as attenuation in 1/32 octave.
 pub(crate) fn lg(level: i32) -> i32 {
@@ -70,6 +74,53 @@ impl Registers {
             rate_scaling,
         }
     }
+
+    /// The operator page's envelope at the key 60 and the full-scale byte: the stages to L1,
+    /// L2 and L3 from the hold, then to L4 from L3, each as `drawn_stage`'s points.
+    pub(crate) fn drawn(&self) -> [Vec<(f64, i32)>; STAGES] {
+        let group = key_group(DRAWN_KEY);
+        let full = LevelByte {
+            output_level: 99,
+            ..LevelByte::default()
+        };
+        let mut envelope = Envelope {
+            byte: full.byte(group, 100),
+            group,
+            ..Envelope::default()
+        };
+        let mut e = HOLD;
+        std::array::from_fn(|stage| {
+            envelope.stage = stage;
+            let target = envelope.target(self);
+            let points = drawn_stage(e, target, envelope.qrate(self));
+            e = target;
+            points
+        })
+    }
+}
+
+/// One stage from the attenuation `e` to `target` at qrate `q`, tick by tick as the counter
+/// takes them, without the samples: (seconds, attenuation) at each 256-unit band an attack
+/// crosses, a decay straight.
+fn drawn_stage(e: i32, target: i32, q: i32) -> Vec<(f64, i32)> {
+    let period = 1 << (11 - (q >> 2)).max(0);
+    let ticks_a_second = f64::from(4 + (q & 3)) / 8.0 / f64::from(period) * FS_CHIP;
+    let step = 1 << ((q >> 2) - 11).max(0);
+    if target >= e {
+        let ticks = (target - e + step - 1) / step;
+        return vec![(0.0, e), (f64::from(ticks) / ticks_a_second, target)];
+    }
+    let mut e = e.min(HOLD - ATTACK_JUMP).max(target);
+    let mut points = vec![(0.0, e)];
+    let mut ticks = 0;
+    while e > target {
+        let band = e >> 8;
+        (e, ticks) = ((e - (1 + (e >> 8)) * step).max(target), ticks + 1);
+        if (e == target) || ((e >> 8) != band) {
+            points.push((f64::from(ticks) / ticks_a_second, e));
+        }
+    }
+    points
 }
 
 /// What sets an operator's level byte at key on.
@@ -105,6 +156,11 @@ impl LevelByte {
             (level + amount).min(LARGEST_SCALED)
         };
         scaled << 1
+    }
+
+    /// The page's scaling curve: each key's scaled level, in 1/16 octave.
+    pub(crate) fn drawn(&self) -> [i32; 128] {
+        std::array::from_fn(|key| self.scaled(key_group(key as u8)))
     }
 
     /// The operator level byte at key on: velocity's term plus the scaled level, 4 to 255.
@@ -229,7 +285,6 @@ mod tests {
         0, 4, 12, 21, 30, 40, 46, 52, 58, 64, 70, 76, 82, 88, 94, 100, 103, 106, 109, 112, 114,
         116, 118, 120, 122, 124, 126, 128, 130, 131, 132, 133,
     ];
-    const FS_CHIP: f64 = crate::atlante_ops::FS_CHIP;
 
     fn plain(output_level: i32) -> LevelByte {
         LevelByte {
@@ -455,6 +510,50 @@ mod tests {
             let counted = samples_until([rate, 99, 99, 99], [99, 99, 99, 0], HOLD, 256);
             assert!(counted.abs_diff(samples) <= 1, "R {rate}: {counted}");
         }
+    }
+
+    #[test]
+    fn the_drawn_stage_times_are_the_counted_ones_within_1_percent_and_a_tick_period() {
+        let full = FULL;
+        for (rate, l1, start) in [
+            (40, 99, HOLD),
+            (60, 99, HOLD),
+            (99, 99, HOLD),
+            (60, 70, full),
+            (75, 0, full),
+        ] {
+            let registers = registers([rate, 99, 99, 99], [l1, l1, l1, 0]);
+            let target = Envelope {
+                byte: 15,
+                stage: 0,
+                ..Envelope::default()
+            }
+            .target(&registers);
+            let counted = f64::from(samples_until(
+                [rate, 99, 99, 99],
+                [l1, l1, l1, 0],
+                start,
+                target,
+            )) / FS_CHIP;
+            let points = drawn_stage(start, target, registers.qrates[0]);
+            let (drawn, end) = *points.last().unwrap();
+            assert_eq!(end, target, "R {rate} L {l1}");
+            let period = f64::from(1 << (11 - (registers.qrates[0] >> 2)).max(0)) / FS_CHIP;
+            assert!(
+                (drawn - counted).abs() <= 0.01 * counted + period,
+                "R {rate} L {l1}: drawn {drawn} s, counted {counted} s"
+            );
+        }
+    }
+
+    #[test]
+    fn the_drawn_envelope_runs_from_the_hold_through_its_levels_to_l4() {
+        let drawn = registers([99, 50, 30, 60], [99, 50, 80, 0]).drawn();
+        let ends = drawn.each_ref().map(|points| points.last().unwrap().1);
+        assert_eq!(ends, [256, 1792, 832, HOLD]);
+        assert_eq!(drawn[0][0], (0.0, HOLD - ATTACK_JUMP), "the attack's jump");
+        assert!(drawn[0].len() > 2, "a point a band");
+        assert_eq!(drawn[1].len(), 2, "a decay straight");
     }
 
     #[test]

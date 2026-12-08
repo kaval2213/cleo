@@ -10,6 +10,8 @@ use std::cmp::Ordering;
 /// 384.4 Hz (the LFO at speed 0, 11 a tick on a 16-bit phase, takes Levien's 15.5 s a cycle).
 const TICK_STEP: i64 = 131_072;
 const TICK_PERIOD: i64 = 341 * FS_CHIP as i64;
+/// A voice's pitch EG takes every second tick.
+const UPDATE_SECONDS: f64 = 2.0 * TICK_PERIOD as f64 / TICK_STEP as f64 / FS_CHIP;
 
 /// The firmware's `TABLE_PITCH_EG_RATE`: a pitch EG level's step an update.
 pub(crate) const PITCH_EG_RATE: [i32; 100] = [
@@ -85,6 +87,29 @@ impl PitchRegisters {
             steps: rates.map(|rate| PITCH_EG_RATE[rate as usize]),
             targets: levels.map(pitch_eg_level),
         }
+    }
+
+    /// The operator page's pitch envelope: the stages to L1, L2 and L3 from L4, then to L4 from
+    /// L3, each as (seconds, level) at its start and its end, the level moving a step an update
+    /// between them.
+    pub(crate) fn drawn(&self) -> [Vec<(f64, i32)>; 4] {
+        std::array::from_fn(|stage| {
+            let start = self.targets[(stage + 3) % 4];
+            let stage = if stage == HELD { RELEASE } else { stage };
+            let mut eg = PitchEg {
+                level: start,
+                stage,
+            };
+            let mut updates = 0;
+            while eg.stage == stage {
+                eg.update(self);
+                updates += 1;
+            }
+            vec![
+                (0.0, start),
+                (f64::from(updates) * UPDATE_SECONDS, eg.level),
+            ]
+        })
     }
 }
 
@@ -557,6 +582,28 @@ mod tests {
             let slope = f64::from(PITCH_EG_RATE[rate as usize]) * tick_hz / 2.0 / OCTAVE;
             let error = (slope - octaves_per_second).abs() / octaves_per_second;
             assert!(error < 0.005, "R {rate}: {slope} octaves/s");
+        }
+    }
+
+    #[test]
+    fn the_drawn_pitch_envelope_takes_the_updates_the_eg_counts() {
+        let (rates, levels) = ([0, 50, 99, 25], [52, 30, 99, 50]);
+        let drawn = PitchRegisters::new(rates, levels).drawn();
+        let off = 10_000;
+        let run = pitch_updates(rates, levels, 2 * off, off);
+        let mut from = 0;
+        let mut start = pitch_eg_level(50);
+        for (stage, points) in drawn.iter().enumerate() {
+            let target = pitch_eg_level(levels[stage]);
+            assert_eq!(points[0], (0.0, start), "stage {stage}");
+            assert_eq!(points[1].1, target, "stage {stage}");
+            if stage == 3 {
+                from = off;
+            }
+            let end = from + run[from..].iter().position(|&l| l == target).unwrap();
+            let drawn = (points[1].0 / UPDATE_SECONDS).round() as usize;
+            assert_eq!(drawn, end + 1 - from, "stage {stage}");
+            (from, start) = (end + 1, target);
         }
     }
 

@@ -46,8 +46,14 @@ pub use angelica::{
 };
 pub use armida::{ArmidaChord, ArmidaPattern, ArmidaState, ChordMode};
 pub use astolfo::AstolfoState;
-pub use atlante::AtlanteState;
-pub use atlante_ops::shown_frequency as atlante_frequency;
+pub use atlante::{
+    AtlanteState, drawn_envelope as atlante_envelope,
+    drawn_pitch_envelope as atlante_pitch_envelope, drawn_scaling as atlante_scaling,
+};
+pub use atlante_ops::{
+    Graph as AtlanteGraph, algorithm_graph as atlante_graph, algorithm_layout as atlante_layout,
+    shown_frequency as atlante_frequency,
+};
 pub use baiardo::{BaiardoKit, BaiardoState};
 pub use brigliadoro::{BrigliadoroKit, BrigliadoroState};
 pub use brunello::BrunelloState;

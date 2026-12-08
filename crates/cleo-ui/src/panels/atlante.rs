@@ -1,23 +1,45 @@
 //! Atlante's panel in two rows: Pattern and Notes on top; the operator page below, folding as
-//! Astolfo's: the Voice group, six operator rows with OP1 on top, the Function strip. Every
-//! control is a step field showing the LCD's text, a switch an on and off button; the header
-//! holds the voice's name, POLY MONO and TRANSPOSE.
+//! Astolfo's: the Voice group with the pitch envelope and the algorithm's picture beside it,
+//! six operator rows with OP1 on top, each with its envelope and scaling curve, the Function
+//! strip. Every control is a step field showing the LCD's text, a switch an on and off button;
+//! the header holds the voice's name, POLY MONO and TRANSPOSE.
 
 use super::{Panels, ROLL_HEIGHT, foldable, group, index, param, pattern_group};
 use crate::editors::note_roll;
 use crate::keys;
 use crate::strings::Strings;
+use crate::theme;
 use crate::widgets::{self, Param};
 use cleo_engine::NodeId;
 use cleo_model::Model;
 use cleo_module::Steps;
-use cleo_modules::atlante_frequency;
 use cleo_modules::atlante_sysex::{lcd_byte, lcd_char};
-use egui::{TextEdit, TextStyle, Ui, vec2};
+use cleo_modules::{
+    atlante_envelope, atlante_frequency, atlante_graph, atlante_layout, atlante_pitch_envelope,
+    atlante_scaling,
+};
+use egui::{
+    Align2, FontId, Pos2, Rect, RichText, Sense, Shape, Stroke, TextEdit, TextStyle, Ui, Vec2,
+    pos2, vec2,
+};
 
 const ROLL_WIDTH: f32 = 600.0;
 /// The name's characters.
 const NAME: usize = 10;
+/// The algorithm picture's cell, operator box and margins: above for the feedback's loop, below
+/// for the output's bar.
+const CELL: Vec2 = vec2(28.0, 22.0);
+const BOX: Vec2 = vec2(18.0, 14.0);
+const LOOP_ROOM: f32 = 6.0;
+const BAR_ROOM: f32 = 8.0;
+/// An envelope's or a scaling curve's drawing; the held key's gap in an envelope.
+const DRAWING: Vec2 = vec2(110.0, 30.0);
+const HELD_GAP: f32 = 8.0;
+/// The drawings' attenuation axis: the hold is 89.9 dB under the full scale, the scaling's
+/// largest 95.6 dB.
+const FLOOR_DB: f64 = 96.0;
+/// The pitch envelope's axis reaches at least this far either side of the key's pitch.
+const PITCH_CENTS: f64 = 100.0;
 
 /// The Voice group's lines.
 const VOICE: &[&[&str]] = &[
@@ -117,16 +139,24 @@ pub(super) fn panel(
 }
 
 fn operator_page(ui: &mut Ui, model: &mut Model, strings: &Strings, uid: NodeId) {
-    lines(
-        ui,
-        model,
-        strings,
-        uid,
-        &strings.get(keys::GROUP_VOICE),
-        VOICE,
-    );
+    let params = model.song().track(uid).module.params();
+    let pitch = atlante_pitch_envelope(params);
+    let algorithm = params[index(model, uid, "algorithm")] as usize;
+    let on = std::array::from_fn(|k| params[index(model, uid, &format!("op{}-on", k + 1))] >= 0.5);
+    ui.horizontal_top(|ui| {
+        let voice = strings.get(keys::GROUP_VOICE);
+        lines(ui, model, strings, uid, &voice, VOICE, |ui| {
+            pitch_picture(ui, &pitch);
+        });
+        let title = strings.format(keys::GROUP_ALGORITHM, &[("number", (algorithm + 1).into())]);
+        group(ui, &title, |ui| algorithm_picture(ui, algorithm, on));
+    });
     for k in 1..=6 {
         let title = strings.format(keys::GROUP_OPERATOR, &[("number", k.into())]);
+        let params = model.song().track(uid).module.params();
+        let envelope = atlante_envelope(params, k);
+        let scaling = atlante_scaling(params, k);
+        let breakpoint = params[index(model, uid, &format!("op{k}-breakpoint"))];
         group(ui, &title, |ui| {
             let on = param(model, uid, &format!("op{k}-on"), &title);
             widgets::switch(ui, model, strings, on);
@@ -136,23 +166,22 @@ fn operator_page(ui: &mut Ui, model: &mut Model, strings: &Strings, uid: NodeId)
                     let id = format!("op{k}-{id}");
                     named_field(ui, model, strings, param(model, uid, &id, &title));
                 }
-                if n == 0 {
-                    ui.monospace(frequency(model, uid, k));
+                match n {
+                    0 => {
+                        ui.monospace(frequency(model, uid, k));
+                    }
+                    2 => envelope_picture(ui, &envelope),
+                    3 => scaling_picture(ui, &scaling, breakpoint as usize + 21),
+                    _ => {}
                 }
             }
         });
     }
-    lines(
-        ui,
-        model,
-        strings,
-        uid,
-        &strings.get(keys::GROUP_FUNCTION),
-        FUNCTION,
-    );
+    let function = strings.get(keys::GROUP_FUNCTION);
+    lines(ui, model, strings, uid, &function, FUNCTION, |_| {});
 }
 
-/// A group titled `title` of these lines of controls.
+/// A group titled `title` of these lines of controls, `end` after the last.
 fn lines(
     ui: &mut Ui,
     model: &mut Model,
@@ -160,6 +189,7 @@ fn lines(
     uid: NodeId,
     title: &str,
     lines: &[&[&str]],
+    end: impl FnOnce(&mut Ui),
 ) {
     group(ui, title, |ui| {
         ui.vertical(|ui| {
@@ -170,8 +200,165 @@ fn lines(
                     }
                 });
             }
+            ui.horizontal(end);
         });
     });
+}
+
+/// Algorithm `algorithm`'s (0–31) picture: each operator a numbered box in its cell, the
+/// carriers on the bottom row over the output's bar, lines from each modulator down to its
+/// targets, the feedback a loop from its source into its target; an operator off dimmed.
+pub(crate) fn algorithm_picture(ui: &mut Ui, algorithm: usize, on: [bool; 6]) {
+    let size = vec2(6.0 * CELL.x, LOOP_ROOM + 4.0 * CELL.y + BAR_ROOM);
+    let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+    let graph = atlante_graph(algorithm);
+    let boxes = atlante_layout(algorithm).map(|(column, row)| {
+        let centre = pos2(
+            rect.left() + (column as f32 + 0.5) * CELL.x,
+            rect.bottom() - BAR_ROOM - (row as f32 + 0.5) * CELL.y,
+        );
+        Rect::from_center_size(centre, BOX)
+    });
+    let colour = |k: usize| {
+        if on[k] {
+            ui.visuals().text_color()
+        } else {
+            ui.visuals().weak_text_color()
+        }
+    };
+    let painter = ui.painter();
+    let is_in = |set: u8, k: usize| (set >> k) & 1 == 1;
+    for k in 0..6 {
+        for j in (0..6).filter(|&j| is_in(graph.modulators[k], j)) {
+            let ends = [boxes[j].center_bottom(), boxes[k].center_top()];
+            painter.line_segment(ends, Stroke::new(1.0, colour(j)));
+        }
+    }
+    let bar = rect.bottom() - BAR_ROOM / 2.0;
+    let carriers: Vec<usize> = (0..6).filter(|&k| is_in(graph.carriers, k)).collect();
+    for &k in &carriers {
+        let top = boxes[k].center_bottom();
+        painter.line_segment([top, pos2(top.x, bar)], Stroke::new(1.0, colour(k)));
+    }
+    let ends = carriers.iter().map(|&k| boxes[k].center().x);
+    let (left, right) = ends.fold((f32::MAX, f32::MIN), |(l, r), x| (l.min(x), r.max(x)));
+    let text = ui.visuals().text_color();
+    painter.line_segment([pos2(left, bar), pos2(right, bar)], Stroke::new(1.0, text));
+    if let Some((sources, target)) = graph.feedback {
+        let into = boxes[target - 1];
+        for j in (0..6).filter(|&j| is_in(sources, j)) {
+            let beside = boxes[j].right().max(into.right()) + LOOP_ROOM / 2.0;
+            let above = into.top() - LOOP_ROOM / 2.0;
+            let from = boxes[j].right_center();
+            let path = vec![
+                from,
+                pos2(beside, from.y),
+                pos2(beside, above),
+                pos2(into.center().x, above),
+                into.center_top(),
+            ];
+            painter.add(Shape::line(path, Stroke::new(1.0, colour(j))));
+        }
+    }
+    for (k, operator) in boxes.iter().enumerate() {
+        painter.rect_stroke(
+            *operator,
+            0.0,
+            Stroke::new(1.0, colour(k)),
+            egui::StrokeKind::Inside,
+        );
+        let font = FontId::monospace(10.0);
+        painter.text(
+            operator.center(),
+            Align2::CENTER_CENTER,
+            k + 1,
+            font,
+            colour(k),
+        );
+    }
+}
+
+/// An operator's envelope, in dB under the full scale.
+fn envelope_picture(ui: &mut Ui, stages: &[Vec<(f64, f64)>; 4]) {
+    stage_picture(ui, stages, |db| (db / FLOOR_DB) as f32);
+}
+
+/// The pitch envelope in cents, the key's pitch in the middle.
+fn pitch_picture(ui: &mut Ui, stages: &[Vec<(f64, f64)>; 4]) {
+    let reach = (stages.iter().flatten())
+        .map(|&(_, cents)| cents.abs())
+        .fold(PITCH_CENTS, f64::max);
+    stage_picture(ui, stages, |cents| (0.5 - cents / reach / 2.0) as f32);
+}
+
+/// Four stages' points, each stage `log2(1 + t / 1 ms)` wide, a gap for the held key before the
+/// last; `down` gives a value's place from the top (0) to the bottom (1). The stage times under it.
+fn stage_picture(ui: &mut Ui, stages: &[Vec<(f64, f64)>; 4], down: impl Fn(f64) -> f32) {
+    ui.vertical(|ui| {
+        let (rect, _) = ui.allocate_exact_size(DRAWING, Sense::hover());
+        let times = stages
+            .each_ref()
+            .map(|points| points.last().map_or(0.0, |&(t, _)| t));
+        let width = |t: f64| (1.0 + t * 1000.0).log2() as f32;
+        let total: f32 = times.iter().map(|&t| width(t)).sum();
+        let scale = if total > 0.0 {
+            (rect.width() - HELD_GAP) / total
+        } else {
+            0.0
+        };
+        let mut start = rect.left();
+        let mut points: Vec<Pos2> = Vec::new();
+        for (stage, points_of) in stages.iter().enumerate() {
+            if stage == 3 {
+                start += HELD_GAP;
+            }
+            let at = |&(t, value): &(f64, f64)| {
+                let y = rect.top() + down(value).clamp(0.0, 1.0) * rect.height();
+                pos2(start + scale * width(t), y)
+            };
+            points.extend(points_of.iter().map(at));
+            start += scale * width(times[stage]);
+        }
+        let painter = ui.painter();
+        painter.rect_filled(rect, 0.0, ui.visuals().extreme_bg_color);
+        painter.add(Shape::line(
+            points,
+            Stroke::new(1.5, theme::palette(ui).accent),
+        ));
+        let text = times.map(seconds).join(" ");
+        ui.label(RichText::new(text).small());
+    });
+}
+
+/// A stage's time in two or three digits.
+fn seconds(t: f64) -> String {
+    match t {
+        ..0.01 => format!("{:.1}ms", t * 1000.0),
+        ..1.0 => format!("{:.0}ms", t * 1000.0),
+        ..10.0 => format!("{t:.2}s"),
+        ..100.0 => format!("{t:.1}s"),
+        _ => format!("{t:.0}s"),
+    }
+}
+
+/// An operator's level over the MIDI keys 0–127 in dB under the full scale, the breakpoint's
+/// key marked.
+fn scaling_picture(ui: &mut Ui, scaling: &[f64; 128], breakpoint: usize) {
+    let (rect, _) = ui.allocate_exact_size(DRAWING, Sense::hover());
+    let x = |key: usize| rect.left() + rect.width() * key as f32 / 128.0;
+    let y = |db: f64| rect.top() + rect.height() * (db / FLOOR_DB).min(1.0) as f32;
+    let points = (scaling.iter().enumerate())
+        .flat_map(|(key, &db)| [pos2(x(key), y(db)), pos2(x(key + 1), y(db))])
+        .collect();
+    let painter = ui.painter();
+    painter.rect_filled(rect, 0.0, ui.visuals().extreme_bg_color);
+    let mark = x(breakpoint) + rect.width() / 256.0;
+    let weak = Stroke::new(1.0, ui.visuals().weak_text_color());
+    painter.vline(mark, rect.y_range(), weak);
+    painter.add(Shape::line(
+        points,
+        Stroke::new(1.5, theme::palette(ui).accent),
+    ));
 }
 
 /// The control's name, without its operator, then its field, or its switch for two unlabelled
