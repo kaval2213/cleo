@@ -18,6 +18,7 @@
 //! score = [{ sixteenth = 0, step = 0, steps = 32 }]
 //! cell = [{ step = 0, row = 0, length = 32, volume = 9, transpose = 7 }]
 //! chord = [{ at = 0.0, key = 5 }]
+//! midi = [{ at = 0.0, bytes = [176, 64, 127] }]
 //!
 //! [scratch.left]  # and right, crossfader: a bar's 256 entries, −1 empty
 //! 1 = [88200.0, 88210.0, -1.0]
@@ -33,7 +34,9 @@
 //! `tempo` its tempo, and with a sample the transport plays as with hits. For Memoria it is a
 //! take of `steps` steps, and a run of the score plays its steps from `step` at the song
 //! sixteenths from `sixteenth`; for Ruscello the cells go into pattern 0; Fortuna plays it on both
-//! decks, with the scratch score. A chord is Beatrice's, sent as to a following module.
+//! decks, with the scratch score. A chord is Beatrice's, sent as to a following module. A MIDI
+//! message is any channel message by its bytes, as from a MIDI input; on its frame it comes
+//! after a note's off and before a note's on.
 //!
 //! `cleo-render presets <module>` lists the module's factory presets, `index<TAB>group<TAB>name`
 //! a line.
@@ -71,6 +74,8 @@ struct Case {
     cell: Vec<Cell>,
     #[serde(default)]
     chord: Vec<ChordChange>,
+    #[serde(default)]
+    midi: Vec<Message>,
     scratch: Option<ScratchScore>,
 }
 
@@ -130,6 +135,12 @@ struct Cell {
 struct ChordChange {
     at: f64,
     key: u8,
+}
+
+#[derive(Debug, Deserialize)]
+struct Message {
+    at: f64,
+    bytes: Vec<u8>,
 }
 
 fn main() -> Result<(), Box<dyn Error>> {
@@ -206,6 +217,11 @@ fn render(case: &Case, resources: &Path) -> Result<Vec<f32>, String> {
             };
             events.push((frame(change.at), true, kind));
         }
+    }
+    for message in &case.midi {
+        let midi = Midi::decode(&message.bytes)
+            .ok_or_else(|| format!("{:?} is no channel message", message.bytes))?;
+        events.push((frame(message.at), true, EventKind::Midi(midi)));
     }
     events.extend(notes_and_chords(case));
     if !case.hit.is_empty() {
@@ -600,6 +616,40 @@ mod tests {
             (at(&scratched) - 0.25).abs() < 1e-3,
             "the score holds it at frame 12000: {}",
             at(&scratched)
+        );
+    }
+
+    #[test]
+    fn a_pitch_bend_message_moves_atlante_s_pitch() {
+        // VOICE INIT is a sine; BEND RANGE 2, so the bend's top is two semitones up.
+        let rising_crossings = |midi: &str| {
+            let text = format!(
+                "module = \"atlante\"\nrate = 48000\nseconds = 1.0\n{midi}\n\
+                 note = [{{ at = 0.0, key = 69, velocity = 100, length = 1.0 }}]"
+            );
+            let out =
+                render(&toml::from_str(&text).expect("a case"), Path::new("")).expect("rendered");
+            let left: Vec<f32> = out.iter().step_by(2).skip(24000).copied().collect();
+            left.windows(2)
+                .filter(|pair| (pair[0] < 0.0) && (pair[1] >= 0.0))
+                .count() as f64
+        };
+        let plain = rising_crossings("");
+        let bent = rising_crossings("midi = [{ at = 0.0, bytes = [224, 0, 127] }]");
+        assert!((plain - 220.0).abs() <= 1.0, "A4 over 0.5 s: {plain}");
+        let semitones = 12.0 * (bent / plain).log2();
+        assert!(
+            (semitones - 2.0).abs() < 0.05,
+            "two semitones up: {semitones}"
+        );
+        let refused = toml::from_str(
+            "module = \"atlante\"\nrate = 48000\nseconds = 0.1\n\
+                                      midi = [{ at = 0.0, bytes = [240, 1] }]",
+        )
+        .expect("a case");
+        assert!(
+            render(&refused, Path::new("")).is_err(),
+            "no channel message"
         );
     }
 
