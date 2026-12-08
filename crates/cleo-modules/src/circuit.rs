@@ -54,42 +54,105 @@ pub(crate) fn high_pass(state: &mut (f64, f64), pole: f64, x: f64) -> f64 {
     *y
 }
 
-/// A nonlinear block at 4 times the rate, at every rate: its input band-limited to
-/// `Oversampler`'s pass band by a fourth-order Butterworth low pass, so no image of the band above
-/// it enters the nonlinear stages.
-pub(crate) struct Oversampled {
-    band: [Svf; 2],
-    oversampler: Oversampler,
+/// A nonlinear block of `N` inputs at 4 times the rate, at every rate: each input band-limited
+/// to `Oversampler`'s pass band by a fourth-order Butterworth low pass, so no image of the band
+/// above it enters the nonlinear stages.
+pub(crate) struct Oversampled<const N: usize> {
+    band: [[Svf; 2]; N],
+    /// The first also takes the block's output back down.
+    oversamplers: [Oversampler; N],
 }
 
 pub(crate) const OVERSAMPLE_LOG2: u32 = 2;
 const BAND_HZ: f64 = 20e3;
 const BUTTERWORTH_Q: [f64; 2] = [0.541_196_100_146_197, 1.306_562_964_876_376_5];
 
-impl Oversampled {
+impl<const N: usize> Oversampled<N> {
     pub(crate) fn new(fs: f64) -> Self {
         Self {
-            band: BUTTERWORTH_Q.map(|q| Svf::new(Response::LowPass, BAND_HZ, q, fs)),
-            oversampler: Oversampler::new(OVERSAMPLE_LOG2, fs),
+            band: std::array::from_fn(|_| {
+                BUTTERWORTH_Q.map(|q| Svf::new(Response::LowPass, BAND_HZ, q, fs))
+            }),
+            oversamplers: std::array::from_fn(|_| Oversampler::new(OVERSAMPLE_LOG2, fs)),
         }
     }
 
     /// The block's rate.
     pub(crate) fn rate(&self, fs: f64) -> f64 {
-        self.oversampler.factor() as f64 * fs
+        self.oversamplers[0].factor() as f64 * fs
     }
 
-    /// `x` through the band limit, up to the block's rate, each sample through `block`, and back.
-    pub(crate) fn tick(&mut self, x: f64, mut block: impl FnMut(f64) -> f64) -> f32 {
-        let mut high = [0.0; MAX_FACTOR];
-        let high = &mut high[..self.oversampler.factor()];
-        let x = (self.band.iter_mut()).fold(x, |x, svf| svf.tick(x));
-        self.oversampler.up(x as f32, high);
-        for y in high.iter_mut() {
-            *y = block(f64::from(*y)) as f32;
+    /// The inputs through the band limit, up to the block's rate, each instant through `block`,
+    /// and back.
+    pub(crate) fn tick(&mut self, inputs: [f64; N], mut block: impl FnMut([f64; N]) -> f64) -> f32 {
+        let factor = self.oversamplers[0].factor();
+        let mut high = [[0.0; MAX_FACTOR]; N];
+        for (((x, band), oversampler), high) in (inputs
+            .into_iter()
+            .zip(&mut self.band)
+            .zip(&mut self.oversamplers))
+        .zip(&mut high)
+        {
+            let x = (band.iter_mut()).fold(x, |x, svf| svf.tick(x));
+            oversampler.up(x as f32, &mut high[..factor]);
         }
-        self.oversampler.down(high)
+        let mut out = [0.0; MAX_FACTOR];
+        for (k, y) in out[..factor].iter_mut().enumerate() {
+            *y = block(std::array::from_fn(|i| f64::from(high[i][k]))) as f32;
+        }
+        self.oversamplers[0].down(&out[..factor])
     }
+}
+
+/// A function on a uniform grid, read linearly between points and along the end segments past
+/// the ends, with its slope.
+pub(crate) struct Table {
+    values: Vec<f64>,
+    low: f64,
+    per_volt: f64,
+}
+
+impl Table {
+    pub(crate) fn new(f: impl Fn(f64) -> f64, low: f64, high: f64, points: usize) -> Self {
+        let per_volt = (points - 1) as f64 / (high - low);
+        Self {
+            values: (0..points).map(|k| f(low + k as f64 / per_volt)).collect(),
+            low,
+            per_volt,
+        }
+    }
+
+    pub(crate) fn at(&self, x: f64) -> (f64, f64) {
+        let position = (x - self.low) * self.per_volt;
+        let k = (position.max(0.0) as usize).min(self.values.len() - 2);
+        let rise = self.values[k + 1] - self.values[k];
+        (
+            self.values[k] + (position - k as f64) * rise,
+            rise * self.per_volt,
+        )
+    }
+}
+
+/// The thermal voltage at 25 °C, as the CEM and CA3280 data sheets give their figures.
+pub(crate) const VT_25C: f64 = 25.7e-3;
+/// A 2N4250's saturation current ("check": its sheet gives none).
+const EMITTER_IS: f64 = 1e-14;
+
+/// A V-to-I converter: `volts` through `ohms` into the emitter of a transistor whose base is at
+/// ground, `R I + V_T ln(1 + I / I_s) = V` solved for `I` by bisecting the junction's voltage;
+/// 0 for no positive `volts`.
+pub(crate) fn grounded_emitter(volts: f64, ohms: f64) -> f64 {
+    let current = |junction: f64| EMITTER_IS * (exp(junction / VT_25C) - 1.0);
+    let (mut low, mut high) = (0.0, volts.max(0.0));
+    for _ in 0..64 {
+        let mid = f64::midpoint(low, high);
+        if ohms * current(mid) + mid > volts {
+            high = mid;
+        } else {
+            low = mid;
+        }
+    }
+    current(f64::midpoint(low, high))
 }
 
 /// A circuit line as its machine states it.

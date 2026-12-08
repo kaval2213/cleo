@@ -4,7 +4,7 @@
 //! waveforms, an OTA VCA and an RC portamento in keys. The cited pages are the service notes'
 //! (first edition, 1 November 1982) and the owner's manual's.
 
-use crate::circuit::{Oversampled, high_pass, loaded, taper_a};
+use crate::circuit::{Oversampled, Table, high_pass, loaded, taper_a};
 use crate::rodomonte::{NOTES, RodomontePattern, STEPS};
 use crate::{PATTERNS, Pattern, State};
 use cleo_dsp::math::{exp, tanh};
@@ -516,35 +516,6 @@ impl Corner {
     }
 }
 
-/// A function on a uniform grid, read linearly between points and along the end segments past
-/// the ends, with its slope.
-struct Table {
-    values: Vec<f64>,
-    low: f64,
-    per_volt: f64,
-}
-
-impl Table {
-    fn new(f: impl Fn(f64) -> f64, low: f64, high: f64, points: usize) -> Self {
-        let per_volt = (points - 1) as f64 / (high - low);
-        Self {
-            values: (0..points).map(|k| f(low + k as f64 / per_volt)).collect(),
-            low,
-            per_volt,
-        }
-    }
-
-    fn at(&self, x: f64) -> (f64, f64) {
-        let position = (x - self.low) * self.per_volt;
-        let k = (position.max(0.0) as usize).min(self.values.len() - 2);
-        let rise = self.values[k + 1] - self.values[k];
-        (
-            self.values[k] + (position - k as f64) * rise,
-            rise * self.per_volt,
-        )
-    }
-}
-
 /// TR26's emitter current for its base at `w` volts over true ground, by Shockley's law against
 /// its emitter resistor: `I R_E + V_T ln(I / I_s) = w`, bisected on `ln I`.
 fn emitter_current(w: f64) -> f64 {
@@ -662,7 +633,7 @@ impl Vca {
 
 /// The VCF and the VCA in one block at the oversampled rate.
 struct Filter {
-    oversampled: Oversampled,
+    oversampled: Oversampled<1>,
     vcf: Vcf,
     vca: Vca,
 }
@@ -684,7 +655,7 @@ impl Filter {
             vcf,
             vca,
         } = self;
-        oversampled.tick(current, |x| {
+        oversampled.tick([current], |[x]| {
             let (v4, emitter_v) = vcf.tick(x, corner_hz, res);
             vca.tick(v4, emitter_v, level)
         })
@@ -886,7 +857,9 @@ impl Sources {
         noise_v: f64,
     ) -> f64 {
         // TR24 inverts pin 4, which is high for the last 1 − share of the period
-        let out = self.vco.tick(table, increment.min(0.5), 1.0 - pulse_share);
+        let out = self
+            .vco
+            .tick(table, increment.min(0.5), 1.0 - pulse_share, None);
         let mode = params[SUB_MODE] as usize;
         if let Some(before) = self.vco.wrap() {
             let was = sub_level(self.resets, mode);

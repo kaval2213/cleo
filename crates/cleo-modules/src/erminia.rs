@@ -652,7 +652,7 @@ impl Vca {
 
 /// A voice's VCF and VCA at the oversampled rate; TP4 back at the rate over full scale.
 struct Filter {
-    oversampled: Oversampled,
+    oversampled: Oversampled<1>,
     vcf: Vcf,
     vca: Vca,
 }
@@ -674,7 +674,7 @@ impl Filter {
             vcf,
             vca,
         } = self;
-        oversampled.tick(v_in, |x| {
+        oversampled.tick([v_in], |[x]| {
             let v4 = vcf.tick(x, corner_hz, res_a);
             vca.tick(v4, level) / VCA_GAIN_V
         })

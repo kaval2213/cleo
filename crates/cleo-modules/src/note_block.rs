@@ -441,6 +441,29 @@ impl VoicePolicy {
         self.take(slots, index, note, free.is_none());
     }
 
+    /// The assignment by the keys' age: a key struck again takes the voice it had; a new key the
+    /// voice whose key went on earliest among the released ones, both at once and from where
+    /// their sound stands; with every key held, the held one whose key went on earliest, its note
+    /// fading out as `note_on`'s.
+    pub(crate) fn note_on_earliest<N: PartialEq>(&mut self, slots: &mut [Slot<N>], note: N) {
+        let own = (slots.iter()).position(|slot| {
+            let key = (slot.next.as_ref()).map_or(Some(&slot.note), |next| next.note.as_ref());
+            (slot.taken > 0) && (key == Some(&note))
+        });
+        let earliest = |held: bool| {
+            (slots.iter().enumerate())
+                .filter(|(_, slot)| (slot.held() == held) && (!held || slot.next.is_none()))
+                .min_by_key(|(_, slot)| slot.taken)
+                .map(|(index, _)| index)
+        };
+        let released = earliest(false);
+        // Every voice is already taken at this instant: more notes at once than voices.
+        let Some(index) = own.or(released).or_else(|| earliest(true)) else {
+            return;
+        };
+        self.take(slots, index, note, own.or(released).is_none());
+    }
+
     /// Gives the voice at `index` the note: a voice fading to silence keeps its fade; a stolen
     /// voice's note fades out first, and the other notes of this instant wait with it.
     pub(crate) fn take<N>(&mut self, slots: &mut [Slot<N>], index: usize, note: N, stolen: bool) {
@@ -707,5 +730,46 @@ mod tests {
         assert_eq!(shares[policy.fade as usize - 1], Turn::Sound(1.0 / fade));
         assert_eq!(shares[policy.fade as usize], Turn::Start);
         assert_eq!(slots[0].note, 2);
+    }
+
+    #[test]
+    fn by_age_five_keys_take_the_voices_in_order_a_sixth_steals_the_oldest_held() {
+        let mut policy = VoicePolicy::new(48000.0);
+        let mut slots: [Slot<u8>; 5] = std::array::from_fn(|_| Slot::new(69));
+        let start = |policy: &VoicePolicy, slots: &mut [Slot<u8>]| {
+            for _ in 0..=policy.fade {
+                for slot in slots.iter_mut() {
+                    policy.tick(slot);
+                }
+            }
+        };
+        for key in [60, 62, 64, 65, 67] {
+            policy.note_on_earliest(&mut slots, key);
+        }
+        start(&policy, &mut slots);
+        let keys = |slots: &[Slot<u8>]| slots.iter().map(|slot| slot.note).collect::<Vec<_>>();
+        assert_eq!(keys(&slots), [60, 62, 64, 65, 67], "five keys in order");
+        policy.note_on_earliest(&mut slots, 69);
+        assert_eq!(
+            policy.tick(&mut slots[0]),
+            Turn::Sound(1.0),
+            "the stolen voice fades"
+        );
+        start(&policy, &mut slots);
+        assert_eq!(slots[0].note, 69, "a sixth key steals the oldest held");
+        // released later than 62 and 64 went on
+        VoicePolicy::release(&mut slots, |&key| key == 67);
+        VoicePolicy::release(&mut slots, |&key| key == 65);
+        policy.note_on_earliest(&mut slots, 72);
+        assert_eq!(
+            policy.tick(&mut slots[3]),
+            Turn::Start,
+            "a released voice at once"
+        );
+        assert_eq!(slots[3].note, 72, "the earliest released before any held");
+        VoicePolicy::release(&mut slots, |&key| key == 64);
+        policy.note_on_earliest(&mut slots, 67);
+        assert_eq!(policy.tick(&mut slots[4]), Turn::Start);
+        assert_eq!(slots[4].note, 67, "a key struck again takes its own voice");
     }
 }
