@@ -1,4 +1,4 @@
-//! `exp` and `tanh` of the same bits on every target, for the circuit voices' solvers: no call to
+//! `exp`, `tanh` and `softplus` of the same bits on every target, for the circuit voices' solvers: no call to
 //! the system's libm, no branch.
 
 // ln 2 in two parts (Cody and Waite 1980, "Software Manual for the Elementary Functions"): the
@@ -41,6 +41,19 @@ pub fn tanh(x: f64) -> f64 {
     (e - 1.0) / (e + 1.0)
 }
 
+/// ln(1 + e^x) within 4e-15 of it: `max(x, 0) + ln(1 + u)` for `u = e^(−|x|)`, the logarithm
+/// by the series of `2 artanh(u / (2 + u))`, whose ratio `(u / (2 + u))²` is at most 1/9.
+pub fn softplus(x: f64) -> f64 {
+    let u = exp(-x.abs());
+    let s = u / (2.0 + u);
+    let s2 = s * s;
+    // 18 odd terms: the 19th is below 9^-18 of the first
+    let series = (0..18)
+        .rev()
+        .fold(0.0, |sum, k| sum * s2 + 1.0 / f64::from(2 * k + 1));
+    x.max(0.0) + 2.0 * s * series
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -62,6 +75,15 @@ mod tests {
         for x in points(-40.0, 40.0, 200_000).chain(points(-1e-3, 1e-3, 1000)) {
             let error = (tanh(x) - x.tanh()).abs();
             assert!(error <= 4e-15, "tanh({x}): {error:e}");
+        }
+    }
+
+    #[test]
+    fn softplus_is_within_4e_15_of_the_reference() {
+        for x in points(-40.0, 40.0, 200_000).chain(points(-1e-3, 1e-3, 1000)) {
+            let reference = x.max(0.0) + (-x.abs()).exp().ln_1p();
+            let error = (softplus(x) / reference - 1.0).abs();
+            assert!(error <= 4e-15, "softplus({x}): {error:e}");
         }
     }
 

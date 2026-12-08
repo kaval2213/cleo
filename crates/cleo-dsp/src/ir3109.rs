@@ -12,7 +12,7 @@ use std::f64::consts::PI;
 
 /// The corner is held below this times the rate: at 0.38 the trapezoidal loop at full resonance
 /// runs away.
-const CORNER_LIMIT: f64 = 0.3;
+pub(crate) const CORNER_LIMIT: f64 = 0.3;
 const ITERATIONS: usize = 20;
 /// Newton stops after a step under this, in volts.
 const TOLERANCE: f64 = 1e-9;

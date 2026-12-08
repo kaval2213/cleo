@@ -67,12 +67,15 @@ pub(crate) const OVERSAMPLE_LOG2: u32 = 2;
 const BAND_HZ: f64 = 20e3;
 const BUTTERWORTH_Q: [f64; 2] = [0.541_196_100_146_197, 1.306_562_964_876_376_5];
 
+/// `Oversampled`'s band limit for one input, its two sections run in turn.
+pub(crate) fn band_limit(fs: f64) -> [Svf; 2] {
+    BUTTERWORTH_Q.map(|q| Svf::new(Response::LowPass, BAND_HZ, q, fs))
+}
+
 impl<const N: usize> Oversampled<N> {
     pub(crate) fn new(fs: f64) -> Self {
         Self {
-            band: std::array::from_fn(|_| {
-                BUTTERWORTH_Q.map(|q| Svf::new(Response::LowPass, BAND_HZ, q, fs))
-            }),
+            band: std::array::from_fn(|_| band_limit(fs)),
             oversamplers: std::array::from_fn(|_| Oversampler::new(OVERSAMPLE_LOG2, fs)),
         }
     }

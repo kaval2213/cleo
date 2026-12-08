@@ -1,15 +1,16 @@
 //! Melissa: a 5-voice polyphonic synthesizer whose voice is a circuit model: two CEM3340s running
 //! free, the second able to reset the first, mixed by two CA3280 OTAs with one noise for the
-//! instrument, a CEM3310 envelope and an OTA VCA a voice; in unison all five voices on the lowest
-//! held key, gliding. The cited sections are the technical manual's (TM1000D, voice schematic
-//! SD431, theory 2-2 to 2-7) and the owner's manual's (revision 3.3).
+//! instrument into a CEM3320 low pass, two CEM3310 envelopes and an OTA VCA a voice; in unison all
+//! five voices on the lowest held key, gliding. The cited sections are the technical manual's
+//! (TM1000D, voice schematic SD431, theory 2-2 to 2-7) and the owner's manual's (revision 3.3).
 
-use crate::circuit::{OVERSAMPLE_LOG2, Oversampled, Table, VT_25C, grounded_emitter, high_pass};
+use crate::circuit::{OVERSAMPLE_LOG2, Oversampled, Table, VT_25C, grounded_emitter};
 use crate::note_block::{NotePattern, NotePlayer, Play, Slot, Turn, VoicePolicy};
 use crate::{PATTERNS, Pattern, State};
 use cleo_dsp::math::{exp, tanh};
 use cleo_dsp::{
-    BlepTable, CEM3310_PEAK_V, Cem3310, Cem3310Rates, Cem3340, MAX_FACTOR, Noise, time,
+    BlepTable, CEM3310_PEAK_V, Cem3310, Cem3310Rates, Cem3320, Cem3320Parts, Cem3340, MAX_FACTOR,
+    Noise, time,
 };
 use cleo_module::{
     Block, EventKind, Kind, Midi, Module, ModuleType, ParamDesc, Setup, Steps, Unit,
@@ -84,6 +85,14 @@ pub(crate) static MELISSA: ModuleType = ModuleType {
         rate("amp-decay", "melissa-amp-decay", 0.5),
         position("amp-sustain", "melissa-amp-sustain", 0.6),
         rate("amp-release", "melissa-amp-release", 0.3),
+        position("filter-cutoff", "melissa-filter-cutoff", 1.0),
+        position("filter-resonance", "melissa-filter-resonance", 0.0),
+        position("filter-env-amount", "melissa-filter-env-amount", 0.0),
+        button("filter-keyboard", "melissa-filter-keyboard", 0.0),
+        rate("filter-attack", "melissa-filter-attack", 0.0),
+        rate("filter-decay", "melissa-filter-decay", 0.5),
+        position("filter-sustain", "melissa-filter-sustain", 0.6),
+        rate("filter-release", "melissa-filter-release", 0.3),
     ],
     indicators: &[],
     uses_patterns: true,
@@ -115,7 +124,15 @@ const AMP_ATTACK: usize = 19;
 const AMP_DECAY: usize = 20;
 const AMP_SUSTAIN: usize = 21;
 const AMP_RELEASE: usize = 22;
-const PARAMS: usize = 23;
+const CUTOFF: usize = 23;
+const RESONANCE: usize = 24;
+const ENV_AMOUNT: usize = 25;
+const FILTER_KEYBOARD: usize = 26;
+const FILTER_ATTACK: usize = 27;
+const FILTER_DECAY: usize = 28;
+const FILTER_SUSTAIN: usize = 29;
+const FILTER_RELEASE: usize = 30;
+const PARAMS: usize = 31;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -226,11 +243,50 @@ const GLIDE_TAIL_A: f64 = (15.0 - 0.6) / 30e3;
 const GLIDE_DIVIDER: f64 = 2.7e3 / 102.7e3;
 const GLIDE_MOST_A: f64 = (0.6 - 0.1 + 15.0 - 2.0 * 0.6) / 100e3;
 
-/// C4164 into R4460 68k: the VCA's coupling, 1.06 Hz.
+/// The VCF's stages (U469): `R_F` 100k with the cell's reflected 1 MΩ, `R_C` 91k, `R_B` 240k.
+const R_EQ: f64 = 100e3 * 1e6 / (100e3 + 1e6);
+const VCF_BETA: f64 = R_EQ / 91e3;
+const VCF_PARTS: Cem3320Parts = Cem3320Parts {
+    r_eq: R_EQ,
+    beta: VCF_BETA,
+    knee_v: VT_25C * R_EQ * (1.0 / 100e3 + 1.0 / 91e3 + 1.0 / 240e3),
+};
+/// The chips' noise seeds, one a voice from this.
+const VCF_SEED: u32 = 5;
+/// C4164 into R4460 68k: OUT D's coupling, 1.06 Hz.
 const C4164_TAU_S: f64 = 68e3 * 2.2e-6;
-/// The VCF's stand-in: the mixer's current on 100 kΩ.
-// shortcut: no filter yet; the CEM3320 replaces it in the next step.
-const STAND_IN_OHMS: f64 = 100e3;
+/// U474B after C4164 (R4500 240k over R4499 100k): the VCA's input and the resonance loop.
+const BUFFER_GAIN: f64 = 1.0 + 240e3 / 100e3;
+/// FILT RES CV, `10 p` V, through R4414 into pin 9.
+const R_RESONANCE: f64 = 200e3;
+/// The resonance knob's self-oscillation onset, the manuals' "beyond 7".
+const RESONANCE_ONSET: f64 = 0.7;
+/// Pin 8's share of U474B through R4416 51k, as the onset implies: there the loop reaches the
+/// 4 / β³ four stages need (pin 8's impedance 2.68 kΩ, the sheet's 3.6 kΩ less 25 %).
+const PIN8_SHARE: f64 = 4.0
+    / (VCF_BETA * VCF_BETA * VCF_BETA)
+    / (BUFFER_GAIN
+        * (Cem3320::transconductance(10.0 * RESONANCE_ONSET / R_RESONANCE) * R_EQ - 1.0));
+/// Test 4-20's point: 440 Hz at U433B's 5.75 V.
+const CUTOFF_REF_HZ: f64 = 440.0;
+const CUTOFF_REF_V: f64 = 5.75;
+/// U433B (FILT FREQ SMR): its inputs through 100k; its feedback R4145 + R4133 makes 1 V an
+/// octave at pin 12 through R4458 187k onto R4459 1.82k, with R4502 249k and INIT FREQ at its
+/// middle to +15 V; C464 1 nF across it; its swing ±13.5 V.
+const SMR_INPUT_OHMS: f64 = 100e3;
+const INIT_FREQ_OHMS: f64 = 249e3 + 50e3;
+const PIN12_LOAD_OHMS: f64 = 1.82e3 * INIT_FREQ_OHMS / (1.82e3 + INIT_FREQ_OHMS);
+const PIN12_SHARE: f64 = PIN12_LOAD_OHMS / (187e3 + PIN12_LOAD_OHMS);
+const SMR_OHMS: f64 = SMR_INPUT_OHMS * VT_25C * LN_2 / PIN12_SHARE;
+const SMR_TAU_S: f64 = SMR_OHMS * 1e-9;
+const SMR_RAIL_OCTAVES: f64 = 13.5 * SMR_INPUT_OHMS / SMR_OHMS;
+/// FILT SUM CV's R357 100k and C363 0.01 µF.
+const FILT_SUM_TAU_S: f64 = 100e3 * 0.01e-6;
+/// U422B (ENV AMOUNT): the FILT ENV through R452 47.5k, `I_d` through R451 121k from +15 V past
+/// its input diodes, `I_abc` from Q301's R321 5.1k, shared by the five voices.
+const R_ENV_IN: f64 = 47.5e3;
+const ENV_ID_A: f64 = (15.0 - 2.0 * 0.6) / 121e3;
+const R_ENV_AMOUNT: f64 = 5.1e3;
 /// The volts at the VCA's input that the output's full scale is.
 const FULL_SCALE_V: f64 = 10.0;
 
@@ -248,6 +304,12 @@ fn glide_slew(p: f64) -> f64 {
 /// The pulse's high share at PULSE WIDTH `p`.
 fn pulse_width(p: f32) -> f64 {
     (PULSE_WIDTH_GAIN * f64::from(p)).clamp(0.0, 1.0)
+}
+
+/// ENV AMOUNT's octaves for the FILT ENV at `volts`: U422B's current, `amps` at its peak, into
+/// U433B's node.
+fn env_octaves(volts: f64, amps: f64) -> f64 {
+    SMR_INPUT_OHMS * amps * (volts / R_ENV_IN).clamp(-ENV_ID_A, ENV_ID_A) / ENV_ID_A
 }
 
 /// A mixer OTA's peak current at its MIX knob `p`: a fifth of one converter's.
@@ -302,6 +364,16 @@ struct Controls {
     noise_amps: f64,
     amp: Cem3310Rates,
     sustain_v: f64,
+    filter: Cem3310Rates,
+    filter_sustain_v: f64,
+    /// FILT KBD: the cutoff's octaves a volt of the key, 1 or 0.
+    filter_tracking: f64,
+    /// FILT CTF's `10 p` V.
+    cutoff_v: f64,
+    /// Pin 9's current.
+    i_cr: f64,
+    /// U422B's peak current.
+    env_amps: f64,
 }
 
 impl Controls {
@@ -318,10 +390,12 @@ impl Controls {
         let b_minus = 1.0 / R_B_GROUND + 1.0 / R_B_TRI + switch(B_PULSE, 1.0 / R_B_PULSE);
         let knob = |index: usize| envelope_tau_s(f64::from(params[index]));
         // with RELEASE off and the footswitch up both releases read 0
-        let release_s = if on(RELEASE) || footswitch {
-            knob(AMP_RELEASE)
-        } else {
-            envelope_tau_s(0.0)
+        let release = |index: usize| {
+            if on(RELEASE) || footswitch {
+                knob(index)
+            } else {
+                envelope_tau_s(0.0)
+            }
         };
         Self {
             unison: on(UNISON),
@@ -347,8 +421,21 @@ impl Controls {
             noise_amps: OTA_PEAK
                 * grounded_emitter(10.0 * f64::from(params[MIX_NOISE]), R_NOISE)
                 * NOISE_SHARE,
-            amp: Cem3310Rates::new(knob(AMP_ATTACK), knob(AMP_DECAY), release_s, fs),
+            amp: Cem3310Rates::new(knob(AMP_ATTACK), knob(AMP_DECAY), release(AMP_RELEASE), fs),
             sustain_v: CEM3310_PEAK_V * f64::from(params[AMP_SUSTAIN]),
+            filter: Cem3310Rates::new(
+                knob(FILTER_ATTACK),
+                knob(FILTER_DECAY),
+                release(FILTER_RELEASE),
+                fs,
+            ),
+            filter_sustain_v: CEM3310_PEAK_V * f64::from(params[FILTER_SUSTAIN]),
+            filter_tracking: switch(FILTER_KEYBOARD, 1.0),
+            cutoff_v: 10.0 * f64::from(params[CUTOFF]),
+            i_cr: 10.0 * f64::from(params[RESONANCE]) / R_RESONANCE,
+            env_amps: OTA_PEAK
+                * grounded_emitter(10.0 * f64::from(params[ENV_AMOUNT]), R_ENV_AMOUNT)
+                / VOICES as f64,
         }
     }
 
@@ -364,33 +451,100 @@ impl Controls {
     }
 }
 
+/// The cutoff at U433B, in octaves around 440 Hz: FILT SUM CV's one-pole, then C464's on the
+/// whole sum, held by U433B's swing.
+struct CutoffCv {
+    sum_v: f64,
+    octaves: f64,
+    sum_factor: f64,
+    smr_factor: f64,
+}
+
+impl CutoffCv {
+    fn new(rate: f64) -> Self {
+        Self {
+            sum_v: 0.0,
+            octaves: 0.0,
+            sum_factor: time::one_pole_factor(FILT_SUM_TAU_S, rate),
+            smr_factor: time::one_pole_factor(SMR_TAU_S, rate),
+        }
+    }
+
+    /// The corner one instant on, FILT SUM CV's inputs at `sum_v` and U433B's others at `rest_v`.
+    fn tick(&mut self, sum_v: f64, rest_v: f64) -> f64 {
+        self.sum_v += (sum_v - self.sum_v) * self.sum_factor;
+        self.octaves += (self.sum_v + rest_v - CUTOFF_REF_V - self.octaves) * self.smr_factor;
+        let octaves = self.octaves.clamp(-SMR_RAIL_OCTAVES, SMR_RAIL_OCTAVES);
+        CUTOFF_REF_HZ * exp(LN_2 * octaves)
+    }
+}
+
+/// U469, OUT D through C4164 into U474B, which feeds the VCA and pin 8.
+struct Vcf {
+    chip: Cem3320,
+    /// C4164's charge as OUT D's volts it follows.
+    c4164_v: f64,
+    c4164_factor: f64,
+}
+
+impl Vcf {
+    fn new(rate: f64, seed: Option<u32>) -> Self {
+        Self {
+            chip: Cem3320::new(VCF_PARTS, rate, seed),
+            c4164_v: 0.0,
+            c4164_factor: time::one_pole_factor(C4164_TAU_S, rate),
+        }
+    }
+
+    /// U474B's volts one instant on, `amps` into IN A; C4164 is the last instant's in the loop.
+    fn tick(&mut self, amps: f64, corner_hz: f64, i_cr: f64) -> f64 {
+        let pin8_gain = PIN8_SHARE * BUFFER_GAIN;
+        let out_d = self
+            .chip
+            .tick(corner_hz, amps, i_cr, pin8_gain, -pin8_gain * self.c4164_v);
+        let out = BUFFER_GAIN * (out_d - self.c4164_v);
+        self.c4164_v += (out_d - self.c4164_v) * self.c4164_factor;
+        out
+    }
+}
+
+/// The mixer's current into IN A at an instant for the OTAs' inputs: each `0.82 I_abc
+/// tanh(v / 2 V_T)`.
+fn mix(m: &Mixer, [a_v, b_v]: [f64; 2]) -> f64 {
+    m.a_amps * tanh(a_v / (2.0 * VT_25C)) + m.b_amps * tanh(b_v / (2.0 * VT_25C))
+}
+
 struct Voice {
     a: Cem3340,
     b: Cem3340,
     mixer: Oversampled<2>,
-    /// C4164's high pass: its last input and its output.
-    c4164: (f64, f64),
+    cutoff: CutoffCv,
+    vcf: Vcf,
     amp: Cem3310,
+    filter: Cem3310,
     /// Its note faded out since the last start.
     faded: bool,
 }
 
 impl Voice {
-    fn new(fs: f64) -> Self {
+    fn new(fs: f64, seed: u32) -> Self {
+        let mixer = Oversampled::new(fs);
+        let rate = mixer.rate(fs);
         Self {
             a: Cem3340::new(),
             b: Cem3340::new(),
-            mixer: Oversampled::new(fs),
-            c4164: (0.0, 0.0),
+            mixer,
+            cutoff: CutoffCv::new(rate),
+            vcf: Vcf::new(rate, Some(seed)),
             amp: Cem3310::new(),
+            filter: Cem3310::new(),
             faded: false,
         }
     }
 
-    /// The mixer's current into the VCF's input in amperes, one sample on, for the keyboard's
-    /// CV `k`: B first, its reset restarting A with SYNC; each OTA `0.82 I_abc tanh(v / 2 V_T)`
-    /// at the block's rate, with the noise bus's values for its instants.
-    fn current(&mut self, blep: &BlepTable, c: &Controls, k: f64, noise: &[f64], fs: f64) -> f64 {
+    /// The mixer OTAs' inputs one sample on, for the keyboard's CV `k`: B first, its reset
+    /// restarting A with SYNC.
+    fn oscillators(&mut self, blep: &BlepTable, c: &Controls, k: f64, fs: f64) -> [f64; 2] {
         let increment = |cv: f64| (hz(cv) / fs).min(0.5);
         let b = self.b.tick(blep, increment(c.b_cv(k)), c.b_width, None);
         let sync = self.b.wrap().filter(|_| c.sync);
@@ -399,13 +553,38 @@ impl Voice {
         let a_v = m.a_saw * f64::from(a.saw) + m.a_pulse * f64::from(a.pulse);
         let b_v = m.b_saw * f64::from(b.saw)
             - (m.b_triangle * f64::from(b.triangle) + m.b_offset + m.b_pulse * f64::from(b.pulse));
+        [a_v, b_v]
+    }
+
+    /// U474B's volts one sample on, for the keyboard's CV `k` and ENV AMOUNT's octaves: the
+    /// mixer, the noise bus's values for the block's instants, the cutoff's CV and the VCF at
+    /// the block's rate. FILT KBD's key goes through FILT SUM CV in UNISON (the glided key), else
+    /// through the voice's FILT S/H.
+    fn tick(
+        &mut self,
+        blep: &BlepTable,
+        c: &Controls,
+        k: f64,
+        env_octaves: f64,
+        noise: &[f64],
+        fs: f64,
+    ) -> f64 {
+        let inputs = self.oscillators(blep, c, k, fs);
+        let key = c.filter_tracking * k.clamp(0.0, CV_MAX);
+        let (sum_v, held_v) = if c.unison {
+            (c.cutoff_v + key, 0.0)
+        } else {
+            (c.cutoff_v, key)
+        };
+        let Self {
+            mixer, cutoff, vcf, ..
+        } = self;
         let mut noise = noise.iter();
-        let current = self.mixer.tick([a_v, b_v], |[a_v, b_v]| {
-            m.a_amps * tanh(a_v / (2.0 * VT_25C))
-                + m.b_amps * tanh(b_v / (2.0 * VT_25C))
-                + noise.next().expect("a noise value an instant")
+        let out = mixer.tick(inputs, |inputs| {
+            let amps = mix(&c.mixer, inputs) + noise.next().expect("a noise value an instant");
+            vcf.tick(amps, cutoff.tick(sum_v, held_v + env_octaves), c.i_cr)
         });
-        f64::from(current)
+        f64::from(out)
     }
 }
 
@@ -458,7 +637,6 @@ struct Melissa {
     /// The glide's voltage toward the UNISON CV.
     glide_v: f64,
     noise: Noise,
-    c4164_pole: f64,
 }
 
 impl Melissa {
@@ -479,10 +657,9 @@ impl Melissa {
                 down: 0,
                 unison_cv: middle_c,
             },
-            voices: std::array::from_fn(|_| Voice::new(fs)),
+            voices: std::array::from_fn(|i| Voice::new(fs, VCF_SEED + i as u32)),
             glide_v: middle_c,
             noise: Noise::new(NOISE_SEED),
-            c4164_pole: time::decay_multiplier(C4164_TAU_S, fs),
         }
     }
 
@@ -530,9 +707,11 @@ impl Melissa {
                     Turn::Start => {
                         if voice.faded {
                             voice.amp = Cem3310::new();
+                            voice.filter = Cem3310::new();
                             voice.faded = false;
                         }
                         voice.amp.trigger();
+                        voice.filter.trigger();
                         1.0
                     }
                     Turn::Sound(share) => share,
@@ -546,8 +725,9 @@ impl Melissa {
                 } else {
                     key_cv(slot.note)
                 };
-                let current = voice.current(&self.blep, c, k, &noise[..factor], self.fs);
-                let v_in = high_pass(&mut voice.c4164, self.c4164_pole, STAND_IN_OHMS * current);
+                let filter = voice.filter.tick(slot.gate, &c.filter, c.filter_sustain_v);
+                let e = env_octaves(filter, c.env_amps);
+                let v_in = voice.tick(&self.blep, c, k, e, &noise[..factor], self.fs);
                 let envelope = voice.amp.tick(slot.gate, &c.amp, c.sustain_v);
                 if (!slot.gate) && (envelope < RELEASED_V) {
                     slot.sounding = false;
@@ -636,8 +816,10 @@ impl Module for Melissa {
 mod tests {
     use super::*;
     use crate::test_events::{BLOCK, note, note_off, process};
-    use cleo_dsp::DenormalGuard;
     use cleo_dsp::test_util::{RATES, alias_db, period_frequency, silent_from};
+    use cleo_dsp::{DenormalGuard, Oversampler};
+    use realfft::num_complex::Complex64;
+    use std::f64::consts::PI;
 
     fn state(params: &[(usize, f32)]) -> MelissaState {
         let mut state = MelissaState::default();
@@ -654,13 +836,13 @@ mod tests {
     /// A lone voice's mixer current in µA over `seconds` for the key, without noise.
     fn current(params: &[(usize, f32)], key: u8, seconds: f64, fs: f64) -> Vec<f32> {
         let melissa = Melissa::new(&state(params), fs);
-        let mut voice = Voice::new(fs);
-        let silence = [0.0; 1 << OVERSAMPLE_LOG2];
+        let c = &melissa.controls;
+        let mut voice = Voice::new(fs, VCF_SEED);
         (0..(seconds * fs) as usize)
             .map(|_| {
-                let amps =
-                    voice.current(&melissa.blep, &melissa.controls, key_cv(key), &silence, fs);
-                (1e6 * amps) as f32
+                let inputs = voice.oscillators(&melissa.blep, c, key_cv(key), fs);
+                let amps = voice.mixer.tick(inputs, |inputs| mix(&c.mixer, inputs));
+                1e6 * amps
             })
             .collect()
     }
@@ -997,6 +1179,235 @@ mod tests {
             assert!(silent > off, "{fs} Hz: {silent}");
             assert!(silent < off + (0.2 * fs) as usize, "{fs} Hz: {silent}");
             assert!(melissa.front.slots.iter().all(|slot| !slot.sounding));
+        }
+    }
+
+    /// The small-signal transfer from IN A's current to U474B, re `R_EQ` × U474B's gain, in dB.
+    fn linear_db(corner_hz: f64, res: f64, hz: f64) -> f64 {
+        let stage = -1.0 / (1.0 + Complex64::new(0.0, hz / corner_hz));
+        let i_cr = 10.0 * res / R_RESONANCE;
+        let k = PIN8_SHARE * BUFFER_GAIN * (Cem3320::transconductance(i_cr) * R_EQ - 1.0).max(0.0);
+        let h = stage.powi(4) * VCF_BETA.powi(3);
+        20.0 * (h / (1.0 + k * h)).norm().log10()
+    }
+
+    /// U474B's gain for a sine current of `level` into IN A at `hz`, re `R_EQ` × its gain, in
+    /// dB, over the second half of at least 0.4 s; without the chip's noise.
+    fn vcf_db(corner_hz: f64, res: f64, hz: f64, level: f64, rate: f64) -> f64 {
+        let mut vcf = Vcf::new(rate, None);
+        let len = ((12.0 / hz).max(0.4) * rate) as usize;
+        let i_cr = 10.0 * res / R_RESONANCE;
+        let phase = |n: usize| 2.0 * PI * hz * n as f64 / rate;
+        let y: Vec<f64> = (0..len)
+            .map(|n| vcf.tick(level * phase(n).sin(), corner_hz, i_cr))
+            .collect();
+        let tail = &y[len / 2..];
+        let mean = tail.iter().sum::<f64>() / tail.len() as f64;
+        let sum: Complex64 = (tail.iter().enumerate())
+            .map(|(n, &y)| (y - mean) * Complex64::from_polar(1.0, -phase(len / 2 + n)))
+            .sum();
+        let gain = sum.norm() / tail.len() as f64 / (level / 2.0 * R_EQ * BUFFER_GAIN);
+        20.0 * gain.log10()
+    }
+
+    #[test]
+    fn small_signal_follows_the_linear_response_within_0_1_db_to_twice_the_corner() {
+        for fs in RATES {
+            for corner_hz in [100.0, 1000.0] {
+                for res in [0.0, 0.5, 0.65] {
+                    for ratio in [0.1, 0.5, 1.0, 2.0] {
+                        let hz = corner_hz * ratio;
+                        let db = vcf_db(corner_hz, res, hz, 1e-7, 4.0 * fs);
+                        let off = db - linear_db(corner_hz, res, hz);
+                        assert!(
+                            off.abs() < 0.1,
+                            "{fs} Hz, corner {corner_hz} × {ratio}, RES {res}: {off}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_pass_band_falls_by_the_loops_gain() {
+        // 30 Hz at a 2 kHz corner, the model's
+        for fs in RATES {
+            for (res, expected) in [(0.3, -9.290), (0.5, -12.113), (0.69, -13.927)] {
+                let db = vcf_db(2000.0, res, 30.0, 1e-8, 4.0 * fs);
+                assert!((db - expected).abs() < 0.1, "{fs} Hz, RES {res}: {db}");
+            }
+        }
+    }
+
+    /// The VCF with nothing in but its noise: the pitch of U474B and its peak-to-peak over the
+    /// last 0.2 s, no pitch below 0.05 Vpp.
+    fn oscillation(corner_hz: f64, res: f64, seconds: f64, fs: f64) -> (Option<f64>, f64) {
+        let rate = 4.0 * fs;
+        let mut vcf = Vcf::new(rate, Some(VCF_SEED));
+        let i_cr = 10.0 * res / R_RESONANCE;
+        let y: Vec<f32> = (0..(seconds * rate) as usize)
+            .map(|_| vcf.tick(0.0, corner_hz, i_cr) as f32)
+            .collect();
+        let tail = &y[y.len() - (0.2 * rate) as usize..];
+        let top = tail.iter().fold(f32::MIN, |a, &b| a.max(b));
+        let bottom = tail.iter().fold(f32::MAX, |a, &b| a.min(b));
+        let pp = f64::from(top - bottom);
+        let hz = (pp >= 0.05).then(|| period_frequency(tail, rate)).flatten();
+        (hz, pp)
+    }
+
+    #[test]
+    fn self_oscillation_starts_at_resonance_0_70_and_silence_stays_silent_below() {
+        for fs in RATES {
+            for (res, oscillates) in [(0.69, false), (0.71, true)] {
+                let (hz, pp) = oscillation(1000.0, res, 1.5, fs);
+                assert_eq!(hz.is_some(), oscillates, "{fs} Hz, RES {res}: {pp} Vpp");
+            }
+            for corner_hz in [100.0, 10e3] {
+                let (hz, pp) = oscillation(corner_hz, 0.69, 1.0, fs);
+                assert!(hz.is_none(), "{fs} Hz, corner {corner_hz}: {pp} Vpp");
+            }
+        }
+    }
+
+    #[test]
+    fn at_resonance_1_the_sine_is_at_the_corner_from_1_to_10_khz_at_6_85_vpp() {
+        for fs in RATES {
+            for corner_hz in [1000.0, 3000.0, 10e3] {
+                let (hz, pp) = oscillation(corner_hz, 1.0, 0.6, fs);
+                let hz = hz.expect("oscillates");
+                assert!(
+                    (hz / corner_hz - 1.0).abs() < 1e-3,
+                    "{fs} Hz, {corner_hz}: {hz}"
+                );
+                assert!((pp / 6.85 - 1.0).abs() < 0.05, "{fs} Hz, {corner_hz}: {pp}");
+            }
+        }
+    }
+
+    /// A lone voice's corner after 50 ms of the key, the FILT ENV at `envelope` volts.
+    fn corner_hz(params: &[(usize, f32)], key: u8, envelope: f64, fs: f64) -> f64 {
+        let melissa = Melissa::new(&state(params), fs);
+        let c = &melissa.controls;
+        let mut voice = Voice::new(fs, VCF_SEED);
+        let silence = [0.0; 1 << OVERSAMPLE_LOG2];
+        let e = env_octaves(envelope, c.env_amps);
+        for _ in 0..(0.05 * fs) as usize {
+            voice.tick(&melissa.blep, c, key_cv(key), e, &silence, fs);
+        }
+        let octaves = voice
+            .cutoff
+            .octaves
+            .clamp(-SMR_RAIL_OCTAVES, SMR_RAIL_OCTAVES);
+        CUTOFF_REF_HZ * octaves.exp2()
+    }
+
+    #[test]
+    fn filt_ctf_0_half_and_1_give_8_2_261_6_and_8372_hz_and_u433b_holds_its_swing() {
+        let fs = 48000.0;
+        for (p, expected) in [
+            (0.0, 8.175_798_915_643_707),
+            (0.5, 261.625_565_300_598_6),
+            (1.0, 8_372.018_089_619_156),
+        ] {
+            let off = cents(corner_hz(&[(CUTOFF, p)], 60, 0.0, fs), expected);
+            assert!(off.abs() < 0.01, "{p}: {off}");
+        }
+        let top = corner_hz(&[(CUTOFF, 1.0), (ENV_AMOUNT, 1.0)], 60, 5.0, fs);
+        assert!((top / 67_483.0 - 1.0).abs() < 1e-4, "{top}");
+        // KEYBOARD on: the key's volts as octaves, through the voice's S/H
+        let c5 = corner_hz(&[(CUTOFF, 0.5), (FILTER_KEYBOARD, 1.0)], 96, 0.0, fs);
+        let off = cents(c5, 261.625_565_300_598_6 * 32.0);
+        assert!(off.abs() < 0.01, "{off}");
+    }
+
+    #[test]
+    fn test_4_20_self_oscillates_at_440_and_880_hz() {
+        // FILT CV 2.000 V, UNISON with FILT KBD, the keyboard's A3 and A4
+        let params = [(CUTOFF, 0.2), (UNISON, 1.0), (FILTER_KEYBOARD, 1.0)];
+        for fs in RATES {
+            for (key, expected) in [(81, 440.0), (93, 880.0)] {
+                let (hz, _) = oscillation(corner_hz(&params, key, 0.0, fs), 1.0, 0.6, fs);
+                let hz = hz.expect("oscillates");
+                assert!((hz / expected - 1.0).abs() < 1e-3, "{fs} Hz, {key}: {hz}");
+            }
+        }
+    }
+
+    #[test]
+    fn env_amount_gives_its_octaves_at_the_envelopes_peak() {
+        for (p, expected) in [
+            (0.05, 0.029_088),
+            (0.1, 1.227_600),
+            (0.25, 5.564_246),
+            (0.5, 12.919_861),
+            (1.0, 27.701_426),
+        ] {
+            let octaves = env_octaves(CEM3310_PEAK_V, controls(&[(ENV_AMOUNT, p)]).env_amps);
+            assert!((octaves / expected - 1.0).abs() < 0.01, "{p}: {octaves}");
+        }
+    }
+
+    /// OSC A's saw at C7 into a 20 kHz corner at RES 0.6, through the band limit at
+    /// `2^factor_log2` times the rate and back, from 0.15 s on; without the chip's noise.
+    fn c7_through_the_vcf(factor_log2: u32, fs: f64) -> Vec<f32> {
+        let c = controls(&[]);
+        let blep = BlepTable::new();
+        let mut a = Cem3340::new();
+        let increment = hz(c.a_cv(key_cv(96))) / fs;
+        let (mut up, mut down) = (
+            Oversampler::new(factor_log2, fs),
+            Oversampler::new(factor_log2, fs),
+        );
+        let factor = up.factor();
+        let mut vcf = Vcf::new(factor as f64 * fs, None);
+        let mut band = crate::circuit::band_limit(fs);
+        let i_cr = 10.0 * 0.6 / R_RESONANCE;
+        let skip = (0.15 * fs) as usize;
+        let mut high = [0.0; MAX_FACTOR];
+        let y: Vec<f32> = (0..skip + 65536)
+            .map(|_| {
+                let saw = a.tick(&blep, increment, c.a_width, None).saw;
+                let a_v =
+                    (band.iter_mut()).fold(c.mixer.a_saw * f64::from(saw), |x, svf| svf.tick(x));
+                up.up(a_v as f32, &mut high[..factor]);
+                for x in &mut high[..factor] {
+                    let amps = mix(&c.mixer, [f64::from(*x), 0.0]);
+                    *x = vcf.tick(amps, 20e3, i_cr) as f32;
+                }
+                down.down(&high[..factor])
+            })
+            .collect();
+        y[skip..].to_vec()
+    }
+
+    #[test]
+    fn four_times_is_within_30_db_of_eight_and_aliases_80_db_down_on_c7s_saw() {
+        for fs in RATES {
+            let fundamental = hz(controls(&[]).a_cv(key_cv(96)));
+            let (four, eight) = (c7_through_the_vcf(2, fs), c7_through_the_vcf(3, fs));
+            let alias = alias_db(&four, fundamental, fs);
+            assert!(alias <= -80.0, "{fs} Hz: {alias}");
+            // the harmonics' levels below 20 kHz: the resamplers' phases differ
+            let level = |y: &[f32], m: f64| {
+                let sum: Complex64 = (y.iter().enumerate())
+                    .map(|(n, &y)| {
+                        let phase = 2.0 * PI * m * fundamental * n as f64 / fs;
+                        f64::from(y) * Complex64::from_polar(1.0, -phase)
+                    })
+                    .sum();
+                sum.norm()
+            };
+            let harmonics = (1..).map(f64::from).take_while(|m| m * fundamental < 20e3);
+            let (mut off, mut total) = (0.0, 0.0);
+            for m in harmonics {
+                let (l4, l8) = (level(&four, m), level(&eight, m));
+                off += (l4 - l8).powi(2);
+                total += l8 * l8;
+            }
+            let db = 10.0 * (off / total).log10();
+            assert!(db <= -30.0, "{fs} Hz: {db}");
         }
     }
 
