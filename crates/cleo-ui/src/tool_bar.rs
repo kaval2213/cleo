@@ -68,7 +68,7 @@ pub fn static_item(strings: &Strings, model: &Model) -> String {
     strings.get(key)
 }
 
-fn step_label(strings: &Strings, bare: &str, named: &str, step: Option<StepName>) -> String {
+fn step_label(strings: &Strings, bare: &str, named: &str, step: Option<&StepName>) -> String {
     step.map_or_else(
         || strings.get(bare),
         |step| {
@@ -78,11 +78,16 @@ fn step_label(strings: &Strings, bare: &str, named: &str, step: Option<StepName>
             let key = step
                 .chord
                 .map_or_else(String::new, |key| key_title(strings, key));
+            let preset = step.preset.as_deref().unwrap_or_default();
+            let (from, to) = step.operators.unwrap_or_default();
             let args = [
                 ("pattern", pattern.into()),
                 ("count", count.into()),
                 ("line", line.into()),
                 ("key", key.into()),
+                ("preset", preset.into()),
+                ("from", from.into()),
+                ("to", to.into()),
             ];
             let step = strings.format(step.key, &args);
             strings.format(named, &[("step", step.into())])

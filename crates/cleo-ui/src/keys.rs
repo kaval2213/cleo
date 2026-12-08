@@ -427,6 +427,9 @@ keys! {
     PRESET_IMPORT = "preset-import",
     PRESET_IMPORT_LABEL = "preset-import-label",
     ATLANTE_NAME = "atlante-name",
+    ATLANTE_VOICE_INIT = "atlante-voice-init",
+    ATLANTE_COPY = "atlante-copy",
+    ATLANTE_COPY_TO = "atlante-copy-to",
     PRESET_NAME = "preset-name",
     PRESET_LINK = "preset-link",
     PRESET_LINK_LABEL = "preset-link-label",
@@ -507,4 +510,7 @@ pub const UNDO: &[&str] = &[
     undo::ADD_SAMPLES,
     undo::LOAD_LEFT_DECK,
     undo::LOAD_RIGHT_DECK,
+    undo::ATLANTE_LOAD,
+    undo::ATLANTE_VOICE_INIT,
+    undo::ATLANTE_COPY_ENVELOPE,
 ];

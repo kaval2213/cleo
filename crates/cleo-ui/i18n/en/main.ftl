@@ -334,6 +334,9 @@ preset-load-file = Load preset file…
 preset-import = Import…
 preset-import-label = Import voices from a SysEx file
 atlante-name = NAME
+atlante-voice-init = VOICE INIT
+atlante-copy = copy
+atlante-copy-to = Copy envelope and scaling to OP { $number }
 preset-name = Preset name
 preset-link = Link
 preset-link-label = Recall the preset as the pattern starts
@@ -588,6 +591,9 @@ undo-add-samples = Add { $count ->
 }
 undo-load-left-deck = Load sample on left deck
 undo-load-right-deck = Load sample on right deck
+undo-atlante-load = Atlante: load { $preset }
+undo-atlante-voice-init = Atlante: VOICE INIT
+undo-atlante-copy-envelope = Atlante: copy OP{ $from } envelope to OP{ $to }
 
 ## Modules
 

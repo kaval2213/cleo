@@ -137,10 +137,8 @@ pub fn show(ui: &mut Ui, strings: &Strings, grid: &mut DrumGrid, model: &mut Mod
     let line = lines.get(grid.selected).map(|line| line.name);
     let name = |key| StepName {
         key,
-        pattern: None,
-        count: None,
         line,
-        chord: None,
+        ..StepName::default()
     };
     if grid.editing.gesture.is_some() {
         grid.states = Some(states);
@@ -1004,13 +1002,13 @@ mod tests {
         let painted = steps(&harness);
         assert_eq!(painted[1..5], [1; 4]);
         let state = harness.state_mut();
-        let name = state.model.undo_name().expect("a step");
+        let name = state.model.undo_name().cloned().expect("a step");
         assert_eq!(name.line, Some("Click"));
         let args = [("line", "Click".into())];
         assert_eq!(state.strings.format(name.key, &args), "Draw hits on Click");
         state.model.undo();
         assert_eq!(steps(&harness), before, "undone whole");
-        assert_eq!(harness.state().model.redo_name(), Some(name));
+        assert_eq!(harness.state().model.redo_name(), Some(&name));
         assert!(harness.state().model.undo_name().is_none(), "one step");
     }
 
@@ -1022,10 +1020,7 @@ mod tests {
         before[1] = LineState::Solo;
         let name = StepName {
             key: undo::LINE_STATES,
-            pattern: None,
-            count: None,
-            line: None,
-            chord: None,
+            ..StepName::default()
         };
         model.edit_lines(uid, name, before.to_vec());
         let bench = ShowBench {
@@ -1060,12 +1055,12 @@ mod tests {
         muted[..3].fill(LineState::Muted);
         assert_eq!(states(&harness), muted);
         let state = harness.state_mut();
-        let name = state.model.undo_name().expect("a step");
+        let name = state.model.undo_name().cloned().expect("a step");
         let args = [("line", "Sine".into())];
         assert_eq!(state.strings.format(name.key, &args), "Mute or solo Sine");
         assert_eq!(name.line, Some("Sine"));
         state.model.undo();
         assert_eq!(states(&harness), before, "undone whole");
-        assert_eq!(harness.state().model.redo_name(), Some(name), "one step");
+        assert_eq!(harness.state().model.redo_name(), Some(&name), "one step");
     }
 }

@@ -730,11 +730,11 @@ impl Model {
     }
 
     /// The name of the step Undo takes back, `None` when there is none.
-    pub fn undo_name(&self) -> Option<StepName> {
+    pub fn undo_name(&self) -> Option<&StepName> {
         self.history.undo_name()
     }
 
-    pub fn redo_name(&self) -> Option<StepName> {
+    pub fn redo_name(&self) -> Option<&StepName> {
         self.history.redo_name()
     }
 
@@ -764,10 +764,7 @@ impl Model {
     pub fn step(&mut self, name: &'static str, edit: Edit) {
         let name = StepName {
             key: name,
-            pattern: None,
-            count: None,
-            line: None,
-            chord: None,
+            ..StepName::default()
         };
         self.named_step(name, edit);
     }
@@ -867,6 +864,10 @@ impl Model {
                 deck,
                 sample: self.write_deck(uid, deck, sample),
             },
+            Edit::Load { uid, values } => Edit::Load {
+                uid,
+                values: self.write_load(uid, values),
+            },
             Edit::Several(edits) => {
                 let mut inverses: Vec<Edit> =
                     edits.into_iter().map(|edit| self.apply(edit)).collect();
@@ -874,6 +875,25 @@ impl Model {
                 Edit::Several(inverses)
             }
         }
+    }
+
+    /// Writes the values with the module's preset load; returns the values they replaced.
+    fn write_load(&mut self, uid: NodeId, values: Vec<(usize, f32)>) -> Vec<(usize, f32)> {
+        let module = &self.song.track(uid).module;
+        let params = module.params();
+        let old = (values.iter())
+            .map(|&(index, _)| (index, params[index]))
+            .collect();
+        if let Some(load) = module.preset_load() {
+            self.remote.send(Command::Edit {
+                node: uid,
+                edit: load.edit,
+            });
+        }
+        for (index, value) in values {
+            self.set_param(uid, index, value);
+        }
+        old
     }
 
     /// Sends Ruscello `uid` the slots of its samples before and after a pattern edit when it
@@ -912,9 +932,7 @@ impl Model {
         let name = StepName {
             key: undo::CLEAR_PATTERN,
             pattern: Some(index),
-            count: None,
-            line: None,
-            chord: None,
+            ..StepName::default()
         };
         self.write_patterns(name, uid, index..=index, |module, _| {
             module.cleared_pattern()
@@ -925,9 +943,7 @@ impl Model {
         let name = StepName {
             key: undo::RESET_PATTERN,
             pattern: Some(index),
-            count: None,
-            line: None,
-            chord: None,
+            ..StepName::default()
         };
         self.write_patterns(name, uid, index..=index, |module, index| {
             module.factory_pattern(index)
@@ -939,9 +955,7 @@ impl Model {
         let name = StepName {
             key: undo::CLEAR_PATTERN,
             pattern: Some(index),
-            count: None,
-            line: None,
-            chord: None,
+            ..StepName::default()
         };
         self.write_chords(name, index, CLEARED_CHORDS);
     }
@@ -951,9 +965,7 @@ impl Model {
         let name = StepName {
             key: undo::RESET_PATTERN,
             pattern: Some(index),
-            count: None,
-            line: None,
-            chord: None,
+            ..StepName::default()
         };
         self.write_chords(name, index, [BeatriceStep::default(); 8]);
     }
@@ -962,10 +974,8 @@ impl Model {
     pub fn use_runner_up(&mut self, index: u8, key: BeatriceStep) {
         let name = StepName {
             key: undo::USE_KEY,
-            pattern: None,
-            count: None,
-            line: None,
             chord: Some(key),
+            ..StepName::default()
         };
         let steps = self.song.beatrice.patterns[usize::from(index)].map(|step| BeatriceStep {
             octave: step.octave,
@@ -983,10 +993,7 @@ impl Model {
     pub fn clear_all_patterns(&mut self, uid: NodeId) {
         let name = StepName {
             key: undo::CLEAR_ALL_PATTERNS,
-            pattern: None,
-            count: None,
-            line: None,
-            chord: None,
+            ..StepName::default()
         };
         self.write_patterns(name, uid, 0..PATTERNS, |module, _| module.cleared_pattern());
     }
@@ -1039,10 +1046,7 @@ impl Model {
         let copied = self.copy(pattern);
         let name = StepName {
             key: undo::CUT,
-            pattern: None,
-            count: None,
-            line: None,
-            chord: None,
+            ..StepName::default()
         };
         match self.owner {
             Some(Owner::Module(uid)) if copied => {
@@ -1084,10 +1088,7 @@ impl Model {
             (Some(Item::Chords(steps)), _) => {
                 let name = StepName {
                     key: undo::PASTE,
-                    pattern: None,
-                    count: None,
-                    line: None,
-                    chord: None,
+                    ..StepName::default()
                 };
                 self.write_chords(name, pattern, steps);
             }
@@ -1545,10 +1546,8 @@ impl Model {
         entries.truncate((BARS * 16).saturating_sub(start as usize));
         let name = StepName {
             key: undo::DROP_SAMPLES,
-            pattern: None,
             count: Some(ids.len()),
-            line: None,
-            chord: None,
+            ..StepName::default()
         };
         let edit = Edit::Steps {
             uid,
@@ -1593,10 +1592,8 @@ impl Model {
         }
         let name = StepName {
             key: undo::ADD_SAMPLES,
-            pattern: None,
             count: Some(placed.len()),
-            line: None,
-            chord: None,
+            ..StepName::default()
         };
         let patterns = vec![(index, Pattern::Ruscello(pattern))];
         self.named_step(name, Edit::Patterns { uid, patterns });
@@ -1846,23 +1843,56 @@ impl Model {
         self.record_static(Row::Track(uid), |bars, _| bars.patterns.fill(Some(pattern)));
     }
 
-    /// Sets the preset's values (an id the module lacks is ignored) and the module's load
-    /// (`ModuleState::preset_load`); not an undo step.
+    /// Sets the preset's values (an id the module lacks is ignored); with the module's load
+    /// (`ModuleState::preset_load`) one undo step, else none.
     pub fn select_preset(&mut self, uid: NodeId, id: PresetId) {
         let track = self.song.track(uid);
         let mut values = track.preset_values(id);
         if let Some(load) = track.module.preset_load() {
-            self.remote.send(Command::Edit {
-                node: uid,
-                edit: load.edit,
-            });
             values.extend_from_slice(load.module_controls);
-        }
-        for (index, value) in values {
-            self.set_param(uid, index, value);
+            let name = StepName {
+                key: undo::ATLANTE_LOAD,
+                preset: Some(track.preset_of(id).name),
+                ..StepName::default()
+            };
+            self.named_step(name, Edit::Load { uid, values });
+        } else {
+            for (index, value) in values {
+                self.set_param(uid, index, value);
+            }
         }
         self.song.track_mut(uid).preset = Some(id);
         self.edits += 1;
+    }
+
+    /// Atlante's VOICE INIT: every value but the module controls at its default, with the
+    /// module's load, as one undo step.
+    pub fn init_voice(&mut self, uid: NodeId) {
+        let module = &self.song.track(uid).module;
+        let module_controls = module.module_controls();
+        let mut values: Vec<_> = (module.module_type().params.iter().enumerate())
+            .filter(|(_, desc)| !module_controls.contains(&desc.id))
+            .map(|(index, desc)| (index, desc.default))
+            .collect();
+        if let Some(load) = module.preset_load() {
+            values.extend_from_slice(load.module_controls);
+        }
+        self.step(undo::ATLANTE_VOICE_INIT, Edit::Load { uid, values });
+    }
+
+    /// Atlante's "Copy envelope and scaling to OP `to`": operator `from`'s envelope and scaling
+    /// (1–6) into `to`'s, with the module's load, as one undo step.
+    pub fn copy_envelope(&mut self, uid: NodeId, from: usize, to: usize) {
+        let params = self.song.track(uid).module.params();
+        let values = cleo_modules::atlante_eg_copy(from, to)
+            .map(|(source, target)| (target, params[source]))
+            .collect();
+        let name = StepName {
+            key: undo::ATLANTE_COPY_ENVELOPE,
+            operators: Some((from, to)),
+            ..StepName::default()
+        };
+        self.named_step(name, Edit::Load { uid, values });
     }
 
     /// Link: whether the current pattern recalls the selected preset as it starts; not an undo
@@ -3594,6 +3624,152 @@ mod tests {
         assert_eq!(on, [1.0; 6]);
     }
 
+    /// Atlante's parameter `id`'s index.
+    fn atlante_index(model: &Model, uid: NodeId, id: &str) -> usize {
+        (model.song().track(uid).module.module_type().params.iter())
+            .position(|desc| desc.id == id)
+            .unwrap()
+    }
+
+    #[test]
+    fn atlante_s_copy_writes_the_envelope_and_scaling_keeps_the_rest_and_silences_every_voice() {
+        const COPIED: [&str; 14] = [
+            "r1",
+            "r2",
+            "r3",
+            "r4",
+            "l1",
+            "l2",
+            "l3",
+            "l4",
+            "breakpoint",
+            "left-depth",
+            "right-depth",
+            "left-curve",
+            "right-curve",
+            "rate-scaling",
+        ];
+        const KEPT: [&str; 7] = [
+            "ams",
+            "key-velocity",
+            "output-level",
+            "mode",
+            "coarse",
+            "fine",
+            "detune",
+        ];
+        let mut song = Song::new(120);
+        song.add(ModuleState::new("atlante").unwrap(), "FM");
+        let uid = song.tracks.last().unwrap().uid;
+        let (mut model, mut engine) = Model::new(song, setup());
+        for field in COPIED.iter().chain(&KEPT) {
+            model.set_param(
+                uid,
+                atlante_index(&model, uid, &format!("op2-{field}")),
+                1.0,
+            );
+            model.set_param(
+                uid,
+                atlante_index(&model, uid, &format!("op5-{field}")),
+                2.0,
+            );
+        }
+        let before = model.song().track(uid).module.params().to_vec();
+        model.play_note(uid, 69, 100);
+        model.remote().flush();
+        let mut left = vec![0.0; 4096];
+        let out = |engine: &mut Engine, left: &mut [f32]| {
+            let mut right = vec![0.0; left.len()];
+            let now = std::time::Instant::now();
+            engine.process(&[], &mut [left, &mut right], 4096, now);
+        };
+        out(&mut engine, &mut left);
+        assert!(
+            left[2048..].iter().any(|&x| x != 0.0),
+            "the held key sounds"
+        );
+
+        model.copy_envelope(uid, 2, 5);
+        model.remote().flush();
+        out(&mut engine, &mut left);
+        assert!(
+            left[2048..].iter().all(|&x| x == 0.0),
+            "silenced with the key held"
+        );
+        let at = |field: &str, k: usize| atlante_index(&model, uid, &format!("op{k}-{field}"));
+        let mut copied = before.clone();
+        for field in COPIED {
+            copied[at(field, 5)] = before[at(field, 2)];
+        }
+        assert_eq!(
+            model.song().track(uid).module.params(),
+            copied,
+            "the target's 14 copied, nothing else changed",
+        );
+        assert_eq!(
+            model.undo_name().map(|name| (name.key, name.operators)),
+            Some((undo::ATLANTE_COPY_ENVELOPE, Some((2, 5)))),
+        );
+    }
+
+    #[test]
+    fn undo_and_redo_of_atlante_s_load_voice_init_and_copy_write_the_whole_voice_back() {
+        let (mut model, uid, _) = atlante_model();
+        let index = |model: &Model, id: &str| atlante_index(model, uid, id);
+        let params = |model: &Model| model.song().track(uid).module.params().to_vec();
+        for (id, value) in [("algorithm", 3.0), ("op1-r1", 20.0), ("name-1", 69.0)] {
+            model.set_param(uid, index(&model, id), value);
+        }
+        model.save_user_preset(uid, "E.PIANO 1");
+        for (id, value) in [
+            ("algorithm", 6.0),
+            ("op1-r1", 30.0),
+            ("op2-l3", 40.0),
+            ("name-1", 88.0),
+            ("name-10", 33.0),
+            ("op3-on", 0.0),
+        ] {
+            model.set_param(uid, index(&model, id), value);
+        }
+        let edited = params(&model);
+        let check = |model: &mut Model, act: &dyn Fn(&mut Model), key: &str| {
+            act(model);
+            let done = params(model);
+            assert_ne!(done, edited, "{key} changes the voice");
+            assert_eq!(model.undo_name().map(|name| name.key), Some(key));
+            model.undo();
+            assert_eq!(params(model), edited, "{key} undone");
+            model.redo();
+            assert_eq!(params(model), done, "{key} redone");
+            model.undo();
+        };
+        check(
+            &mut model,
+            &|model| model.select_preset(uid, PresetId::User(0)),
+            undo::ATLANTE_LOAD,
+        );
+        check(
+            &mut model,
+            &|model| model.init_voice(uid),
+            undo::ATLANTE_VOICE_INIT,
+        );
+        check(
+            &mut model,
+            &|model| model.copy_envelope(uid, 1, 2),
+            undo::ATLANTE_COPY_ENVELOPE,
+        );
+
+        model.select_preset(uid, PresetId::User(0));
+        assert_eq!(model.redo_name(), None, "a new step drops the redo list");
+        let loaded = model.undo_name().unwrap();
+        assert_eq!(loaded.preset.as_deref(), Some("E.PIANO 1"));
+        model.init_voice(uid);
+        let defaults: Vec<f32> = (model.song().track(uid).module.module_type().params.iter())
+            .map(|desc| desc.default)
+            .collect();
+        assert_eq!(params(&model), defaults, "VOICE INIT is the defaults");
+    }
+
     #[test]
     fn a_single_voice_goes_last_unnamed_by_the_file_and_its_number_a_refused_one_adds_none() {
         let dir = crate::writing::tests::TempDir::new();
@@ -3645,12 +3821,10 @@ mod tests {
         assert_eq!(pattern(&model, uid, 3), cleared(&model, uid));
         assert_eq!(
             model.undo_name(),
-            Some(StepName {
+            Some(&StepName {
                 key: undo::CLEAR_PATTERN,
                 pattern: Some(3),
-                count: None,
-                line: None,
-                chord: None,
+                ..StepName::default()
             }),
         );
 
@@ -3757,12 +3931,10 @@ mod tests {
         );
         assert_eq!(
             model.undo_name(),
-            Some(StepName {
+            Some(&StepName {
                 key: undo::RESET_PATTERN,
                 pattern: Some(3),
-                count: None,
-                line: None,
-                chord: None,
+                ..StepName::default()
             }),
         );
         model.undo();
@@ -3794,12 +3966,10 @@ mod tests {
         assert_eq!(model.song().beatrice.patterns[2], expected, "octaves kept");
         assert_eq!(
             model.undo_name(),
-            Some(StepName {
+            Some(&StepName {
                 key: undo::USE_KEY,
-                pattern: None,
-                count: None,
-                line: None,
                 chord: Some(c_major),
+                ..StepName::default()
             }),
         );
         model.undo();

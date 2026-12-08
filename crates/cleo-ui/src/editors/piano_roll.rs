@@ -682,10 +682,8 @@ impl Editing {
 fn step_name(key: &'static str, count: usize) -> StepName {
     StepName {
         key,
-        pattern: None,
         count: Some(count),
-        line: None,
-        chord: None,
+        ..StepName::default()
     }
 }
 

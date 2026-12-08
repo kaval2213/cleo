@@ -229,7 +229,7 @@ mod tests {
         assert_eq!(transposes, [(4, Some("+3")), (20, None), (32, None)]);
         // Half a second at 120 is four sixteenths.
         assert_eq!(drawn[0].rect.width(), 24.0);
-        let undo = harness.state_mut().model_mut().undo_name();
+        let undo = harness.state_mut().model_mut().undo_name().cloned();
         click(&mut harness, drawn[2].rect.center());
         let keyboard = harness.get_by_role_and_label(Role::Slider, "Transpose");
         assert_eq!(keyboard.accesskit_node().numeric_value(), Some(12.0));
@@ -244,7 +244,7 @@ mod tests {
         assert_eq!(pattern(&mut harness, uid).cell(4, 1).unwrap().transpose, 3);
         assert_eq!(
             harness.state_mut().model_mut().undo_name(),
-            undo,
+            undo.as_ref(),
             "not undoable"
         );
     }

@@ -233,10 +233,7 @@ pub(crate) fn show(
     let name = StepName {
         // Only a frame with a key changes the pattern; a held gesture's frames name nothing.
         key: key.unwrap_or(undo::MOVE_CELL),
-        pattern: None,
-        count: None,
-        line: None,
-        chord: None,
+        ..StepName::default()
     };
     let index = shown.index;
     grid.editing.end_step(model, uid, shown, name);

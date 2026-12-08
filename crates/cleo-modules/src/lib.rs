@@ -49,6 +49,7 @@ pub use astolfo::AstolfoState;
 pub use atlante::{
     AtlanteState, drawn_envelope as atlante_envelope,
     drawn_pitch_envelope as atlante_pitch_envelope, drawn_scaling as atlante_scaling,
+    eg_copy as atlante_eg_copy,
 };
 pub use atlante_ops::{
     Graph as AtlanteGraph, algorithm_graph as atlante_graph, algorithm_layout as atlante_layout,

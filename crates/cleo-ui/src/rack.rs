@@ -143,6 +143,9 @@ fn header(
             if button.on_hover_text(label).clicked() {
                 file = Some((FileKind::SysEx, Mode::Open));
             }
+            if ui.button(strings.get(keys::ATLANTE_VOICE_INIT)).clicked() {
+                model.init_voice(uid);
+            }
         }
         if model.song().track(uid).module.module_type().id == "atlante" {
             panels::atlante_header(ui, model, strings, uid);

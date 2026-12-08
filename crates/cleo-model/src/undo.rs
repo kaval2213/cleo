@@ -41,17 +41,24 @@ pub const ADD_SAMPLES: &str = "undo-add-samples";
 /// A sample loaded on Fortuna's deck.
 pub const LOAD_LEFT_DECK: &str = "undo-load-left-deck";
 pub const LOAD_RIGHT_DECK: &str = "undo-load-right-deck";
+/// Atlante's whole-voice actions: a preset's load named with its `$preset`, the copy with its
+/// `$from` and `$to` operators.
+pub const ATLANTE_LOAD: &str = "undo-atlante-load";
+pub const ATLANTE_VOICE_INIT: &str = "undo-atlante-voice-init";
+pub const ATLANTE_COPY_ENVELOPE: &str = "undo-atlante-copy-envelope";
 
 /// An undo step's name: its catalogue key, the pattern the key's `$pattern` names, the
-/// items its `$count` counts, the drum line its `$line` names (a catalogue key) and the key its
-/// `$key` names.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// items its `$count` counts, the drum line its `$line` names (a catalogue key), the key its
+/// `$key` names, the preset its `$preset` names and the operators its `$from` and `$to` name.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct StepName {
     pub key: &'static str,
     pub pattern: Option<u8>,
     pub count: Option<usize>,
     pub line: Option<&'static str>,
     pub chord: Option<crate::Step>,
+    pub preset: Option<String>,
+    pub operators: Option<(usize, usize)>,
 }
 
 /// A change of the song that undo can apply; applying one gives its inverse.
@@ -91,6 +98,11 @@ pub enum Edit {
         uid: NodeId,
         deck: usize,
         sample: Option<u32>,
+    },
+    /// A module's values written by index with its preset load (`ModuleState::preset_load`).
+    Load {
+        uid: NodeId,
+        values: Vec<(usize, f32)>,
     },
     /// Edits applied in order.
     Several(Vec<Edit>),
@@ -134,11 +146,11 @@ impl History {
         self.redo.clear();
     }
 
-    pub(crate) fn undo_name(&self) -> Option<StepName> {
-        self.undo.last().map(|step| step.name)
+    pub(crate) fn undo_name(&self) -> Option<&StepName> {
+        self.undo.last().map(|step| &step.name)
     }
 
-    pub(crate) fn redo_name(&self) -> Option<StepName> {
-        self.redo.last().map(|step| step.name)
+    pub(crate) fn redo_name(&self) -> Option<&StepName> {
+        self.redo.last().map(|step| &step.name)
     }
 }

@@ -251,6 +251,12 @@ const fn operator_param(k: usize, field: usize) -> usize {
     (OPERATORS - k) * OPERATOR_PARAMS + field
 }
 
+/// The DX7's copy of an operator's envelope and scaling (R1–R4, L1–L4, BREAK POINT, the depths,
+/// the curves, RATE SCALING): each value's index in operator `from` and in `to` (1–6).
+pub fn eg_copy(from: usize, to: usize) -> impl Iterator<Item = (usize, usize)> {
+    (R1..=RATE_SCALING).map(move |field| (operator_param(from, field), operator_param(to, field)))
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AtlanteState {

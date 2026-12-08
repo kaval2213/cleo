@@ -175,6 +175,15 @@ fn operator_page(ui: &mut Ui, model: &mut Model, strings: &Strings, uid: NodeId)
                     _ => {}
                 }
             }
+            ui.separator();
+            ui.menu_button(strings.get(keys::ATLANTE_COPY), |ui| {
+                for to in (1..=6).filter(|&to| to != k) {
+                    let item = strings.format(keys::ATLANTE_COPY_TO, &[("number", to.into())]);
+                    if ui.button(item).clicked() {
+                        model.copy_envelope(uid, k, to);
+                    }
+                }
+            });
         });
     }
     let function = strings.get(keys::GROUP_FUNCTION);
@@ -494,6 +503,30 @@ mod tests {
         assert_eq!(text("op1-breakpoint", 99.0), "C8");
         assert_eq!(text("transpose", 0.0), "C1");
         assert_eq!(text("transpose", 48.0), "C5");
+    }
+
+    #[test]
+    fn voice_init_and_a_row_s_copy_are_named_undo_steps() {
+        let mut engine = None;
+        let mut harness = harness(&mut engine, "atlante");
+        harness.get_by_label("VOICE INIT").click();
+        harness.run();
+        let label = |harness: &mut Harness<'static, crate::App>| {
+            crate::tool_bar::undo_label(&Strings::english(), harness.state_mut().model_mut())
+        };
+        assert_eq!(label(&mut harness), "Undo Atlante: VOICE INIT");
+        harness.get_all_by_label("copy").nth(1).unwrap().focus();
+        harness.run();
+        harness.key_press(Key::Enter);
+        harness.run();
+        harness
+            .get_by_label("Copy envelope and scaling to OP 5")
+            .click();
+        harness.run();
+        assert_eq!(
+            label(&mut harness),
+            "Undo Atlante: copy OP2 envelope to OP5"
+        );
     }
 
     #[test]
