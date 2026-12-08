@@ -12,7 +12,7 @@ use crate::{PATTERNS, Pattern, State};
 use cleo_dsp::math::{exp, tanh};
 use cleo_dsp::{
     BlepTable, CEM3310_PEAK_V, Cem3310, Cem3310Rates, Cem3320, Cem3320Parts, Cem3340, Cem3340Out,
-    MAX_FACTOR, Noise, time,
+    LATENCY, MAX_FACTOR, Noise, time,
 };
 use cleo_module::{
     Block, EventKind, Kind, Midi, Module, ModuleType, ParamDesc, Setup, Steps, Unit,
@@ -513,6 +513,37 @@ struct Mixer {
     b_amps: f64,
 }
 
+impl Mixer {
+    /// The two OTAs' inputs for A's and B's waves.
+    fn inputs(&self, a: &Cem3340Out, b: &Cem3340Out) -> [f64; 2] {
+        let a_v = self.a_saw * f64::from(a.saw) + self.a_pulse * f64::from(a.pulse);
+        let b_v = self.b_saw * f64::from(b.saw)
+            - (self.b_triangle * f64::from(b.triangle)
+                + self.b_offset
+                + self.b_pulse * f64::from(b.pulse));
+        [a_v, b_v]
+    }
+
+    /// C4164 settled on the waves at `widths`, A / B: OUT D's DC is `R_EQ β³` times IN A's mean
+    /// current, which one period of each wave gives.
+    // shortcut: sync and poly-mod are left out of the mean, so a smaller thump stays under them;
+    // run the waves as the voice does if it is heard.
+    fn settled_c4164_v(&self, blep: &BlepTable, widths: [f64; 2]) -> f64 {
+        const PERIOD: usize = 128;
+        let (mut a, mut b) = (Cem3340::new(), Cem3340::new());
+        let increment = 1.0 / PERIOD as f64;
+        let amps: f64 = (0..PERIOD + LATENCY)
+            .map(|_| {
+                let a = a.tick(blep, increment, widths[0], None);
+                let b = b.tick(blep, increment, widths[1], None);
+                mix(self, self.inputs(&a, &b))
+            })
+            .skip(LATENCY)
+            .sum();
+        VCF_PARTS.r_eq * VCF_PARTS.beta.powi(3) * amps / PERIOD as f64
+    }
+}
+
 /// U378A's input per volt of each LFO wave switched on, and the triangle's offset.
 struct LfoMix {
     triangle: f64,
@@ -872,6 +903,8 @@ struct Voice {
     filter: Cem3310,
     /// Its note faded out since the last start.
     faded: bool,
+    /// Silent since it last sounded: its next sample starts C4164 settled.
+    silent: bool,
     /// A's and B's tuning in octaves.
     tune: [f64; 2],
 }
@@ -891,6 +924,7 @@ impl Voice {
             amp: Cem3310::new(),
             filter: Cem3310::new(),
             faded: false,
+            silent: true,
             tune: cents.map(|c| c / 1200.0),
         }
     }
@@ -919,11 +953,7 @@ impl Voice {
         let a_width = pulse_width(c.a_pulse_width, m.a_pin5_v + c.pmod.pulse_width_a * pmod);
         let a_increment = increment(c.a_cv(k) + m.a_octaves + self.tune[0] + c.pmod.freq_a * pmod);
         let a = self.a.tick(blep, a_increment, a_width, sync);
-        let x = &c.mixer;
-        let a_v = x.a_saw * f64::from(a.saw) + x.a_pulse * f64::from(a.pulse);
-        let b_v = x.b_saw * f64::from(b.saw)
-            - (x.b_triangle * f64::from(b.triangle) + x.b_offset + x.b_pulse * f64::from(b.pulse));
-        ([a_v, b_v], pmod)
+        (c.mixer.inputs(&a, &b), pmod)
     }
 
     /// U474B's volts one sample on, for the keyboard's CV `k` and the FILT ENV GEN at
@@ -939,6 +969,14 @@ impl Voice {
         filter_v: f64,
         noise: &[f64],
     ) -> f64 {
+        if self.silent {
+            let widths = [
+                pulse_width(c.a_pulse_width, m.a_pin5_v),
+                pulse_width(c.b_pulse_width, m.b_pin5_v),
+            ];
+            self.vcf.c4164_v = c.mixer.settled_c4164_v(blep, widths);
+            self.silent = false;
+        }
         let (inputs, pmod) = self.oscillators(blep, c, k, m, filter_v);
         let key = c.filter_tracking * k.clamp(0.0, CV_MAX);
         let (sum_v, held_v) = if c.unison {
@@ -1112,6 +1150,7 @@ impl Melissa {
                 let envelope = voice.amp.tick(slot.gate, &c.amp, c.sustain_v);
                 if (!slot.gate) && (envelope < RELEASED_V) {
                     slot.sounding = false;
+                    voice.silent = true;
                     continue;
                 }
                 sum += f64::from(share) * v_in * VCA_GAIN.at(envelope).0;
@@ -1688,6 +1727,44 @@ mod tests {
                     "{fs} Hz, {corner_hz}: {hz}"
                 );
                 assert!((pp / 6.85 - 1.0).abs() < 0.05, "{fs} Hz, {corner_hz}: {pp}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_voice_from_silence_starts_c4164_within_10_mv_of_where_a_second_of_its_waves_leaves_it() {
+        let waves: [&[(usize, f32)]; 3] = [
+            &[],
+            &[(A_SAW, 0.0), (A_PULSE, 1.0), (A_PULSE_WIDTH, 0.3)],
+            &[(MIX_A, 0.0), (MIX_B, 1.0), (B_TRI, 1.0)],
+        ];
+        for fs in RATES {
+            for params in waves {
+                let melissa = Melissa::new(&state(params), fs);
+                let c = &melissa.controls;
+                let mut voice = Voice::new(fs, VCF_SEED, [0.0; 2], [0.0; 2]);
+                let silence = [0.0; 1 << OVERSAMPLE_LOG2];
+                let tick = |voice: &mut Voice| {
+                    voice.tick(
+                        &melissa.blep,
+                        c,
+                        key_cv(48),
+                        &Shared::default(),
+                        0.0,
+                        &silence,
+                    );
+                };
+                tick(&mut voice);
+                let first = voice.vcf.c4164_v;
+                for _ in 0..fs as usize {
+                    tick(&mut voice);
+                }
+                let settled = voice.vcf.c4164_v;
+                assert!(settled.abs() > 0.05, "{fs} Hz {params:?}: {settled}");
+                assert!(
+                    (first - settled).abs() < 0.01,
+                    "{fs} Hz {params:?}: {first} against {settled}"
+                );
             }
         }
     }
