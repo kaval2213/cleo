@@ -14,6 +14,7 @@ mod ferrau;
 mod fortuna;
 mod marfisa;
 mod margutte;
+mod melissa;
 mod memoria;
 mod rabicano;
 mod rodomonte;
@@ -109,6 +110,7 @@ pub(crate) fn panel(
             "erminia" => &erminia::panel,
             "brunello" => &brunello::panel,
             "atlante" => &atlante::panel,
+            "melissa" => &melissa::panel,
             _ => return false,
         };
     // Its own scope, so that the editors' ids differ between two modules' panels.
@@ -361,9 +363,8 @@ mod tests {
     use std::collections::HashSet;
 
     /// The types whose panel is drawn: not the test modules.
-    // shortcut: Melissa's panel is a later step; drop its id here with it.
     fn with_panels() -> impl Iterator<Item = &'static &'static ModuleType> {
-        (MODULE_TYPES.iter()).filter(|t| (!t.id.starts_with("probe")) && (t.id != "melissa"))
+        (MODULE_TYPES.iter()).filter(|t| !t.id.starts_with("probe"))
     }
 
     /// Whether the parameter's control is in the rack header: the module controls, but

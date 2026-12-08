@@ -65,15 +65,22 @@ pub(crate) static MELISSA: ModuleType = ModuleType {
         button("unison", "melissa-unison", 0.0),
         button("release", "melissa-release", 1.0),
         ParamDesc {
+            min: -FREQUENCY_SEMITONES as f32 / 2.0,
+            max: FREQUENCY_SEMITONES as f32 / 2.0,
             steps: Steps::Count(FREQUENCY_SEMITONES as u16 + 1),
-            ..position("osc-a-frequency", "melissa-osc-a-frequency", 0.5)
+            unit: Some(Unit::Semitones),
+            ..position("osc-a-frequency", "melissa-osc-a-frequency", 0.0)
         },
         button("osc-a-saw", "melissa-osc-a-saw", 1.0),
         button("osc-a-pulse", "melissa-osc-a-pulse", 0.0),
         button("osc-a-sync", "melissa-osc-a-sync", 0.0),
         position("osc-a-pulse-width", "melissa-osc-a-pulse-width", 0.5),
         position("osc-b-frequency", "melissa-osc-b-frequency", 0.5),
-        position("osc-b-fine", "melissa-osc-b-fine", 0.0),
+        ParamDesc {
+            unit: Some(Unit::Cents),
+            shown: Some(|p| 100.0 * p),
+            ..position("osc-b-fine", "melissa-osc-b-fine", 0.0)
+        },
         button("osc-b-saw", "melissa-osc-b-saw", 0.0),
         button("osc-b-tri", "melissa-osc-b-tri", 0.0),
         button("osc-b-pulse", "melissa-osc-b-pulse", 0.0),
@@ -100,7 +107,11 @@ pub(crate) static MELISSA: ModuleType = ModuleType {
         button("pmod-freq-a", "melissa-pmod-freq-a", 0.0),
         button("pmod-pw-a", "melissa-pmod-pw-a", 0.0),
         button("pmod-filter", "melissa-pmod-filter", 0.0),
-        position("lfo-frequency", "melissa-lfo-frequency", 0.5),
+        ParamDesc {
+            unit: Some(Unit::Hz),
+            shown: Some(|p| lfo_hz(f64::from(p)) as f32),
+            ..position("lfo-frequency", "melissa-lfo-frequency", 0.5)
+        },
         button("lfo-saw", "melissa-lfo-saw", 0.0),
         button("lfo-triangle", "melissa-lfo-triangle", 1.0),
         button("lfo-square", "melissa-lfo-square", 0.0),
@@ -110,6 +121,20 @@ pub(crate) static MELISSA: ModuleType = ModuleType {
         button("wmod-pw-a", "melissa-wmod-pw-a", 0.0),
         button("wmod-pw-b", "melissa-wmod-pw-b", 0.0),
         button("wmod-filter", "melissa-wmod-filter", 0.0),
+        ParamDesc {
+            min: -1.0,
+            ..position("pitch-wheel", "melissa-pitch-wheel", 0.0)
+        },
+        position("mod-wheel", "melissa-mod-wheel", 0.0),
+        ParamDesc {
+            unit: Some(Unit::Cents),
+            shown: Some(|p| (1200.0 * master_tune_octaves(f64::from(p))) as f32),
+            ..position(
+                "master-tune",
+                "melissa-master-tune",
+                MASTER_TUNE_ZERO as f32,
+            )
+        },
     ],
     indicators: &[],
     uses_patterns: true,
@@ -164,7 +189,10 @@ const WMOD_FREQ_B: usize = 42;
 const WMOD_PW_A: usize = 43;
 const WMOD_PW_B: usize = 44;
 const WMOD_FILTER: usize = 45;
-const PARAMS: usize = 46;
+const PITCH_WHEEL: usize = 46;
+const MOD_WHEEL: usize = 47;
+const MASTER_TUNE: usize = 48;
+const PARAMS: usize = 49;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -201,6 +229,14 @@ impl State for MelissaState {
         Box::new(Melissa::new(self, setup.fs))
     }
 
+    fn module_controls(&self) -> &'static [&'static str] {
+        &["master-tune"]
+    }
+
+    fn bend_semitones(&self) -> f32 {
+        (12.0 * BEND_OCTAVES) as f32
+    }
+
     fn pattern(&self, index: u8) -> Option<Pattern> {
         Some(Pattern::Melissa(self.patterns[usize::from(index)].clone()))
     }
@@ -225,7 +261,32 @@ const C0_HZ: f64 = 16.351_597_831_287_414;
 /// The MIDI key of the keyboard's C0, its 0 V; its 61 keys C0–C5 are 0–5 V.
 const KEY_C0: f64 = 36.0;
 /// The 14-bit DAC's full scale into the OSC S/H (2-4): 16384 steps of 651 µV.
-const CV_MAX: f64 = 16384.0 * 0.000651;
+const CV_MAX: f64 = 16384.0 * DAC_STEP_V;
+/// The DAC's step, 1/128 semitone at a volt an octave.
+const DAC_STEP_V: f64 = 0.000651;
+/// TUNE leaves each oscillator at or below its reference within a DAC step (2-4, 2-13): the ten
+/// oscillators, A / B a voice, at the ten points `(i + 0.5) / 10` of the step in a fixed shuffled
+/// order, in cents.
+const TUNE_CENTS: [[f64; 2]; VOICES] = {
+    const STEP: f64 = -1200.0 * DAC_STEP_V;
+    [
+        [0.35 * STEP, 0.85 * STEP],
+        [0.75 * STEP, 0.65 * STEP],
+        [0.05 * STEP, 0.55 * STEP],
+        [0.95 * STEP, 0.25 * STEP],
+        [0.45 * STEP, 0.15 * STEP],
+    ]
+};
+/// Each voice's oscillators' phases when the module starts, A / B.
+const PHASE0: [[f64; 2]; VOICES] = [
+    [0.020_731_032_576_865_926, 0.393_827_960_923_658_24],
+    [0.380_228_601_876_579_6, 0.023_451_953_340_001_497],
+    [0.238_211_738_645_251_14, 0.788_106_393_798_478_6],
+    [0.617_595_381_829_667_9, 0.982_793_326_447_125_2],
+    [0.861_111_879_144_784_4, 0.631_429_196_332_280_6],
+];
+/// MASTER TUNE's position the oscillators were tuned at: in tune.
+const MASTER_TUNE_ZERO: f64 = 0.463_741_416_975_432_14;
 /// FREQUENCY's four octaves of semitones (owner's 2-3), nine with LO FREQ on (2-4).
 const FREQUENCY_SEMITONES: f64 = 48.0;
 const LO_FREQ_SEMITONES: f64 = 108.0;
@@ -377,6 +438,13 @@ const PMOD_PULSE_WIDTH: f64 = -52.3e3 / 30.1e3;
 const PMOD_CUTOFF: f64 = 100e3 / 54.9e3;
 
 /// A rate knob's segment time constant: `0.4432 ms · 10^(5.048 p)`.
+/// MASTER TUNE's octaves on both master sums: R104's wiper at `p` (0 to 5 V, its source
+/// resistance in series with R377 1M) into U367C (R378 100k), less the +5 V through R376 2.21M
+/// that stood in for it while the oscillators were tuned.
+fn master_tune_octaves(p: f64) -> f64 {
+    100e3 * (5.0 * p / (1e6 + 100e3 * p * (1.0 - p)) - 5.0 / 2.21e6)
+}
+
 fn envelope_tau_s(p: f64) -> f64 {
     Cem3310::tau_s(RX_CX_S, EG_SCALE * 10.0 * (1.0 - p) + EG_OFFSET_V)
 }
@@ -523,6 +591,8 @@ struct Controls {
     w_pulse_width_a: f64,
     w_pulse_width_b: f64,
     w_filter: f64,
+    /// MASTER TUNE's octaves.
+    master_octaves: f64,
 }
 
 impl Controls {
@@ -556,7 +626,7 @@ impl Controls {
             fs,
             unison: on(UNISON),
             glide_step: glide_slew(f64::from(params[GLIDE])) / fs,
-            a_octaves: semitones(params[A_FREQUENCY], FREQUENCY_SEMITONES),
+            a_octaves: (f64::from(params[A_FREQUENCY]).round() + FREQUENCY_SEMITONES / 2.0) / 12.0,
             b_octaves: semitones(params[B_FREQUENCY], b_steps),
             b_fine: f64::from(params[B_FINE]) / 12.0,
             b_lo: if lo { LO_FREQ_OCTAVES } else { 0.0 },
@@ -620,6 +690,7 @@ impl Controls {
             w_pulse_width_a: switch(WMOD_PW_A, W_PULSE_WIDTH),
             w_pulse_width_b: switch(WMOD_PW_B, W_PULSE_WIDTH),
             w_filter: switch(WMOD_FILTER, W_FILTER),
+            master_octaves: master_tune_octaves(f64::from(params[MASTER_TUNE])),
         }
     }
 
@@ -666,18 +737,21 @@ struct Modulation {
 }
 
 impl Modulation {
-    fn new(fs: f64) -> Self {
+    /// Its wheels and MASTER TUNE settled where the panel sets them.
+    fn new(params: &[f32; PARAMS], fs: f64) -> Self {
         let rate = f64::from(1 << OVERSAMPLE_LOG2) * fs;
+        let pitch = f64::from(params[PITCH_WHEEL]);
+        let bent = BEND_OCTAVES * pitch + master_tune_octaves(f64::from(params[MASTER_TUNE]));
         Self {
             lfo: Cem3340::new(),
             noise: Noise::new(WHEEL_NOISE_SEED),
             noise_v: 0.0,
             noise_factor: time::one_pole_factor(WHEEL_NOISE_TAU_S, rate),
             noise_sign_v: WHEEL_NOISE_V * (rate / WHEEL_NOISE_CLOCK_HZ).sqrt(),
-            wheel: 0.0,
-            bend: 0.0,
-            bent: 0.0,
-            masters: [0.0; 2],
+            wheel: f64::from(params[MOD_WHEEL]),
+            bend: pitch,
+            bent,
+            masters: [bent; 2],
             bend_factor: time::one_pole_factor(BEND_TAU_S, fs),
             master_factor: time::one_pole_factor(MASTER_SUM_TAU_S, fs),
         }
@@ -711,7 +785,7 @@ impl Modulation {
 
     fn tick(&mut self, blep: &BlepTable, c: &Controls) -> Shared {
         let w = self.wheel_mod(blep, c);
-        self.bent += (BEND_OCTAVES * self.bend - self.bent) * self.bend_factor;
+        self.bent += (BEND_OCTAVES * self.bend + c.master_octaves - self.bent) * self.bend_factor;
         let [a, b] = &mut self.masters;
         *a += (self.bent + c.w_freq_a * w - *a) * self.master_factor;
         *b += (self.bent + c.w_freq_b * w - *b) * self.master_factor;
@@ -798,21 +872,26 @@ struct Voice {
     filter: Cem3310,
     /// Its note faded out since the last start.
     faded: bool,
+    /// A's and B's tuning in octaves.
+    tune: [f64; 2],
 }
 
 impl Voice {
-    fn new(fs: f64, seed: u32) -> Self {
+    /// A voice with its chip noise's `seed`, its oscillators tuned `cents` off and starting at
+    /// `phase`, A / B.
+    fn new(fs: f64, seed: u32, cents: [f64; 2], phase: [f64; 2]) -> Self {
         let mixer = Oversampled::new(fs);
         let rate = mixer.rate(fs);
         Self {
-            a: Cem3340::new(),
-            b: Cem3340::new(),
+            a: Cem3340::at_phase(phase[0]),
+            b: Cem3340::at_phase(phase[1]),
             mixer,
             cutoff: CutoffCv::new(rate),
             vcf: Vcf::new(rate, Some(seed)),
             amp: Cem3310::new(),
             filter: Cem3310::new(),
             faded: false,
+            tune: cents.map(|c| c / 1200.0),
         }
     }
 
@@ -829,13 +908,16 @@ impl Voice {
     ) -> ([f64; 2], f64) {
         let increment = |cv: f64| (hz(cv) / c.fs).min(0.5);
         let b_width = pulse_width(c.b_pulse_width, m.b_pin5_v);
-        let b = self
-            .b
-            .tick(blep, increment(c.b_cv(k) + m.b_octaves), b_width, None);
+        let b = self.b.tick(
+            blep,
+            increment(c.b_cv(k) + m.b_octaves + self.tune[1]),
+            b_width,
+            None,
+        );
         let pmod = c.pmod.volts(filter_v, &b);
         let sync = self.b.wrap().filter(|_| c.sync);
         let a_width = pulse_width(c.a_pulse_width, m.a_pin5_v + c.pmod.pulse_width_a * pmod);
-        let a_increment = increment(c.a_cv(k) + m.a_octaves + c.pmod.freq_a * pmod);
+        let a_increment = increment(c.a_cv(k) + m.a_octaves + self.tune[0] + c.pmod.freq_a * pmod);
         let a = self.a.tick(blep, a_increment, a_width, sync);
         let x = &c.mixer;
         let a_v = x.a_saw * f64::from(a.saw) + x.a_pulse * f64::from(a.pulse);
@@ -948,10 +1030,12 @@ impl Melissa {
                 down: 0,
                 unison_cv: middle_c,
             },
-            voices: std::array::from_fn(|i| Voice::new(fs, VCF_SEED + i as u32)),
+            voices: std::array::from_fn(|i| {
+                Voice::new(fs, VCF_SEED + i as u32, TUNE_CENTS[i], PHASE0[i])
+            }),
             glide_v: middle_c,
             noise: Noise::new(NOISE_SEED),
-            modulation: Modulation::new(fs),
+            modulation: Modulation::new(&params, fs),
         }
     }
 
@@ -963,6 +1047,11 @@ impl Melissa {
         self.controls = Controls::new(&self.params, self.footswitch, self.fs);
         if self.controls.unison != unison {
             VoicePolicy::release_all(&mut self.front.slots);
+        }
+        match index {
+            PITCH_WHEEL => self.modulation.bend = f64::from(value),
+            MOD_WHEEL => self.modulation.wheel = f64::from(value),
+            _ => {}
         }
     }
 
@@ -1135,9 +1224,20 @@ mod tests {
 
     /// A lone voice's mixer current in µA over `seconds` for the key, without noise.
     fn current(params: &[(usize, f32)], key: u8, seconds: f64, fs: f64) -> Vec<f32> {
+        let voice = Voice::new(fs, VCF_SEED, [0.0; 2], [0.0; 2]);
+        voice_current(params, key, seconds, fs, voice)
+    }
+
+    /// `voice`'s mixer current in µA, as `current`'s.
+    fn voice_current(
+        params: &[(usize, f32)],
+        key: u8,
+        seconds: f64,
+        fs: f64,
+        mut voice: Voice,
+    ) -> Vec<f32> {
         let melissa = Melissa::new(&state(params), fs);
         let c = &melissa.controls;
-        let mut voice = Voice::new(fs, VCF_SEED);
         (0..(seconds * fs) as usize)
             .map(|_| {
                 let (inputs, _) =
@@ -1172,13 +1272,18 @@ mod tests {
         (power / signal.len() as f64).sqrt()
     }
 
+    /// OSC A FREQUENCY at the panel position `p`, 0 to 1.
+    fn a_frequency(p: f32) -> (usize, f32) {
+        (A_FREQUENCY, FREQUENCY_SEMITONES as f32 * (p - 0.5))
+    }
+
     const A_ALONE: [(usize, f32); 0] = [];
     const B_ALONE: [(usize, f32); 4] = [(MIX_A, 0.0), (MIX_B, 1.0), (A_SAW, 0.0), (B_SAW, 1.0)];
 
     #[test]
     fn every_key_c0_to_c5_at_frequency_0_half_and_1_is_a_volt_an_octave_from_a4_at_440_hz() {
         for p in [0.0, 0.5, 1.0] {
-            let c = controls(&[(A_FREQUENCY, p), (B_FREQUENCY, p)]);
+            let c = controls(&[a_frequency(p), (B_FREQUENCY, p)]);
             let s = (48.0 * f64::from(p)).round();
             for key in 36..=96 {
                 let expected = 440.0 * ((f64::from(key) - 69.0 + s - 24.0) / 12.0).exp2();
@@ -1201,7 +1306,7 @@ mod tests {
             ] {
                 for (osc, waves) in [("A", &A_ALONE[..]), ("B", &B_ALONE[..])] {
                     let mut params = waves.to_vec();
-                    params.extend([(A_FREQUENCY, p), (B_FREQUENCY, p), (B_FINE, fine)]);
+                    params.extend([a_frequency(p), (B_FREQUENCY, p), (B_FINE, fine)]);
                     if (osc == "A") && (fine > 0.0) {
                         continue;
                     }
@@ -1222,7 +1327,7 @@ mod tests {
         };
         assert!((lo(0.0) / 0.090_325 - 1.0).abs() < 1e-3, "{}", lo(0.0));
         assert!((lo(1.0) / 46.249 - 1.0).abs() < 1e-3, "{}", lo(1.0));
-        let c = controls(&[(A_FREQUENCY, 1.0)]);
+        let c = controls(&[(A_FREQUENCY, 24.0)]);
         assert!((hz(c.a_cv(key_cv(127))) / 26_567.0 - 1.0).abs() < 1e-4);
         let c = controls(&[]);
         assert_eq!(hz(c.a_cv(key_cv(0))), C0_HZ, "the bottom");
@@ -1239,11 +1344,11 @@ mod tests {
         ];
         for fs in RATES {
             for (key, p) in [(36, 0.0), (69, 0.5), (96, 1.0)] {
-                let fundamental = hz(controls(&[(A_FREQUENCY, p)]).a_cv(key_cv(key)));
+                let fundamental = hz(controls(&[a_frequency(p)]).a_cv(key_cv(key)));
                 let len = (40.0 * fs / fundamental).log2().ceil().exp2().max(65536.0);
                 for (wave, &params) in waves.iter().enumerate() {
                     let mut params = params.to_vec();
-                    params.extend([(A_FREQUENCY, p), (B_FREQUENCY, p)]);
+                    params.extend([a_frequency(p), (B_FREQUENCY, p)]);
                     let y = current(&params, key, 0.11 + len / fs, fs);
                     let alias = alias_db(steady(&y, fs), fundamental, fs);
                     assert!(alias <= -80.0, "{fs} Hz, key {key}, wave {wave}: {alias}");
@@ -1256,7 +1361,7 @@ mod tests {
     fn a_synced_to_b_stays_80_db_down_off_bs_harmonics() {
         for fs in RATES {
             // A a fifth over B's 220 Hz
-            let params = [(SYNC, 1.0), (A_FREQUENCY, 31.0 / 48.0)];
+            let params = [(SYNC, 1.0), (A_FREQUENCY, 7.0)];
             let y = current(&params, 57, 0.11 + 65536.0 / fs, fs);
             let alias = alias_db(steady(&y, fs), 220.0, fs);
             assert!(alias <= -80.0, "{fs} Hz: {alias}");
@@ -1591,7 +1696,7 @@ mod tests {
     fn corner_hz(params: &[(usize, f32)], key: u8, envelope: f64, fs: f64) -> f64 {
         let melissa = Melissa::new(&state(params), fs);
         let c = &melissa.controls;
-        let mut voice = Voice::new(fs, VCF_SEED);
+        let mut voice = Voice::new(fs, VCF_SEED, [0.0; 2], [0.0; 2]);
         let silence = [0.0; 1 << OVERSAMPLE_LOG2];
         for _ in 0..(0.05 * fs) as usize {
             let shared = Shared::default();
@@ -1724,9 +1829,10 @@ mod tests {
                 .collect();
             for block in 0..400 {
                 let end = f32::from(u8::from(block % 2 == 0));
-                for index in 0..PARAMS {
+                for (index, desc) in MELISSA.params.iter().enumerate() {
                     let index = u16::try_from(index).unwrap();
-                    events.push((block * 64, EventKind::Param { index, value: end }));
+                    let value = desc.min + end * (desc.max - desc.min);
+                    events.push((block * 64, EventKind::Param { index, value }));
                 }
                 events.push((block * 64, wheel(127 * u8::from(block % 3 == 0))));
                 events.push((block * 64, bend(16383 * u16::from(block % 5 < 2))));
@@ -1757,7 +1863,7 @@ mod tests {
     fn bus(params: &[(usize, f32)], seconds: f64, fs: f64) -> Vec<f32> {
         let c = Controls::new(&state(params).params, false, fs);
         let blep = BlepTable::new();
-        let mut modulation = Modulation::new(fs);
+        let mut modulation = Modulation::new(&MelissaState::default().params, fs);
         modulation.wheel = 1.0;
         let skip = fs as usize;
         (0..skip + (seconds * fs) as usize)
@@ -1877,7 +1983,7 @@ mod tests {
             let c = Controls::new(&state(&[]).params, false, fs);
             let blep = BlepTable::new();
             for end in [-1.0, 1.0] {
-                let mut modulation = Modulation::new(fs);
+                let mut modulation = Modulation::new(&MelissaState::default().params, fs);
                 modulation.bend = end;
                 let tau = (BEND_TAU_S * fs).round() as usize;
                 for _ in 0..tau {
@@ -2045,5 +2151,135 @@ mod tests {
             let y = process(&mut modulated, 24000, BLOCK, &events);
             assert!(y == expected, "{fs} Hz");
         }
+    }
+
+    #[test]
+    fn master_tune_spans_its_five_points_and_is_in_tune_where_the_oscillators_were_tuned() {
+        for (p, expected) in [
+            (0.0, -271.493),
+            (0.25, -124.254),
+            (0.5, 21.190),
+            (0.75, 170.225),
+            (1.0, 328.507),
+        ] {
+            let cents = 1200.0 * master_tune_octaves(p);
+            assert!((cents - expected).abs() < 0.01, "{p}: {cents}");
+        }
+        assert!(master_tune_octaves(MASTER_TUNE_ZERO).abs() < 1e-9);
+        let state = MelissaState::default();
+        assert_eq!(
+            state.module_controls(),
+            ["master-tune"],
+            "no preset holds it"
+        );
+        assert_eq!(state.params[MASTER_TUNE], MASTER_TUNE_ZERO as f32);
+    }
+
+    #[test]
+    fn master_tune_moves_both_oscillators() {
+        let fs = 48000.0;
+        let c = Controls::new(&state(&[(MASTER_TUNE, 1.0)]).params, false, fs);
+        let blep = BlepTable::new();
+        let mut modulation = Modulation::new(&MelissaState::default().params, fs);
+        for _ in 0..(BEND_TAU_S * fs * 20.0) as usize {
+            modulation.tick(&blep, &c);
+        }
+        let shared = modulation.tick(&blep, &c);
+        for octaves in [shared.a_octaves, shared.b_octaves] {
+            assert!(
+                (octaves - master_tune_octaves(1.0)).abs() < 1e-9,
+                "{octaves}"
+            );
+        }
+    }
+
+    #[test]
+    fn each_oscillator_sits_its_offset_below_the_formula() {
+        let mut offsets: Vec<f64> = TUNE_CENTS.iter().flatten().copied().collect();
+        assert!(
+            (offsets.iter()).all(|&c| (c > -1200.0 * DAC_STEP_V) && (c <= 0.0)),
+            "{offsets:?}"
+        );
+        offsets.sort_by(f64::total_cmp);
+        offsets.dedup();
+        assert_eq!(offsets.len(), 2 * VOICES, "ten different offsets");
+        for fs in RATES {
+            for (i, (tune, phase)) in TUNE_CENTS.iter().zip(PHASE0).enumerate() {
+                for (osc, waves, offset) in
+                    [("A", &A_ALONE[..], tune[0]), ("B", &B_ALONE[..], tune[1])]
+                {
+                    let voice = Voice::new(fs, VCF_SEED, *tune, phase);
+                    let y = voice_current(waves, 69, 2.1, fs, voice);
+                    let expected = 440.0 * (offset / 1200.0).exp2();
+                    let off = cents(saw_hz(steady(&y, fs), fs), expected);
+                    assert!(off.abs() < 0.01, "voice {i} {osc} at {fs} Hz: {off}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn unison_sounds_five_spread_voices_and_without_the_spread_five_equal_ones() {
+        let fs = 48000.0;
+        let mut melissa = Melissa::new(&state(&[(UNISON, 1.0), (MIX_B, 1.0), (B_SAW, 1.0)]), fs);
+        process(&mut melissa, 4800, BLOCK, &[(0, note(48, 100))]);
+        assert!(melissa.front.slots.iter().all(|slot| slot.sounding));
+        for (voice, cents) in melissa.voices.iter().zip(TUNE_CENTS) {
+            assert_eq!(voice.tune, cents.map(|c| c / 1200.0));
+        }
+        melissa.voices = std::array::from_fn(|_| Voice::new(fs, VCF_SEED, [0.0; 2], [0.0; 2]));
+        process(&mut melissa, 4800, BLOCK, &[(0, note(55, 100))]);
+        let c = &melissa.controls;
+        let shared = Shared::default();
+        let noise = [0.0; 1 << OVERSAMPLE_LOG2];
+        let k = melissa.glide_v;
+        let blep = &melissa.blep;
+        let outputs: Vec<f64> = (melissa.voices.iter_mut())
+            .map(|voice| voice.tick(blep, c, k, &shared, 1.0, &noise))
+            .collect();
+        assert_eq!(outputs, vec![outputs[0]; VOICES]);
+        assert!(outputs[0] != 0.0);
+    }
+
+    #[test]
+    fn frequency_moves_in_semitones_and_every_other_knob_is_continuous() {
+        for (index, desc) in MELISSA.params.iter().enumerate() {
+            match index {
+                A_FREQUENCY => assert!(matches!(desc.steps, Steps::Count(49))),
+                _ if desc.unit.is_none() => assert!(matches!(desc.steps, Steps::Count(2))),
+                _ => assert!(matches!(desc.steps, Steps::Continuous), "{}", desc.id),
+            }
+        }
+        for lo in [0.0, 1.0] {
+            let b = |p: f32| controls(&[(LO_FREQ, lo), (B_FREQUENCY, p)]).b_octaves;
+            assert_eq!(b(0.3), b(0.3 + 1e-4), "within a semitone");
+            let semitones = 12.0 * b(0.3);
+            assert_eq!(semitones, semitones.round());
+        }
+        assert_eq!(controls(&[(A_FREQUENCY, 7.4)]).a_octaves, 31.0 / 12.0);
+        let fine = |p: f32| controls(&[(B_FINE, p)]).b_fine;
+        assert_ne!(fine(0.3), fine(0.3 + 1e-4));
+    }
+
+    #[test]
+    fn the_wheel_controls_set_what_midi_sets() {
+        let fs = 48000.0;
+        let mut melissa = Melissa::new(&state(&[(PITCH_WHEEL, -0.5), (MOD_WHEEL, 0.25)]), fs);
+        assert_eq!(
+            (melissa.modulation.bend, melissa.modulation.wheel),
+            (-0.5, 0.25)
+        );
+        let index = u16::try_from(PITCH_WHEEL).unwrap();
+        process(
+            &mut melissa,
+            BLOCK,
+            BLOCK,
+            &[
+                (0, bend(16383)),
+                (8, EventKind::Param { index, value: 0.75 }),
+            ],
+        );
+        assert_eq!(melissa.modulation.bend, 0.75, "the last wins");
+        assert_eq!(MelissaState::default().bend_semitones(), 7.0);
     }
 }

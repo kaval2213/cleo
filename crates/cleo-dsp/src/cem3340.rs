@@ -40,6 +40,15 @@ impl Cem3340 {
         }
     }
 
+    /// Starts at `phase`, 0 to 1, rather than at the period's start.
+    pub const fn at_phase(phase: f64) -> Self {
+        Self {
+            saw: Blep::at_phase(phase),
+            triangle: Blep::at_phase(phase),
+            pulse: Blep::at_phase(phase),
+        }
+    }
+
     /// The next sample: `increment` the frequency over the rate, 0 to 0.5; the pulse high for
     /// the last `width` (0 to 1) of the period; `sync` restarts the period that many samples (0
     /// to 1) before this one, a master's [`wrap`](Self::wrap).
