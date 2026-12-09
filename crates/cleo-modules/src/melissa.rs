@@ -480,9 +480,14 @@ fn env_octaves(volts: f64, amps: f64) -> f64 {
     SMR_INPUT_OHMS * amps * (volts / R_ENV_IN).clamp(-ENV_ID_A, ENV_ID_A) / ENV_ID_A
 }
 
+/// A converter's current at its knob `p`, `10 p` V through `ohms`.
+fn converter(p: f32, ohms: f64) -> f64 {
+    grounded_emitter(10.0 * f64::from(p), ohms, VT_25C)
+}
+
 /// A mixer OTA's peak current at its MIX knob `p`: a fifth of one converter's.
 fn mix_amps(p: f32, ohms: f64) -> f64 {
-    OTA_PEAK * grounded_emitter(10.0 * f64::from(p), ohms) / VOICES as f64
+    OTA_PEAK * converter(p, ohms) / VOICES as f64
 }
 
 /// The keyboard's CV for a MIDI key.
@@ -496,7 +501,7 @@ fn hz(cv: f64) -> f64 {
 
 /// The VCA's gain at the AMP envelope's volts: Q410's current over the one at the peak.
 fn vca_gain(volts: f64) -> f64 {
-    grounded_emitter(volts, R_AMP) / grounded_emitter(CEM3310_PEAK_V, R_AMP)
+    grounded_emitter(volts, R_AMP, VT_25C) / grounded_emitter(CEM3310_PEAK_V, R_AMP, VT_25C)
 }
 
 static VCA_GAIN: LazyLock<Table> = LazyLock::new(|| Table::new(vca_gain, 0.0, 6.5, 6501));
@@ -675,9 +680,7 @@ impl Controls {
                 a_amps: mix_amps(params[MIX_A], R_MIX),
                 b_amps: mix_amps(params[MIX_B], R_MIX),
             },
-            noise_amps: OTA_PEAK
-                * grounded_emitter(10.0 * f64::from(params[MIX_NOISE]), R_NOISE)
-                * NOISE_SHARE,
+            noise_amps: OTA_PEAK * converter(params[MIX_NOISE], R_NOISE) * NOISE_SHARE,
             amp: Cem3310Rates::new(knob(AMP_ATTACK), knob(AMP_DECAY), release(AMP_RELEASE), fs),
             sustain_v: CEM3310_PEAK_V * f64::from(params[AMP_SUSTAIN]),
             filter: Cem3310Rates::new(
@@ -690,15 +693,10 @@ impl Controls {
             filter_tracking: switch(FILTER_KEYBOARD, 1.0),
             cutoff_v: 10.0 * f64::from(params[CUTOFF]),
             i_cr: 10.0 * f64::from(params[RESONANCE]) / R_RESONANCE,
-            env_amps: OTA_PEAK
-                * grounded_emitter(10.0 * f64::from(params[ENV_AMOUNT]), R_ENV_AMOUNT)
-                / VOICES as f64,
+            env_amps: OTA_PEAK * converter(params[ENV_AMOUNT], R_ENV_AMOUNT) / VOICES as f64,
             pmod: PolyMod {
-                env_amps: OTA_PEAK
-                    * grounded_emitter(10.0 * f64::from(params[PMOD_FILTER_ENV]), R_PMOD_ENV)
-                    / VOICES as f64,
-                osc_amps: grounded_emitter(10.0 * f64::from(params[PMOD_OSC_B]), R_PMOD_OSC)
-                    / VOICES as f64,
+                env_amps: OTA_PEAK * converter(params[PMOD_FILTER_ENV], R_PMOD_ENV) / VOICES as f64,
+                osc_amps: converter(params[PMOD_OSC_B], R_PMOD_OSC) / VOICES as f64,
                 saw: switch(B_SAW, 1.0 / R_B_SAW / pmod_plus),
                 triangle: switch(B_TRI, 2.0 / R_B_TRI / pmod_plus),
                 offset: switch(B_TRI, -TRI_REF_V / R_B_TRI / pmod_plus),
@@ -714,8 +712,8 @@ impl Controls {
                 saw: switch(LFO_SAW, 1.0 / R_LFO_SAW / lfo_plus),
                 square: switch(LFO_SQUARE, PULSE_TOP_V / R_LFO_SQUARE / lfo_plus),
             },
-            lfo_amps: grounded_emitter(10.0 - source_mix, R_LFO_CONVERTER),
-            wheel_noise_amps: grounded_emitter(source_mix, R_NOISE_CONVERTER),
+            lfo_amps: grounded_emitter(10.0 - source_mix, R_LFO_CONVERTER, VT_25C),
+            wheel_noise_amps: grounded_emitter(source_mix, R_NOISE_CONVERTER, VT_25C),
             w_freq_a: switch(WMOD_FREQ_A, W_FREQ),
             w_freq_b: switch(WMOD_FREQ_B, W_FREQ),
             w_pulse_width_a: switch(WMOD_PW_A, W_PULSE_WIDTH),

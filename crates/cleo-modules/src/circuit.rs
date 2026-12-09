@@ -138,14 +138,15 @@ impl Table {
 
 /// The thermal voltage at 25 °C, as the CEM and CA3280 data sheets give their figures.
 pub(crate) const VT_25C: f64 = 25.7e-3;
-/// A 2N4250's saturation current ("check": its sheet gives none).
+/// A small-signal transistor's saturation current, the 2N4250's and the 2SC1815's ("check":
+/// their sheets give none).
 const EMITTER_IS: f64 = 1e-14;
 
 /// A V-to-I converter: `volts` through `ohms` into the emitter of a transistor whose base is at
 /// ground, `R I + V_T ln(1 + I / I_s) = V` solved for `I` by bisecting the junction's voltage;
 /// 0 for no positive `volts`.
-pub(crate) fn grounded_emitter(volts: f64, ohms: f64) -> f64 {
-    let current = |junction: f64| EMITTER_IS * (exp(junction / VT_25C) - 1.0);
+pub(crate) fn grounded_emitter(volts: f64, ohms: f64, vt: f64) -> f64 {
+    let current = |junction: f64| EMITTER_IS * (exp(junction / vt) - 1.0);
     let (mut low, mut high) = (0.0, volts.max(0.0));
     for _ in 0..64 {
         let mid = f64::midpoint(low, high);

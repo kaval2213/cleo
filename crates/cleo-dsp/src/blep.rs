@@ -1,5 +1,5 @@
 use std::cmp::Ordering;
-use std::f64::consts::PI;
+use std::f64::consts::{PI, TAU};
 
 use crate::interpolator::bessel_i0;
 
@@ -180,6 +180,8 @@ pub enum Wave {
     Pulse(f64),
     /// Rising from -1 at the start of the period to 1 at its half.
     Triangle,
+    /// `−cos 2πφ`: its only edges are a restart's.
+    Sine,
 }
 
 // An edge at `phase`: the jump, the change of slope a sample, the phase after it.
@@ -202,6 +204,7 @@ impl Wave {
                 }
             }
             Self::Triangle => 1.0 - 4.0 * (phase - 0.5).abs(),
+            Self::Sine => -(TAU * phase).cos(),
         };
         level as f32
     }
@@ -212,8 +215,17 @@ impl Wave {
             Self::Pulse(_) => 0.0,
             Self::Triangle if phase < 0.5 => 4.0 * increment,
             Self::Triangle => -4.0 * increment,
+            Self::Sine => TAU * (TAU * phase).sin() * increment,
         };
         slope as f32
+    }
+
+    /// The second derivative a sample squared: the sine's only.
+    fn curvature(self, phase: f64, increment: f64) -> f32 {
+        match self {
+            Self::Sine => (TAU * TAU * (TAU * phase).cos() * increment * increment) as f32,
+            Self::Saw | Self::Pulse(_) | Self::Triangle => 0.0,
+        }
     }
 
     fn next_edge(self, phase: f64, increment: f64) -> Edge {
@@ -246,6 +258,7 @@ impl Wave {
                 next_phase: 0.5,
             },
             Self::Triangle => wrap(0.0, 8.0 * increment),
+            Self::Sine => wrap(0.0, 0.0),
         }
     }
 }
@@ -300,6 +313,10 @@ impl Blep {
                     let jump = wave.level(0.0) - wave.level(restart);
                     let slope = wave.slope(0.0, increment) - wave.slope(restart, increment);
                     self.edges.add(table, 1.0 - at, jump, slope);
+                    let curve = wave.curvature(0.0, increment) - wave.curvature(restart, increment);
+                    if curve != 0.0 {
+                        self.edges.add_curve(table, 1.0 - at, curve);
+                    }
                     self.phase = 0.0;
                     elapsed = at;
                     sync_at = None;
@@ -402,6 +419,7 @@ mod tests {
                 Wave::Pulse(0.5),
                 Wave::Pulse(0.1),
                 Wave::Triangle,
+                Wave::Sine,
             ] {
                 for key in (36..=108).step_by(12) {
                     let increment = key_hz(key) / fs;
@@ -477,8 +495,14 @@ mod tests {
     fn hard_sync_stays_band_limited() {
         let table = BlepTable::new();
         for fs in RATES {
-            for wave in [Wave::Saw, Wave::Pulse(0.3), Wave::Triangle] {
-                for key in [60, 84, 108] {
+            for wave in [Wave::Saw, Wave::Pulse(0.3), Wave::Triangle, Wave::Sine] {
+                // a synced sine's third and higher derivatives jump too, uncorrected: up to C6
+                let keys: &[u8] = if wave == Wave::Sine {
+                    &[60, 84]
+                } else {
+                    &[60, 84, 108]
+                };
+                for &key in keys {
                     let increment = key_hz(key) / fs;
                     let (mut master, mut slave) = (Blep::new(), Blep::new());
                     let y = render(LEN, |_| {

@@ -36,6 +36,7 @@ mod memoria;
 mod metal;
 mod note_block;
 mod rabicano;
+mod rinaldo;
 mod rodomonte;
 mod ruscello;
 mod scintilla;
@@ -80,6 +81,7 @@ pub use probe::{ProbeEffectState, ProbeState};
 #[cfg(any(test, feature = "test-module"))]
 pub use probe_drums::{ProbeDrumsState, ProbeKit};
 pub use rabicano::{RabicanoKit, RabicanoState};
+pub use rinaldo::RinaldoState;
 pub use rodomonte::{RodomontePattern, RodomonteState, width as rodomonte_width};
 pub use ruscello::{
     Cell as RuscelloCell, ROWS as RUSCELLO_ROWS, RuscelloPattern, RuscelloState,
@@ -163,6 +165,7 @@ pub static MODULE_TYPES: &[&ModuleType] = &[
     &atlante::ATLANTE,
     &melissa::MELISSA,
     &gradasso::GRADASSO,
+    &rinaldo::RINALDO,
     #[cfg(any(test, feature = "test-module"))]
     &probe::PROBE,
     #[cfg(any(test, feature = "test-module"))]
@@ -195,6 +198,7 @@ pub enum ModuleState {
     Atlante(atlante::AtlanteState),
     Melissa(melissa::MelissaState),
     Gradasso(gradasso::GradassoState),
+    Rinaldo(rinaldo::RinaldoState),
     #[cfg(any(test, feature = "test-module"))]
     Probe(probe::ProbeState),
     #[cfg(any(test, feature = "test-module"))]
@@ -223,6 +227,7 @@ pub enum Pattern {
     Atlante(note_block::NotePattern),
     Melissa(note_block::NotePattern),
     Gradasso(rodomonte::RodomontePattern),
+    Rinaldo(note_block::NotePattern),
     #[cfg(any(test, feature = "test-module"))]
     Probe([Option<u8>; probe::STEPS]),
     #[cfg(any(test, feature = "test-module"))]
@@ -253,6 +258,7 @@ impl Pattern {
             Self::Atlante(ref pattern) => Some(pattern),
             Self::Melissa(ref pattern) => Some(pattern),
             Self::Gradasso(ref pattern) => Some(pattern),
+            Self::Rinaldo(ref pattern) => Some(pattern),
             Self::Ruscello(_) => None,
         }
     }
@@ -279,6 +285,7 @@ impl Pattern {
             Self::Atlante(ref mut pattern) => Some(pattern),
             Self::Melissa(ref mut pattern) => Some(pattern),
             Self::Gradasso(ref mut pattern) => Some(pattern),
+            Self::Rinaldo(ref mut pattern) => Some(pattern),
             Self::Ruscello(_) => None,
         }
     }
@@ -317,6 +324,7 @@ impl Pattern {
             | Self::Atlante(_)
             | Self::Melissa(_)
             | Self::Gradasso(_)
+            | Self::Rinaldo(_)
             | Self::Ruscello(_) => None,
         }
     }
@@ -343,6 +351,7 @@ impl Pattern {
             | Self::Atlante(_)
             | Self::Melissa(_)
             | Self::Gradasso(_)
+            | Self::Rinaldo(_)
             | Self::Ruscello(_) => None,
         }
     }
@@ -682,6 +691,7 @@ impl ModuleState {
             "atlante" => Some(Self::Atlante(atlante::AtlanteState::default())),
             "melissa" => Some(Self::Melissa(melissa::MelissaState::default())),
             "gradasso" => Some(Self::Gradasso(gradasso::GradassoState::default())),
+            "rinaldo" => Some(Self::Rinaldo(rinaldo::RinaldoState::default())),
             #[cfg(any(test, feature = "test-module"))]
             "probe" => Some(Self::Probe(probe::ProbeState::default())),
             #[cfg(any(test, feature = "test-module"))]
@@ -722,6 +732,7 @@ impl ModuleState {
             "atlante" => Some(Self::Atlante(Deserialize::deserialize(deserializer)?)),
             "melissa" => Some(Self::Melissa(Deserialize::deserialize(deserializer)?)),
             "gradasso" => Some(Self::Gradasso(Deserialize::deserialize(deserializer)?)),
+            "rinaldo" => Some(Self::Rinaldo(Deserialize::deserialize(deserializer)?)),
             #[cfg(any(test, feature = "test-module"))]
             "probe" => Some(Self::Probe(Deserialize::deserialize(deserializer)?)),
             #[cfg(any(test, feature = "test-module"))]
@@ -821,6 +832,7 @@ impl ModuleState {
             Self::Atlante(_) => Some(Pattern::Atlante(note_block::NotePattern::default())),
             Self::Melissa(_) => Some(Pattern::Melissa(note_block::NotePattern::default())),
             Self::Gradasso(_) => Some(Pattern::Gradasso(rodomonte::RodomontePattern::default())),
+            Self::Rinaldo(_) => Some(Pattern::Rinaldo(note_block::NotePattern::default())),
             #[cfg(any(test, feature = "test-module"))]
             Self::Probe(_) => Some(Pattern::Probe([None; probe::STEPS])),
             #[cfg(any(test, feature = "test-module"))]
@@ -907,6 +919,7 @@ impl ModuleState {
             Self::Atlante(ref state) => state,
             Self::Melissa(ref state) => state,
             Self::Gradasso(ref state) => state,
+            Self::Rinaldo(ref state) => state,
             #[cfg(any(test, feature = "test-module"))]
             Self::Probe(ref state) => state,
             #[cfg(any(test, feature = "test-module"))]
@@ -937,6 +950,7 @@ impl ModuleState {
             Self::Atlante(ref mut state) => state,
             Self::Melissa(ref mut state) => state,
             Self::Gradasso(ref mut state) => state,
+            Self::Rinaldo(ref mut state) => state,
             #[cfg(any(test, feature = "test-module"))]
             Self::Probe(ref mut state) => state,
             #[cfg(any(test, feature = "test-module"))]
