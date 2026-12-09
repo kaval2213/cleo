@@ -1,16 +1,17 @@
 //! Rinaldo: an 8-voice polyphonic synthesizer whose voice is a circuit model: two saw cores
 //! running free, the second restarted by the first and bending its pitch, their waves mixed by two
-//! OTAs with one noise for the instrument, two IR3R01 envelopes and an OTA VCA a voice; first note
-//! priority, nothing stolen. The voices render in two groups of four. The cited parts are the
+//! OTAs with one noise for the instrument, an OTA high pass, the IR3109 low pass at 24 or 12 dB,
+//! two IR3R01 envelopes and an OTA VCA a voice; first note priority, nothing stolen. The voices render in two groups of four. The cited parts are the
 //! service notes' (module board p. 12, module controller p. 11, adjustments pp. 25-28) and the
 //! owner's manual's.
 
 use crate::circuit::{Ir3r01, Ir3r01Rates, Oversampled, Table, grounded_emitter};
+use crate::erminia::{R_SHUNT, R_STAGE, STAGE_WEIGHT};
 use crate::note_block::{NotePattern, NotePlayer, Play};
 use crate::{PATTERNS, Pattern, State};
 use cleo_dsp::math::{exp, tanh};
 use cleo_dsp::nodal::VT;
-use cleo_dsp::{Blep, BlepTable, Cem3340, Noise, Wave, time};
+use cleo_dsp::{Blep, BlepTable, Cem3340, FirstNode, Ir3109, Noise, Wave, time};
 use cleo_module::{
     Block, EventKind, Kind, Midi, Module, ModuleType, ParamDesc, Setup, Steps, Unit, VoiceGroup,
 };
@@ -164,6 +165,23 @@ pub(crate) static RINALDO: ModuleType = ModuleType {
         time_slider("env-2-release", "rinaldo-env-2-release", 0.3, fall_ms),
         button("env-2-key-follow", "rinaldo-env-2-key-follow", 0.0),
         position("vca-level", "rinaldo-vca-level", 1.0),
+        position("hpf-cutoff", "rinaldo-hpf-cutoff", 0.0),
+        position("vcf-cutoff", "rinaldo-vcf-cutoff", 1.0),
+        position("vcf-res", "rinaldo-vcf-res", 0.0),
+        switch(
+            "vcf-slope",
+            "rinaldo-vcf-slope",
+            &["rinaldo-slope-24", "rinaldo-slope-12"],
+            0.0,
+        ),
+        position("vcf-env-mod", "rinaldo-vcf-env-mod", 0.0),
+        switch(
+            "vcf-env",
+            "rinaldo-vcf-env",
+            &["rinaldo-vcf-env-1", "rinaldo-vcf-env-2"],
+            0.0,
+        ),
+        position("vcf-key-follow", "rinaldo-vcf-key-follow", 0.0),
     ],
     indicators: &[],
     uses_patterns: true,
@@ -190,7 +208,14 @@ const ENV_1: usize = 13;
 const POLARITY: usize = 18;
 const ENV_2: usize = 19;
 const VCA_LEVEL: usize = 24;
-const PARAMS: usize = 25;
+const HPF_CUTOFF: usize = 25;
+const VCF_CUTOFF: usize = 26;
+const VCF_RES: usize = 27;
+const VCF_SLOPE: usize = 28;
+const VCF_ENV_MOD: usize = 29;
+const VCF_ENV: usize = 30;
+const VCF_KEY_FOLLOW: usize = 31;
+const PARAMS: usize = 32;
 
 /// An envelope's controls from its first.
 const ATTACK: usize = 0;
@@ -327,10 +352,45 @@ const BUS_TAU_S: f64 = 1e-6 * 100e3;
 const BUS_CLAMP_V: [f64; 2] = [-5.6, 10.6];
 const BUS_GAIN: f64 = 2.0;
 
-/// The open VCF's gain, R146A over R145A, standing for the HPF and the VCF until they are built.
-const VCF_DC: f64 = 68e3 / 150e3;
-/// C52A into R161A.
+/// C52A into R161A; the mix's DC is removed before the HPF at the same corner.
 const C52A_TAU_S: f64 = 1e-6 * 100e3;
+
+/// The HPF's corner at HPF CUTOFF full (no source gives it).
+const HPF_TOP_HZ: f64 = 1000.0;
+/// IC26A's input divider, R141A 150k onto R142A 470 Ω.
+const K_HPF: f64 = 470.0 / (150e3 + 470.0);
+/// TR18A's base resistor R140A, and R132A 1M's bias, read as from −15 V ("check": the drawing's
+/// arrow reads +15 V, which would never turn the HPF off).
+const R_HPF: f64 = 22e3;
+const HPF_BIAS_A: f64 = 15.6e-6;
+
+/// The VCF's input resistor R145A into stage 1's node.
+const R_VCF_IN: f64 = 150e3;
+const G_FIRST: f64 = 1.0 / R_VCF_IN + 1.0 / R_STAGE + 1.0 / R_SHUNT;
+/// IC25A's + input, TR19A's source through R137A 150k onto R138A 10k, then R136A 100k onto R134A
+/// 1.5k; its − input, pin 15 through R135 100k onto R133A 1.5k.
+const K_RES_PLUS: f64 = 10e3 / 160e3 * 1.5e3 / (150e3 * 10e3 / 160e3 + 100e3 + 1.5e3);
+const K_RES_MINUS: f64 = 1.5e3 / (100e3 + 1.5e3);
+/// R131A and VR14A (10k B at its middle) into TR17A.
+const R_RES: f64 = 15e3 + 5e3;
+/// IC25A's `I_abc` at RES full, putting the onset of self-oscillation at RES 0.9.
+const RES_MAX_A: f64 = 233.0e-6;
+/// Para. 14: CUTOFF 0 to 10 oscillates at 50 Hz to 25 kHz on C2, `log2(500)` octaves; para. 16:
+/// CUTOFF 4 at 442 Hz, the stages' corner `F_442_HZ`.
+const CUTOFF_OCTAVES: f64 = 8.965_784_284_662_087;
+const CUTOFF_AT_442: f64 = 0.4;
+const F_442_HZ: f64 = 499.26;
+/// KEY FOLLOW: the key's CV, 0 V at C2 (MIDI 60), through R168A 68k onto R176A 470 Ω into IC31A,
+/// its `I_abc` through R167A and VR16A; para. 13: at 7.5 the corner moves two octaves C2 to C4.
+const K_KF: f64 = 470.0 / (68e3 + 470.0);
+const R_KF: f64 = 22e3 + 5e3;
+const KF_CENTRE: f64 = 60.0;
+const KF_REF: f32 = 0.75;
+/// ENV MOD: the envelope through R178A 150k onto R175A 470 Ω into IC32A, its `I_abc` through R182A
+/// and VR21A; para. 15: ENV MOD 10 moves 500 Hz to 32 kHz for the envelope's 10 V.
+const K_VCF_ENV: f64 = 470.0 / (150e3 + 470.0);
+const R_VCF_ENV: f64 = 18e3 + 5e3;
+const VCF_ENV_OCTAVES: f64 = 6.0;
 /// TP-6's volts for IC28A's tanh at ±5 V in (para. 18's 3 Vpp through the open VCF).
 const VCA_OUT_V: f64 = 3.0185;
 const ENV_PEAK_V: f64 = 10.0;
@@ -436,8 +496,20 @@ struct Controls {
     /// VCO MOD ENV's octaves a unit of IC22A's tanh, and its share into each VCO.
     env_mod: f64,
     env_mod_to: [f64; 2],
-    /// Each level OTA's volts at the VCA's input a unit of its tanh, through the open VCF.
+    /// Each level OTA's volts at TP-4 a unit of its tanh.
     levels: [f64; 2],
+    /// The HPF's corner, 0 with it off.
+    hpf_hz: f64,
+    /// The VCF's corner at the key's and the envelope's 0 V, KEY FOLLOW's and ENV MOD's octaves a
+    /// unit of their OTAs' tanh, ENV MOD's envelope: 0 ENV-1, 1 ENV-2.
+    cutoff_hz: f64,
+    key_follow_octaves: f64,
+    env_octaves: f64,
+    vcf_env: usize,
+    /// IC25A's `I_abc`.
+    res_a: f64,
+    /// Pin 7's 12 dB in place of pin 15's 24 dB.
+    slope_12: bool,
     /// Each envelope's attack, decay and release in seconds, its sustain's share of the peak,
     /// its KEY FOLLOW.
     times: [[f64; 3]; 2],
@@ -458,7 +530,9 @@ impl Controls {
             / converter(MIX_1_V, R_LEVEL);
         let mix_2 =
             converter(MIX_2_GAIN * mix_v, R_LEVEL) / converter(MIX_2_GAIN * SLIDER_V, R_LEVEL);
-        let level = VCF_DC * TOP_V * per_tanh(K_LEVEL, TOP_V);
+        let level = TOP_V * per_tanh(K_LEVEL, TOP_V);
+        let hpf_on =
+            |p: f32| (converter(SLIDER_V * f64::from(p), R_HPF) - BETA * HPF_BIAS_A).max(0.0);
         let envelope = |first: usize| {
             [
                 sweep(params[first + ATTACK], ATTACK_S),
@@ -488,6 +562,17 @@ impl Controls {
                 _ => [0.0, 1.0],
             },
             levels: [level * mix_1, level * mix_2],
+            hpf_hz: HPF_TOP_HZ * hpf_on(params[HPF_CUTOFF]) / hpf_on(1.0),
+            cutoff_hz: F_442_HZ
+                * exp(LN_2 * CUTOFF_OCTAVES * (f64::from(params[VCF_CUTOFF]) - CUTOFF_AT_442)),
+            key_follow_octaves: 2.0 * per_tanh(K_KF, 2.0) * slider(params[VCF_KEY_FOLLOW], R_KF)
+                / slider(KF_REF, R_KF),
+            env_octaves: VCF_ENV_OCTAVES
+                * per_tanh(K_VCF_ENV, ENV_PEAK_V)
+                * slider(params[VCF_ENV_MOD], R_VCF_ENV),
+            vcf_env: pick(VCF_ENV),
+            res_a: RES_MAX_A * slider(params[VCF_RES], R_RES),
+            slope_12: on(VCF_SLOPE),
             times: [envelope(ENV_1), envelope(ENV_2)],
             sustains: [ENV_1, ENV_2].map(|first| f64::from(params[first + SUSTAIN])),
             key_follow: [ENV_1, ENV_2].map(|first| on(first + KEY_FOLLOW)),
@@ -514,6 +599,15 @@ impl Controls {
         (1.0 + k + self.vco2_octaves).clamp(0.0, KCV_MAX) + self.fine_octaves + low
     }
 
+    /// The VCF's corner for a voice on `key` with ENV MOD's envelope at `env_v`; the chip holds it
+    /// below its ceiling.
+    fn corner_hz(&self, key: u8, env_v: f64) -> f64 {
+        let key_v = (f64::from(key) - KF_CENTRE) / 12.0;
+        let octaves = self.key_follow_octaves * tanh(K_KF * key_v / (2.0 * VT))
+            + self.env_octaves * tanh(K_VCF_ENV * env_v / (2.0 * VT));
+        self.cutoff_hz * exp(LN_2 * octaves)
+    }
+
     /// The pulse's high share for ENV-1 at `env1_v`.
     fn pulse_width(&self, env1_v: f64) -> f64 {
         let source = match self.pwm_mode {
@@ -538,10 +632,11 @@ impl Controls {
         })
     }
 
-    /// C52A's charge settled on a period of both waves at `width`, the mix's mean.
+    /// The mix's mean over a period of both waves at `width`, where the charge that removes its
+    /// DC settles.
     // shortcut: CROSS MOD and SYNC are left out of the mean, so a smaller thump stays under them;
     // run the cores as the voice does if it is heard.
-    fn settled_c52a_v(&self, width: f64) -> f64 {
+    fn settled_mix_v(&self, width: f64) -> f64 {
         const POINTS: usize = 256;
         let sum: f64 = (0..POINTS)
             .map(|i| {
@@ -599,36 +694,94 @@ impl Core {
     }
 }
 
+/// IC26A integrating into TR19A's gate, C45A from the mix `x` to the follower's `v`:
+/// `C (v̇ − ẋ) = −I tanh(K_HPF v / 2 V_T)`, a one-pole high pass at `I K_HPF / (2π · 2 V_T C)`.
+/// Trapezoidal, Newton on C45A's volts.
+#[derive(Default)]
+struct Hpf {
+    /// C45A's volts, `v − x`, and their slope at the last sample.
+    c45a_v: f64,
+    slope: f64,
+}
+
+impl Hpf {
+    const ITERATIONS: usize = 20;
+    /// Newton stops after a step under this, in volts.
+    const TOLERANCE: f64 = 1e-9;
+
+    /// `v` for `x` at `rate` with the corner at `hz`; off at 0 Hz, the mix unchanged.
+    fn tick(&mut self, x: f64, hz: f64, rate: f64) -> f64 {
+        if hz == 0.0 {
+            *self = Self::default();
+            return x;
+        }
+        // C45A's slope at the OTA's full current, I / C
+        let full_slope = TAU * hz * 2.0 * VT / K_HPF;
+        let half_step = 0.5 / rate;
+        let start = self.c45a_v + half_step * self.slope;
+        let g = half_step * full_slope;
+        let mut u = self.c45a_v;
+        for _ in 0..Self::ITERATIONS {
+            let t = tanh(K_HPF * (u + x) / (2.0 * VT));
+            let step = (u - start + g * t) / (1.0 + g * (1.0 - t * t) * K_HPF / (2.0 * VT));
+            u -= step;
+            if step.abs() < Self::TOLERANCE {
+                break;
+            }
+        }
+        self.slope = -full_slope * tanh(K_HPF * (u + x) / (2.0 * VT));
+        self.c45a_v = u;
+        u + x
+    }
+}
+
+/// IC27A's stage 1 node: TR19A's source `v_in` through R145A, stage 1's own buffer, and IC25A's
+/// `res_a tanh((K_RES_PLUS v_in − K_RES_MINUS v4) / 2 V_T)`.
+fn first_node(v_in: f64, res_a: f64, v1: f64, v4: f64) -> FirstNode {
+    let resonance = tanh((K_RES_PLUS * v_in - K_RES_MINUS * v4) / (2.0 * VT));
+    FirstNode {
+        volts: (v_in / R_VCF_IN + v1 / R_STAGE + res_a * resonance) / G_FIRST,
+        d_v1: 1.0 / (R_STAGE * G_FIRST),
+        d_v4: -res_a * (1.0 - resonance * resonance) * K_RES_MINUS / (2.0 * VT * G_FIRST),
+    }
+}
+
 struct Voice {
     vco1: Core,
     vco2: Core,
     /// VCO-2's wave at the last sample's end, for CROSS MOD.
     vco2_v: f64,
     mixer: Oversampled<2>,
-    /// C52A's charge as the volts it follows.
+    /// The charge removing the mix's DC, and C52A's, as the volts each follows.
+    mix_dc_v: f64,
     c52a_v: f64,
     c52a_factor: f64,
+    hpf: Hpf,
+    vcf: Ir3109,
     env1: Ir3r01,
     env2: Ir3r01,
     rates: [Ir3r01Rates; 2],
     key: u8,
     gate: bool,
     sounding: bool,
-    /// Silent since it last sounded: its next sample starts C52A settled.
+    /// Silent since it last sounded: its next sample starts the DC removal settled.
     silent: bool,
 }
 
 impl Voice {
     fn new(c: &Controls, phase: [f64; 2]) -> Self {
         let mixer = Oversampled::new(c.fs);
-        let c52a_factor = time::one_pole_factor(C52A_TAU_S, mixer.rate(c.fs));
+        let rate = mixer.rate(c.fs);
         Self {
             vco1: Core::new(phase[0], Wave::Pulse(0.5)),
             vco2: Core::new(phase[1], Wave::Sine),
             vco2_v: 0.0,
             mixer,
+            mix_dc_v: 0.0,
             c52a_v: 0.0,
-            c52a_factor,
+            c52a_factor: time::one_pole_factor(C52A_TAU_S, rate),
+            hpf: Hpf::default(),
+            vcf: Ir3109::new(STAGE_WEIGHT, rate),
             env1: Ir3r01::default(),
             env2: Ir3r01::default(),
             rates: c.rates(60),
@@ -650,13 +803,15 @@ impl Voice {
         }
     }
 
-    /// IC28A's tanh one sample on, for ENV-1 at `env1_v` and the noise bus at `noise_v`: VCO-1
-    /// bent by VCO-2's last wave, VCO-2 restarted by VCO-1's reset with SYNC, both waves through
-    /// their level OTAs and the open VCF, then C52A, at the block's rate.
-    fn mixed(&mut self, table: &BlepTable, c: &Controls, env1_v: f64, noise_v: f64) -> f64 {
+    /// IC28A's tanh one sample on, for the envelopes at `envs` (ENV-1 with its polarity, ENV-2)
+    /// and the noise bus at `noise_v`: VCO-1 bent by VCO-2's last wave, VCO-2 restarted by VCO-1's
+    /// reset with SYNC, both waves through their level OTAs, the mix's DC removed, the HPF, the
+    /// VCF, then C52A, at the block's rate; the VCF's corner at `fs`.
+    fn mixed(&mut self, table: &BlepTable, c: &Controls, envs: [f64; 2], noise_v: f64) -> f64 {
+        let env1_v = envs[0];
         let width = c.pulse_width(env1_v);
         if self.silent {
-            self.c52a_v = c.settled_c52a_v(width);
+            self.mix_dc_v = c.settled_mix_v(width);
             self.silent = false;
         }
         let env_octaves = c.env_mod * tanh(K_ENV_MOD * env1_v / (2.0 * VT));
@@ -670,15 +825,24 @@ impl Voice {
         let x2 = (self.vco2).tick(table, increment(kcv2), width, sync, shape2, noise_v);
         self.vco2_v = shape2.naive(self.vco2.cem.phase(), width, noise_v);
         let [level1, level2] = c.levels;
+        let corner_hz = c.corner_hz(self.key, envs[c.vcf_env]);
         let Self {
             mixer,
+            mix_dc_v,
             c52a_v,
             c52a_factor,
+            hpf,
+            vcf,
             ..
         } = self;
+        let rate = mixer.rate(c.fs);
         let out = mixer.tick([x1, x2], |[x1, x2]| {
-            let v =
+            let mix =
                 level1 * tanh(K_LEVEL * x1 / (2.0 * VT)) + level2 * tanh(K_LEVEL * x2 / (2.0 * VT));
+            *mix_dc_v += (mix - *mix_dc_v) * *c52a_factor;
+            let v_in = hpf.tick(mix - *mix_dc_v, c.hpf_hz, rate);
+            let v4 = vcf.tick(corner_hz, |v1, v4| first_node(v_in, c.res_a, v1, v4));
+            let v = if c.slope_12 { vcf.second() } else { v4 };
             *c52a_v += (v - *c52a_v) * *c52a_factor;
             tanh(K_VCA * (v - *c52a_v) / (2.0 * VT))
         });
@@ -690,7 +854,7 @@ impl Voice {
     fn tick(&mut self, table: &BlepTable, c: &Controls, noise_v: f64) -> f64 {
         let env1_v = c.polarity * ENV_PEAK_V * self.env1.tick(&self.rates[0], self.gate);
         let env2_v = ENV_PEAK_V * self.env2.tick(&self.rates[1], self.gate);
-        let y = self.mixed(table, c, env1_v, noise_v);
+        let y = self.mixed(table, c, [env1_v, env2_v], noise_v);
         if (!self.gate) && (env2_v < RELEASED_V) {
             self.sounding = false;
             self.silent = true;
@@ -1110,6 +1274,7 @@ mod tests {
     use cleo_dsp::test_util::{RATES, alias_db, period_frequency, silent_from};
     use cleo_dsp::{DenormalGuard, LATENCY};
     use cleo_engine::{Command, Engine, EngineSetup, NodeId};
+    use realfft::num_complex::Complex64;
     use std::time::Instant;
 
     fn state(params: &[(usize, f32)]) -> RinaldoState {
@@ -1139,7 +1304,7 @@ mod tests {
         voice.key = key;
         let mut noise = NoiseBus::new(c.fs);
         (0..(seconds * c.fs) as usize)
-            .map(|_| voice.mixed(&table, c, 0.0, noise.tick(c.low)) as f32)
+            .map(|_| voice.mixed(&table, c, [0.0; 2], noise.tick(c.low)) as f32)
             .collect()
     }
 
@@ -1318,7 +1483,7 @@ mod tests {
         let samples = 20 * fs as usize;
         let wraps = (0..samples)
             .filter(|_| {
-                voice.mixed(&table, &c, 0.0, 0.0);
+                voice.mixed(&table, &c, [0.0; 2], 0.0);
                 voice.vco1.cem.wrap().is_some()
             })
             .count();
@@ -1455,38 +1620,292 @@ mod tests {
         }
     }
 
+    /// Para. 18's 3.00 Vpp at TP-6 is the model's, through linear-phase resampling, 1.428 V rms;
+    /// `Oversampler`'s phase near 20 kHz raises the square's peaks, so the test takes its RMS.
     #[test]
-    fn a_square_at_env_2s_peak_swings_its_ota_chain_at_tp_6() {
-        // 0–10 V through the level OTA and the open VCF, coupled to ±VCF_DC · 5 V, into IC28A
-        let swing = VCF_DC * TOP_V / 2.0;
-        let expected = 2.0 * VCA_OUT_V * tanh(K_VCA * swing / (2.0 * VT)) * per_tanh(K_VCA, 5.0);
+    fn para_18s_square_on_c2_through_the_open_vcf_is_1_428_v_rms_at_tp_6() {
         for fs in RATES {
             let c = controls(&[(VCO1_WAVE, 3.0)], fs);
-            let y = mixed(&c, 60, 1.0);
-            let y = steady(&y, fs);
-            // the plateaus' means, past the band limit's ringing on the edges
-            let (high, low): (Vec<f32>, Vec<f32>) = y.iter().partition(|&&x| x > 0.0);
-            let vpp = (mean(&high) - mean(&low)) * c.vca * FULL_SCALE_V;
-            assert!(
-                (vpp / expected - 1.0).abs() < 0.01,
-                "{fs} Hz: {vpp} against {expected}"
-            );
+            let y = mixed(&c, 60, 0.55);
+            let level = rms(&y[(0.3 * fs) as usize..]) * c.vca * FULL_SCALE_V;
+            assert!((level / 1.428 - 1.0).abs() < 0.01, "{fs} Hz: {level}");
         }
     }
 
     #[test]
-    fn a_voice_from_silence_starts_c52a_settled_on_its_waves() {
+    fn a_voice_from_silence_starts_its_dc_removal_settled_on_its_waves() {
+        type Filter = &'static [(usize, f32)];
         let fs = 48000.0;
-        for (wave, pwm) in [(1.0, 0.0), (2.0, 0.7), (3.0, 0.0)] {
-            let c = controls(&[(VCO1_WAVE, wave), (PWM, pwm)], fs);
+        let cases: [(f32, f32, Filter); 6] = [
+            (1.0, 0.0, &[]),
+            (2.0, 0.7, &[]),
+            (3.0, 0.0, &[]),
+            (2.0, 0.7, &[(VCF_CUTOFF, 0.5), (VCF_RES, 0.85)]),
+            (
+                2.0,
+                0.7,
+                &[(VCF_CUTOFF, 0.5), (VCF_RES, 0.85), (VCF_SLOPE, 1.0)],
+            ),
+            (2.0, 0.7, &[(HPF_CUTOFF, 0.5)]),
+        ];
+        for (wave, pwm, filter) in cases {
+            let mut params = vec![(VCO1_WAVE, wave), (PWM, pwm)];
+            params.extend_from_slice(filter);
+            let c = controls(&params, fs);
             let y = mixed(&c, 57, 1.1);
             let window = (0.1 * fs) as usize;
             let start = mean(&y[..window]);
             let settled = mean(&y[(fs as usize)..(fs as usize) + window]);
             assert!(
                 (start - settled).abs() < 0.01,
-                "wave {wave}: {start} against {settled}"
+                "wave {wave}, {filter:?}: {start} against {settled}"
             );
+        }
+    }
+
+    /// The VCF's tap, pin 7 or pin 15, for `v_in` at `rate`.
+    fn vcf_tap(vcf: &mut Ir3109, v_in: f64, corner_hz: f64, res_a: f64, slope_12: bool) -> f64 {
+        let v4 = vcf.tick(corner_hz, |v1, v4| first_node(v_in, res_a, v1, v4));
+        if slope_12 { vcf.second() } else { v4 }
+    }
+
+    /// The VCF's gain in dB from TR19A's source to the tap at 1 mV.
+    fn vcf_db(corner_hz: f64, res: f32, slope_12: bool, hz: f64, rate: f64) -> f64 {
+        let res_a = RES_MAX_A * slider(res, R_RES);
+        let mut vcf = Ir3109::new(STAGE_WEIGHT, rate);
+        let len = (rate * (12.0 / hz).max(0.08)) as usize;
+        let mut sum = Complex64::new(0.0, 0.0);
+        for n in 0..len {
+            let phase = TAU * hz * n as f64 / rate;
+            let y = vcf_tap(&mut vcf, 1e-3 * phase.sin(), corner_hz, res_a, slope_12);
+            if n >= len / 2 {
+                sum += y * Complex64::from_polar(1.0, -phase);
+            }
+        }
+        20.0 * (2.0 * sum.norm() / (len - len / 2) as f64 / 1e-3).log10()
+    }
+
+    /// The circuit's small-signal transfer function to the tap, in dB.
+    fn linear_db(corner_hz: f64, res: f32, slope_12: bool, hz: f64) -> f64 {
+        let s = Complex64::new(0.0, TAU * hz);
+        let omega = TAU * corner_hz;
+        let stage = -omega / (s + omega);
+        let first_weight = 1.0 / (R_STAGE * G_FIRST);
+        // stage 1's output per ampere into its node
+        let first = -(omega / STAGE_WEIGHT) / (s + omega * first_weight / STAGE_WEIGHT) / G_FIRST;
+        let g_res = RES_MAX_A * slider(res, R_RES) / (2.0 * VT);
+        let v1 = first * (1.0 / R_VCF_IN + g_res * K_RES_PLUS)
+            / (1.0 + stage.powi(3) * first * g_res * K_RES_MINUS);
+        let taps = if slope_12 { 1 } else { 3 };
+        20.0 * (v1 * stage.powi(taps)).norm().log10()
+    }
+
+    #[test]
+    fn the_vcfs_response_at_1_mv_is_the_linear_function_within_0_1_db_at_both_slopes() {
+        for fs in RATES {
+            let rate = 4.0 * fs;
+            for (corner_hz, ratios) in [
+                (100.0, &[0.1, 0.5, 1.0, 2.0, 4.0][..]),
+                (1000.0, &[0.1, 0.5, 1.0, 2.0, 4.0]),
+                (10e3, &[0.1, 0.5]),
+            ] {
+                for slope_12 in [false, true] {
+                    for res in [0.0, 0.5] {
+                        for &ratio in ratios {
+                            let hz = corner_hz * ratio;
+                            let off = vcf_db(corner_hz, res, slope_12, hz, rate)
+                                - linear_db(corner_hz, res, slope_12, hz);
+                            assert!(
+                                off.abs() < 0.1,
+                                "{fs} Hz, corner {corner_hz} × {ratio}, 12 dB {slope_12}, RES {res}: {off}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_pass_band_falls_from_6_9_db_to_17_3_db_toward_self_oscillation() {
+        for fs in RATES {
+            for (res, expected) in [(0.0, -6.96), (0.5, -14.2), (0.9, -17.3)] {
+                let db = vcf_db(1000.0, res, false, 30.0, 4.0 * fs);
+                assert!((db - expected).abs() < 0.1, "{fs} Hz, {res}: {db}");
+            }
+        }
+    }
+
+    /// The VCF kicked by a 10 mV step and left alone: the tap's pitch, none below 0.01 Vpp, and
+    /// its peak-to-peak, over the last 0.2 s.
+    fn oscillation(
+        corner_hz: f64,
+        res: f32,
+        slope_12: bool,
+        seconds: f64,
+        fs: f64,
+    ) -> (Option<f64>, f64) {
+        let rate = 4.0 * fs;
+        let res_a = RES_MAX_A * slider(res, R_RES);
+        let mut vcf = Ir3109::new(STAGE_WEIGHT, rate);
+        let y: Vec<f32> = (0..(seconds * rate) as usize)
+            .map(|n| {
+                let v_in = if n < 10 { 0.0 } else { 0.01 };
+                vcf_tap(&mut vcf, v_in, corner_hz, res_a, slope_12) as f32
+            })
+            .collect();
+        let tail = &y[y.len() - (0.2 * rate) as usize..];
+        let top = tail.iter().fold(f32::MIN, |a, &b| a.max(b));
+        let bottom = tail.iter().fold(f32::MAX, |a, &b| a.min(b));
+        let pp = f64::from(top - bottom);
+        let hz = (pp >= 0.01).then(|| period_frequency(tail, rate)).flatten();
+        (hz, pp)
+    }
+
+    #[test]
+    fn self_oscillation_starts_at_res_0_9_at_both_slopes_and_silence_stays_silent_below() {
+        for fs in RATES {
+            for slope_12 in [false, true] {
+                for (res, oscillates) in [(0.89, false), (0.91, true)] {
+                    let (hz, pp) = oscillation(1000.0, res, slope_12, 1.5, fs);
+                    assert_eq!(
+                        hz.is_some(),
+                        oscillates,
+                        "{fs} Hz, 12 dB {slope_12}, {res}: {hz:?}, {pp} Vpp"
+                    );
+                }
+            }
+            let mut vcf = Ir3109::new(STAGE_WEIGHT, 4.0 * fs);
+            let res_a = RES_MAX_A * slider(0.89, R_RES);
+            assert!(
+                (0..1000).all(|_| vcf_tap(&mut vcf, 0.0, 1000.0, res_a, false) == 0.0),
+                "{fs} Hz: silence in, silence out"
+            );
+        }
+    }
+
+    #[test]
+    fn the_adjustments_and_full_res_oscillate_at_their_pitches_and_levels() {
+        let corner = |params: &[(usize, f32)], key: u8, env_v: f64| {
+            controls(params, 48000.0).corner_hz(key, env_v)
+        };
+        let para_15 = (0.4 + (500.0_f64 / 442.0).log2() / CUTOFF_OCTAVES) as f32;
+        // the corner, the self-oscillation and its Vpp at 24 dB and 12 dB
+        let cases = [
+            (corner(&[(VCF_CUTOFF, 0.0)], 60, 0.0), 36.8, None),
+            (corner(&[(VCF_CUTOFF, 1.0)], 60, 0.0), 18.5e3, None),
+            (corner(&[(VCF_CUTOFF, 0.4)], 60, 0.0), 442.1, None),
+            (
+                corner(&[(VCF_CUTOFF, 0.2), (VCF_KEY_FOLLOW, 0.75)], 60, 0.0),
+                127.6,
+                None,
+            ),
+            (
+                corner(&[(VCF_CUTOFF, 0.2), (VCF_KEY_FOLLOW, 0.75)], 84, 0.0),
+                510.2,
+                None,
+            ),
+            (
+                corner(&[(VCF_CUTOFF, para_15), (VCF_ENV_MOD, 1.0)], 60, ENV_PEAK_V),
+                32.4e3,
+                None,
+            ),
+            (100.0, 89.0, Some([4.95, 9.38])),
+            (1000.0, 885.0, Some([4.95, 9.38])),
+            (10e3, 8870.0, Some([4.95, 9.38])),
+        ];
+        for fs in RATES {
+            for (corner_hz, pitch, vpp) in cases {
+                for (slope_12, vpp) in [false, true].into_iter().zip(vpp.unwrap_or_default()) {
+                    let (hz, pp) = oscillation(corner_hz, 1.0, slope_12, 2.0, fs);
+                    let hz = hz.expect("oscillates");
+                    // the table's rate is 4 × 44100 Hz; at 4 × 48000 Hz the 32.4 kHz ring locks
+                    // onto six circuit samples, 32 kHz
+                    let tolerance = if pitch > 20e3 { 0.013 } else { 0.01 };
+                    assert!(
+                        (hz / pitch - 1.0).abs() < tolerance,
+                        "{fs} Hz, {corner_hz}: {hz}"
+                    );
+                    if vpp > 0.0 {
+                        assert!(
+                            (pp / vpp - 1.0).abs() < 0.03,
+                            "{fs} Hz, {corner_hz}: {pp} Vpp"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn key_follow_at_7_5_moves_two_octaves_c2_to_c4_and_env_mod_six_octaves_for_10_v() {
+        let c = controls(&[(VCF_KEY_FOLLOW, 0.75), (VCF_ENV_MOD, 1.0)], 48000.0);
+        let key_cents = 1200.0 * (c.corner_hz(84, 0.0) / c.corner_hz(60, 0.0)).log2();
+        assert!((key_cents - 2400.0).abs() < 1.0, "{key_cents}");
+        let env = (c.corner_hz(60, ENV_PEAK_V) / c.corner_hz(60, 0.0)).log2();
+        assert!((env / 6.0 - 1.0).abs() < 0.01, "{env}");
+        let env2 = controls(&[(VCF_ENV_MOD, 1.0), (VCF_ENV, 1.0)], 48000.0);
+        assert_eq!([c.vcf_env, env2.vcf_env], [0, 1], "the selector");
+    }
+
+    #[test]
+    fn the_hpf_is_off_below_0_205_then_linear_to_1_khz() {
+        let fs = 48000.0;
+        let rate = 4.0 * fs;
+        for p in [0.0, 0.2] {
+            let c = controls(&[(HPF_CUTOFF, p)], fs);
+            assert_eq!(c.hpf_hz, 0.0, "{p}");
+            let mut hpf = Hpf::default();
+            assert_eq!(
+                hpf.tick(0.25, c.hpf_hz, rate),
+                0.25,
+                "{p}: the mix unchanged"
+            );
+        }
+        assert!(controls(&[(HPF_CUTOFF, 0.21)], fs).hpf_hz > 0.0);
+        for (p, corner_hz, at_100_db) in [
+            (0.25, 53.8, -1.1),
+            (0.5, 366.0, -11.6),
+            (0.75, 682.4, -16.8),
+            (1.0, 1000.0, -20.0),
+        ] {
+            let hz = controls(&[(HPF_CUTOFF, p)], fs).hpf_hz;
+            assert!((hz / corner_hz - 1.0).abs() < 0.01, "{p}: {hz}");
+            for fs in RATES {
+                let rate = 4.0 * fs;
+                let db = |x_hz: f64| {
+                    let mut hpf = Hpf::default();
+                    let len = (0.5 * rate) as usize;
+                    let y: Vec<f32> = (0..len)
+                        .map(|n| {
+                            hpf.tick(0.5 * (TAU * x_hz * n as f64 / rate).sin(), hz, rate) as f32
+                        })
+                        .collect();
+                    let tail = &y[len / 2..];
+                    let top = tail.iter().fold(f32::MIN, |a, &b| a.max(b));
+                    let bottom = tail.iter().fold(f32::MAX, |a, &b| a.min(b));
+                    20.0 * f64::from(top - bottom).log10()
+                };
+                let at_corner = db(hz);
+                assert!((at_corner + 3.01).abs() < 0.1, "{fs} Hz, {p}: {at_corner}");
+                let at_100 = db(100.0);
+                assert!((at_100 - at_100_db).abs() < 0.1, "{fs} Hz, {p}: {at_100}");
+            }
+        }
+    }
+
+    #[test]
+    fn c7s_saw_at_2_through_a_22_4_khz_corner_at_res_0_8_aliases_at_most_80_db_down() {
+        let cutoff = (0.4 + (22.4e3 / F_442_HZ).log2() / CUTOFF_OCTAVES) as f32;
+        for fs in RATES {
+            let c = controls(
+                &[(VCO1_RANGE, 3.0), (VCF_CUTOFF, cutoff), (VCF_RES, 0.8)],
+                fs,
+            );
+            let fundamental = hz(c.kcv1(96));
+            let y = mixed(&c, 96, 0.11 + 65536.0 / fs);
+            let alias = alias_db(steady(&y, fs), fundamental, fs);
+            assert!(alias <= -80.0, "{fs} Hz: {alias}");
         }
     }
 
@@ -1595,6 +2014,11 @@ mod tests {
     #[test]
     fn no_nan_with_every_control_at_its_ends_and_nine_keys_on_eight_voices() {
         for fs in RATES {
+            let top = controls(&[(VCF_CUTOFF, 1.0), (VCF_ENV_MOD, 1.0)], fs);
+            assert!(
+                top.corner_hz(60, ENV_PEAK_V) > 0.3 * 4.0 * fs,
+                "the corner at its ceiling"
+            );
             let mut rinaldo = Rinaldo::new(&state(&[]), fs, 64);
             let mut events: Vec<(usize, EventKind)> = [0, 12, 127, 36, 96, 60, 72, 84, 48]
                 .iter()

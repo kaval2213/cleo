@@ -95,6 +95,11 @@ impl Ir3109 {
         self.v = v;
         v[3]
     }
+
+    /// The second stage's output at the last sample, `v2` (the chip's pin 7).
+    pub const fn second(&self) -> f64 {
+        self.v[1]
+    }
 }
 
 /// Newton's step `e` of a four-stage ladder, `J e = −residual`, for `J` lower bidiagonal

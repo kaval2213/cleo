@@ -344,11 +344,11 @@ const BEND_OCTAVES: f64 = FREQ_OCTAVES * (BENDER_V / 150e3) / (5.0 / 22e3);
 // The VCF (the CPU board, p. 9): the IR3109's stages on 240 pF, each OTA's input a node of R6
 // 560 Ω to ground fed through 68k by the stage before and by its own buffer; at stage 1 the stage
 // before is C5 through R14 10k.
-const R_STAGE: f64 = 68e3;
-const R_SHUNT: f64 = 560.0;
+pub(crate) const R_STAGE: f64 = 68e3;
+pub(crate) const R_SHUNT: f64 = 560.0;
 const R_IN: f64 = 10e3;
 /// Each 68k's weight at stages 2 to 4.
-const STAGE_WEIGHT: f64 = 1.0 / (R_STAGE * (2.0 / R_STAGE + 1.0 / R_SHUNT));
+pub(crate) const STAGE_WEIGHT: f64 = 1.0 / (R_STAGE * (2.0 / R_STAGE + 1.0 / R_SHUNT));
 const G_FIRST: f64 = 1.0 / R_IN + 1.0 / R_STAGE + 1.0 / R_SHUNT;
 /// The resonance OTA's + input, R5 47k onto R2 1.5k from C5's side of R14, and its − input, R3
 /// 100k onto R1 1.5k from the output.
