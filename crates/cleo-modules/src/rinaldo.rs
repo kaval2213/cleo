@@ -7,7 +7,9 @@
 //! p. 12, module controller p. 11, bender board p. 18, interface board p. 15, adjustments
 //! pp. 25-29) and the owner's manual's.
 
-use crate::circuit::{Ir3r01, Ir3r01Rates, Oversampled, Table, grounded_emitter, taper_a};
+use crate::circuit::{
+    Ir3r01, Ir3r01Rates, LowestKey, Oversampled, Table, grounded_emitter, taper_a,
+};
 use crate::erminia::{R_SHUNT, R_STAGE, STAGE_WEIGHT};
 use crate::note_block::{NotePattern, NotePlayer, Play};
 use crate::{PATTERNS, Pattern, State};
@@ -19,6 +21,7 @@ use cleo_module::{
 };
 use serde::{Deserialize, Serialize};
 use std::any::Any;
+use std::cmp::Reverse;
 use std::f64::consts::{LN_2, TAU};
 use std::ops::Range;
 use std::sync::LazyLock;
@@ -232,6 +235,17 @@ pub(crate) static RINALDO: ModuleType = ModuleType {
             (1000.0 * glide_octave_s(p)) as f32
         }),
         button("portamento-on", "rinaldo-portamento-on", 0.0),
+        switch(
+            "assign-mode",
+            "rinaldo-assign-mode",
+            &[
+                "rinaldo-assign-solo",
+                "rinaldo-assign-unison",
+                "rinaldo-assign-poly-1",
+                "rinaldo-assign-poly-2",
+            ],
+            2.0,
+        ),
     ],
     indicators: &[],
     uses_patterns: true,
@@ -283,7 +297,8 @@ const LFO_MOD_VCF: usize = 46;
 const LFO_MOD_VCF_ON: usize = 47;
 const PORTAMENTO: usize = 48;
 const PORTAMENTO_ON: usize = 49;
-const PARAMS: usize = 50;
+const ASSIGN_MODE: usize = 50;
+const PARAMS: usize = 51;
 
 /// An envelope's controls from its first.
 const ATTACK: usize = 0;
@@ -765,15 +780,17 @@ impl Controls {
         (0.5 + self.pwm * source).clamp(0.0, 1.0)
     }
 
-    /// Both envelopes' rates for a voice on the glided `key`.
-    fn rates(&self, key: f64) -> [Ir3r01Rates; 2] {
+    /// Both envelopes' rates for a voice on the glided `key`; `cut`, POLY 2's, at RELEASE 0.
+    fn rates(&self, key: f64, cut: bool) -> [Ir3r01Rates; 2] {
         std::array::from_fn(|i| {
             let stretch = if self.key_follow[i] {
                 key_follow(key)
             } else {
                 1.0
             };
-            let [attack, decay, release] = self.times[i].map(|s| s * stretch);
+            let [attack, decay, release] = self.times[i];
+            let release = if cut { FALL_S[0] } else { release };
+            let [attack, decay, release] = [attack, decay, release].map(|s| s * stretch);
             Ir3r01Rates::new(attack, decay, release, self.sustains[i], self.fs)
         })
     }
@@ -911,7 +928,8 @@ struct Voice {
     /// The key the KCVs and both KEY FOLLOWs take, slewing to `key`; `None` before the first
     /// note, which does not slide.
     glided: Option<f64>,
-    gate: bool,
+    /// Its last gate: `Cut` is down with POLY 2's cut release until its next note.
+    gate: Gate,
     sounding: bool,
     /// Silent since it last sounded: its next sample starts the DC removal settled.
     silent: bool,
@@ -933,10 +951,10 @@ impl Voice {
             vcf: Ir3109::new(STAGE_WEIGHT, rate),
             env1: Ir3r01::default(),
             env2: Ir3r01::default(),
-            rates: c.rates(60.0),
+            rates: c.rates(60.0, false),
             key: 60,
             glided: None,
-            gate: false,
+            gate: Gate::Off,
             sounding: false,
             silent: true,
         }
@@ -945,8 +963,9 @@ impl Voice {
     /// Its key down: the envelopes attack from where they stand; `retrigger` for a voice whose
     /// gate was already up.
     fn start(&mut self, c: &Controls, key: u8, retrigger: bool) {
-        (self.key, self.gate, self.sounding) = (key, true, true);
-        self.rates = c.rates(*self.glided.get_or_insert(f64::from(key)));
+        (self.key, self.sounding) = (key, true);
+        self.gate = Gate::On { key, retrigger };
+        self.rates = c.rates(*self.glided.get_or_insert(f64::from(key)), false);
         if retrigger {
             self.env1.retrigger();
             self.env2.retrigger();
@@ -1018,7 +1037,7 @@ impl Voice {
         *glided += moved;
         let key = *glided;
         if c.key_follow.contains(&true) {
-            self.rates = c.rates(key);
+            self.rates = c.rates(key, self.gate == Gate::Cut);
         }
         key
     }
@@ -1027,10 +1046,11 @@ impl Voice {
     /// ENV-2 is free and gives exactly 0.0.
     fn tick(&mut self, table: &BlepTable, c: &Controls, s: &Shared) -> f64 {
         let key = self.glide(c, s.glide_step);
-        let env1_v = c.polarity * ENV_PEAK_V * self.env1.tick(&self.rates[0], self.gate);
-        let env2_v = ENV_PEAK_V * self.env2.tick(&self.rates[1], self.gate);
+        let up = matches!(self.gate, Gate::On { .. });
+        let env1_v = c.polarity * ENV_PEAK_V * self.env1.tick(&self.rates[0], up);
+        let env2_v = ENV_PEAK_V * self.env2.tick(&self.rates[1], up);
         let y = self.mixed(table, c, key, [env1_v, env2_v], s);
-        if (!self.gate) && (env2_v < RELEASED_V) {
+        if (!up) && (env2_v < RELEASED_V) {
             self.sounding = false;
             self.silent = true;
             return 0.0;
@@ -1325,14 +1345,49 @@ impl Instrument {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Gate {
-    On { key: u8, retrigger: bool },
+    On {
+        key: u8,
+        retrigger: bool,
+    },
     Off,
+    /// POLY 2: its release at RELEASE 0 until its next note; a voice the pedal holds is not cut,
+    /// as a piano's dampers.
+    Cut,
 }
 
-/// POLY 1's first note priority: a key takes a free voice, its own last voice first, else the one
-/// played earliest; with every voice held it does not sound, and nothing is stolen. The HOLD pedal
-/// keeps released keys' voices sounding; when no voice is free, those are taken in the order played.
+/// ASSIGN MODE, in the switch's order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Mode {
+    Solo,
+    Unison,
+    Poly1,
+    Poly2,
+}
+
+impl Mode {
+    fn new(value: f32) -> Self {
+        match value.round() as i32 {
+            ..=0 => Self::Solo,
+            1 => Self::Unison,
+            2 => Self::Poly1,
+            _ => Self::Poly2,
+        }
+    }
+}
+
+/// UNISON's voices for the `index`th of `keys` keys held, the earlier keys one more.
+const fn unison_share(keys: usize, index: usize) -> usize {
+    VOICES / keys + ((index < VOICES % keys) as usize)
+}
+
+/// The assign modes. POLY 1, POLY 2 and UNISON give first note priority: a key takes a free voice,
+/// its own last voice first, else the one played earliest; with every voice held it does not
+/// sound, and nothing is stolen. POLY 2 cuts the release of every other free voice that sounded;
+/// UNISON shares the voices among the keys held, moving voices from the keys above their share;
+/// SOLO is voice A on the lowest key held, single triggered. The HOLD pedal keeps released keys'
+/// voices sounding; when no voice is free, those are taken in the order played.
 struct Assigner {
+    mode: Mode,
     /// Each voice's last key, `None` before its first.
     keys: [Option<u8>; VOICES],
     /// Its key down.
@@ -1343,61 +1398,134 @@ struct Assigner {
     played: [u64; VOICES],
     taken: u64,
     pedal: bool,
+    /// The keys down that took voices, in the order pressed; at most one a voice.
+    down: Vec<u8>,
+    /// SOLO's keys down.
+    lowest: LowestKey,
 }
 
 impl Assigner {
-    fn new() -> Self {
+    fn new(mode: Mode) -> Self {
         Self {
+            mode,
             keys: [None; VOICES],
             held: [false; VOICES],
             sustained: [false; VOICES],
             played: std::array::from_fn(|voice| voice as u64),
             taken: VOICES as u64,
             pedal: false,
+            down: Vec::with_capacity(VOICES),
+            lowest: LowestKey::default(),
         }
     }
 
-    /// The voice the key takes, and its gate; `None` for a held key struck again and for a key
-    /// with every voice held.
-    fn press(&mut self, key: u8) -> Option<(usize, Gate)> {
-        if (0..VOICES).any(|voice| self.held[voice] && (self.keys[voice] == Some(key))) {
-            return None;
-        }
-        let voice = (0..VOICES)
-            .filter(|&voice| !self.held[voice])
-            .min_by_key(|&voice| {
-                (
-                    self.keys[voice] != Some(key),
-                    self.sustained[voice],
-                    self.played[voice],
-                )
-            })?;
-        let retrigger = self.sustained[voice];
+    /// The key takes the voice; a voice whose gate is up retriggers.
+    fn take(&mut self, voice: usize, key: u8, cue: &mut impl FnMut(usize, Gate)) {
+        let retrigger = self.held[voice] || self.sustained[voice];
         self.keys[voice] = Some(key);
         (self.held[voice], self.sustained[voice]) = (true, false);
         self.played[voice] = self.taken;
         self.taken += 1;
-        Some((voice, Gate::On { key, retrigger }))
+        cue(voice, Gate::On { key, retrigger });
+    }
+
+    fn press(&mut self, key: u8, cue: &mut impl FnMut(usize, Gate)) {
+        if self.mode == Mode::Solo {
+            let retrigger = self.lowest.press(key) && self.sustained[0];
+            let key = self.lowest.lowest().expect("the key pressed is down");
+            self.keys[0] = Some(key);
+            (self.held[0], self.sustained[0]) = (true, false);
+            cue(0, Gate::On { key, retrigger });
+            return;
+        }
+        if self.down.contains(&key) {
+            return;
+        }
+        let mut order: [usize; VOICES] = std::array::from_fn(|voice| voice);
+        order.sort_by_key(|&voice| {
+            (
+                self.held[voice],
+                self.keys[voice] != Some(key),
+                self.sustained[voice],
+                self.played[voice],
+            )
+        });
+        let free = &order[..order.iter().filter(|&&voice| !self.held[voice]).count()];
+        let keys = self.down.len() + 1;
+        let share = match self.mode {
+            Mode::Unison if keys > VOICES => return,
+            Mode::Unison => unison_share(keys, keys - 1),
+            _ if free.is_empty() => return,
+            _ => 1,
+        };
+        if self.mode == Mode::Poly2 {
+            for &voice in &free[1..] {
+                if self.keys[voice].is_some() {
+                    cue(voice, Gate::Cut);
+                }
+            }
+        }
+        let from_free = share.min(free.len());
+        for &voice in &free[..from_free] {
+            self.take(voice, key, cue);
+        }
+        let mut left = share - from_free;
+        for index in (0..self.down.len()).rev() {
+            let other = self.down[index];
+            let is_its = |voice: usize| self.held[voice] && (self.keys[voice] == Some(other));
+            let mut its: [usize; VOICES] = std::array::from_fn(|voice| voice);
+            its.sort_by_key(|&voice| (!is_its(voice), Reverse(self.played[voice])));
+            let count = (0..VOICES).filter(|&voice| is_its(voice)).count();
+            let moved = count.saturating_sub(unison_share(keys, index)).min(left);
+            for &voice in &its[..moved] {
+                self.take(voice, key, cue);
+            }
+            left -= moved;
+        }
+        self.down.push(key);
+    }
+
+    fn release_voice(&mut self, voice: usize, cue: &mut impl FnMut(usize, Gate)) {
+        if !self.held[voice] {
+            return;
+        }
+        self.held[voice] = false;
+        self.sustained[voice] = self.pedal;
+        if !self.pedal {
+            cue(voice, Gate::Off);
+        }
+    }
+
+    fn release(&mut self, key: u8, cue: &mut impl FnMut(usize, Gate)) {
+        if self.mode == Mode::Solo {
+            self.lowest.release(key);
+            match self.lowest.lowest() {
+                Some(key) => {
+                    self.keys[0] = Some(key);
+                    cue(
+                        0,
+                        Gate::On {
+                            key,
+                            retrigger: false,
+                        },
+                    );
+                }
+                None => self.release_voice(0, cue),
+            }
+            return;
+        }
+        self.down.retain(|&down| down != key);
+        for voice in 0..VOICES {
+            if self.keys[voice] == Some(key) {
+                self.release_voice(voice, cue);
+            }
+        }
     }
 
     fn play(&mut self, play: Play, cue: &mut impl FnMut(usize, Gate)) {
         match play {
-            Play::On { key, .. } => {
-                if let Some((voice, gate)) = self.press(key) {
-                    cue(voice, gate);
-                }
-            }
-            Play::Off { key } => {
-                for voice in 0..VOICES {
-                    if self.held[voice] && (self.keys[voice] == Some(key)) {
-                        self.held[voice] = false;
-                        self.sustained[voice] = self.pedal;
-                        if !self.pedal {
-                            cue(voice, Gate::Off);
-                        }
-                    }
-                }
-            }
+            Play::On { key, .. } => self.press(key, cue),
+            Play::Off { key } => self.release(key, cue),
         }
     }
 
@@ -1425,6 +1553,16 @@ impl Assigner {
             }
         }
         self.release_sustained(cue);
+        self.down.clear();
+        self.lowest.clear();
+    }
+
+    /// A new mode releases every voice.
+    fn set_mode(&mut self, mode: Mode, cue: &mut impl FnMut(usize, Gate)) {
+        if mode != self.mode {
+            self.release_all(cue);
+            self.mode = mode;
+        }
     }
 }
 
@@ -1481,13 +1619,24 @@ impl Group {
             Cue::Gate {
                 voice,
                 gate: Gate::Off,
-            } => self.voices[voice].gate = false,
+            } => self.voices[voice].gate = Gate::Off,
+            Cue::Gate {
+                voice,
+                gate: Gate::Cut,
+            } => {
+                let voice = &mut self.voices[voice];
+                if voice.gate == Gate::Off {
+                    voice.gate = Gate::Cut;
+                    let key = voice.glided.unwrap_or(f64::from(voice.key));
+                    voice.rates = self.controls.rates(key, true);
+                }
+            }
             Cue::Param { index, value } => {
                 self.params[index] = value;
                 self.controls = Controls::new(&self.params, self.controls.fs);
                 for voice in &mut self.voices {
                     let key = voice.glided.unwrap_or(f64::from(voice.key));
-                    voice.rates = self.controls.rates(key);
+                    voice.rates = self.controls.rates(key, voice.gate == Gate::Cut);
                 }
             }
         }
@@ -1547,7 +1696,7 @@ impl Rinaldo {
         Self {
             patterns: state.patterns.clone(),
             player: NotePlayer::new(),
-            assigner: Assigner::new(),
+            assigner: Assigner::new(Mode::new(state.params[ASSIGN_MODE])),
             instrument: Instrument::new(state.params, fs),
             shared: vec![Shared::default(); max_block],
             groups,
@@ -1612,6 +1761,9 @@ impl Rinaldo {
             }
             EventKind::Param { index, value } => {
                 let index = usize::from(index);
+                if index == ASSIGN_MODE {
+                    assigner.set_mode(Mode::new(value), &mut cue);
+                }
                 self.instrument.set_param(index, value);
                 for group in &mut self.groups {
                     group_mut(group).cue(frame, Cue::Param { index, value });
@@ -2021,7 +2173,7 @@ mod tests {
         }
         for fs in RATES {
             let c = controls(&[(ENV_1 + ATTACK, 0.5), (ENV_1 + SUSTAIN, 0.4)], fs);
-            let rates = c.rates(60.0)[0];
+            let rates = c.rates(60.0, false)[0];
             let peak = f64::from(attack_samples(&rates)) / fs;
             assert!((peak / 0.084_853 - 1.0).abs() < 0.01, "{fs} Hz: {peak}");
             let mut envelope = Ir3r01::default();
@@ -2053,12 +2205,12 @@ mod tests {
         }
         let fs = 48000.0;
         let c = controls(&[(ENV_2 + ATTACK, 0.5), (ENV_2 + KEY_FOLLOW, 1.0)], fs);
-        let ratio = f64::from(attack_samples(&c.rates(36.0)[1]))
-            / f64::from(attack_samples(&c.rates(96.0)[1]));
+        let ratio = f64::from(attack_samples(&c.rates(36.0, false)[1]))
+            / f64::from(attack_samples(&c.rates(96.0, false)[1]));
         assert!((ratio / 1.818_18 - 1.0).abs() < 0.01, "{ratio}");
         assert_eq!(
-            attack_samples(&c.rates(36.0)[0]),
-            attack_samples(&c.rates(96.0)[0]),
+            attack_samples(&c.rates(36.0, false)[0]),
+            attack_samples(&c.rates(96.0, false)[0]),
             "ENV-1's off"
         );
     }
@@ -2659,14 +2811,14 @@ mod tests {
         voice.start(&c, 96, false);
         assert_eq!(
             voice.rates,
-            c.rates(36.0),
+            c.rates(36.0, false),
             "the start's key is where it glides from"
         );
         let step = 12.0 / (0.1 * fs);
         let key = (0..1000).map(|_| voice.glide(&c, step)).last().unwrap();
         assert!((key - (36.0 + 1000.0 * step)).abs() < 1e-9, "{key}");
-        assert_eq!(voice.rates, c.rates(key));
-        assert_ne!(voice.rates, c.rates(96.0));
+        assert_eq!(voice.rates, c.rates(key, false));
+        assert_ne!(voice.rates, c.rates(96.0, false));
     }
 
     /// Para. 23: VCO-1's square on C4, CUTOFF 10, RES 0, the LFO's square at VCF LFO MOD 10 trims
@@ -2696,58 +2848,146 @@ mod tests {
         }
     }
 
-    fn pressed(assigner: &mut Assigner, key: u8) -> Option<usize> {
-        assigner.press(key).map(|(voice, _)| voice)
+    /// The cues a key pressed gives.
+    fn press(assigner: &mut Assigner, key: u8) -> Vec<(usize, Gate)> {
+        let mut cues = Vec::new();
+        assigner.press(key, &mut |voice, gate| cues.push((voice, gate)));
+        cues
+    }
+
+    /// The voices a key takes.
+    fn pressed(assigner: &mut Assigner, key: u8) -> Vec<usize> {
+        (press(assigner, key).into_iter())
+            .filter(|(_, gate)| matches!(gate, Gate::On { .. }))
+            .map(|(voice, _)| voice)
+            .collect()
+    }
+
+    /// The cues a key released gives.
+    fn released(assigner: &mut Assigner, key: u8) -> Vec<(usize, Gate)> {
+        let mut cues = Vec::new();
+        assigner.release(key, &mut |voice, gate| cues.push((voice, gate)));
+        cues
     }
 
     fn release(assigner: &mut Assigner, key: u8) -> Vec<usize> {
-        let mut off = Vec::new();
-        assigner.play(Play::Off { key }, &mut |voice, gate| {
-            assert_eq!(gate, Gate::Off);
-            off.push(voice);
-        });
-        off
+        (released(assigner, key).into_iter())
+            .map(|(voice, gate)| {
+                assert_eq!(gate, Gate::Off);
+                voice
+            })
+            .collect()
+    }
+
+    const fn on(key: u8, retrigger: bool) -> Gate {
+        Gate::On { key, retrigger }
     }
 
     #[test]
     fn poly_1_takes_free_voices_in_the_order_played_and_steals_none() {
-        let mut v = Assigner::new();
+        let mut v = Assigner::new(Mode::Poly1);
         let voices: Vec<_> = (60..68).map(|key| pressed(&mut v, key)).collect();
         assert_eq!(
             voices,
-            (0..8).map(Some).collect::<Vec<_>>(),
+            (0..8).map(|voice| vec![voice]).collect::<Vec<_>>(),
             "eight keys take A-H in order"
         );
         assert_eq!(
             pressed(&mut v, 70),
-            None,
+            [],
             "a ninth key with eight held does not sound"
         );
         release(&mut v, 62);
         release(&mut v, 60);
         assert_eq!(
             pressed(&mut v, 71),
-            Some(0),
+            [0],
             "the order played: key 60 before key 62"
         );
-        assert_eq!(pressed(&mut v, 72), Some(2), "then key 62");
+        assert_eq!(pressed(&mut v, 72), [2], "then key 62");
         assert_eq!(
             pressed(&mut v, 71),
-            None,
+            [],
             "a held key struck again takes no second voice"
         );
         release(&mut v, 61);
         release(&mut v, 63);
         assert_eq!(
             pressed(&mut v, 63),
-            Some(3),
+            [3],
             "a key struck again takes its own voice"
         );
     }
 
     #[test]
+    fn poly_2_cuts_the_free_voices_that_sounded_but_not_the_last_chord() {
+        let mut v = Assigner::new(Mode::Poly2);
+        assert_eq!(press(&mut v, 60), [(0, on(60, false))]);
+        assert_eq!(press(&mut v, 64), [(1, on(64, false))], "A is held");
+        release(&mut v, 60);
+        release(&mut v, 64);
+        assert_eq!(
+            press(&mut v, 67),
+            [(0, Gate::Cut), (1, Gate::Cut), (2, on(67, false))],
+            "a new key on the unused voice C cuts the releases of A and B"
+        );
+    }
+
+    #[test]
+    fn unison_shares_the_eight_voices_among_the_keys_held() {
+        let mut v = Assigner::new(Mode::Unison);
+        assert_eq!(pressed(&mut v, 48), (0..8).collect::<Vec<_>>(), "one key");
+        assert_eq!(
+            press(&mut v, 55),
+            [7, 6, 5, 4].map(|voice| (voice, on(55, true))),
+            "a second key takes four, the latest first, retriggered"
+        );
+        assert_eq!(pressed(&mut v, 60).len(), 2, "three keys share 3, 3, 2");
+        let count = |v: &Assigner, key: u8| v.keys.iter().filter(|&&k| k == Some(key)).count();
+        assert_eq!(
+            [48, 55, 60].map(|key| count(&v, key)),
+            [3, 3, 2],
+            "the earlier keys keep the odd voices"
+        );
+        release(&mut v, 55);
+        assert_eq!(pressed(&mut v, 62).len(), 2);
+        assert_eq!(
+            v.held.iter().filter(|&&held| !held).count(),
+            1,
+            "a new key takes free voices up to its share, 2 of 3"
+        );
+        for key in 63..68 {
+            pressed(&mut v, key);
+        }
+        assert_eq!(pressed(&mut v, 68), [], "a ninth key does not sound");
+        let mut keys: Vec<u8> = v.keys.iter().map(|key| key.unwrap()).collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            [48, 60, 62, 63, 64, 65, 66, 67],
+            "eight keys a voice each"
+        );
+    }
+
+    #[test]
+    fn solo_sounds_the_lowest_key_held_on_voice_a_single_triggered() {
+        let mut v = Assigner::new(Mode::Solo);
+        assert_eq!(press(&mut v, 60), [(0, on(60, false))]);
+        assert_eq!(press(&mut v, 55), [(0, on(55, false))], "the lower key");
+        assert_eq!(press(&mut v, 67), [(0, on(55, false))], "still the lowest");
+        assert_eq!(
+            released(&mut v, 55),
+            [(0, on(60, false))],
+            "falls back to the lowest still held, the gate up"
+        );
+        assert_eq!(released(&mut v, 60), [(0, on(67, false))]);
+        assert_eq!(released(&mut v, 67), [(0, Gate::Off)], "all keys up");
+        assert!(!v.held[0]);
+    }
+
+    #[test]
     fn the_hold_pedal_sustains_released_keys_and_gives_them_up_in_the_order_played() {
-        let mut v = Assigner::new();
+        let mut v = Assigner::new(Mode::Poly1);
         let mut off = Vec::new();
         v.set_pedal(true, &mut |voice, _| off.push(voice));
         for key in 60..66 {
@@ -2757,25 +2997,50 @@ mod tests {
         assert_eq!(release(&mut v, 60), [] as [usize; 0]);
         assert_eq!(
             pressed(&mut v, 70),
-            Some(6),
+            [6],
             "a free voice before a sustained one"
         );
-        assert_eq!(pressed(&mut v, 71), Some(7));
+        assert_eq!(pressed(&mut v, 71), [7]);
         assert_eq!(
-            v.press(72),
-            Some((
-                0,
-                Gate::On {
-                    key: 72,
-                    retrigger: true
-                }
-            )),
+            press(&mut v, 72),
+            [(0, on(72, true))],
             "then the earliest sustained, retriggered"
         );
-        assert_eq!(pressed(&mut v, 61), Some(1), "a key's own sustained voice");
+        assert_eq!(pressed(&mut v, 61), [1], "a key's own sustained voice");
         release(&mut v, 62);
         v.set_pedal(false, &mut |voice, _| off.push(voice));
         assert_eq!(off, [2], "the pedal up releases what it held");
+    }
+
+    #[test]
+    fn poly_2s_cut_release_ends_below_1_mv_within_2_ms_of_the_next_key() {
+        let _guard = DenormalGuard::new();
+        for fs in RATES {
+            for release in [0.6, 1.0] {
+                for (mode, cut) in [(3.0, true), (2.0, false)] {
+                    let mut rinaldo = Rinaldo::new(
+                        &state(&[
+                            (ENV_2 + ATTACK, 0.0),
+                            (ENV_2 + DECAY, 0.5),
+                            (ENV_2 + SUSTAIN, 0.7),
+                            (ENV_2 + RELEASE, release),
+                            (ASSIGN_MODE, mode),
+                        ]),
+                        fs,
+                        BLOCK,
+                    );
+                    let next = (0.5 * fs) as usize;
+                    let events = [
+                        (0, note(60, 100)),
+                        ((0.3 * fs) as usize, note_off(60)),
+                        (next, note(64, 100)),
+                    ];
+                    process(&mut rinaldo, next + (0.002 * fs) as usize, BLOCK, &events);
+                    let a = &group_mut(&mut rinaldo.groups[0]).voices[0];
+                    assert_eq!(a.sounding, !cut, "{fs} Hz, RELEASE {release}, mode {mode}");
+                }
+            }
+        }
     }
 
     #[test]
@@ -2799,7 +3064,7 @@ mod tests {
     }
 
     #[test]
-    fn no_nan_with_every_control_at_its_ends_and_nine_keys_on_eight_voices() {
+    fn no_nan_with_every_control_at_its_ends_and_every_assign_mode_under_nine_keys() {
         for fs in RATES {
             let top = controls(&[(VCF_CUTOFF, 1.0), (VCF_ENV_MOD, 1.0)], fs);
             assert!(
@@ -2815,10 +3080,19 @@ mod tests {
             for block in 0..400 {
                 let end = f32::from(u8::from(block % 2 == 0));
                 for (index, desc) in RINALDO.params.iter().enumerate() {
+                    if index == ASSIGN_MODE {
+                        continue;
+                    }
                     let index = u16::try_from(index).unwrap();
                     let value = desc.min + end * (desc.max - desc.min);
                     events.push((block * 64, EventKind::Param { index, value }));
                 }
+            }
+            for block in (0..400).step_by(50) {
+                let index = u16::try_from(ASSIGN_MODE).unwrap();
+                let value = (block / 50 % 4) as f32;
+                events.push((block * 64, EventKind::Param { index, value }));
+                events.extend([60, 48, 72, 36].map(|key| (block * 64 + 1, note(key, 100))));
             }
             for block in (0..400).step_by(3) {
                 let up = block % 2 == 0;
