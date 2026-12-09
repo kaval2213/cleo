@@ -246,6 +246,16 @@ pub(crate) static RINALDO: ModuleType = ModuleType {
             ],
             2.0,
         ),
+        ParamDesc {
+            unit: Some(Unit::Cents),
+            shown: Some(|p| (1200.0 * master_tune_octaves(p)) as f32),
+            ..position("master-tune", "rinaldo-master-tune", 0.5)
+        },
+        ParamDesc {
+            min: -1.0,
+            ..position("bender", "rinaldo-bender", 0.0)
+        },
+        button("touch-pad", "rinaldo-touch-pad", 0.0),
     ],
     indicators: &[],
     uses_patterns: true,
@@ -298,7 +308,10 @@ const LFO_MOD_VCF_ON: usize = 47;
 const PORTAMENTO: usize = 48;
 const PORTAMENTO_ON: usize = 49;
 const ASSIGN_MODE: usize = 50;
-const PARAMS: usize = 51;
+const MASTER_TUNE: usize = 51;
+const BENDER: usize = 52;
+const TOUCH_PAD: usize = 53;
+const PARAMS: usize = 54;
 
 /// An envelope's controls from its first.
 const ATTACK: usize = 0;
@@ -340,6 +353,10 @@ impl State for RinaldoState {
 
     fn build(&self, setup: &Setup) -> Box<dyn Module> {
         Box::new(Rinaldo::new(self, setup.fs, setup.max_block))
+    }
+
+    fn module_controls(&self) -> &'static [&'static str] {
+        &["master-tune"]
     }
 
     fn bend_semitones(&self) -> f32 {
@@ -392,6 +409,32 @@ const PHASE0: [[f64; 2]; VOICES] = [
     [0.705_085_840_789_839_6, 0.210_033_765_552_999_95],
     [0.424_391_357_989_077, 0.103_742_874_845_201_17],
 ];
+/// The DAC's step (p. 30: 14 bits over 0–10 V).
+const DAC_LSB: f64 = 10.0 / 16384.0;
+/// Compu-tune (p. 30) measures each VCO and corrects its offset and scale to the DAC's step: each
+/// voice's VCO-1 / VCO-2 hidden offset in volts and scale in octaves a volt, fixed.
+const TUNE_OFFSET: [[f64; 2]; VOICES] = [
+    [0.704_153_031_613_569_6, 0.661_668_720_802_474_1],
+    [0.068_993_236_232_022_47, 0.702_801_647_109_718_8],
+    [0.318_962_214_114_225_9, 0.450_095_674_210_357_23],
+    [0.980_614_533_402_473_5, 0.064_432_096_718_452_07],
+    [0.183_681_153_929_141_86, 0.108_321_202_816_695_66],
+    [0.848_610_194_830_977_8, 0.699_338_336_172_682_3],
+    [0.244_674_957_326_251_33, 0.129_272_129_029_866_3],
+    [0.708_013_726_328_176, 0.192_653_859_692_769_6],
+];
+const TUNE_SCALE: [[f64; 2]; VOICES] = [
+    [0.995_652_147_748_429_4, 1.004_120_393_005_68],
+    [0.991_303_791_955_789, 0.996_189_817_158_52],
+    [1.000_128_367_982_142_4, 1.002_613_154_995_023_7],
+    [0.997_980_404_064_299_2, 1.009_857_156_427_054_9],
+    [1.005_360_012_099_236_3, 0.990_104_119_216_139_2],
+    [0.996_605_195_965_409_6, 0.990_401_531_543_492_8],
+    [1.006_843_319_769_496, 0.992_208_498_186_595_3],
+    [0.997_281_999_339_617_1, 1.005_890_782_478_649_2],
+];
+/// MASTER TUNE's ends (p. 1).
+const MASTER_CENTS: f64 = 50.0;
 
 /// The saw, triangle, pulse and square's top; the sine's peak.
 const TOP_V: f64 = 10.0;
@@ -559,6 +602,18 @@ fn sweep(p: f32, [low, high]: [f64; 2]) -> f64 {
     low * (high / low).powf(f64::from(p))
 }
 
+/// What compu-tune leaves of voice `voice`'s VCO `vco` at the DAC's KCV `kcv`, in octaves: the
+/// corrected KCV's rounding to the DAC's step, through the VCO's own scale.
+fn tune_residual(kcv: f64, voice: usize, vco: usize) -> f64 {
+    let step = TUNE_SCALE[voice][vco] * DAC_LSB;
+    let x = (kcv + TUNE_OFFSET[voice][vco]) / step;
+    (x.round_ties_even() - x) * step
+}
+
+fn master_tune_octaves(p: f32) -> f64 {
+    MASTER_CENTS * (2.0 * f64::from(p) - 1.0) / 1200.0
+}
+
 fn attack_ms(p: f32) -> f32 {
     (1000.0 * sweep(p, ATTACK_S)) as f32
 }
@@ -661,6 +716,8 @@ struct Controls {
     vco2_octaves: f64,
     fine_octaves: f64,
     low: bool,
+    /// MASTER TUNE's octaves on every VCO.
+    master_octaves: f64,
     /// The pulse's swing from the square a unit of the PWM source, and the source's index.
     pwm: f64,
     pwm_mode: usize,
@@ -719,6 +776,7 @@ impl Controls {
             vco2_octaves: f64::from(params[VCO2_RANGE].round()) / 12.0,
             fine_octaves: FINE_CENTS * (2.0 * f64::from(params[VCO2_FINE]) - 1.0) / 1200.0,
             low: on(LOW_FREQ),
+            master_octaves: master_tune_octaves(params[MASTER_TUNE]),
             pwm: PWM_SWING * slider(params[PWM], R_PWM),
             pwm_mode: pick(PWM_MODE),
             env_mod: ENV_MOD_OCTAVES
@@ -753,11 +811,24 @@ impl Controls {
         (1.0 + (key - KEY_C0) / 12.0 + self.vco1_octaves).clamp(0.0, KCV_MAX)
     }
 
-    /// VCO-2's: the key left out at LOW FREQ, which TR1 adds on its MOD line with FINE TUNE.
-    fn kcv2(&self, key: f64) -> f64 {
+    /// VCO-2's from the DAC: the key left out at LOW FREQ.
+    fn dac2(&self, key: f64) -> f64 {
         let k = if self.low { 0.0 } else { (key - KEY_C0) / 12.0 };
+        (1.0 + k + self.vco2_octaves).clamp(0.0, KCV_MAX)
+    }
+
+    /// VCO-2's: the DAC's with LOW FREQ's TR1 and FINE TUNE on its MOD line.
+    fn kcv2(&self, key: f64) -> f64 {
         let low = if self.low { LOW_FREQ_OCTAVES } else { 0.0 };
-        (1.0 + k + self.vco2_octaves).clamp(0.0, KCV_MAX) + self.fine_octaves + low
+        self.dac2(key) + self.fine_octaves + low
+    }
+
+    /// Each VCO's octaves past its KCV for voice `voice` on `key`: compu-tune's residual at the
+    /// key's own KCV (a glide moves from one compu-tuned value to the next) and MASTER TUNE.
+    fn tuning(&self, voice: usize, key: u8) -> [f64; 2] {
+        let key = f64::from(key);
+        let tune = |vco: usize, kcv: f64| tune_residual(kcv, voice, vco) + self.master_octaves;
+        [tune(0, self.kcv1(key)), tune(1, self.dac2(key))]
     }
 
     /// The VCF's corner for a voice on the glided `key` with ENV MOD's envelope at `env_v` and the
@@ -910,6 +981,8 @@ fn first_node(v_in: f64, res_a: f64, v1: f64, v4: f64) -> FirstNode {
 }
 
 struct Voice {
+    /// A–H: its start phases and compu-tune's residuals.
+    index: usize,
     vco1: Core,
     vco2: Core,
     /// VCO-2's wave at the last sample's end, for CROSS MOD.
@@ -936,10 +1009,12 @@ struct Voice {
 }
 
 impl Voice {
-    fn new(c: &Controls, phase: [f64; 2]) -> Self {
+    fn new(c: &Controls, index: usize) -> Self {
         let mixer = Oversampled::new(c.fs);
         let rate = mixer.rate(c.fs);
+        let phase = PHASE0[index];
         Self {
+            index,
             vco1: Core::new(phase[0], Wave::Pulse(0.5)),
             vco2: Core::new(phase[1], Wave::Sine),
             vco2_v: 0.0,
@@ -995,10 +1070,12 @@ impl Voice {
         let xmod_octaves = c.xmod * tanh(K_XMOD * self.vco2_v / (2.0 * VT));
         let increment = |kcv: f64| (HZ_1V * exp(LN_2 * (kcv - 1.0)) / c.fs).min(MOST_INCREMENT);
         let [shape1, shape2] = c.shapes;
-        let kcv1 = c.kcv1(key) + c.env_mod_to[0] * mod_octaves + s.vco_octaves[0] + xmod_octaves;
+        let [tune1, tune2] = c.tuning(self.index, self.key);
+        let kcv1 = c.kcv1(key) + tune1 + c.env_mod_to[0] * mod_octaves + s.vco_octaves[0];
+        let kcv1 = kcv1 + xmod_octaves;
         let x1 = (self.vco1).tick(table, increment(kcv1), width, None, shape1, noise_v);
         let sync = self.vco1.cem.wrap().filter(|_| c.sync);
-        let kcv2 = c.kcv2(key) + c.env_mod_to[1] * mod_octaves + s.vco_octaves[1];
+        let kcv2 = c.kcv2(key) + tune2 + c.env_mod_to[1] * mod_octaves + s.vco_octaves[1];
         let x2 = (self.vco2).tick(table, increment(kcv2), width, sync, shape2, noise_v);
         self.vco2_v = shape2.naive(self.vco2.cem.phase(), width, noise_v);
         let [level1, level2] = c.levels;
@@ -1275,10 +1352,11 @@ struct Instrument {
     lfo: Lfo,
     /// C20's volts, `None` before the first key.
     ramp_v: Option<f64>,
-    /// C5's charge as a share of the full tail, and the touch pad.
+    /// C5's charge as a share of the full tail, and the touch pad, from its control or CC 1,
+    /// the last wins.
     tail: f64,
     pressed: bool,
-    /// The BENDER lever −1 … 1.
+    /// The BENDER lever −1 … 1, from its control or MIDI pitch bend, the last wins.
     bend: f64,
     /// The portamento pedal down.
     glide_defeated: bool,
@@ -1294,8 +1372,8 @@ impl Instrument {
             lfo: Lfo::new(),
             ramp_v: None,
             tail: 0.0,
-            pressed: false,
-            bend: 0.0,
+            pressed: params[TOUCH_PAD] >= 0.5,
+            bend: f64::from(params[BENDER]),
             glide_defeated: false,
         }
     }
@@ -1303,6 +1381,11 @@ impl Instrument {
     fn set_param(&mut self, index: usize, value: f32) {
         self.params[index] = value;
         self.performance = Performance::new(&self.params, self.fs);
+        match index {
+            BENDER => self.bend = f64::from(value),
+            TOUCH_PAD => self.pressed = value >= 0.5,
+            _ => {}
+        }
     }
 
     /// A key pressed with none held: C20's ramp starts over.
@@ -1590,7 +1673,7 @@ impl Group {
         let controls = Controls::new(&params, fs);
         Self {
             table: BlepTable::new(),
-            voices: std::array::from_fn(|i| Voice::new(&controls, PHASE0[first_voice + i])),
+            voices: std::array::from_fn(|i| Voice::new(&controls, first_voice + i)),
             params,
             controls,
             cues: Vec::with_capacity(max_block),
@@ -1880,6 +1963,11 @@ mod tests {
         HZ_1V * (kcv - 1.0).exp2()
     }
 
+    /// Voice A's VCO-1 on `key`: the formula plus compu-tune's residual.
+    fn vco1_hz(c: &Controls, key: u8) -> f64 {
+        hz(c.kcv1(f64::from(key)) + c.tuning(0, key)[0])
+    }
+
     fn cents(hz: f64, reference_hz: f64) -> f64 {
         1200.0 * (hz / reference_hz).log2()
     }
@@ -1894,10 +1982,14 @@ mod tests {
         }
     }
 
-    /// A lone voice's IC28A tanh on `key` for `seconds`, ENV-1 at 0, the noise bus running.
+    /// Voice A's IC28A tanh on `key` for `seconds`, ENV-1 at 0, the noise bus running.
     fn mixed(c: &Controls, key: u8, seconds: f64) -> Vec<f32> {
+        mixed_on(c, 0, key, seconds)
+    }
+
+    fn mixed_on(c: &Controls, index: usize, key: u8, seconds: f64) -> Vec<f32> {
         let table = BlepTable::new();
-        let mut voice = Voice::new(c, [0.0; 2]);
+        let mut voice = Voice::new(c, index);
         voice.start(c, key, false);
         let mut noise = NoiseBus::new(c.fs);
         let key = f64::from(key);
@@ -1981,10 +2073,11 @@ mod tests {
             ] {
                 let c1 = controls(&[(VCO1_RANGE, range)], fs);
                 let c2 = controls(&[(VCO2_RANGE, 12.0 * range), VCO2_ALONE], fs);
-                for (vco, c) in [("VCO-1", c1), ("VCO-2", c2)] {
+                for (vco, (name, c)) in [("VCO-1", c1), ("VCO-2", c2)].into_iter().enumerate() {
                     let y = mixed(&c, key, 4.1);
+                    let expected = expected * c.tuning(0, key)[vco].exp2();
                     let off = cents(saw_hz(steady(&y, fs), fs), expected);
-                    assert!(off.abs() < 0.01, "{vco} key {key}, {fs} Hz: {off}");
+                    assert!(off.abs() < 0.01, "{name} key {key}, {fs} Hz: {off}");
                 }
             }
         }
@@ -2003,7 +2096,7 @@ mod tests {
                     &[(VCO2_RANGE, 12.0 * range), (VCO2_WAVE, 0.0), VCO2_ALONE],
                     fs,
                 ));
-                let fundamental = hz(waves[0].kcv1(f64::from(key)));
+                let fundamental = vco1_hz(&waves[0], key);
                 let len = (40.0 * fs / fundamental).log2().ceil().exp2().max(65536.0);
                 for (wave, c) in waves.iter().enumerate() {
                     let y = mixed(c, key, 0.11 + len / fs);
@@ -2022,7 +2115,7 @@ mod tests {
                     let mut c = controls(&[(SYNC, 1.0), (VCO2_WAVE, wave), VCO2_ALONE], fs);
                     c.vco2_octaves = 1.0 + ratio.log2();
                     let y = mixed(&c, 57, 0.11 + 65536.0 / fs);
-                    let alias = alias_db(steady(&y, fs), 220.0, fs);
+                    let alias = alias_db(steady(&y, fs), vco1_hz(&c, 57), fs);
                     assert!(alias <= -80.0, "{fs} Hz, wave {wave}, {ratio}: {alias}");
                 }
             }
@@ -2082,7 +2175,7 @@ mod tests {
             fs,
         );
         let table = BlepTable::new();
-        let mut voice = Voice::new(&c, [0.0; 2]);
+        let mut voice = Voice::new(&c, 0);
         voice.start(&c, 57, false);
         let samples = 20 * fs as usize;
         let wraps = (0..samples)
@@ -2515,7 +2608,7 @@ mod tests {
                 &[(VCO1_RANGE, 3.0), (VCF_CUTOFF, cutoff), (VCF_RES, 0.8)],
                 fs,
             );
-            let fundamental = hz(c.kcv1(96.0));
+            let fundamental = vco1_hz(&c, 96);
             let y = mixed(&c, 96, 0.11 + 65536.0 / fs);
             let alias = alias_db(steady(&y, fs), fundamental, fs);
             assert!(alias <= -80.0, "{fs} Hz: {alias}");
@@ -2760,7 +2853,7 @@ mod tests {
             }
             let step = glide(0.5, fs);
             let c = controls(&[], fs);
-            let mut voice = Voice::new(&c, [0.0; 2]);
+            let mut voice = Voice::new(&c, 0);
             voice.start(&c, 48, false);
             assert_eq!(
                 voice.glide(&c, step),
@@ -2806,7 +2899,7 @@ mod tests {
     fn both_key_follows_take_the_glided_key() {
         let fs = 48000.0;
         let c = controls(&[(ENV_1 + KEY_FOLLOW, 1.0), (ENV_2 + KEY_FOLLOW, 1.0)], fs);
-        let mut voice = Voice::new(&c, [0.0; 2]);
+        let mut voice = Voice::new(&c, 0);
         voice.start(&c, 36, false);
         voice.start(&c, 96, false);
         assert_eq!(
@@ -2836,7 +2929,7 @@ mod tests {
                     ..still(0.0)
                 };
                 let table = BlepTable::new();
-                let mut voice = Voice::new(&c, [0.0; 2]);
+                let mut voice = Voice::new(&c, 0);
                 voice.start(&c, 84, false);
                 let y: Vec<f32> = (0..(0.3 * fs) as usize)
                     .map(|_| voice.mixed(&table, &c, 84.0, [0.0; 2], &s) as f32)
@@ -3117,6 +3210,138 @@ mod tests {
             );
             assert!(y.iter().any(|&x| x != 0.0), "{fs} Hz: sounding");
         }
+    }
+
+    #[test]
+    fn compu_tune_leaves_each_vco_within_half_a_dac_step_and_its_pitch_at_the_formula_plus_it() {
+        let c = controls(&[], 48000.0);
+        let mut worst: f64 = 0.0;
+        for (voice, scales) in TUNE_SCALE.iter().enumerate() {
+            for (vco, &scale) in scales.iter().enumerate() {
+                for kn in 0..=108 {
+                    let residual = tune_residual(1.0 + f64::from(kn) / 12.0, voice, vco);
+                    assert!(
+                        residual.abs() <= 0.5 * DAC_LSB * scale,
+                        "{voice} {vco} Kn{kn}"
+                    );
+                    worst = worst.max(1200.0 * residual.abs());
+                }
+            }
+        }
+        assert!((worst - 0.368).abs() < 0.001, "the model's worst: {worst}");
+        let at_c4 = [
+            [0.043, -0.248],
+            [-0.088, 0.335],
+            [-0.205, -0.025],
+            [0.181, -0.123],
+            [0.001, -0.253],
+            [-0.017, -0.011],
+            [-0.153, 0.344],
+            [0.268, -0.012],
+        ];
+        for (voice, expected) in at_c4.iter().enumerate() {
+            let tuning = c.tuning(voice, 60).map(|octaves| 1200.0 * octaves);
+            for (cents, expected) in tuning.iter().zip(expected) {
+                assert!((cents - expected).abs() < 0.0005, "{voice}: {tuning:?}");
+            }
+        }
+        for fs in RATES {
+            for master in [0.0, 1.0] {
+                let c1 = controls(&[(MASTER_TUNE, master)], fs);
+                let c2 = controls(&[(MASTER_TUNE, master), VCO2_ALONE], fs);
+                for voice in 0..VOICES {
+                    for (vco, c) in [&c1, &c2].into_iter().enumerate() {
+                        let y = mixed_on(c, voice, 69, 2.1);
+                        let kcv = [c.kcv1(69.0), c.dac2(69.0)][vco];
+                        let residual = tune_residual(kcv, voice, vco);
+                        let expected = 440.0 * (residual + master_tune_octaves(master)).exp2();
+                        let off = cents(saw_hz(steady(&y, fs), fs), expected);
+                        assert!(off.abs() < 0.01, "{fs} Hz, {voice} {vco} {master}: {off}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn master_tune_spans_50_cents_either_way_from_440_hz_and_no_preset_holds_it() {
+        for (p, expected) in [(0.0, -50.0), (0.5, 0.0), (1.0, 50.0)] {
+            let cents = 1200.0 * master_tune_octaves(p);
+            assert!((cents - expected).abs() < 1e-12, "{p}: {cents}");
+        }
+        let state = RinaldoState::default();
+        assert_eq!(state.module_controls(), ["master-tune"]);
+        assert_eq!(state.params[MASTER_TUNE], 0.5);
+    }
+
+    #[test]
+    fn unisons_level_at_two_and_four_keys_is_the_models_against_one() {
+        let level = |keys: &[u8], fs: f64| {
+            let params = [
+                (ASSIGN_MODE, 1.0),
+                (ENV_2 + ATTACK, 0.0),
+                (ENV_2 + DECAY, 0.5),
+                (ENV_2 + SUSTAIN, 1.0),
+            ];
+            let mut rinaldo = Rinaldo::new(&state(&params), fs, BLOCK);
+            let events: Vec<_> = keys.iter().map(|&key| (0, note(key, 100))).collect();
+            let y = process(&mut rinaldo, (1.5 * fs) as usize, BLOCK, &events);
+            rms(&y[(0.2 * fs) as usize..])
+        };
+        for fs in RATES {
+            let one = level(&[48], fs);
+            for (keys, expected) in [(&[48, 55][..], -1.5), (&[48, 55, 60, 64][..], 0.0)] {
+                let db = 20.0 * (level(keys, fs) / one).log10();
+                assert!((db - expected).abs() < 0.5, "{fs} Hz, {keys:?}: {db}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_bender_and_the_touch_pad_controls_set_what_midi_sets() {
+        let fs = 48000.0;
+        let mut rinaldo = Rinaldo::new(&state(&[(BENDER, -0.5), (TOUCH_PAD, 1.0)]), fs, BLOCK);
+        assert_eq!(
+            (rinaldo.instrument.bend, rinaldo.instrument.pressed),
+            (-0.5, true)
+        );
+        let param = |index: usize, value: f32| EventKind::Param {
+            index: u16::try_from(index).unwrap(),
+            value,
+        };
+        let bend = EventKind::Midi(Midi::PitchBend {
+            channel: 0,
+            value: 12288,
+        });
+        process(&mut rinaldo, BLOCK, BLOCK, &[(0, bend), (0, midi(1, 0))]);
+        assert_eq!(
+            (rinaldo.instrument.bend, rinaldo.instrument.pressed),
+            (0.5, false)
+        );
+        let events = [(0, param(BENDER, 1.0)), (0, param(TOUCH_PAD, 1.0))];
+        process(&mut rinaldo, BLOCK, BLOCK, &events);
+        assert_eq!(
+            (rinaldo.instrument.bend, rinaldo.instrument.pressed),
+            (1.0, true)
+        );
+    }
+
+    #[test]
+    fn vco_2s_range_moves_in_half_steps_and_every_other_control_is_continuous() {
+        for (index, desc) in RINALDO.params.iter().enumerate() {
+            match index {
+                VCO2_RANGE => assert!(matches!(desc.steps, Steps::Count(37))),
+                _ if desc.unit.is_none() => {
+                    assert!(matches!(desc.steps, Steps::Labels(_) | Steps::Count(2)));
+                }
+                _ => assert!(matches!(desc.steps, Steps::Continuous), "{}", desc.id),
+            }
+        }
+        let range = |p: f32| controls(&[(VCO2_RANGE, p)], 48000.0).vco2_octaves;
+        assert_eq!(range(7.3), range(7.3 + 1e-4), "within a half step");
+        assert_eq!(range(7.3), 7.0 / 12.0);
+        let fine = |p: f32| controls(&[(VCO2_FINE, p)], 48000.0).fine_octaves;
+        assert_ne!(fine(0.3), fine(0.3 + 1e-4));
     }
 
     /// The master of `blocks` blocks of a chord of eight keys and their releases.
