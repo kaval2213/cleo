@@ -171,6 +171,16 @@ pub(crate) static GRADASSO: ModuleType = ModuleType {
         position("mod-mix", "gradasso-mod-mix", 0.0),
         button("osc-mod", "gradasso-osc-mod", 0.0),
         button("filter-mod", "gradasso-filter-mod", 0.0),
+        ParamDesc {
+            min: -1.0,
+            ..position("pitch-wheel", "gradasso-pitch-wheel", 0.0)
+        },
+        position("mod-wheel", "gradasso-mod-wheel", 0.0),
+        ParamDesc {
+            unit: Some(Unit::Cents),
+            shown: Some(|p| (1200.0 * tune_octaves(f64::from(p))) as f32),
+            ..position("tune", "gradasso-tune", 0.5)
+        },
     ],
     indicators: &[],
     uses_patterns: true,
@@ -206,7 +216,10 @@ const KEYBOARD_2: usize = 31;
 const MOD_MIX: usize = 32;
 const OSC_MOD: usize = 33;
 const FILTER_MOD: usize = 34;
-const PARAMS: usize = 35;
+const PITCH_WHEEL: usize = 35;
+const MOD_WHEEL: usize = 36;
+const TUNE: usize = 37;
+const PARAMS: usize = 38;
 
 /// Each oscillator's RANGE and WAVEFORM.
 const RANGES: [usize; 3] = [OSC1_RANGE, OSC2_RANGE, OSC3_RANGE];
@@ -247,6 +260,14 @@ impl State for GradassoState {
 
     fn build(&self, setup: &Setup) -> Box<dyn Module> {
         Box::new(Gradasso::new(self, setup.fs))
+    }
+
+    fn module_controls(&self) -> &'static [&'static str] {
+        &["tune"]
+    }
+
+    fn bend_semitones(&self) -> f32 {
+        BEND_SEMITONES as f32
     }
 
     fn pattern(&self, index: u8) -> Option<Pattern> {
@@ -420,11 +441,31 @@ fn hz(octaves: f64) -> f64 {
     (A4_HZ * octaves.exp2()).min(F_MAX_HZ)
 }
 
+// TUNE (Fig. 9-2): a linear 5k from +10 V over 5.1k to ground, its wiper into the three summers'
+// TUNE inputs (R21, R80, R120) at R_OSC_MOD / 560k octaves a volt.
+const TUNE_POT: f64 = 5e3;
+const R_TUNE_TOP: f64 = 5.1e3;
+const R_TUNE_IN: f64 = 560e3;
+
+/// TUNE at `p` in octaves on all three oscillators, 0 at the middle, where the summers' trims put
+/// the scale in tune.
+fn tune_octaves(p: f64) -> f64 {
+    let summed = |p: f64| {
+        let total = R_TUNE_TOP + TUNE_POT;
+        let wiper_v = 10.0 * (R_TUNE_TOP + TUNE_POT * p) / total;
+        let wiper_ohms = TUNE_POT * (1.0 - p) * (R_TUNE_TOP + TUNE_POT * p) / total;
+        R_OSC_MOD * wiper_v / (R_TUNE_IN + 3.0 * wiper_ohms)
+    };
+    summed(p) - summed(0.5)
+}
+
 /// The three summers' octaves over A4 on the glided CV `cv`, before the bend and the modulation.
 fn octaves(params: &[f32; PARAMS], cv: f64) -> [f64; 3] {
     let knob = |index: usize, span: f64| span * (2.0 * f64::from(params[index]) - 1.0);
+    let tune = tune_octaves(f64::from(params[TUNE]));
     let summed = |cv: f64, oscillator: usize, knob: f64| {
-        cv + (KEY_LOW - 69.0) / 12.0 + RANGE_OCTAVES[params[RANGES[oscillator]] as usize] + knob
+        let range = RANGE_OCTAVES[params[RANGES[oscillator]] as usize];
+        cv + (KEY_LOW - 69.0) / 12.0 + range + knob + tune
     };
     let three = if params[OSC3_KEYBOARD] >= 0.5 {
         summed(cv, 2, knob(OSC3_FREQUENCY, FREQUENCY_OCTAVES))
@@ -881,7 +922,8 @@ struct Gradasso {
     /// CC 64 and CC 65: the DECAY and GLIDE foot switches.
     decay_pedal: bool,
     glide_pedal: bool,
-    /// The MODULATION wheel 0–1 (CC 1) and the PITCH wheel's octaves (pitch bend).
+    /// The MODULATION wheel 0–1 and the PITCH wheel's octaves, from their controls or CC 1 and
+    /// pitch bend, the last wins.
     wheel: f64,
     bend_octaves: f64,
     mod_bus: ModBus,
@@ -921,9 +963,9 @@ impl Gradasso {
             keys: LowestKey::default(),
             decay_pedal: false,
             glide_pedal: false,
-            wheel: 0.0,
-            bend_octaves: 0.0,
-            mod_bus: ModBus::new(&params, 0.0),
+            wheel: f64::from(params[MOD_WHEEL]),
+            bend_octaves: BEND_SEMITONES / 12.0 * f64::from(params[PITCH_WHEEL]),
+            mod_bus: ModBus::new(&params, f64::from(params[MOD_WHEEL])),
             cv: key_cv(START_KEY),
             oscillators: [Cem3340::new(), Cem3340::new(), Cem3340::new()],
             noise: NoiseSource::new(fs),
@@ -947,7 +989,16 @@ impl Gradasso {
         self.filter_rates = ContourRates::new(params, FILTER_ATTACK, filter_sustain_v, fs);
         self.loudness_rates = ContourRates::new(params, LOUDNESS_ATTACK, loudness_sustain_v, fs);
         self.glide_factors = Self::glide_factors(params, fs);
-        self.mod_bus = ModBus::new(params, self.wheel);
+        match index {
+            PITCH_WHEEL => self.set_bend(f64::from(value)),
+            MOD_WHEEL => self.set_wheel(f64::from(value)),
+            _ => self.mod_bus = ModBus::new(&self.params, self.wheel),
+        }
+    }
+
+    /// The PITCH wheel at `bend`, −1 to 1.
+    fn set_bend(&mut self, bend: f64) {
+        self.bend_octaves = BEND_SEMITONES / 12.0 * bend;
     }
 
     fn set_wheel(&mut self, wheel: f64) {
@@ -1002,8 +1053,7 @@ impl Gradasso {
                 ..
             } => self.decay_pedal = value >= 64,
             Midi::PitchBend { value, .. } => {
-                let bend = ((f64::from(value) - 8192.0) / 8192.0).clamp(-1.0, 1.0);
-                self.bend_octaves = BEND_SEMITONES / 12.0 * bend;
+                self.set_bend(((f64::from(value) - 8192.0) / 8192.0).clamp(-1.0, 1.0));
             }
             Midi::Control {
                 controller: 65,
@@ -2324,6 +2374,109 @@ mod tests {
             };
             assert!(same(&wheel_at_0), "{fs} Hz: the wheel at 0");
             assert!(same(&switches_off), "{fs} Hz: both switches off");
+        }
+    }
+
+    #[test]
+    fn tune_spans_270_cents_down_and_279_up_and_no_preset_holds_it() {
+        for (p, expected) in [
+            (0.0, -270.197_456_791),
+            (0.25, -135.885_767_349),
+            (0.5, 0.0),
+            (0.75, 138.143_592_179),
+            (1.0, 279.260_458_603),
+        ] {
+            let cents = 1200.0 * tune_octaves(p);
+            assert!((cents - expected).abs() < 0.01, "{p}: {cents}");
+        }
+        assert_eq!(tune_octaves(0.5), 0.0);
+        let state = GradassoState::default();
+        assert_eq!(state.module_controls(), ["tune"], "no preset holds it");
+        assert_eq!(state.params[TUNE], 0.5);
+    }
+
+    #[test]
+    fn tune_moves_all_three_oscillators_and_leaves_the_cutoff() {
+        let cv = key_cv(57);
+        for keyboard in [0.0, 1.0] {
+            let at = |p: f32| module(&[(TUNE, p), (OSC3_KEYBOARD, keyboard)], 48000.0).params;
+            let centre = at(0.5);
+            for p in [0.0, 0.3, 1.0] {
+                let tuned = at(p);
+                let t = tune_octaves(f64::from(p));
+                for (got, reference) in pitches(&tuned, cv).iter().zip(pitches(&centre, cv)) {
+                    let off = cents(*got, reference * t.exp2());
+                    assert!(off.abs() < 0.01, "KEYBOARD {keyboard}, TUNE {p}: {off}");
+                }
+                assert_eq!(
+                    cutoff_octaves(&tuned, cv, 2.0, Some(1.0)),
+                    cutoff_octaves(&centre, cv, 2.0, Some(1.0)),
+                    "the filter does not follow TUNE"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn every_knob_is_continuous() {
+        for desc in GRADASSO.params {
+            if !matches!(desc.steps, Steps::Labels(_) | Steps::Count(2)) {
+                assert!(matches!(desc.steps, Steps::Continuous), "{}", desc.id);
+            }
+        }
+        assert_ne!(tune_octaves(0.3), tune_octaves(0.3 + 1e-4));
+    }
+
+    #[test]
+    fn the_wheel_controls_set_what_midi_sets() {
+        let fs = 48000.0;
+        let mut module = module(&[(PITCH_WHEEL, -0.5), (MOD_WHEEL, 0.25)], fs);
+        assert_eq!((module.bend_octaves, module.wheel), (-0.25, 0.25));
+        let index = u16::try_from(PITCH_WHEEL).unwrap();
+        process(
+            &mut module,
+            BLOCK,
+            BLOCK,
+            &[
+                (0, bend(16383)),
+                (8, EventKind::Param { index, value: 1.0 }),
+            ],
+        );
+        assert_eq!(module.bend_octaves, 0.5, "the last wins");
+        let index = u16::try_from(MOD_WHEEL).unwrap();
+        process(
+            &mut module,
+            BLOCK,
+            BLOCK,
+            &[
+                (0, EventKind::Param { index, value: 0.5 }),
+                (8, EventKind::Midi(cc(1, 127))),
+            ],
+        );
+        assert_eq!(module.wheel, 1.0, "the last wins");
+        assert_eq!(GradassoState::default().bend_semitones(), 6.0);
+    }
+
+    #[test]
+    fn no_nan_with_every_control_jumping_end_to_end_in_one_sample() {
+        for fs in RATES {
+            let mut module = module(&[], fs);
+            let mut events = vec![(0, note(36, 100)), (1, note(60, 100))];
+            for block in 0..400 {
+                let end = f32::from(u8::from(block % 2 == 0));
+                for (index, desc) in GRADASSO.params.iter().enumerate() {
+                    let index = u16::try_from(index).unwrap();
+                    let value = desc.min + end * (desc.max - desc.min);
+                    events.push((block * 64, EventKind::Param { index, value }));
+                }
+            }
+            events.push((300 * 64, note_off(36)));
+            let y = process(&mut module, 400 * 64, 64, &events);
+            assert!(
+                y.iter().all(|x| x.is_finite() && (x.abs() < 15.85)),
+                "{fs} Hz"
+            );
+            assert!(y.iter().any(|&x| x != 0.0), "{fs} Hz: sounding");
         }
     }
 }

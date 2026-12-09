@@ -223,6 +223,8 @@ keys! {
     GROUP_OSCILLATOR_A = "group-oscillator-a",
     GROUP_OSCILLATOR_B = "group-oscillator-b",
     GROUP_MIXER = "group-mixer",
+    GROUP_OSC_3 = "group-osc-3",
+    GROUP_LOUDNESS_CONTOUR = "group-loudness-contour",
     SWITCH_OFF = "switch-off",
     SWITCH_ON = "switch-on",
     VALUE_BARS = "value-bars",
