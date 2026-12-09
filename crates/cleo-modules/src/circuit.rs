@@ -485,7 +485,7 @@ impl<K: Kit> Module for CircuitMachine<K> {
 const OVERSHOOT: f64 = 1.5;
 
 /// An `Ir3r01`'s factors a sample.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct Ir3r01Rates {
     attack: f64,
     decay: f64,

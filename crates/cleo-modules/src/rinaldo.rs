@@ -1,11 +1,13 @@
 //! Rinaldo: an 8-voice polyphonic synthesizer whose voice is a circuit model: two saw cores
 //! running free, the second restarted by the first and bending its pitch, their waves mixed by two
 //! OTAs with one noise for the instrument, an OTA high pass, the IR3109 low pass at 24 or 12 dB,
-//! two IR3R01 envelopes and an OTA VCA a voice; first note priority, nothing stolen. The voices render in two groups of four. The cited parts are the
-//! service notes' (module board p. 12, module controller p. 11, adjustments pp. 25-28) and the
-//! owner's manual's.
+//! two IR3R01 envelopes and an OTA VCA a voice; one LFO with its delay, the bender and the touch
+//! pad's LFO for the instrument, portamento a voice; first note priority, nothing stolen. The
+//! voices render in two groups of four. The cited parts are the service notes' (module board
+//! p. 12, module controller p. 11, bender board p. 18, interface board p. 15, adjustments
+//! pp. 25-29) and the owner's manual's.
 
-use crate::circuit::{Ir3r01, Ir3r01Rates, Oversampled, Table, grounded_emitter};
+use crate::circuit::{Ir3r01, Ir3r01Rates, Oversampled, Table, grounded_emitter, taper_a};
 use crate::erminia::{R_SHUNT, R_STAGE, STAGE_WEIGHT};
 use crate::note_block::{NotePattern, NotePlayer, Play};
 use crate::{PATTERNS, Pattern, State};
@@ -182,6 +184,54 @@ pub(crate) static RINALDO: ModuleType = ModuleType {
             0.0,
         ),
         position("vcf-key-follow", "rinaldo-vcf-key-follow", 0.0),
+        ParamDesc {
+            unit: Some(Unit::Hz),
+            shown: Some(|p| sweep(p, LFO_HZ) as f32),
+            ..position("lfo-rate", "rinaldo-lfo-rate", 0.5)
+        },
+        time_slider("lfo-delay", "rinaldo-lfo-delay", 0.0, |p| {
+            (1000.0 * sweep(p, DELAY_S)) as f32
+        }),
+        switch(
+            "lfo-wave",
+            "rinaldo-lfo-wave",
+            &[
+                "rinaldo-wave-sine",
+                "rinaldo-wave-saw",
+                "rinaldo-wave-square",
+                "rinaldo-wave-random",
+            ],
+            0.0,
+        ),
+        position("vco-lfo-mod", "rinaldo-vco-lfo-mod", 0.0),
+        position("vcf-lfo-mod", "rinaldo-vcf-lfo-mod", 0.0),
+        switch(
+            "vca-lfo-mod",
+            "rinaldo-vca-lfo-mod",
+            &[
+                "rinaldo-vca-lfo-mod-0",
+                "rinaldo-vca-lfo-mod-1",
+                "rinaldo-vca-lfo-mod-2",
+                "rinaldo-vca-lfo-mod-3",
+            ],
+            0.0,
+        ),
+        position("bender-vco", "rinaldo-bender-vco", 0.0),
+        button("bender-vco-1", "rinaldo-bender-vco-1", 1.0),
+        button("bender-vco-2", "rinaldo-bender-vco-2", 1.0),
+        position("bender-vcf", "rinaldo-bender-vcf", 0.0),
+        button("bender-vcf-on", "rinaldo-bender-vcf-on", 1.0),
+        time_slider("rise-time", "rinaldo-rise-time", 0.0, |p| {
+            (1000.0 * rise_tau_s(p)) as f32
+        }),
+        position("lfo-mod-vco", "rinaldo-lfo-mod-vco", 0.0),
+        button("lfo-mod-vco-on", "rinaldo-lfo-mod-vco-on", 1.0),
+        position("lfo-mod-vcf", "rinaldo-lfo-mod-vcf", 0.0),
+        button("lfo-mod-vcf-on", "rinaldo-lfo-mod-vcf-on", 1.0),
+        time_slider("portamento", "rinaldo-portamento", 0.5, |p| {
+            (1000.0 * glide_octave_s(p)) as f32
+        }),
+        button("portamento-on", "rinaldo-portamento-on", 0.0),
     ],
     indicators: &[],
     uses_patterns: true,
@@ -215,7 +265,25 @@ const VCF_SLOPE: usize = 28;
 const VCF_ENV_MOD: usize = 29;
 const VCF_ENV: usize = 30;
 const VCF_KEY_FOLLOW: usize = 31;
-const PARAMS: usize = 32;
+const LFO_RATE: usize = 32;
+const LFO_DELAY: usize = 33;
+const LFO_WAVE: usize = 34;
+const VCO_LFO_MOD: usize = 35;
+const VCF_LFO_MOD: usize = 36;
+const VCA_LFO_MOD: usize = 37;
+const BENDER_VCO: usize = 38;
+/// BENDER VCO-1's and VCO-2's switches.
+const BENDER_VCO_ON: [usize; 2] = [39, 40];
+const BENDER_VCF: usize = 41;
+const BENDER_VCF_ON: usize = 42;
+const RISE_TIME: usize = 43;
+const LFO_MOD_VCO: usize = 44;
+const LFO_MOD_VCO_ON: usize = 45;
+const LFO_MOD_VCF: usize = 46;
+const LFO_MOD_VCF_ON: usize = 47;
+const PORTAMENTO: usize = 48;
+const PORTAMENTO_ON: usize = 49;
+const PARAMS: usize = 50;
 
 /// An envelope's controls from its first.
 const ATTACK: usize = 0;
@@ -257,6 +325,10 @@ impl State for RinaldoState {
 
     fn build(&self, setup: &Setup) -> Box<dyn Module> {
         Box::new(Rinaldo::new(self, setup.fs, setup.max_block))
+    }
+
+    fn bend_semitones(&self) -> f32 {
+        12.0 * self.params[BENDER_VCO]
     }
 
     fn pattern(&self, index: u8) -> Option<Pattern> {
@@ -408,6 +480,66 @@ const KF_SLOPE: f64 = 0.675 / 7.5;
 const KF_TOP: f64 = 96.0;
 const KF_LEAST_DUTY: f64 = 0.05;
 
+/// p. 1: RATE 0.05–40 Hz, exponential as the TR11/TR12 pair ("check" its scale).
+const LFO_HZ: [f64; 2] = [0.05, 40.0];
+/// IC7A's thresholds, ±13 V through R64 33k onto R58 15k; IC6A's waves ±5 V.
+const LFO_TRIANGLE_V: f64 = 13.0 * 15e3 / (33e3 + 15e3);
+const LFO_V: f64 = 5.0;
+/// IC7B's input: R56 100k onto R49 15k with D9 and D10 to ground, the 1S2473 as a 1N4148
+/// ("check").
+const R_SINE: f64 = 100e3;
+const R_SINE_GROUND: f64 = 15e3;
+const DIODE_IS: f64 = 2.52e-9;
+const DIODE_N: f64 = 1.752;
+/// RANDOM: the S/H's white noise once a period, clipped at the waves' peak ("check" its level).
+const RANDOM_SIGMA_V: f64 = LFO_V / 3.0;
+const RANDOM_SEED: u32 = 13;
+/// p. 1: DELAY TIME 0–4 s, C20's ramp to 10 V ("check"), into TR23 through R145 100k.
+const DELAY_S: [f64; 2] = [4e-3, 4.0];
+const DELAY_TOP_V: f64 = 10.0;
+const R_DELAY: f64 = 100e3;
+/// VCO LFO MOD: R125 270k onto R127 1k into IC14, its `I_abc` through VR6 (10k B at its middle);
+/// para. 22: ±1 octave at 10.
+const K_VCO_LFO: f64 = 1e3 / (270e3 + 1e3);
+const R_VCO_LFO: f64 = 5e3;
+const VCO_LFO_OCTAVES: f64 = 1.0;
+/// VCF LFO MOD: R134 330k onto R132 1k into IC15, its `I_abc` through VR7 (22k B at its middle);
+/// para. 23's depth at 10.
+const K_VCF_LFO: f64 = 1e3 / (330e3 + 1e3);
+const R_VCF_LFO: f64 = 11e3;
+const VCF_LFO_OCTAVES: f64 = 3.825;
+/// VCA LFO MOD: IC13B's `OFFSET − GAIN λ` (R117 820k from −15 V, "check" the rail, and R119
+/// 220k, against R118 120k); the LEVEL line's volts a volt of it at 0–3, IC12's R110 330 Ω over
+/// the paths TR18–TR20 leave (R111 47k + 180k; R112, R113 47k + 470k) against R109 330 Ω over
+/// R108 100k.
+const VCA_LFO_OFFSET_V: f64 = 15.0 * 120e3 / 820e3;
+const VCA_LFO_GAIN: f64 = 120e3 / 220e3;
+const VCA_LFO_SHARE: [f64; 4] = [
+    0.0,
+    (100e3 + 330.0) / 517e3,
+    (100e3 + 330.0) / 227e3,
+    (100e3 + 330.0) * (1.0 / 227e3 + 2.0 / 517e3),
+];
+/// LFO SEND through R4 330k onto R16 1k into TR2's pair; its full tail, R14 100k from +15 V
+/// ("check" TR1's base), times IC5's 100k; to VCO MOD through R96, R3 220k (R93, R15 47k), to the
+/// VCF CUTOFF line through R103 100k (R104 47k), whose scale is CUTOFF's.
+const K_SEND: f64 = 1e3 / (330e3 + 1e3);
+const SEND_V: f64 = 15.0 - 0.6 - 0.6;
+const SEND_VCO: f64 = 47e3 / 220e3;
+const SEND_VCF: f64 = 47e3 / 100e3 * CUTOFF_OCTAVES / SLIDER_V;
+/// The touch pad's C5 2.2 µF: through R35 3.3k and RISE TIME (500k A) pressed, R36 100 Ω released.
+const RISE_C: f64 = 2.2e-6;
+const RISE_R: f64 = 3.3e3;
+const RISE_POT: f64 = 500e3;
+const FALL_TAU_S: f64 = 100.0 * RISE_C;
+/// The BENDER's bus at the lever's end for an octave at VCO BEND 10 (R95, R5 56k against R93,
+/// R15 47k), onto the cutoff line through IC4 and IC11B (100k against R104 47k).
+const BEND_VCF_OCTAVES: f64 = 56e3 / 47e3 * 47e3 / 100e3 * CUTOFF_OCTAVES / SLIDER_V;
+/// Portamento: PORT VR between ±15 V ("check" its rails) through IC30 (R76 100k, R75 33k) and R74
+/// 27k onto the posistor R67 560 Ω, the pin 9 octaves of rate it spans; an octave a second at 10.
+const GLIDE_SPAN: f64 = 2.0 * 15.0 * 33e3 / 100e3 * 560.0 / (27e3 + 560.0) / (VT * LN_2);
+const GLIDE_OCTAVE_S: f64 = 1.0;
+
 fn sweep(p: f32, [low, high]: [f64; 2]) -> f64 {
     low * (high / low).powf(f64::from(p))
 }
@@ -420,10 +552,20 @@ fn fall_ms(p: f32) -> f32 {
     (1000.0 * sweep(p, FALL_S)) as f32
 }
 
+/// The touch pad's rise time constant at RISE TIME `p`.
+fn rise_tau_s(p: f32) -> f64 {
+    (RISE_R + RISE_POT * taper_a(f64::from(p))) * RISE_C
+}
+
+/// Portamento's time an octave at PORTAMENTO `p`.
+fn glide_octave_s(p: f32) -> f64 {
+    GLIDE_OCTAVE_S * exp(-LN_2 * GLIDE_SPAN * (1.0 - f64::from(p)))
+}
+
 /// Every envelope time's stretch with KEY FOLLOW on: 1 over the share of the ramp the key's CV is
 /// above.
-fn key_follow(key: u8) -> f64 {
-    let duty = 1.0 - KF_SLOPE * (KF_TOP - f64::from(key)) / 12.0;
+fn key_follow(key: f64) -> f64 {
+    let duty = 1.0 - KF_SLOPE * (KF_TOP - key) / 12.0;
     1.0 / duty.clamp(KF_LEAST_DUTY, 1.0)
 }
 
@@ -447,6 +589,20 @@ static VCA_GAIN: LazyLock<Table> = LazyLock::new(|| {
     let gain = |volts: f64| converter(volts, R_VCA) / converter(ENV_PEAK_V, R_VCA);
     Table::new(gain, 0.0, ENV_PEAK_V, 10001)
 });
+
+/// The LFO's level at C20's volts: TR23's current over the one at the ramp's top.
+static DELAY_LEVEL: LazyLock<Table> = LazyLock::new(|| {
+    let level = |volts: f64| converter(volts, R_DELAY) / converter(DELAY_TOP_V, R_DELAY);
+    Table::new(level, 0.0, DELAY_TOP_V, 10001)
+});
+
+/// The output a unit of IC28A's tanh at ENV-2's peak for the LEVEL line at `level_v`, through
+/// IC34A.
+fn vca_scale(level_v: f64) -> f64 {
+    VCA_OUT_V * per_tanh(K_VCA, TOP_V / 2.0) * tanh(K_VCA * level_v / (2.0 * VT))
+        / tanh(K_VCA * SLIDER_V / (2.0 * VT))
+        / FULL_SCALE_V
+}
 
 /// What each VCO's WAVE FORM picks.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -517,8 +673,6 @@ struct Controls {
     key_follow: [bool; 2],
     /// ENV-1's sign.
     polarity: f64,
-    /// The output a unit of IC28A's tanh at ENV-2's peak, LEVEL in it.
-    vca: f64,
 }
 
 impl Controls {
@@ -540,7 +694,6 @@ impl Controls {
                 sweep(params[first + RELEASE], FALL_S),
             ]
         };
-        let level_v = SLIDER_V * f64::from(params[VCA_LEVEL]);
         Self {
             fs,
             vco1_octaves: f64::from(params[VCO1_RANGE].round()),
@@ -577,50 +730,43 @@ impl Controls {
             sustains: [ENV_1, ENV_2].map(|first| f64::from(params[first + SUSTAIN])),
             key_follow: [ENV_1, ENV_2].map(|first| on(first + KEY_FOLLOW)),
             polarity: if on(POLARITY) { -1.0 } else { 1.0 },
-            vca: VCA_OUT_V * per_tanh(K_VCA, TOP_V / 2.0) * tanh(K_VCA * level_v / (2.0 * VT))
-                / tanh(K_VCA * SLIDER_V / (2.0 * VT))
-                / FULL_SCALE_V,
         }
     }
 
-    /// VCO-1's KCV for a MIDI key: the CPU's DAC, 1 V at Kn0, a twelfth of a volt a key.
-    fn kcv1(&self, key: u8) -> f64 {
-        (1.0 + (f64::from(key) - KEY_C0) / 12.0 + self.vco1_octaves).clamp(0.0, KCV_MAX)
+    /// VCO-1's KCV for a MIDI key, glided: the CPU's DAC, 1 V at Kn0, a twelfth of a volt a key.
+    fn kcv1(&self, key: f64) -> f64 {
+        (1.0 + (key - KEY_C0) / 12.0 + self.vco1_octaves).clamp(0.0, KCV_MAX)
     }
 
     /// VCO-2's: the key left out at LOW FREQ, which TR1 adds on its MOD line with FINE TUNE.
-    fn kcv2(&self, key: u8) -> f64 {
-        let k = if self.low {
-            0.0
-        } else {
-            (f64::from(key) - KEY_C0) / 12.0
-        };
+    fn kcv2(&self, key: f64) -> f64 {
+        let k = if self.low { 0.0 } else { (key - KEY_C0) / 12.0 };
         let low = if self.low { LOW_FREQ_OCTAVES } else { 0.0 };
         (1.0 + k + self.vco2_octaves).clamp(0.0, KCV_MAX) + self.fine_octaves + low
     }
 
-    /// The VCF's corner for a voice on `key` with ENV MOD's envelope at `env_v`; the chip holds it
-    /// below its ceiling.
-    fn corner_hz(&self, key: u8, env_v: f64) -> f64 {
-        let key_v = (f64::from(key) - KF_CENTRE) / 12.0;
+    /// The VCF's corner for a voice on the glided `key` with ENV MOD's envelope at `env_v` and the
+    /// cutoff line's `line_octaves`; the chip holds it below its ceiling.
+    fn corner_hz(&self, key: f64, env_v: f64, line_octaves: f64) -> f64 {
+        let key_v = (key - KF_CENTRE) / 12.0;
         let octaves = self.key_follow_octaves * tanh(K_KF * key_v / (2.0 * VT))
-            + self.env_octaves * tanh(K_VCF_ENV * env_v / (2.0 * VT));
+            + self.env_octaves * tanh(K_VCF_ENV * env_v / (2.0 * VT))
+            + line_octaves;
         self.cutoff_hz * exp(LN_2 * octaves)
     }
 
-    /// The pulse's high share for ENV-1 at `env1_v`.
-    fn pulse_width(&self, env1_v: f64) -> f64 {
+    /// The pulse's high share for ENV-1 at `env1_v` and the delayed LFO at `lfo_v`.
+    fn pulse_width(&self, env1_v: f64, lfo_v: f64) -> f64 {
         let source = match self.pwm_mode {
-            // shortcut: the LFO is a later step; its source is silent until then
-            0 => 0.0,
+            0 => lfo_v / LFO_V,
             1 => 1.0,
             _ => env1_v / ENV_PEAK_V,
         };
         (0.5 + self.pwm * source).clamp(0.0, 1.0)
     }
 
-    /// Both envelopes' rates for a voice on `key`.
-    fn rates(&self, key: u8) -> [Ir3r01Rates; 2] {
+    /// Both envelopes' rates for a voice on the glided `key`.
+    fn rates(&self, key: f64) -> [Ir3r01Rates; 2] {
         std::array::from_fn(|i| {
             let stretch = if self.key_follow[i] {
                 key_follow(key)
@@ -762,6 +908,9 @@ struct Voice {
     env2: Ir3r01,
     rates: [Ir3r01Rates; 2],
     key: u8,
+    /// The key the KCVs and both KEY FOLLOWs take, slewing to `key`; `None` before the first
+    /// note, which does not slide.
+    glided: Option<f64>,
     gate: bool,
     sounding: bool,
     /// Silent since it last sounded: its next sample starts the DC removal settled.
@@ -784,8 +933,9 @@ impl Voice {
             vcf: Ir3109::new(STAGE_WEIGHT, rate),
             env1: Ir3r01::default(),
             env2: Ir3r01::default(),
-            rates: c.rates(60),
+            rates: c.rates(60.0),
             key: 60,
+            glided: None,
             gate: false,
             sounding: false,
             silent: true,
@@ -796,36 +946,44 @@ impl Voice {
     /// gate was already up.
     fn start(&mut self, c: &Controls, key: u8, retrigger: bool) {
         (self.key, self.gate, self.sounding) = (key, true, true);
-        self.rates = c.rates(key);
+        self.rates = c.rates(*self.glided.get_or_insert(f64::from(key)));
         if retrigger {
             self.env1.retrigger();
             self.env2.retrigger();
         }
     }
 
-    /// IC28A's tanh one sample on, for the envelopes at `envs` (ENV-1 with its polarity, ENV-2)
-    /// and the noise bus at `noise_v`: VCO-1 bent by VCO-2's last wave, VCO-2 restarted by VCO-1's
-    /// reset with SYNC, both waves through their level OTAs, the mix's DC removed, the HPF, the
-    /// VCF, then C52A, at the block's rate; the VCF's corner at `fs`.
-    fn mixed(&mut self, table: &BlepTable, c: &Controls, envs: [f64; 2], noise_v: f64) -> f64 {
+    /// IC28A's tanh one sample on, on the glided `key`, for the envelopes at `envs` (ENV-1 with
+    /// its polarity, ENV-2) and the instrument's `s`: VCO-1 bent by VCO-2's last wave, VCO-2
+    /// restarted by VCO-1's reset with SYNC, both waves through their level OTAs, the mix's DC
+    /// removed, the HPF, the VCF, then C52A, at the block's rate; the VCF's corner at `fs`.
+    fn mixed(
+        &mut self,
+        table: &BlepTable,
+        c: &Controls,
+        key: f64,
+        envs: [f64; 2],
+        s: &Shared,
+    ) -> f64 {
         let env1_v = envs[0];
-        let width = c.pulse_width(env1_v);
+        let noise_v = s.noise_v;
+        let width = c.pulse_width(env1_v, s.lfo_v);
         if self.silent {
             self.mix_dc_v = c.settled_mix_v(width);
             self.silent = false;
         }
-        let env_octaves = c.env_mod * tanh(K_ENV_MOD * env1_v / (2.0 * VT));
+        let mod_octaves = c.env_mod * tanh(K_ENV_MOD * env1_v / (2.0 * VT)) + s.vco_lfo_octaves;
         let xmod_octaves = c.xmod * tanh(K_XMOD * self.vco2_v / (2.0 * VT));
         let increment = |kcv: f64| (HZ_1V * exp(LN_2 * (kcv - 1.0)) / c.fs).min(MOST_INCREMENT);
         let [shape1, shape2] = c.shapes;
-        let kcv1 = c.kcv1(self.key) + c.env_mod_to[0] * env_octaves + xmod_octaves;
+        let kcv1 = c.kcv1(key) + c.env_mod_to[0] * mod_octaves + s.vco_octaves[0] + xmod_octaves;
         let x1 = (self.vco1).tick(table, increment(kcv1), width, None, shape1, noise_v);
         let sync = self.vco1.cem.wrap().filter(|_| c.sync);
-        let kcv2 = c.kcv2(self.key) + c.env_mod_to[1] * env_octaves;
+        let kcv2 = c.kcv2(key) + c.env_mod_to[1] * mod_octaves + s.vco_octaves[1];
         let x2 = (self.vco2).tick(table, increment(kcv2), width, sync, shape2, noise_v);
         self.vco2_v = shape2.naive(self.vco2.cem.phase(), width, noise_v);
         let [level1, level2] = c.levels;
-        let corner_hz = c.corner_hz(self.key, envs[c.vcf_env]);
+        let corner_hz = c.corner_hz(key, envs[c.vcf_env], s.cutoff_octaves);
         let Self {
             mixer,
             mix_dc_v,
@@ -849,18 +1007,35 @@ impl Voice {
         f64::from(out)
     }
 
+    /// The glided key one portamento step on toward `key`, the envelopes' rates following it.
+    fn glide(&mut self, c: &Controls, step: f64) -> f64 {
+        let target = f64::from(self.key);
+        let glided = self.glided.get_or_insert(target);
+        let moved = (target - *glided).clamp(-step, step);
+        if moved == 0.0 {
+            return *glided;
+        }
+        *glided += moved;
+        let key = *glided;
+        if c.key_follow.contains(&true) {
+            self.rates = c.rates(key);
+        }
+        key
+    }
+
     /// The output one sample on, over its full scale; a released voice below `RELEASED_V` of
     /// ENV-2 is free and gives exactly 0.0.
-    fn tick(&mut self, table: &BlepTable, c: &Controls, noise_v: f64) -> f64 {
+    fn tick(&mut self, table: &BlepTable, c: &Controls, s: &Shared) -> f64 {
+        let key = self.glide(c, s.glide_step);
         let env1_v = c.polarity * ENV_PEAK_V * self.env1.tick(&self.rates[0], self.gate);
         let env2_v = ENV_PEAK_V * self.env2.tick(&self.rates[1], self.gate);
-        let y = self.mixed(table, c, [env1_v, env2_v], noise_v);
+        let y = self.mixed(table, c, key, [env1_v, env2_v], s);
         if (!self.gate) && (env2_v < RELEASED_V) {
             self.sounding = false;
             self.silent = true;
             return 0.0;
         }
-        c.vca * VCA_GAIN.at(env2_v).0 * y
+        s.vca * VCA_GAIN.at(env2_v).0 * y
     }
 }
 
@@ -899,6 +1074,252 @@ impl NoiseBus {
         let x = if low { PINK_GAIN * self.pink } else { white };
         self.c1_v += (x - self.c1_v) * self.c1_factor;
         BUS_GAIN * (x - self.c1_v).clamp(BUS_CLAMP_V[0], BUS_CLAMP_V[1])
+    }
+}
+
+/// What the instrument gives every voice a frame.
+#[derive(Clone, Copy, Debug, Default)]
+struct Shared {
+    noise_v: f64,
+    /// The delayed LFO, PWM's source.
+    lfo_v: f64,
+    /// VCO LFO MOD's octaves, through the VCO MOD switch with VCO MOD ENV's.
+    vco_lfo_octaves: f64,
+    /// The performance LFO MOD's and the BENDER's octaves on each VCO.
+    vco_octaves: [f64; 2],
+    /// The VCF CUTOFF line's octaves: VCF LFO MOD, the performance LFO MOD, the BENDER.
+    cutoff_octaves: f64,
+    /// The output a unit of IC28A's tanh at ENV-2's peak, at the LEVEL line.
+    vca: f64,
+    /// Portamento's semitones a sample, infinite without it.
+    glide_step: f64,
+}
+
+/// What the instrument's LFO, performance section and portamento read, from the panel.
+struct Performance {
+    lfo_increment: f64,
+    lfo_wave: usize,
+    /// C20's volts a sample.
+    delay_step: f64,
+    /// VCO and VCF LFO MOD's octaves a unit of IC14's and IC15's tanh.
+    vco_lfo: f64,
+    vcf_lfo: f64,
+    /// LEVEL's volts and VCA LFO MOD's share of IC13B.
+    level_v: f64,
+    vca_lfo_share: f64,
+    /// The BENDER's octaves at the lever's end on each VCO and on the cutoff line.
+    bend_vco: [f64; 2],
+    bend_vcf: f64,
+    /// C5's factors a sample, the touch pad pressed and released.
+    rise_factor: f64,
+    fall_factor: f64,
+    /// The performance LFO MOD's octaves a unit of TR2's tanh at the full tail.
+    send_vco: f64,
+    send_vcf: f64,
+    glide_step: f64,
+    low: bool,
+}
+
+impl Performance {
+    fn new(params: &[f32; PARAMS], fs: f64) -> Self {
+        let on = |index: usize| params[index] >= 0.5;
+        let depth = |switch: usize, slider: usize| {
+            if on(switch) {
+                f64::from(params[slider])
+            } else {
+                0.0
+            }
+        };
+        Self {
+            lfo_increment: sweep(params[LFO_RATE], LFO_HZ) / fs,
+            lfo_wave: params[LFO_WAVE].round() as usize,
+            delay_step: DELAY_TOP_V / (sweep(params[LFO_DELAY], DELAY_S) * fs),
+            vco_lfo: VCO_LFO_OCTAVES
+                * per_tanh(K_VCO_LFO, LFO_V)
+                * slider(params[VCO_LFO_MOD], R_VCO_LFO),
+            vcf_lfo: VCF_LFO_OCTAVES
+                * per_tanh(K_VCF_LFO, LFO_V)
+                * slider(params[VCF_LFO_MOD], R_VCF_LFO),
+            level_v: SLIDER_V * f64::from(params[VCA_LEVEL]),
+            vca_lfo_share: VCA_LFO_SHARE[params[VCA_LFO_MOD].round() as usize],
+            bend_vco: BENDER_VCO_ON.map(|switch| depth(switch, BENDER_VCO)),
+            bend_vcf: BEND_VCF_OCTAVES * depth(BENDER_VCF_ON, BENDER_VCF),
+            rise_factor: time::one_pole_factor(rise_tau_s(params[RISE_TIME]), fs),
+            fall_factor: time::one_pole_factor(FALL_TAU_S, fs),
+            send_vco: SEND_V * SEND_VCO * depth(LFO_MOD_VCO_ON, LFO_MOD_VCO),
+            send_vcf: SEND_V * SEND_VCF * depth(LFO_MOD_VCF_ON, LFO_MOD_VCF),
+            glide_step: if on(PORTAMENTO_ON) {
+                12.0 / (glide_octave_s(params[PORTAMENTO]) * fs)
+            } else {
+                f64::INFINITY
+            },
+            low: on(LOW_FREQ),
+        }
+    }
+
+    /// The LEVEL line's volts for the delayed LFO at `lfo_v`, IC12 taken as linear.
+    fn level_line_v(&self, lfo_v: f64) -> f64 {
+        (self.level_v - self.vca_lfo_share * (VCA_LFO_OFFSET_V - VCA_LFO_GAIN * lfo_v)).max(0.0)
+    }
+}
+
+/// The module controller's LFO from a fixed phase: IC8 charging C8 between IC7A's thresholds, the
+/// triangle rising from its bottom; its waves after IC6A.
+struct Lfo {
+    phase: f64,
+    /// IC7B's input at the last sample, Newton's start.
+    sine_v: f64,
+    /// IC6A's sine a volt of IC7B's input.
+    sine_gain: f64,
+    random: Noise,
+    held_v: f64,
+}
+
+impl Lfo {
+    const ITERATIONS: usize = 60;
+    /// Newton stops after a step under this, in volts.
+    const TOLERANCE: f64 = 1e-12;
+
+    fn new() -> Self {
+        let mut random = Noise::new(RANDOM_SEED);
+        let held_v = Self::gaussian(&mut random);
+        let mut top_v = 0.0;
+        Self::shape(LFO_TRIANGLE_V, &mut top_v);
+        Self {
+            phase: 0.0,
+            sine_v: 0.0,
+            sine_gain: LFO_V / top_v,
+            random,
+            held_v,
+        }
+    }
+
+    /// The S/H's sample, clipped at the waves' peak.
+    fn gaussian(random: &mut Noise) -> f64 {
+        // shortcut: four uniforms' sum stands for a Gaussian, as the noise bus's; it is clipped
+        // at 3 σ anyway
+        let sum: f64 = random.take(4).map(f64::from).sum();
+        (RANDOM_SIGMA_V * 0.75_f64.sqrt() * sum).clamp(-LFO_V, LFO_V)
+    }
+
+    /// IC7B's input for the triangle at `triangle_v`: R56 onto R49 with the two diodes, by Newton
+    /// from `v`.
+    fn shape(triangle_v: f64, v: &mut f64) {
+        let nvt = DIODE_N * VT;
+        for _ in 0..Self::ITERATIONS {
+            let (up, down) = (exp(*v / nvt), exp(-*v / nvt));
+            let f = (*v - triangle_v) / R_SINE + *v / R_SINE_GROUND + DIODE_IS * (up - down);
+            let slope = 1.0 / R_SINE + 1.0 / R_SINE_GROUND + DIODE_IS * (up + down) / nvt;
+            let step = f / slope;
+            *v -= step;
+            if step.abs() < Self::TOLERANCE {
+                break;
+            }
+        }
+    }
+
+    /// The wave `wave` (sine, falling sawtooth at twice the rate, square, random) one sample on.
+    fn tick(&mut self, increment: f64, wave: usize) -> f64 {
+        self.phase += increment;
+        if self.phase >= 1.0 {
+            self.phase -= 1.0;
+            self.held_v = Self::gaussian(&mut self.random);
+        }
+        let rising = self.phase < 0.5;
+        let triangle_v = if rising {
+            LFO_TRIANGLE_V * (4.0 * self.phase - 1.0)
+        } else {
+            LFO_TRIANGLE_V * (3.0 - 4.0 * self.phase)
+        };
+        match wave {
+            0 => {
+                Self::shape(triangle_v, &mut self.sine_v);
+                -self.sine_gain * self.sine_v
+            }
+            1 if rising => -LFO_V * triangle_v / LFO_TRIANGLE_V,
+            1 => LFO_V * triangle_v / LFO_TRIANGLE_V,
+            2 if rising => -LFO_V,
+            2 => LFO_V,
+            _ => self.held_v,
+        }
+    }
+}
+
+/// The instrument's sources for every voice: the noise bus, the LFO and its delay, the touch
+/// pad's tail, the BENDER and the portamento pedal.
+struct Instrument {
+    params: [f32; PARAMS],
+    fs: f64,
+    performance: Performance,
+    noise: NoiseBus,
+    lfo: Lfo,
+    /// C20's volts, `None` before the first key.
+    ramp_v: Option<f64>,
+    /// C5's charge as a share of the full tail, and the touch pad.
+    tail: f64,
+    pressed: bool,
+    /// The BENDER lever −1 … 1.
+    bend: f64,
+    /// The portamento pedal down.
+    glide_defeated: bool,
+}
+
+impl Instrument {
+    fn new(params: [f32; PARAMS], fs: f64) -> Self {
+        Self {
+            params,
+            fs,
+            performance: Performance::new(&params, fs),
+            noise: NoiseBus::new(fs),
+            lfo: Lfo::new(),
+            ramp_v: None,
+            tail: 0.0,
+            pressed: false,
+            bend: 0.0,
+            glide_defeated: false,
+        }
+    }
+
+    fn set_param(&mut self, index: usize, value: f32) {
+        self.params[index] = value;
+        self.performance = Performance::new(&self.params, self.fs);
+    }
+
+    /// A key pressed with none held: C20's ramp starts over.
+    fn restart_delay(&mut self) {
+        self.ramp_v = Some(0.0);
+    }
+
+    fn tick(&mut self) -> Shared {
+        let p = &self.performance;
+        let wave_v = self.lfo.tick(p.lfo_increment, p.lfo_wave);
+        let level = self.ramp_v.as_mut().map_or(0.0, |ramp_v| {
+            let level = DELAY_LEVEL.at(*ramp_v).0;
+            *ramp_v = (*ramp_v + p.delay_step).min(DELAY_TOP_V);
+            level
+        });
+        let lfo_v = level * wave_v;
+        let (target, factor) = if self.pressed {
+            (1.0, p.rise_factor)
+        } else {
+            (0.0, p.fall_factor)
+        };
+        self.tail += (target - self.tail) * factor;
+        let send = self.tail * tanh(K_SEND * wave_v / (2.0 * VT));
+        let ota = |k: f64| tanh(k * lfo_v / (2.0 * VT));
+        Shared {
+            noise_v: self.noise.tick(p.low),
+            lfo_v,
+            vco_lfo_octaves: p.vco_lfo * ota(K_VCO_LFO),
+            vco_octaves: p.bend_vco.map(|bend| p.send_vco * send + bend * self.bend),
+            cutoff_octaves: p.vcf_lfo * ota(K_VCF_LFO) + p.send_vcf * send + p.bend_vcf * self.bend,
+            vca: vca_scale(p.level_line_v(lfo_v)),
+            glide_step: if self.glide_defeated {
+                f64::INFINITY
+            } else {
+                p.glide_step
+            },
+        }
     }
 }
 
@@ -1021,8 +1442,8 @@ struct Group {
     voices: [Voice; GROUP_VOICES],
     /// The block's gates and parameters at their frames, in order; at most a block's frames.
     cues: Vec<(usize, Cue)>,
-    /// The noise bus for the block, a value a frame.
-    noise: Vec<f64>,
+    /// The instrument's sources for the block, a frame each.
+    shared: Vec<Shared>,
     bus: Vec<f32>,
 }
 
@@ -1035,7 +1456,7 @@ impl Group {
             params,
             controls,
             cues: Vec::with_capacity(max_block),
-            noise: vec![0.0; max_block],
+            shared: vec![Shared::default(); max_block],
             bus: vec![0.0; max_block],
         }
     }
@@ -1065,7 +1486,8 @@ impl Group {
                 self.params[index] = value;
                 self.controls = Controls::new(&self.params, self.controls.fs);
                 for voice in &mut self.voices {
-                    voice.rates = self.controls.rates(voice.key);
+                    let key = voice.glided.unwrap_or(f64::from(voice.key));
+                    voice.rates = self.controls.rates(key);
                 }
             }
         }
@@ -1073,11 +1495,10 @@ impl Group {
 
     fn run(&mut self, frames: Range<usize>) {
         for frame in frames {
-            let noise_v = self.noise[frame];
-            let (table, c) = (&self.table, &self.controls);
+            let (table, c, s) = (&self.table, &self.controls, &self.shared[frame]);
             let sum: f64 = (self.voices.iter_mut())
                 .filter(|voice| voice.sounding)
-                .map(|voice| voice.tick(table, c, noise_v))
+                .map(|voice| voice.tick(table, c, s))
                 .sum();
             self.bus[frame] = sum as f32;
         }
@@ -1108,11 +1529,9 @@ struct Rinaldo {
     patterns: Vec<NotePattern>,
     player: NotePlayer,
     assigner: Assigner,
-    /// LOW FREQ, which turns the noise pink.
-    low: bool,
-    noise: NoiseBus,
-    /// The block's noise, a value a frame.
-    noise_block: Vec<f64>,
+    instrument: Instrument,
+    /// The instrument's sources for the block, a frame each.
+    shared: Vec<Shared>,
     /// Two `Group`s, voices A–D and E–H.
     groups: Vec<Box<dyn VoiceGroup>>,
 }
@@ -1129,16 +1548,15 @@ impl Rinaldo {
             patterns: state.patterns.clone(),
             player: NotePlayer::new(),
             assigner: Assigner::new(),
-            low: state.params[LOW_FREQ] >= 0.5,
-            noise: NoiseBus::new(fs),
-            noise_block: vec![0.0; max_block],
+            instrument: Instrument::new(state.params, fs),
+            shared: vec![Shared::default(); max_block],
             groups,
         }
     }
 
-    fn fill_noise(&mut self, frames: Range<usize>) {
-        for x in &mut self.noise_block[frames] {
-            *x = self.noise.tick(self.low);
+    fn fill_shared(&mut self, frames: Range<usize>) {
+        for s in &mut self.shared[frames] {
+            *s = self.instrument.tick();
         }
     }
 
@@ -1148,10 +1566,15 @@ impl Rinaldo {
             player,
             patterns,
             assigner,
+            instrument,
             groups,
             ..
         } = self;
+        let none_held = !assigner.held.contains(&true);
         let mut cue = |voice: usize, gate: Gate| {
+            if none_held && matches!(gate, Gate::On { .. }) {
+                instrument.restart_delay();
+            }
             let group = group_mut(&mut groups[voice / GROUP_VOICES]);
             let voice = voice % GROUP_VOICES;
             group.cue(frame, Cue::Gate { voice, gate });
@@ -1174,11 +1597,22 @@ impl Rinaldo {
                 value,
                 ..
             }) => assigner.set_pedal(value >= 64, &mut cue),
+            EventKind::Midi(Midi::Control {
+                controller: 1,
+                value,
+                ..
+            }) => instrument.pressed = value >= 64,
+            EventKind::Midi(Midi::Control {
+                controller: 65,
+                value,
+                ..
+            }) => instrument.glide_defeated = value >= 64,
+            EventKind::Midi(Midi::PitchBend { value, .. }) => {
+                instrument.bend = ((f64::from(value) - 8192.0) / 8192.0).clamp(-1.0, 1.0);
+            }
             EventKind::Param { index, value } => {
                 let index = usize::from(index);
-                if index == LOW_FREQ {
-                    self.low = value >= 0.5;
-                }
+                self.instrument.set_param(index, value);
                 for group in &mut self.groups {
                     group_mut(group).cue(frame, Cue::Param { index, value });
                 }
@@ -1232,19 +1666,20 @@ impl Module for Rinaldo {
         &mut self.groups
     }
 
-    /// Hands each group the block's noise and its gates and parameters at their frames.
+    /// Hands each group the instrument's sources for the block and its gates and parameters at
+    /// their frames.
     fn begin(&mut self, block: &mut Block<'_>) {
         let frames = block.frames();
         let mut start = 0;
         for i in 0..block.events().len() {
             let event = block.events()[i];
-            self.fill_noise(start..event.frame);
+            self.fill_shared(start..event.frame);
             start = event.frame;
             self.event(event.frame, event.kind);
         }
-        self.fill_noise(start..frames);
+        self.fill_shared(start..frames);
         for group in &mut self.groups {
-            group_mut(group).noise[..frames].copy_from_slice(&self.noise_block[..frames]);
+            group_mut(group).shared[..frames].copy_from_slice(&self.shared[..frames]);
         }
     }
 
@@ -1297,14 +1732,25 @@ mod tests {
         1200.0 * (hz / reference_hz).log2()
     }
 
+    /// The instrument's sources with nothing moving, the noise bus at `noise_v`.
+    fn still(noise_v: f64) -> Shared {
+        Shared {
+            noise_v,
+            vca: vca_scale(SLIDER_V),
+            glide_step: f64::INFINITY,
+            ..Shared::default()
+        }
+    }
+
     /// A lone voice's IC28A tanh on `key` for `seconds`, ENV-1 at 0, the noise bus running.
     fn mixed(c: &Controls, key: u8, seconds: f64) -> Vec<f32> {
         let table = BlepTable::new();
         let mut voice = Voice::new(c, [0.0; 2]);
-        voice.key = key;
+        voice.start(c, key, false);
         let mut noise = NoiseBus::new(c.fs);
+        let key = f64::from(key);
         (0..(seconds * c.fs) as usize)
-            .map(|_| voice.mixed(&table, c, [0.0; 2], noise.tick(c.low)) as f32)
+            .map(|_| voice.mixed(&table, c, key, [0.0; 2], &still(noise.tick(c.low))) as f32)
             .collect()
     }
 
@@ -1344,7 +1790,7 @@ mod tests {
             for key in 36..=96 {
                 let expected =
                     440.0 * ((f64::from(key) - 69.0) / 12.0 + f64::from(range) - 1.0).exp2();
-                for kcv in [c.kcv1(key), c.kcv2(key)] {
+                for kcv in [c.kcv1(f64::from(key)), c.kcv2(f64::from(key))] {
                     let off = cents(hz(kcv), expected);
                     assert!(off.abs() < 0.01, "key {key} at range {range}: {off}");
                 }
@@ -1352,7 +1798,7 @@ mod tests {
         }
         for (fine, expected) in [(0.0, -50.0), (1.0, 50.0)] {
             let c = controls(&[(VCO2_FINE, fine)], 48000.0);
-            let off = cents(hz(c.kcv2(69)), 440.0) - expected;
+            let off = cents(hz(c.kcv2(69.0)), 440.0) - expected;
             assert!(off.abs() < 0.1, "FINE TUNE {fine}: {off}");
         }
     }
@@ -1361,16 +1807,16 @@ mod tests {
     fn low_freq_gives_3_93_and_31_5_hz_whatever_the_key_and_the_dac_clamps_the_kcv() {
         for (semitones, expected) in [(0.0, 3.935), (36.0, 31.48)] {
             let c = controls(&[(LOW_FREQ, 1.0), (VCO2_RANGE, semitones)], 48000.0);
-            for key in [36, 96] {
+            for key in [36.0, 96.0] {
                 let low = hz(c.kcv2(key));
                 assert!((low / expected - 1.0).abs() < 1e-3, "{semitones}: {low}");
             }
         }
         let c = controls(&[(VCO1_RANGE, 3.0)], 48000.0);
-        assert_eq!(c.kcv1(127), KCV_MAX);
-        assert!((hz(c.kcv1(127)) / 16_744.0 - 1.0).abs() < 1e-4);
+        assert_eq!(c.kcv1(127.0), KCV_MAX);
+        assert!((hz(c.kcv1(127.0)) / 16_744.0 - 1.0).abs() < 1e-4);
         let c = controls(&[(VCO1_RANGE, 0.0)], 48000.0);
-        assert_eq!(c.kcv1(0), 0.0, "the bottom");
+        assert_eq!(c.kcv1(0.0), 0.0, "the bottom");
     }
 
     #[test]
@@ -1405,7 +1851,7 @@ mod tests {
                     &[(VCO2_RANGE, 12.0 * range), (VCO2_WAVE, 0.0), VCO2_ALONE],
                     fs,
                 ));
-                let fundamental = hz(waves[0].kcv1(key));
+                let fundamental = hz(waves[0].kcv1(f64::from(key)));
                 let len = (40.0 * fs / fundamental).log2().ceil().exp2().max(65536.0);
                 for (wave, c) in waves.iter().enumerate() {
                     let y = mixed(c, key, 0.11 + len / fs);
@@ -1436,7 +1882,7 @@ mod tests {
         let fs = 48000.0;
         for (p, expected) in [(0.0, 0.5), (0.5, 0.705_67), (1.0, 0.992_15)] {
             let c = controls(&[(PWM, p)], fs);
-            let width = c.pulse_width(0.0);
+            let width = c.pulse_width(0.0, 0.0);
             assert!((width - expected).abs() < 1e-3, "{p}: {width}");
             let table = BlepTable::new();
             let mut core = Core::new(0.0, Wave::Pulse(0.5));
@@ -1448,10 +1894,16 @@ mod tests {
             assert!((high - expected).abs() < 1e-3, "{p}: measured {high}");
         }
         let c = controls(&[(PWM, 1.0), (PWM_MODE, 2.0)], fs);
-        assert_eq!(c.pulse_width(0.0), 0.5, "ENV-1 at 0");
+        assert_eq!(c.pulse_width(0.0, LFO_V), 0.5, "ENV-1 at 0");
         assert!(
-            (c.pulse_width(-ENV_PEAK_V) - 0.007_85).abs() < 1e-4,
+            (c.pulse_width(-ENV_PEAK_V, 0.0) - 0.007_85).abs() < 1e-4,
             "ENV-1 inverted"
+        );
+        let c = controls(&[(PWM, 1.0), (PWM_MODE, 0.0)], fs);
+        assert_eq!(c.pulse_width(0.0, 0.0), 0.5, "the LFO at 0");
+        assert!(
+            (c.pulse_width(ENV_PEAK_V, -LFO_V) - 0.007_85).abs() < 1e-4,
+            "the LFO at its bottom"
         );
     }
 
@@ -1479,11 +1931,11 @@ mod tests {
         );
         let table = BlepTable::new();
         let mut voice = Voice::new(&c, [0.0; 2]);
-        voice.key = 57;
+        voice.start(&c, 57, false);
         let samples = 20 * fs as usize;
         let wraps = (0..samples)
             .filter(|_| {
-                voice.mixed(&table, &c, [0.0; 2], 0.0);
+                voice.mixed(&table, &c, 57.0, [0.0; 2], &still(0.0));
                 voice.vco1.cem.wrap().is_some()
             })
             .count();
@@ -1569,7 +2021,7 @@ mod tests {
         }
         for fs in RATES {
             let c = controls(&[(ENV_1 + ATTACK, 0.5), (ENV_1 + SUSTAIN, 0.4)], fs);
-            let rates = c.rates(60)[0];
+            let rates = c.rates(60.0)[0];
             let peak = f64::from(attack_samples(&rates)) / fs;
             assert!((peak / 0.084_853 - 1.0).abs() < 0.01, "{fs} Hz: {peak}");
             let mut envelope = Ir3r01::default();
@@ -1591,17 +2043,22 @@ mod tests {
 
     #[test]
     fn key_follow_stretches_every_time_by_1_818_at_c0_1_370_at_c2_and_1_at_c5() {
-        for (key, expected) in [(36, 1.818_18), (60, 1.369_86), (96, 1.0), (108, 1.0)] {
+        for (key, expected) in [
+            (36.0, 1.818_18),
+            (60.0, 1.369_86),
+            (96.0, 1.0),
+            (108.0, 1.0),
+        ] {
             assert!((key_follow(key) - expected).abs() < 1e-4, "{key}");
         }
         let fs = 48000.0;
         let c = controls(&[(ENV_2 + ATTACK, 0.5), (ENV_2 + KEY_FOLLOW, 1.0)], fs);
-        let ratio =
-            f64::from(attack_samples(&c.rates(36)[1])) / f64::from(attack_samples(&c.rates(96)[1]));
+        let ratio = f64::from(attack_samples(&c.rates(36.0)[1]))
+            / f64::from(attack_samples(&c.rates(96.0)[1]));
         assert!((ratio / 1.818_18 - 1.0).abs() < 0.01, "{ratio}");
         assert_eq!(
-            attack_samples(&c.rates(36)[0]),
-            attack_samples(&c.rates(96)[0]),
+            attack_samples(&c.rates(36.0)[0]),
+            attack_samples(&c.rates(96.0)[0]),
             "ENV-1's off"
         );
     }
@@ -1613,9 +2070,9 @@ mod tests {
             assert!((db - expected).abs() < 0.1, "SUSTAIN {sustain}: {db}");
         }
         assert_eq!(VCA_GAIN.at(ENV_PEAK_V).0, 1.0);
-        let full = controls(&[], 48000.0).vca;
+        let full = vca_scale(SLIDER_V);
         for (level, expected) in [(0.25, -11.512), (0.5, -5.601)] {
-            let db = 20.0 * (controls(&[(VCA_LEVEL, level)], 48000.0).vca / full).log10();
+            let db = 20.0 * (vca_scale(SLIDER_V * level) / full).log10();
             assert!((db - expected).abs() < 0.1, "LEVEL {level}: {db}");
         }
     }
@@ -1627,7 +2084,7 @@ mod tests {
         for fs in RATES {
             let c = controls(&[(VCO1_WAVE, 3.0)], fs);
             let y = mixed(&c, 60, 0.55);
-            let level = rms(&y[(0.3 * fs) as usize..]) * c.vca * FULL_SCALE_V;
+            let level = rms(&y[(0.3 * fs) as usize..]) * vca_scale(SLIDER_V) * FULL_SCALE_V;
             assert!((level / 1.428 - 1.0).abs() < 0.01, "{fs} Hz: {level}");
         }
     }
@@ -1786,27 +2243,31 @@ mod tests {
 
     #[test]
     fn the_adjustments_and_full_res_oscillate_at_their_pitches_and_levels() {
-        let corner = |params: &[(usize, f32)], key: u8, env_v: f64| {
-            controls(params, 48000.0).corner_hz(key, env_v)
+        let corner = |params: &[(usize, f32)], key: f64, env_v: f64| {
+            controls(params, 48000.0).corner_hz(key, env_v, 0.0)
         };
         let para_15 = (0.4 + (500.0_f64 / 442.0).log2() / CUTOFF_OCTAVES) as f32;
         // the corner, the self-oscillation and its Vpp at 24 dB and 12 dB
         let cases = [
-            (corner(&[(VCF_CUTOFF, 0.0)], 60, 0.0), 36.8, None),
-            (corner(&[(VCF_CUTOFF, 1.0)], 60, 0.0), 18.5e3, None),
-            (corner(&[(VCF_CUTOFF, 0.4)], 60, 0.0), 442.1, None),
+            (corner(&[(VCF_CUTOFF, 0.0)], 60.0, 0.0), 36.8, None),
+            (corner(&[(VCF_CUTOFF, 1.0)], 60.0, 0.0), 18.5e3, None),
+            (corner(&[(VCF_CUTOFF, 0.4)], 60.0, 0.0), 442.1, None),
             (
-                corner(&[(VCF_CUTOFF, 0.2), (VCF_KEY_FOLLOW, 0.75)], 60, 0.0),
+                corner(&[(VCF_CUTOFF, 0.2), (VCF_KEY_FOLLOW, 0.75)], 60.0, 0.0),
                 127.6,
                 None,
             ),
             (
-                corner(&[(VCF_CUTOFF, 0.2), (VCF_KEY_FOLLOW, 0.75)], 84, 0.0),
+                corner(&[(VCF_CUTOFF, 0.2), (VCF_KEY_FOLLOW, 0.75)], 84.0, 0.0),
                 510.2,
                 None,
             ),
             (
-                corner(&[(VCF_CUTOFF, para_15), (VCF_ENV_MOD, 1.0)], 60, ENV_PEAK_V),
+                corner(
+                    &[(VCF_CUTOFF, para_15), (VCF_ENV_MOD, 1.0)],
+                    60.0,
+                    ENV_PEAK_V,
+                ),
                 32.4e3,
                 None,
             ),
@@ -1840,9 +2301,9 @@ mod tests {
     #[test]
     fn key_follow_at_7_5_moves_two_octaves_c2_to_c4_and_env_mod_six_octaves_for_10_v() {
         let c = controls(&[(VCF_KEY_FOLLOW, 0.75), (VCF_ENV_MOD, 1.0)], 48000.0);
-        let key_cents = 1200.0 * (c.corner_hz(84, 0.0) / c.corner_hz(60, 0.0)).log2();
+        let key_cents = 1200.0 * (c.corner_hz(84.0, 0.0, 0.0) / c.corner_hz(60.0, 0.0, 0.0)).log2();
         assert!((key_cents - 2400.0).abs() < 1.0, "{key_cents}");
-        let env = (c.corner_hz(60, ENV_PEAK_V) / c.corner_hz(60, 0.0)).log2();
+        let env = (c.corner_hz(60.0, ENV_PEAK_V, 0.0) / c.corner_hz(60.0, 0.0, 0.0)).log2();
         assert!((env / 6.0 - 1.0).abs() < 0.01, "{env}");
         let env2 = controls(&[(VCF_ENV_MOD, 1.0), (VCF_ENV, 1.0)], 48000.0);
         assert_eq!([c.vcf_env, env2.vcf_env], [0, 1], "the selector");
@@ -1902,10 +2363,336 @@ mod tests {
                 &[(VCO1_RANGE, 3.0), (VCF_CUTOFF, cutoff), (VCF_RES, 0.8)],
                 fs,
             );
-            let fundamental = hz(c.kcv1(96));
+            let fundamental = hz(c.kcv1(96.0));
             let y = mixed(&c, 96, 0.11 + 65536.0 / fs);
             let alias = alias_db(steady(&y, fs), fundamental, fs);
             assert!(alias <= -80.0, "{fs} Hz: {alias}");
+        }
+    }
+
+    /// The samples where the LFO's `wave` jumps up by more than its peak.
+    fn jumps(wave: usize, increment: f64, len: usize) -> Vec<usize> {
+        let mut lfo = Lfo::new();
+        let mut last = lfo.tick(increment, wave);
+        (1..len)
+            .filter(|_| {
+                let x = lfo.tick(increment, wave);
+                let up = x - last > LFO_V;
+                last = x;
+                up
+            })
+            .collect()
+    }
+
+    #[test]
+    fn the_lfo_runs_at_0_05_1_414_and_40_hz_and_its_sawtooth_at_twice() {
+        for fs in RATES {
+            for (p, expected) in [
+                (0.0, 0.05_f64),
+                (0.5, std::f64::consts::SQRT_2),
+                (1.0, 40.0),
+            ] {
+                let increment = sweep(p, LFO_HZ) / fs;
+                let len = (fs * (2.2 / expected).max(4.0)) as usize;
+                for (wave, times) in [(2, 1.0), (1, 2.0)] {
+                    let jumps = jumps(wave, increment, len);
+                    let span = (jumps[jumps.len() - 1] - jumps[0]) as f64;
+                    let hz = (jumps.len() - 1) as f64 * fs / span;
+                    assert!(
+                        (hz / (times * expected) - 1.0).abs() < 1e-3,
+                        "{fs} Hz, RATE {p}, wave {wave}: {hz}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_lfo_sine_peaks_at_5_v_with_its_third_harmonic_at_minus_33_8_db_and_no_even_ones() {
+        for fs in RATES {
+            let n = fs as usize;
+            let mut lfo = Lfo::new();
+            let sine: Vec<f64> = (0..n).map(|_| lfo.tick(40.0 / fs, 0)).collect();
+            let peak = sine.iter().fold(0.0_f64, |a, &b| a.max(b.abs()));
+            assert!((peak - LFO_V).abs() < 0.01, "{fs} Hz: {peak}");
+            let mut input: Vec<f64> = (sine.iter().enumerate())
+                .map(|(i, x)| x * (0.5 - 0.5 * (TAU * i as f64 / n as f64).cos()))
+                .collect();
+            let fft = realfft::RealFftPlanner::<f64>::new().plan_fft_forward(n);
+            let mut spectrum = fft.make_output_vec();
+            fft.process(&mut input, &mut spectrum).unwrap();
+            let harmonic = |m: usize| {
+                (spectrum[40 * m - 2..=40 * m + 2].iter()).fold(0.0_f64, |a, b| a.max(b.norm()))
+            };
+            let db = |m: usize| 20.0 * (harmonic(m) / harmonic(1)).log10();
+            assert!((db(3) + 33.76).abs() < 1.0, "{fs} Hz: {}", db(3));
+            for m in [2, 4, 6] {
+                assert!(db(m) < -100.0, "{fs} Hz, harmonic {m}: {}", db(m));
+            }
+        }
+    }
+
+    #[test]
+    fn the_delay_is_full_in_4_s_at_10_and_only_a_key_with_none_held_restarts_it() {
+        for fs in RATES {
+            let state = state(&[(LFO_WAVE, 2.0), (LFO_DELAY, 1.0)]);
+            let mut rinaldo = Rinaldo::new(&state, fs, BLOCK);
+            // the square's level
+            let level = |rinaldo: &mut Rinaldo| rinaldo.instrument.tick().lfo_v.abs() / LFO_V;
+            assert!(
+                (0..fs as usize).all(|_| level(&mut rinaldo) == 0.0),
+                "{fs} Hz: no LFO before the first key"
+            );
+            rinaldo.event(0, note(60, 100));
+            let levels: Vec<f64> = (0..(4.1 * fs) as usize)
+                .map(|_| level(&mut rinaldo))
+                .collect();
+            for (share, expected) in [(0.01, 0.281_565), (0.5, 2.138_889), (1.0 - 1e-9, 4.0)] {
+                let at = levels.iter().position(|&x| x >= share).unwrap() as f64 / fs;
+                assert!(
+                    (at / expected - 1.0).abs() < 0.01,
+                    "{fs} Hz, {share}: {at} s"
+                );
+            }
+            rinaldo.event(0, note(62, 100));
+            assert!(
+                level(&mut rinaldo) > 0.999,
+                "{fs} Hz: a key with another held"
+            );
+            rinaldo.event(0, note_off(60));
+            rinaldo.event(0, note_off(62));
+            assert!(level(&mut rinaldo) > 0.999, "{fs} Hz: a release leaves it");
+            rinaldo.event(0, note(64, 100));
+            assert_eq!(level(&mut rinaldo), 0.0, "{fs} Hz: a key with none held");
+        }
+    }
+
+    #[test]
+    fn the_lfo_depths_the_level_line_and_the_bender_reach_their_points() {
+        let performance =
+            |params: &[(usize, f32)]| Performance::new(&state(params).params, 48000.0);
+        let at_peak = |depth: f64, k: f64| depth * tanh(k * LFO_V / (2.0 * VT));
+        for (p, expected) in [(0.25, 0.122_713), (0.5, 0.412_001), (1.0, 1.0)] {
+            let octaves = at_peak(performance(&[(VCO_LFO_MOD, p)]).vco_lfo, K_VCO_LFO);
+            assert!(
+                (octaves / expected - 1.0).abs() < 1e-3,
+                "VCO LFO MOD {p}: {octaves}"
+            );
+        }
+        for (p, expected) in [(0.5, 1.586_512), (1.0, 3.825)] {
+            let octaves = at_peak(performance(&[(VCF_LFO_MOD, p)]).vcf_lfo, K_VCF_LFO);
+            assert!(
+                (octaves / expected - 1.0).abs() < 1e-3,
+                "VCF LFO MOD {p}: {octaves}"
+            );
+        }
+        let full = performance(&[(LFO_MOD_VCO, 1.0), (LFO_MOD_VCF, 1.0)]);
+        let vco = at_peak(full.send_vco, K_SEND);
+        let vcf = at_peak(full.send_vcf, K_SEND);
+        assert!(
+            (vco / 0.837_698 - 1.0).abs() < 1e-3,
+            "the pad's VCO depth {vco}"
+        );
+        assert!(
+            (vcf / 3.304_674 - 1.0).abs() < 1e-3,
+            "the pad's VCF depth {vcf}"
+        );
+        let off = performance(&[
+            (LFO_MOD_VCO, 1.0),
+            (LFO_MOD_VCO_ON, 0.0),
+            (LFO_MOD_VCF, 1.0),
+            (LFO_MOD_VCF_ON, 0.0),
+        ]);
+        assert_eq!([off.send_vco, off.send_vcf], [0.0; 2], "switched off");
+        // VCA LFO MOD 1, 2, 3 at LEVEL 10, the LFO at -5, 0, +5 V: the line over 5 V, the VCA's dB
+        for (position, line, db) in [
+            (1.0, [0.808_950, 0.914_802, 1.020_654], [-1.7, -0.7, 0.2]),
+            (2.0, [0.564_878, 0.805_959, 1.047_040], [-4.6, -1.7, 0.3]),
+            (3.0, [0.182_778, 0.635_563, 1.088_348], [-14.2, -3.6, 0.6]),
+        ] {
+            let p = performance(&[(VCA_LFO_MOD, position)]);
+            for ((lfo_v, line), db) in [-LFO_V, 0.0, LFO_V].into_iter().zip(line).zip(db) {
+                let line_v = p.level_line_v(lfo_v);
+                assert!(
+                    (line_v / SLIDER_V - line).abs() < 1e-3,
+                    "{position}, {lfo_v}"
+                );
+                let gain = 20.0 * (vca_scale(line_v) / vca_scale(SLIDER_V)).log10();
+                assert!((gain - db).abs() < 0.06, "{position}, {lfo_v}: {gain} dB");
+            }
+        }
+        assert_eq!(
+            performance(&[]).level_line_v(LFO_V),
+            SLIDER_V,
+            "VCA LFO MOD 0"
+        );
+        let bender = performance(&[(BENDER_VCO, 1.0), (BENDER_VCF, 1.0)]);
+        assert_eq!(bender.bend_vco, [1.0; 2], "an octave at VCO BEND 10");
+        assert!(
+            (bender.bend_vcf / 1.004_168 - 1.0).abs() < 1e-3,
+            "{}",
+            bender.bend_vcf
+        );
+        let one = performance(&[(BENDER_VCO, 0.5), (BENDER_VCO_ON[0], 0.0)]);
+        assert_eq!(one.bend_vco, [0.0, 0.5], "VCO-2 alone at 5");
+    }
+
+    #[test]
+    fn rise_time_charges_the_pad_at_7_3_172_and_1107_ms_and_its_release_ends_within_2_ms() {
+        for fs in RATES {
+            for (p, tau_ms) in [(0.0, 7.26), (0.5, 172.26), (1.0, 1107.26)] {
+                let mut instrument = Instrument::new(state(&[(RISE_TIME, p)]).params, fs);
+                instrument.pressed = true;
+                let samples = (1..u32::MAX)
+                    .find(|_| {
+                        instrument.tick();
+                        instrument.tail >= 1.0 - (-1.0_f64).exp()
+                    })
+                    .unwrap();
+                let ms = 1000.0 * f64::from(samples) / fs;
+                assert!((ms / tau_ms - 1.0).abs() < 0.01, "{fs} Hz, {p}: {ms} ms");
+                for _ in 0..(4.0 * fs * tau_ms / 1000.0) as usize {
+                    instrument.tick();
+                }
+                let full = instrument.tail;
+                instrument.pressed = false;
+                for _ in 0..(0.002 * fs) as usize {
+                    instrument.tick();
+                }
+                assert!(instrument.tail < 0.01 * full, "{fs} Hz, {p}: released");
+            }
+        }
+    }
+
+    #[test]
+    fn the_bender_at_vco_bend_10_bends_an_octave_on_the_vcos_switched_to_it() {
+        let low = [(
+            0,
+            EventKind::Midi(Midi::PitchBend {
+                channel: 0,
+                value: 0,
+            }),
+        )];
+        for fs in RATES {
+            let cases: [(&[(usize, f32)], f64); 3] = [
+                (&[(BENDER_VCO, 1.0)], 220.0),
+                (
+                    &[(BENDER_VCO, 1.0), (BENDER_VCO_ON[1], 0.0), VCO2_ALONE],
+                    440.0,
+                ),
+                (&[(BENDER_VCO, 0.5), VCO2_ALONE], 440.0 * 0.5_f64.sqrt()),
+            ];
+            for (params, expected) in cases {
+                let mut rinaldo = Rinaldo::new(&state(params), fs, BLOCK);
+                let events = [low[0], (0, note(69, 100))];
+                let y = process(&mut rinaldo, (4.2 * fs) as usize, BLOCK, &events);
+                let off = cents(saw_hz(steady(&y, fs), fs), expected);
+                assert!(off.abs() < 0.1, "{fs} Hz, {params:?}: {off}");
+            }
+        }
+    }
+
+    #[test]
+    fn portamento_slews_an_octave_in_0_42_20_4_and_1000_ms_from_each_voices_last_key() {
+        let glide = |p: f32, fs: f64| {
+            let params = state(&[(PORTAMENTO, p), (PORTAMENTO_ON, 1.0)]).params;
+            Performance::new(&params, fs).glide_step
+        };
+        for fs in RATES {
+            for (p, expected) in [(0.0, 0.417_235e-3), (0.5, 20.426_33e-3), (1.0, 1.0)] {
+                let octave_s = 12.0 / (glide(p, fs) * fs);
+                assert!(
+                    (octave_s / expected - 1.0).abs() < 0.01,
+                    "{fs} Hz, {p}: {octave_s}"
+                );
+            }
+            let step = glide(0.5, fs);
+            let c = controls(&[], fs);
+            let mut voice = Voice::new(&c, [0.0; 2]);
+            voice.start(&c, 48, false);
+            assert_eq!(
+                voice.glide(&c, step),
+                48.0,
+                "a voice's first note does not slide"
+            );
+            voice.start(&c, 60, false);
+            let octave = (1..usize::MAX)
+                .find(|_| voice.glide(&c, step) >= 60.0)
+                .unwrap();
+            voice.start(&c, 84, false);
+            let k = octave / 2;
+            let glided: Vec<f64> = (0..k).map(|_| voice.glide(&c, step)).collect();
+            assert!(
+                (glided[k - 1] - (60.0 + k as f64 * step)).abs() < 1e-9,
+                "a constant rate"
+            );
+            let two = k
+                + (1..usize::MAX)
+                    .find(|_| voice.glide(&c, step) >= 84.0)
+                    .unwrap();
+            let ratio = two as f64 / octave as f64;
+            assert!(
+                (ratio / 2.0 - 1.0).abs() < 0.01,
+                "{fs} Hz: two octaves {ratio}"
+            );
+        }
+        let fs = 48000.0;
+        let mut instrument =
+            Instrument::new(state(&[(PORTAMENTO, 1.0), (PORTAMENTO_ON, 1.0)]).params, fs);
+        assert!(instrument.tick().glide_step.is_finite());
+        instrument.glide_defeated = true;
+        assert_eq!(
+            instrument.tick().glide_step,
+            f64::INFINITY,
+            "the pedal down: no slide"
+        );
+        let off = Instrument::new(state(&[(PORTAMENTO, 1.0)]).params, fs).tick();
+        assert_eq!(off.glide_step, f64::INFINITY, "the switch off");
+    }
+
+    #[test]
+    fn both_key_follows_take_the_glided_key() {
+        let fs = 48000.0;
+        let c = controls(&[(ENV_1 + KEY_FOLLOW, 1.0), (ENV_2 + KEY_FOLLOW, 1.0)], fs);
+        let mut voice = Voice::new(&c, [0.0; 2]);
+        voice.start(&c, 36, false);
+        voice.start(&c, 96, false);
+        assert_eq!(
+            voice.rates,
+            c.rates(36.0),
+            "the start's key is where it glides from"
+        );
+        let step = 12.0 / (0.1 * fs);
+        let key = (0..1000).map(|_| voice.glide(&c, step)).last().unwrap();
+        assert!((key - (36.0 + 1000.0 * step)).abs() < 1e-9, "{key}");
+        assert_eq!(voice.rates, c.rates(key));
+        assert_ne!(voice.rates, c.rates(96.0));
+    }
+
+    /// Para. 23: VCO-1's square on C4, CUTOFF 10, RES 0, the LFO's square at VCF LFO MOD 10 trims
+    /// the low half's peak-to-peak at TP-6 to half the high half's. The model's 0.5 is through
+    /// linear-phase resampling, 0.400 in RMS; `Oversampler`'s phase near 20 kHz raises the open
+    /// half's peaks, so the test takes the RMS, as para. 18's.
+    #[test]
+    fn para_23s_vcf_lfo_mod_at_10_gives_the_low_half_0_400_of_the_high_halfs_rms() {
+        for fs in RATES {
+            let c = controls(&[(VCO1_WAVE, 3.0)], fs);
+            let depth = Performance::new(&state(&[(VCF_LFO_MOD, 1.0)]).params, fs).vcf_lfo;
+            let level = |lfo_v: f64| {
+                let s = Shared {
+                    cutoff_octaves: depth * tanh(K_VCF_LFO * lfo_v / (2.0 * VT)),
+                    ..still(0.0)
+                };
+                let table = BlepTable::new();
+                let mut voice = Voice::new(&c, [0.0; 2]);
+                voice.start(&c, 84, false);
+                let y: Vec<f32> = (0..(0.3 * fs) as usize)
+                    .map(|_| voice.mixed(&table, &c, 84.0, [0.0; 2], &s) as f32)
+                    .collect();
+                rms(&y[(0.15 * fs) as usize..])
+            };
+            let ratio = level(-LFO_V) / level(LFO_V);
+            assert!((ratio / 0.400_2 - 1.0).abs() < 0.01, "{fs} Hz: {ratio}");
         }
     }
 
@@ -2016,7 +2803,7 @@ mod tests {
         for fs in RATES {
             let top = controls(&[(VCF_CUTOFF, 1.0), (VCF_ENV_MOD, 1.0)], fs);
             assert!(
-                top.corner_hz(60, ENV_PEAK_V) > 0.3 * 4.0 * fs,
+                top.corner_hz(60.0, ENV_PEAK_V, 0.0) > 0.3 * 4.0 * fs,
                 "the corner at its ceiling"
             );
             let mut rinaldo = Rinaldo::new(&state(&[]), fs, 64);
@@ -2032,6 +2819,21 @@ mod tests {
                     let value = desc.min + end * (desc.max - desc.min);
                     events.push((block * 64, EventKind::Param { index, value }));
                 }
+            }
+            for block in (0..400).step_by(3) {
+                let up = block % 2 == 0;
+                let value = u8::from(up) * 127;
+                events.extend([
+                    (block * 64, midi(1, value)),
+                    (block * 64, midi(65, value)),
+                    (
+                        block * 64,
+                        EventKind::Midi(Midi::PitchBend {
+                            channel: 0,
+                            value: if up { 16383 } else { 0 },
+                        }),
+                    ),
+                ]);
             }
             events.push((300 * 64, note_off(127)));
             let y = process(&mut rinaldo, 400 * 64, 64, &events);
@@ -2082,6 +2884,14 @@ mod tests {
             master.extend(out.concat());
         }
         master
+    }
+
+    fn midi(controller: u8, value: u8) -> EventKind {
+        EventKind::Midi(Midi::Control {
+            channel: 0,
+            controller,
+            value,
+        })
     }
 
     fn note_midi(key: u8, velocity: u8) -> Midi {
