@@ -91,6 +91,16 @@ const fn frequency(
     }
 }
 
+/// Voice `voice`'s pan trim, −1 left to 1 right, from the factory's.
+const fn pan(id: &'static str, name: &'static str, voice: usize) -> ParamDesc {
+    ParamDesc {
+        min: -1.0,
+        unit: Some(Unit::Pan),
+        shown: Some(|p| 100.0 * p),
+        ..position(id, name, PAN0[voice] as f32)
+    }
+}
+
 const WAVES: &[&str] = &["clorinda-wave-saw", "clorinda-wave-pulse"];
 const LFO_WAVES: &[&str] = &[
     "clorinda-lfo-sine",
@@ -195,6 +205,19 @@ pub(crate) static CLORINDA: ModuleType = ModuleType {
         ),
         button("portamento-offset", "clorinda-portamento-offset", 1.0),
         button("unison", "clorinda-unison", 0.0),
+        ParamDesc {
+            unit: Some(Unit::Cents),
+            shown: Some(|p| (1200.0 * master_tune_octaves(f64::from(p))) as f32),
+            ..position("master-tune", "clorinda-master-tune", 0.5)
+        },
+        pan("pan-1", "clorinda-pan-1", 0),
+        pan("pan-2", "clorinda-pan-2", 1),
+        pan("pan-3", "clorinda-pan-3", 2),
+        pan("pan-4", "clorinda-pan-4", 3),
+        pan("pan-5", "clorinda-pan-5", 4),
+        pan("pan-6", "clorinda-pan-6", 5),
+        pan("pan-7", "clorinda-pan-7", 6),
+        pan("pan-8", "clorinda-pan-8", 7),
     ],
     indicators: &[],
     uses_patterns: true,
@@ -247,7 +270,10 @@ const PORTAMENTO: usize = 44;
 const QUANTIZED: usize = 45;
 const OFFSET: usize = 46;
 const UNISON: usize = 47;
-const PARAMS: usize = 48;
+const MASTER_TUNE: usize = 48;
+/// Voice 1's pan trim, the others' after it.
+const PAN: usize = 49;
+const PARAMS: usize = 57;
 
 /// An envelope's controls from its first.
 const ATTACK: usize = 0;
@@ -298,6 +324,20 @@ impl State for ClorindaState {
         Some(Pattern::Clorinda(NotePattern::default()))
     }
 
+    fn module_controls(&self) -> &'static [&'static str] {
+        &[
+            "master-tune",
+            "pan-1",
+            "pan-2",
+            "pan-3",
+            "pan-4",
+            "pan-5",
+            "pan-6",
+            "pan-7",
+            "pan-8",
+        ]
+    }
+
     fn set_pattern(&mut self, index: u8, pattern: Pattern) -> Box<dyn Any + Send> {
         let Pattern::Clorinda(pattern) = pattern else {
             unreachable!("ModuleState::set_pattern checks the type")
@@ -330,6 +370,21 @@ const PHASE0: [[f64; 2]; VOICES] = [
     [0.317_077_560_258_067_55, 0.542_556_228_317_219_1],
     [0.601_223_376_006_596_8, 0.913_027_189_972_372_4],
     [0.408_457_361_488_140_27, 0.550_915_964_896_735_6],
+];
+/// An FTA (FTB) code: a 12-bit DAC step (KEYCV's C5 is code 3840 at 5 V) through R15 (R34) 750k
+/// into pin 15's 100k, 0.208 cent.
+const FT_OCTAVES: f64 = 5.0 / 3840.0 * 100e3 / 750e3;
+/// Where Auto-Tune's rounding to the nearest FT code leaves each voice's OSC 1 / OSC 2: point `i`
+/// of the sixteen `(i + 0.5) / 16` of a code, in a fixed shuffled order.
+const FT_POINT: [[u8; 2]; VOICES] = [
+    [4, 10],
+    [7, 2],
+    [13, 6],
+    [0, 11],
+    [5, 9],
+    [8, 14],
+    [3, 1],
+    [15, 12],
 ];
 /// The cores' increment at most, past any pitch the keys reach.
 const MOST_INCREMENT: f64 = 0.5;
@@ -442,6 +497,12 @@ const FULL_SCALE_V: f64 = 10.0;
 /// The pan trims as they leave the factory: voices 1–4 left, 5–8 right.
 const PAN0: [f64; VOICES] = [-1.0, -1.0, -1.0, -1.0, 1.0, 1.0, 1.0, 1.0];
 
+/// MASTER TUNE on the pot board: a 50k LIN pot between 220k to +15 V and 220k to −15 V; its wiper
+/// through two antiparallel 1N4148s onto MTUNE, which drives four 100k inputs of virtual grounds.
+const MT_ARM: f64 = 220e3;
+const MT_POT: f64 = 50e3;
+const MT_LOAD: f64 = 100e3 / 4.0;
+
 /// The LFO: U157A integrates U150's `±V / 300k` on C40 between U157B's turning points, its 13.5 V
 /// swing through R47 10k against R48 47k; ULFOSQ is U157B through D8 and R69 10k onto R70 4.7k
 /// while the triangle falls.
@@ -541,6 +602,29 @@ fn res_currents(p: f64) -> [f64; 2] {
     ]
 }
 
+/// Voice `voice`'s oscillator `osc` off 1 V an octave, in octaves, as Auto-Tune leaves it.
+fn ft_residual(voice: usize, osc: usize) -> f64 {
+    FT_OCTAVES * ((f64::from(FT_POINT[voice][osc]) + 0.5) / 16.0 - 0.5)
+}
+
+/// MTUNE's octaves at MASTER TUNE `p`: the wiper's Thevenin source through the diodes, whose
+/// voltage `u` solves `r · 2 I_s sinh(u / n V_T) + u = |v|` by Newton from `|v|` down (the
+/// residual is convex and rising), into the four loads.
+fn master_tune_octaves(p: f64) -> f64 {
+    const ITERATIONS: usize = 100;
+    let (a, b) = (MT_ARM + MT_POT * p, MT_ARM + MT_POT * (1.0 - p));
+    let v = 15.0 * (a - b) / (a + b);
+    let r = a * b / (a + b) + MT_LOAD;
+    let n_vt = DIODE_N * VT_25C;
+    let mut u = v.abs();
+    for _ in 0..ITERATIONS {
+        let (e, e_inv) = (exp(u / n_vt), exp(-u / n_vt));
+        let residual = r * DIODE_IS * (e - e_inv) + u - v.abs();
+        u -= residual / (r * DIODE_IS * (e + e_inv) / n_vt + 1.0);
+    }
+    v.signum() * (v.abs() - u) / r * MT_LOAD
+}
+
 /// A pan trim's left and right gains, the sine law, exact at the ends.
 fn pan_gains(pan: f64) -> [f64; 2] {
     [
@@ -619,7 +703,7 @@ static VCA_AMPS: LazyLock<Table> = LazyLock::new(|| {
 /// What the voices read, from the panel.
 struct Controls {
     fs: f64,
-    /// Each oscillator's octaves above KEYCV, DETUNE in OSC 2's.
+    /// Each oscillator's octaves above KEYCV, MASTER TUNE in both, DETUNE in OSC 2's.
     octaves: [f64; 2],
     /// Each oscillator's wave the pulse rather than the saw.
     pulse: [bool; 2],
@@ -636,8 +720,8 @@ struct Controls {
     gains: [[f64; 2]; 2],
     /// The noise bus's conductance into each node, 0 with NOISE off.
     noise_gain: f64,
-    /// FREQUENCY's octaves above C0, KEYCV's share in the cutoff (1 with TRACK, else 0), the
-    /// 4-POLE switch, pin 9's currents (U6's, U5's).
+    /// FREQUENCY's octaves above C0 with MASTER TUNE's under TRACK, KEYCV's share in the cutoff
+    /// (1 with TRACK, else 0), the 4-POLE switch, pin 9's currents (U6's, U5's).
     cutoff_octaves: f64,
     key_share: f64,
     four_pole: bool,
@@ -647,6 +731,8 @@ struct Controls {
     loudness_rates: Cem3310Rates,
     loudness_sustain_v: f64,
     glide: Glide,
+    /// Each voice's left and right gains.
+    pan: [[f64; 2]; VOICES],
 }
 
 /// Portamento: its semitones a sample, OFFSET's spread of the voices' rates (0 off), QUANTIZED.
@@ -674,11 +760,14 @@ impl Controls {
             Cem3310Rates::new(tau(ATTACK), tau(DECAY), tau(RELEASE), fs)
         };
         let r_sum = *R_FENV_SUM;
+        let master = master_tune_octaves(p(MASTER_TUNE));
+        let key_share = if on(TRACK) { 1.0 } else { 0.0 };
+        let middle = MIDDLE_OCTAVES + master;
         Self {
             fs,
             octaves: [
-                MIDDLE_OCTAVES + (p(OSC1_FREQUENCY) / 12.0).round(),
-                MIDDLE_OCTAVES + p(OSC2_FREQUENCY).round() / 12.0 + detune_octaves(p(DETUNE)),
+                middle + (p(OSC1_FREQUENCY) / 12.0).round(),
+                middle + p(OSC2_FREQUENCY).round() / 12.0 + detune_octaves(p(DETUNE)),
             ],
             pulse: [on(OSC1_WAVE), on(OSC2_WAVE)],
             pulse_width: p(PULSE_WIDTH),
@@ -689,8 +778,8 @@ impl Controls {
             f_env_gain: PIN15_OHMS / r_sum,
             gains: [G_OSC1.map(|g| osc1_on * g), G_N2.map(|g| n2 * g)],
             noise_gain: if on(NOISE) { G_NOISE } else { 0.0 },
-            cutoff_octaves: KNOB_V * p(CUTOFF),
-            key_share: if on(TRACK) { 1.0 } else { 0.0 },
+            cutoff_octaves: KNOB_V * p(CUTOFF) + key_share * master,
+            key_share,
             four_pole: on(FOUR_POLE),
             i_cr: res_currents(p(RESONANCE)),
             filter_rates: envelope(FILTER_ENV),
@@ -702,6 +791,7 @@ impl Controls {
                 offset: if on(OFFSET) { GLIDE_OFFSET } else { 0.0 },
                 quantized: on(QUANTIZED),
             },
+            pan: std::array::from_fn(|voice| pan_gains(p(PAN + voice))),
         }
     }
 
@@ -1012,8 +1102,8 @@ struct Voice {
     sounding: bool,
     /// Its note faded out since the last start.
     faded: bool,
-    /// Its left and right gains.
-    pan: [f64; 2],
+    /// OSC 1's and OSC 2's octaves off 1 V an octave.
+    residual: [f64; 2],
 }
 
 impl Voice {
@@ -1043,7 +1133,7 @@ impl Voice {
             spread: (index as f64 - 3.5) / 3.5,
             sounding: false,
             faded: false,
-            pan: pan_gains(PAN0[index]),
+            residual: [0, 1].map(|osc| ft_residual(index, osc)),
         }
     }
 
@@ -1121,12 +1211,13 @@ impl Voice {
         };
         let key_v = key_cv(self.glide(&c.glide));
         let [octaves1, octaves2] = c.octaves;
+        let [residual1, residual2] = self.residual;
         let [shift1, shift2] = lines.octaves;
         let [width1, width2] = lines.pwm_v.map(|m| c.width(m));
-        let increment1 = c.increment(key_v + octaves1 + shift1);
+        let increment1 = c.increment(key_v + octaves1 + residual1 + shift1);
         let out1 = (self.osc1).tick(table, increment1, width1, None);
         let sync = self.osc1.wrap().filter(|_| c.sync);
-        let increment2 = c.increment(key_v + octaves2 + e + shift2);
+        let increment2 = c.increment(key_v + octaves2 + residual2 + e + shift2);
         let out2 = (self.osc2).tick(table, increment2, width2, sync);
         let amps = c.selected_amps(c.wave(0, &out1), c.wave(1, &out2));
         let corner_hz = c.cutoff_hz(key_v, u, lines.cutoff_v);
@@ -1535,8 +1626,9 @@ impl Group {
                 voice.faded |= turn.share < 1.0;
                 let y = voice.tick(&self.table, &self.controls, turn.gate, noise_v, lines);
                 let y = f64::from(turn.share) * y;
-                sum[0] += voice.pan[0] * y;
-                sum[1] += voice.pan[1] * y;
+                let [left, right] = self.controls.pan[self.first + i];
+                sum[0] += left * y;
+                sum[1] += right * y;
             }
             self.bus[0][frame] = sum[0] as f32;
             self.bus[1][frame] = sum[1] as f32;
@@ -1763,8 +1855,11 @@ mod tests {
 
     /// U9's volts of voice `index` held on `key` for `seconds`, the noise bus running.
     fn held(c: &Controls, index: usize, key: u8, seconds: f64) -> Vec<f32> {
+        held_voice(c, Voice::new(c, index, None), key, seconds)
+    }
+
+    fn held_voice(c: &Controls, mut voice: Voice, key: u8, seconds: f64) -> Vec<f32> {
         let table = BlepTable::new();
-        let mut voice = Voice::new(c, index, None);
         voice.start(c, key);
         let mut noise = NoiseBus::new(FACTOR as f64 * c.fs);
         (0..(seconds * c.fs) as usize)
@@ -1823,6 +1918,26 @@ mod tests {
     }
 
     #[test]
+    fn each_residual_is_within_half_an_ft_code_and_the_sixteen_are_its_points() {
+        let mut points: Vec<f64> = (0..VOICES)
+            .flat_map(|voice| [0, 1].map(|osc| ft_residual(voice, osc) / FT_OCTAVES + 0.5))
+            .collect();
+        points.sort_by(f64::total_cmp);
+        for (i, point) in points.into_iter().enumerate() {
+            assert!(
+                (16.0 * point - (i as f64 + 0.5)).abs() < 1e-12,
+                "{i}: {point}"
+            );
+        }
+        let cents = |voice, osc| 1200.0 * ft_residual(voice, osc);
+        assert!((1200.0 * FT_OCTAVES - 0.208_333).abs() < 1e-6);
+        assert!((cents(0, 0) + 0.046).abs() < 5e-4, "voice 1's OSC 1");
+        assert!((cents(7, 0) - 0.098).abs() < 5e-4, "voice 8's OSC 1");
+        assert!((cents(5, 1) - 0.085).abs() < 5e-4, "voice 6's OSC 2");
+    }
+
+    /// Voice 8 sounds the formula plus its residuals, voice 1 with them zeroed the formula.
+    #[test]
     fn both_oscillators_sound_their_pitch() {
         for fs in RATES {
             for (key, semitones, expected) in [
@@ -1832,13 +1947,93 @@ mod tests {
             ] {
                 let c1 = controls(&[(OSC1_FREQUENCY, semitones), OSC1_ALONE[0]], fs);
                 let c2 = controls(&[(OSC2_FREQUENCY, semitones), OSC2_ALONE[0]], fs);
-                for (name, c) in [("OSC 1", c1), ("OSC 2", c2)] {
-                    let y = held(&c, 0, key, 4.1);
-                    let hz = period_frequency(steady(&y, fs), fs).unwrap();
-                    let off = cents(hz, expected);
-                    assert!(off.abs() < 0.01, "{name} key {key}, {fs} Hz: {off}");
+                for (osc, c) in [c1, c2].iter().enumerate() {
+                    let exact = Voice {
+                        residual: [0.0; 2],
+                        ..Voice::new(c, 0, None)
+                    };
+                    for (index, voice) in [(0, exact), (7, Voice::new(c, 7, None))] {
+                        let residual = voice.residual[osc];
+                        let y = held_voice(c, voice, key, 4.1);
+                        let hz = period_frequency(steady(&y, fs), fs).unwrap();
+                        let off = cents(hz, expected * residual.exp2());
+                        let at = format!("voice {} OSC {} key {key}, {fs} Hz", index + 1, osc + 1);
+                        assert!(off.abs() < 0.01, "{at}: {off}");
+                    }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn master_tune_spans_240_cents_with_its_dead_zone_and_moves_the_cutoff_with_track_only() {
+        for (p, expected) in [
+            (0.0, -239.6),
+            (0.25, -90.9),
+            (0.45, -1.8),
+            (0.55, 1.8),
+            (0.75, 90.9),
+            (1.0, 239.6),
+        ] {
+            let cents = 1200.0 * master_tune_octaves(p);
+            assert!((cents - expected).abs() < 0.1, "{p}: {cents}");
+        }
+        assert_eq!(master_tune_octaves(0.5), 0.0);
+        for p in [0.0, 0.1, 0.3, 0.45, 0.49] {
+            let sum = master_tune_octaves(p) + master_tune_octaves(1.0 - p);
+            assert!(sum.abs() < 1e-12, "{p}: {sum}");
+        }
+        for i in 0..=100 {
+            let p = 0.45 + 0.001 * f64::from(i);
+            let cents = 1200.0 * master_tune_octaves(p);
+            assert!(cents.abs() <= 2.0, "{p}: {cents}");
+        }
+        let fs = 48000.0;
+        let tune = master_tune_octaves(1.0);
+        for track in [0.0, 1.0] {
+            let at = |p: f32| controls(&[(MASTER_TUNE, p), (TRACK, track)], fs);
+            let (centre, top) = (at(0.5), at(1.0));
+            for osc in 0..2 {
+                assert_eq!(
+                    top.octaves[osc],
+                    centre.octaves[osc] + tune,
+                    "OSC {}",
+                    osc + 1
+                );
+            }
+            let moved = (top.cutoff_hz(1.0, 0.0, 0.0) / centre.cutoff_hz(1.0, 0.0, 0.0)).log2();
+            assert!(
+                (moved - f64::from(track) * tune).abs() < 1e-12,
+                "TRACK {track}: {moved}"
+            );
+        }
+        let state = ClorindaState::default();
+        let module_controls = state.module_controls();
+        assert_eq!(module_controls[0], "master-tune", "no preset holds it");
+        assert_eq!(state.params[MASTER_TUNE], 0.5);
+        for voice in 0..VOICES {
+            assert_eq!(module_controls[1 + voice], format!("pan-{}", voice + 1));
+            assert_eq!(state.params[PAN + voice], PAN0[voice] as f32);
+        }
+        assert_eq!(module_controls.len(), 1 + VOICES);
+    }
+
+    /// The model's level on C2 at the defaults (OSC 2 on OSC 1's pitch, the 4-pole open with
+    /// TRACK), every oscillator at its residual and start phase: 5.748 against 1.399 V rms.
+    #[test]
+    fn unisons_level_on_one_key_is_the_models_against_one_voice() {
+        let _guard = DenormalGuard::new();
+        for fs in RATES {
+            let level = |unison: f32| {
+                let start = (0.5 * fs) as usize;
+                let events = [(0, note(48, 100))];
+                let [left, right] = render_module(&[(UNISON, unison)], fs, 1.5, &events);
+                let sum = (left.iter().zip(&right)).map(|(&l, &r)| f64::from(l) + f64::from(r));
+                let power = sum.skip(start).map(|x| x * x).sum::<f64>();
+                power / (left.len() - start) as f64
+            };
+            let db = 10.0 * (level(1.0) / level(0.0)).log10();
+            assert!((db - 12.28).abs() < 0.5, "{fs} Hz: {db}");
         }
     }
 
@@ -2331,16 +2526,12 @@ mod tests {
     #[test]
     fn the_factory_pan_puts_voices_1_to_4_left_and_5_to_8_right_and_the_centre_3_01_db_down() {
         let c = controls(&[], 48000.0);
-        for index in 0..VOICES {
+        for (index, gains) in c.pan.into_iter().enumerate() {
             let expected = if index < 4 { [1.0, 0.0] } else { [0.0, 1.0] };
-            assert_eq!(
-                Voice::new(&c, index, None).pan,
-                expected,
-                "voice {}",
-                index + 1
-            );
+            assert_eq!(gains, expected, "voice {}", index + 1);
         }
-        for gain in pan_gains(0.0) {
+        let c = controls(&[(PAN + 2, 0.0)], 48000.0);
+        for gain in c.pan[2] {
             let db = 20.0 * gain.log10();
             assert!((db + 3.01).abs() < 0.01, "{db}");
         }
@@ -3084,6 +3275,9 @@ mod tests {
             for block in 0..400 {
                 let end = f32::from(u8::from(block % 2 == 0));
                 for (index, desc) in CLORINDA.params.iter().enumerate() {
+                    // every other pan against the rest, so both sides sound
+                    let against = (PAN..PARAMS).contains(&index) && ((index - PAN) % 2 == 1);
+                    let end = if against { 1.0 - end } else { end };
                     let index = u16::try_from(index).unwrap();
                     let value = desc.min + end * (desc.max - desc.min);
                     events.push((block * 64, EventKind::Param { index, value }));
