@@ -1645,6 +1645,7 @@ orrilo-mg-frequency = MG FREQUENCY
 orrilo-mg-waveform = MG WAVEFORM
 orrilo-control-wheel = CONTROL WHEEL
 orrilo-momentary = MOMENTARY
+orrilo-master-tune = MASTER TUNE
 orrilo-patch-freq = FREQ
 orrilo-patch-total-ext = TOTAL EXT
 orrilo-patch-hp-cutoff = HP CUT OFF FREQ

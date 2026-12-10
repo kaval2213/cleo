@@ -279,6 +279,11 @@ pub(crate) static ORRILO: ModuleType = ModuleType {
             patch_labels!("orrilo-normal-eg-1-to-mvca"),
             0.0,
         ),
+        ParamDesc {
+            unit: Some(Unit::Cents),
+            shown: Some(|p| (1200.0 * tune_octaves(f64::from(p))) as f32),
+            ..position("master-tune", "orrilo-master-tune", 0.5)
+        },
     ],
     indicators: &[],
     uses_patterns: true,
@@ -316,7 +321,8 @@ const CONTROL_WHEEL: usize = 29;
 const MOMENTARY: usize = 30;
 /// The patch panel's inputs from here, in the order of `FREQ_IN` to `MVCA_CONTROL_IN`.
 const PATCH: usize = 31;
-const PARAMS: usize = PATCH + INPUTS;
+const MASTER_TUNE: usize = PATCH + INPUTS;
+const PARAMS: usize = MASTER_TUNE + 1;
 
 const FREQ_IN: usize = 0;
 const TOTAL_EXT_IN: usize = 1;
@@ -473,6 +479,10 @@ impl State for OrriloState {
         Some(Pattern::Orrilo(RodomontePattern::default()))
     }
 
+    fn module_controls(&self) -> &'static [&'static str] {
+        &["master-tune"]
+    }
+
     fn set_pattern(&mut self, index: u8, pattern: Pattern) -> Box<dyn Any + Send> {
         let Pattern::Orrilo(pattern) = pattern else {
             unreachable!("ModuleState::set_pattern checks the type")
@@ -525,7 +535,6 @@ const R_EG1_VCO: f64 = 1e3 * 2e3 / 3e3;
 /// MASTER TUNE's pot between the rails through R36.
 const TUNE_POT: f64 = 100e3;
 const R36: f64 = 10e6;
-const TUNE_START: f64 = 0.5;
 /// PITCH's pot between the rails through R55 onto R47, with VR6's R56 beside it.
 const PITCH_POT: f64 = 100e3;
 const R55: f64 = 75e3;
@@ -1103,12 +1112,14 @@ impl Vcos {
 }
 
 /// The parameters' values as the circuit uses them.
+#[derive(PartialEq)]
 struct Controls {
     glide_factor: f64,
     waves: [usize; 2],
     pw_from: f64,
     scale_octaves: [f64; 2],
     pitch_octaves: f64,
+    tune_octaves: f64,
     fm_mg_share: f64,
     fm_eg1_share: f64,
     /// Each VCO's current into IC8 a volt of its selected wave.
@@ -1137,7 +1148,7 @@ struct Controls {
 }
 
 /// A filter's CUTOFF, PEAK and its CV pots' shares.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 struct FilterKnobs {
     cutoff: f64,
     peak: f64,
@@ -1173,6 +1184,7 @@ impl Controls {
                 SCALE_OCTAVES[1][params[VCO2_SCALE] as usize],
             ],
             pitch_octaves: pitch_octaves(f64::from(params[VCO2_PITCH])),
+            tune_octaves: tune_octaves(at(MASTER_TUNE)),
             fm_mg_share: taper_a(f64::from(params[FM_MG])),
             fm_eg1_share: taper_a(f64::from(params[FM_EG1])),
             level_amps: [level(0, VCO1_LEVEL), level(1, VCO2_LEVEL)],
@@ -1618,12 +1630,13 @@ impl Orrilo {
         // EG 1's TO VCO on R1 1k and R2 2k
         let (freq_v, freq_ohms) =
             patched(FREQ_IN, sources).unwrap_or((-0.5 * self.envelopes.c38, R_EG1_VCO));
-        let total_ext_v = patched(TOTAL_EXT_IN, sources).map_or(triangle_v, |(v, _)| v);
+        let (total_ext_v, total_ext_ohms) =
+            patched(TOTAL_EXT_IN, sources).unwrap_or((triangle_v, R144));
         // IC4's output swings to its rails
         let octaves = (fm_octaves(freq_v, freq_ohms, c.fm_eg1_share)
-            + fm_octaves(total_ext_v, 0.0, c.fm_mg_share)
-            + tune_octaves(TUNE_START))
-        .clamp(-IC4_MOST_OCTAVES, IC4_MOST_OCTAVES);
+            + fm_octaves(total_ext_v, total_ext_ohms, c.fm_mg_share)
+            + c.tune_octaves)
+            .clamp(-IC4_MOST_OCTAVES, IC4_MOST_OCTAVES);
         // a core above half the rate is band limited to nothing audible: held there, its edges
         // stay at most two a sample
         let increments = [
@@ -1913,7 +1926,7 @@ mod tests {
     }
 
     #[test]
-    fn pitch_master_tune_and_the_fm_reach_their_octaves() {
+    fn pitch_and_the_fm_reach_their_octaves() {
         let near = |got: f64, expected: f64, what: &str| {
             assert!((got / expected - 1.0).abs() < 0.005, "{what}: {got}");
         };
@@ -1922,9 +1935,6 @@ mod tests {
         near(1200.0 * pitch_octaves(0.75), 538.8, "PITCH 0.75");
         near(-1200.0 * pitch_octaves(0.25), 538.8, "PITCH 0.25");
         assert_eq!(pitch_octaves(0.5), 0.0);
-        near(1200.0 * tune_octaves(1.0), 213.3, "MASTER TUNE 1");
-        near(-1200.0 * tune_octaves(0.0), 213.3, "MASTER TUNE 0");
-        assert_eq!(tune_octaves(TUNE_START), 0.0);
         near(
             fm_octaves(1.0, 0.0, taper_a(1.0)),
             1.185,
@@ -1941,6 +1951,116 @@ mod tests {
             0.783,
             "EG1/EXT's rest at 0.5",
         );
+    }
+
+    #[test]
+    fn master_tune_moves_both_vcos_by_its_octaves_and_not_the_filters() {
+        // the model's cents at 0, 0.25, 0.5, 0.75, 1
+        let model = [-213.338_326, -106.469_533, 0.0, 106.469_533, 213.338_326];
+        for (i, expected) in model.into_iter().enumerate() {
+            let p = i as f64 / 4.0;
+            let got = 1200.0 * tune_octaves(p);
+            assert!((got - expected).abs() < 0.01, "at {p}: {got} cents");
+        }
+        assert_eq!(tune_octaves(0.5), 0.0);
+        for p in [0.05, 0.1, 0.2, 0.3, 0.4, 0.45] {
+            let sum = tune_octaves(p) + tune_octaves(1.0 - p);
+            assert!(sum.abs() < 1e-15, "odd about 0.5 at {p}: {sum}");
+        }
+        // one sample on at once: the cores' increments and the filters' pin 1
+        let fs = 48000.0;
+        let tick = |p: f32| {
+            let mut module = module(&[(MASTER_TUNE, p), (FM_MG, 0.6), (HP + 3, 0.6)], fs);
+            press(&mut module, 69);
+            for _ in 0..1000 {
+                module.voice();
+            }
+            let before = module.vcos.phases;
+            let lines = module.voice();
+            let increments: [f64; 2] = std::array::from_fn(|vco| {
+                let d = (before[vco] - module.vcos.phases[vco]).rem_euclid(1.0);
+                d.min(1.0 - d)
+            });
+            let knobs = module.controls.filters;
+            let pin1 = [0, 1].map(|i| knobs[i].pin1_v(lines.cutoff[i], lines.total_ext));
+            (increments, pin1)
+        };
+        let (centre, centre_pin1) = tick(0.5);
+        for p in [0.0, 0.25, 0.75, 1.0] {
+            let (moved, pin1) = tick(p);
+            for vco in 0..2 {
+                let off =
+                    1200.0 * (moved[vco] / centre[vco]).log2() - 1200.0 * tune_octaves(p.into());
+                assert!(off.abs() < 0.01, "VCO {}, at {p}: {off} cents", vco + 1);
+            }
+            assert_eq!(pin1, centre_pin1, "the filters at {p}");
+        }
+    }
+
+    #[test]
+    fn the_mg_t_ext_depths_reach_the_table() {
+        let near = |got: f64, expected: f64, what: &str| {
+            assert!((got / expected - 1.0).abs() < 0.005, "{what}: {got}");
+        };
+        // the VCOs' and a filter's at CUTOFF 0.5, at the triangle's peaks
+        let vco = [0.135, 0.421, 1.024, 3.137];
+        let filter = [0.219, 0.689, 1.687, 5.130];
+        let node_octaves = |v: f64, share: f64| {
+            K35_PARTS
+                .control_node(summer(0.5, (0.0, 0.0), (v, share)))
+                .0
+                / (25.7e-3 * LN_2)
+        };
+        for (i, (vco, filter)) in vco.into_iter().zip(filter).enumerate() {
+            let p = (i + 1) as f64 / 4.0;
+            let share = taper_a(p);
+            near(
+                fm_octaves(MG_PEAK_V, R144, share),
+                vco,
+                &format!("VCOs at {p}"),
+            );
+            near(
+                -fm_octaves(-MG_PEAK_V, R144, share),
+                vco,
+                &format!("VCOs low at {p}"),
+            );
+            let mid = node_octaves(0.0, share);
+            near(
+                node_octaves(MG_PEAK_V, share) - mid,
+                filter,
+                &format!("filter at {p}"),
+            );
+            near(
+                mid - node_octaves(-MG_PEAK_V, share),
+                filter,
+                &format!("filter low at {p}"),
+            );
+        }
+    }
+
+    #[test]
+    fn every_knob_is_continuous() {
+        let fs = 48000.0;
+        let knobs = (0..PARAMS).filter(|&i| {
+            (i != CONTROL_WHEEL) && matches!(ORRILO.params[i].steps, Steps::Continuous)
+        });
+        for index in knobs {
+            for p in [0.1, 0.5, 0.9] {
+                let at = |p: f32| module(&[(index, p)], fs).controls;
+                assert!(at(p) != at(p + 1e-4), "{} at {p}", ORRILO.params[index].id);
+            }
+        }
+    }
+
+    #[test]
+    fn only_master_tune_is_a_module_control() {
+        let state = OrriloState::default();
+        assert_eq!(
+            state.module_controls(),
+            ["master-tune"],
+            "no preset holds it"
+        );
+        assert_eq!(state.params[MASTER_TUNE], 0.5);
     }
 
     /// The glided CV a sample, for `seconds`.
@@ -2415,41 +2535,55 @@ mod tests {
     }
 
     #[test]
-    fn every_control_at_its_ends_stays_finite_and_under_24_dbfs() {
-        let ends = |pick: fn(usize) -> bool| -> Vec<(usize, f32)> {
+    fn every_control_jumping_end_to_end_stays_finite_and_under_24_dbfs() {
+        // one render a rate: every 0.125 s all controls jump at once to the next of four end
+        // patterns (all at their minimum, all at their maximum, the odd ones at their maximum,
+        // the even ones), twice over, under key 0 held and key 127 coming and going
+        let all: [fn(usize) -> bool; 4] = [|_| false, |_| true, |i| i % 2 == 1, |i| i % 2 == 0];
+        let jump = |pick: fn(usize) -> bool| -> Vec<(usize, EventKind)> {
             (0..PARAMS)
                 .map(|i| {
                     let desc = &ORRILO.params[i];
-                    (i, if pick(i) { desc.max } else { desc.min })
+                    let value = if pick(i) { desc.max } else { desc.min };
+                    let index = u16::try_from(i).unwrap();
+                    (0, EventKind::Param { index, value })
                 })
                 .collect()
         };
-        let all: [fn(usize) -> bool; 4] = [|_| false, |_| true, |i| i % 2 == 1, |i| i % 2 == 0];
+        // at 8 × 44100 and 48000 Hz Newton stalls at PEAK 1 with CUTOFF at the top, as the
+        // model's does: checked only where neither this pattern nor the last stalls
+        let stalls = |pick: fn(usize) -> bool, first: usize| pick(first) && pick(first + 1);
         for fs in RATES {
-            for pick in all {
-                let mut module = module(&ends(pick), fs);
-                let len = (0.5 * fs) as usize;
-                let y = process(
-                    &mut module,
-                    len,
-                    BLOCK,
-                    &[
-                        (0, note(0, 100)),
-                        (len / 4, note(127, 100)),
-                        (len / 2, note_off(0)),
-                        (3 * len / 4, note_off(127)),
-                    ],
-                );
+            let mut module = module(&[], fs);
+            let len = (0.125 * fs) as usize;
+            let mut last = all[0];
+            for (segment, pick) in all.into_iter().cycle().take(8).enumerate() {
+                let mut events = jump(pick);
+                if segment == 0 {
+                    events.push((0, note(0, 100)));
+                }
+                let key = if segment % 2 == 0 {
+                    note(127, 100)
+                } else {
+                    note_off(127)
+                };
+                events.push((len / 2, key));
+                let unconverged = module.filters.chips.each_ref().map(Korg35::unconverged);
+                let y = process(&mut module, len, BLOCK, &events);
                 let peak = y.iter().fold(0.0f32, |a, &b| a.max(b.abs()));
-                assert!(peak.is_finite() && (peak < 15.85), "{fs} Hz: {peak}");
-                for (chip, first) in module.filters.chips.iter().zip([HP, LP]) {
-                    // at 8 × 44100 and 48000 Hz Newton stalls at PEAK 1 with CUTOFF at the
-                    // top, as the model's does
-                    let stalls = (fs < 96000.0) && pick(first) && pick(first + 1);
-                    if !stalls {
-                        assert_eq!(chip.unconverged(), 0, "{fs} Hz, control {first}");
+                assert!(
+                    peak.is_finite() && (peak < 15.85),
+                    "{fs} Hz, segment {segment}: {peak}"
+                );
+                for ((chip, first), before) in
+                    module.filters.chips.iter().zip([HP, LP]).zip(unconverged)
+                {
+                    if (fs >= 96000.0) || !(stalls(pick, first) || stalls(last, first)) {
+                        let more = chip.unconverged() - before;
+                        assert_eq!(more, 0, "{fs} Hz, segment {segment}, control {first}");
                     }
                 }
+                last = pick;
             }
         }
     }
