@@ -1,10 +1,11 @@
 //! The circuit synthesizers' panel rules: a pot is a knob, a slider on the machine a vertical
 //! slider, a switch of up to five positions a row of segments and of more a selector, an on and
 //! off button a switch with its LED, a momentary button on only while pressed, the bender a
-//! lever back at its centre on release; the tunings the machine does not store are small knobs
+//! lever back at its centre on release, a patch-panel input a selector marking its normal, a lamp
+//! an LED lit by the module's indicator; the tunings the machine does not store are small knobs
 //! in the module's header.
 
-use super::{column, group, knob, named, param, slider};
+use super::{column, group, indicator, knob, named, param, slider};
 use crate::strings::Strings;
 use crate::widgets::{self, Lit, Param, Size, count};
 use cleo_engine::NodeId;
@@ -28,9 +29,14 @@ pub(super) enum Kind {
     Bend,
     /// A knob with an LED beside it, out where the knob's shown value is 0: its dead zone.
     CentreLed,
+    /// A patch-panel input's selector: position 0 its normal, any other a patched source.
+    Patch,
+    /// An LED named by this key, lit while the module's indicator of the entry's id is above 0.5.
+    Lamp(&'static str),
 }
 
-/// A group titled `title` holding the module's parameters of these ids, each drawn by its kind.
+/// A group titled `title` holding the module's parameters (a lamp's indicator) of these ids,
+/// each drawn by its kind.
 pub(super) fn controls(
     ui: &mut Ui,
     model: &mut Model,
@@ -41,7 +47,11 @@ pub(super) fn controls(
 ) {
     group(ui, title, |ui| {
         for &(id, kind) in controls {
-            control(ui, model, strings, param(model, uid, id, title), kind);
+            if let Kind::Lamp(name) = kind {
+                lamp(ui, strings, indicator(model, uid, id), name);
+            } else {
+                control(ui, model, strings, param(model, uid, id, title), kind);
+            }
         }
     });
 }
@@ -83,7 +93,21 @@ fn control(ui: &mut Ui, model: &mut Model, strings: &Strings, param: Param<'_>, 
                 },
             );
         }
+        Kind::Patch => {
+            ui.vertical(|ui| named(ui, model, strings, param, widgets::patch));
+        }
+        Kind::Lamp(_) => unreachable!("a lamp has no parameter"),
     }
+}
+
+/// An LED over its name, lit while `value` is above 0.5; repainted each frame, since the engine
+/// lights it with no input.
+fn lamp(ui: &mut Ui, strings: &Strings, value: f32, name: &str) {
+    ui.ctx().request_repaint_after(widgets::FRAME);
+    ui.vertical_centered(|ui| {
+        widgets::led(ui, if value > 0.5 { Lit::On } else { Lit::Off });
+        ui.label(strings.get(name));
+    });
 }
 
 /// Whether a `Kind::CentreLed` knob at `value` is out of its dead zone.

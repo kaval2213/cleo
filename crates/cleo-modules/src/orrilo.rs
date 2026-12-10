@@ -240,7 +240,7 @@ pub(crate) static ORRILO: ModuleType = ModuleType {
         switch(
             "patch-initial-gain",
             "orrilo-patch-initial-gain",
-            patch_labels!("orrilo-patch-none"),
+            patch_labels!("patch-none"),
             0.0,
         ),
         switch(
@@ -258,19 +258,19 @@ pub(crate) static ORRILO: ModuleType = ModuleType {
         switch(
             "patch-sh-in",
             "orrilo-patch-sh-in",
-            patch_labels!("orrilo-patch-none"),
+            patch_labels!("patch-none"),
             0.0,
         ),
         switch(
             "patch-sh-clock",
             "orrilo-patch-sh-clock",
-            patch_labels!("orrilo-patch-none", trigger),
+            patch_labels!("patch-none", trigger),
             0.0,
         ),
         switch(
             "patch-mvca-in",
             "orrilo-patch-mvca-in",
-            patch_labels!("orrilo-patch-none"),
+            patch_labels!("patch-none"),
             0.0,
         ),
         switch(

@@ -31,7 +31,9 @@ pub use overview::overview;
 pub use pattern_chooser::{Chooser, Layout, pattern_chooser, pattern_name};
 pub use preset_chooser::preset_chooser;
 pub use scope::{Channels, Scope, ScopeSettings, ScopeState, Trigger, View};
-pub use selector::selector;
+#[cfg(test)]
+pub(crate) use selector::patch_item;
+pub use selector::{patch, selector};
 pub use slider::{WIDTH as SLIDER_WIDTH, bend, slider};
 pub use stepper::{field, stepper};
 pub(crate) use strip::{desc_of, song_value};
@@ -65,8 +67,8 @@ const SCROLL_LATCH: f64 = 0.5;
 /// Seconds a sent value shows at most before the engine publishes it: more than a block and
 /// a frame at any buffer size, so a lane that takes the value over shows soon after.
 const ECHO: f64 = 0.2;
-/// The repaint while a sent value waits for the engine.
-const FRAME: Duration = Duration::from_millis(33);
+/// The repaint while a sent value waits for the engine, and a lamp's.
+pub(crate) const FRAME: Duration = Duration::from_millis(33);
 /// A dB value at or below it reads as silence: the meters' repaint threshold.
 const SILENT_DB: f32 = -90.0;
 /// The positions a typed value is matched against on a continuous control whose module maps it

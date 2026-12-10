@@ -1,19 +1,48 @@
-//! A selector: egui's combo box showing the value label, its list every step's.
+//! A selector: egui's combo box showing the value label, its list every step's; a patch-panel
+//! input's selector marks its normal and shows a patched input in the accent colour.
 
 use super::{Param, Rules, at_step, count, salt, step_of, value_text};
+use crate::keys;
 use crate::strings::Strings;
+use crate::theme;
 use cleo_model::Model;
-use egui::{ComboBox, Popup, Response, Ui};
+use cleo_module::{ParamDesc, Steps};
+use egui::{ComboBox, Popup, Response, RichText, Ui};
 
 pub fn selector(ui: &mut Ui, model: &mut Model, strings: &Strings, param: Param<'_>) -> Response {
+    combo(ui, model, strings, param, false)
+}
+
+/// A patch-panel input: position 0 is its normal, any other a patched source.
+pub fn patch(ui: &mut Ui, model: &mut Model, strings: &Strings, param: Param<'_>) -> Response {
+    combo(ui, model, strings, param, true)
+}
+
+fn combo(
+    ui: &mut Ui,
+    model: &mut Model,
+    strings: &Strings,
+    param: Param<'_>,
+    patch: bool,
+) -> Response {
     let mut rules = Rules::new(ui, model, strings, param);
     let desc = rules.desc;
     let positions = count(desc).expect("a selector's parameter has steps");
-    let text = |step: usize| value_text(strings, desc, at_step(desc, step as f32, positions));
+    let text = |step: usize| {
+        if patch {
+            patch_item(strings, desc, step)
+        } else {
+            value_text(strings, desc, at_step(desc, step as f32, positions))
+        }
+    };
     let selected = step_of(desc, rules.value, positions);
+    let mut shown_text = RichText::new(text(selected));
+    if patch && (selected != 0) {
+        shown_text = shown_text.color(theme::palette(ui).accent);
+    }
     // The same salt as the rules' id, so both are the combo box's button.
     let shown = ComboBox::from_id_salt(salt(param))
-        .selected_text(text(selected))
+        .selected_text(shown_text)
         .show_ui(ui, |ui| {
             (0..positions)
                 .filter(|&step| ui.selectable_label(step == selected, text(step)).clicked())
@@ -27,4 +56,17 @@ pub fn selector(ui: &mut Ui, model: &mut Model, strings: &Strings, param: Param<
     }
     rules.operate(ui, model, &shown.response, None);
     rules.finish(ui, model, shown.response)
+}
+
+/// A patch-panel input's item: its label, the normal's marked "(normal)" unless it is "none".
+pub(crate) fn patch_item(strings: &Strings, desc: &ParamDesc, step: usize) -> String {
+    let Steps::Labels(labels) = desc.steps else {
+        panic!("a patch input's parameter has labels");
+    };
+    let label = strings.get(labels[step]);
+    if (step == 0) && (labels[0] != keys::PATCH_NONE) {
+        strings.format(keys::PATCH_NORMAL, &[("label", label.into())])
+    } else {
+        label
+    }
 }
