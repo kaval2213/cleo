@@ -53,6 +53,46 @@ const fn switch(
     }
 }
 
+/// A patch-panel input's choices: its normal (or none), then the sources it takes in their order,
+/// the MOMENTARY switch only on a trigger input.
+macro_rules! patch_labels {
+    ($normal:literal) => {
+        &[
+            $normal,
+            "orrilo-source-mg-triangle",
+            "orrilo-source-mg-rectangle",
+            "orrilo-source-eg-1-out",
+            "orrilo-source-eg-1-reverse",
+            "orrilo-source-eg-2-reverse",
+            "orrilo-source-pink",
+            "orrilo-source-white",
+            "orrilo-source-sample-hold",
+            "orrilo-source-mvca",
+            "orrilo-source-control-wheel",
+            "orrilo-source-kbd-cv",
+            "orrilo-source-kbd-trig",
+        ]
+    };
+    ($normal:literal, trigger) => {
+        &[
+            $normal,
+            "orrilo-source-mg-triangle",
+            "orrilo-source-mg-rectangle",
+            "orrilo-source-eg-1-out",
+            "orrilo-source-eg-1-reverse",
+            "orrilo-source-eg-2-reverse",
+            "orrilo-source-pink",
+            "orrilo-source-white",
+            "orrilo-source-sample-hold",
+            "orrilo-source-mvca",
+            "orrilo-source-control-wheel",
+            "orrilo-source-momentary",
+            "orrilo-source-kbd-cv",
+            "orrilo-source-kbd-trig",
+        ]
+    };
+}
+
 pub(crate) static ORRILO: ModuleType = ModuleType {
     id: "orrilo",
     kind: Kind::Instrument,
@@ -162,6 +202,83 @@ pub(crate) static ORRILO: ModuleType = ModuleType {
         position("lp-peak", "orrilo-lp-peak", 0.0),
         position("lp-eg-2", "orrilo-lp-eg-2", 0.0),
         position("lp-mg", "orrilo-lp-mg", 0.0),
+        position("mg-frequency", "orrilo-mg-frequency", 0.5),
+        position("mg-waveform", "orrilo-mg-waveform", 0.5),
+        ParamDesc {
+            min: -1.0,
+            ..position("control-wheel", "orrilo-control-wheel", 0.0)
+        },
+        ParamDesc {
+            steps: Steps::Count(2),
+            unit: None,
+            ..position("momentary", "orrilo-momentary", 0.0)
+        },
+        switch(
+            "patch-freq",
+            "orrilo-patch-freq",
+            patch_labels!("orrilo-normal-eg-1-to-vco"),
+            0.0,
+        ),
+        switch(
+            "patch-total-ext",
+            "orrilo-patch-total-ext",
+            patch_labels!("orrilo-source-mg-triangle"),
+            0.0,
+        ),
+        switch(
+            "patch-hp-cutoff",
+            "orrilo-patch-hp-cutoff",
+            patch_labels!("orrilo-normal-eg-2-to-vcf"),
+            0.0,
+        ),
+        switch(
+            "patch-lp-cutoff",
+            "orrilo-patch-lp-cutoff",
+            patch_labels!("orrilo-normal-eg-2-to-vcf"),
+            0.0,
+        ),
+        switch(
+            "patch-initial-gain",
+            "orrilo-patch-initial-gain",
+            patch_labels!("orrilo-patch-none"),
+            0.0,
+        ),
+        switch(
+            "patch-trig-in",
+            "orrilo-patch-trig-in",
+            patch_labels!("orrilo-normal-keyboard-trigger", trigger),
+            0.0,
+        ),
+        switch(
+            "patch-eg-1-trig-in",
+            "orrilo-patch-eg-1-trig-in",
+            patch_labels!("orrilo-normal-trig-in", trigger),
+            0.0,
+        ),
+        switch(
+            "patch-sh-in",
+            "orrilo-patch-sh-in",
+            patch_labels!("orrilo-patch-none"),
+            0.0,
+        ),
+        switch(
+            "patch-sh-clock",
+            "orrilo-patch-sh-clock",
+            patch_labels!("orrilo-patch-none", trigger),
+            0.0,
+        ),
+        switch(
+            "patch-mvca-in",
+            "orrilo-patch-mvca-in",
+            patch_labels!("orrilo-patch-none"),
+            0.0,
+        ),
+        switch(
+            "patch-mvca-control",
+            "orrilo-patch-mvca-control",
+            patch_labels!("orrilo-normal-eg-1-to-mvca"),
+            0.0,
+        ),
     ],
     indicators: &[],
     uses_patterns: true,
@@ -193,7 +310,125 @@ const EG2_RELEASE: usize = 18;
 /// pass's.
 const HP: usize = 19;
 const LP: usize = 23;
-const PARAMS: usize = 27;
+const MG_FREQUENCY: usize = 27;
+const MG_WAVEFORM: usize = 28;
+const CONTROL_WHEEL: usize = 29;
+const MOMENTARY: usize = 30;
+/// The patch panel's inputs from here, in the order of `FREQ_IN` to `MVCA_CONTROL_IN`.
+const PATCH: usize = 31;
+const PARAMS: usize = PATCH + INPUTS;
+
+const FREQ_IN: usize = 0;
+const TOTAL_EXT_IN: usize = 1;
+const HP_CUTOFF_IN: usize = 2;
+const LP_CUTOFF_IN: usize = 3;
+const INITIAL_GAIN_IN: usize = 4;
+const TRIG_IN: usize = 5;
+const EG1_TRIG_IN: usize = 6;
+const SH_IN: usize = 7;
+const SH_CLOCK_IN: usize = 8;
+const MVCA_IN: usize = 9;
+const MVCA_CONTROL_IN: usize = 10;
+const INPUTS: usize = 11;
+/// The inputs that take the MOMENTARY switch.
+const TRIGGER_INPUTS: [usize; 3] = [TRIG_IN, EG1_TRIG_IN, SH_CLOCK_IN];
+
+/// What a patch cord takes, in the order the trigger inputs list them.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Source {
+    MgTriangle,
+    MgRectangle,
+    Eg1Out,
+    Eg1Reverse,
+    Eg2Reverse,
+    Pink,
+    White,
+    SampleHold,
+    Mvca,
+    Wheel,
+    Switch,
+    KbdCv,
+    KbdTrig,
+}
+
+const SOURCES: [Source; 13] = [
+    Source::MgTriangle,
+    Source::MgRectangle,
+    Source::Eg1Out,
+    Source::Eg1Reverse,
+    Source::Eg2Reverse,
+    Source::Pink,
+    Source::White,
+    Source::SampleHold,
+    Source::Mvca,
+    Source::Wheel,
+    Source::Switch,
+    Source::KbdCv,
+    Source::KbdTrig,
+];
+
+/// The source `input` takes at its selector's `value`, `None` for its normal.
+fn chosen(input: usize, value: f32) -> Option<Source> {
+    let index = (value as usize).checked_sub(1)?;
+    let skips_switch = !TRIGGER_INPUTS.contains(&input) && (index >= Source::Switch as usize);
+    Some(SOURCES[index + usize::from(skips_switch)])
+}
+
+/// The sources computed from inputs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Node {
+    Envelopes,
+    SampleHold,
+    Mvca,
+}
+
+impl Node {
+    const fn inputs(self) -> [usize; 2] {
+        match self {
+            Self::Envelopes => [TRIG_IN, EG1_TRIG_IN],
+            Self::SampleHold => [SH_IN, SH_CLOCK_IN],
+            Self::Mvca => [MVCA_IN, MVCA_CONTROL_IN],
+        }
+    }
+
+    /// The node `input` reads with `choice` patched into it.
+    fn feeding(input: usize, choice: Option<Source>) -> Option<Self> {
+        match choice {
+            Some(Source::Eg1Out | Source::Eg1Reverse | Source::Eg2Reverse) => Some(Self::Envelopes),
+            Some(Source::SampleHold) => Some(Self::SampleHold),
+            Some(Source::Mvca) => Some(Self::Mvca),
+            Some(_) => None,
+            // MVCA CONTROL's normal is EG 1's TO MVCA
+            None => (input == MVCA_CONTROL_IN).then_some(Self::Envelopes),
+        }
+    }
+}
+
+/// The nodes in the order that takes the fewest inputs a sample late: an input fed by a node not
+/// yet run in the sample (a feedback patch) reads its last sample.
+fn node_order(patch: &[Option<Source>; INPUTS]) -> [Node; 3] {
+    use Node::{Envelopes as E, Mvca as M, SampleHold as S};
+    let late = |order: &[Node; 3]| {
+        let at = |node: Node| order.iter().position(|&n| n == node);
+        (order.iter().enumerate())
+            .flat_map(|(position, node)| node.inputs().map(|input| (position, input)))
+            .filter(|&(position, input)| {
+                Node::feeding(input, patch[input]).is_some_and(|from| at(from) >= Some(position))
+            })
+            .count()
+    };
+    [
+        [E, S, M],
+        [E, M, S],
+        [S, E, M],
+        [S, M, E],
+        [M, E, S],
+        [M, S, E],
+    ]
+    .into_iter()
+    .min_by_key(late)
+    .expect("six orders")
+}
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -283,6 +518,8 @@ const R39: f64 = 110e3;
 const R_FM_IN: f64 = 100e3;
 const K_BASE: f64 = 100.0 / (5.11e3 + 100.0);
 const FM_POT: f64 = 100e3;
+/// The pairs' octaves at IC4's rails.
+const IC4_MOST_OCTAVES: f64 = V_SWING * K_BASE / OCTAVE_V;
 /// EG 1's TO VCO: R1 1k with R2 2k.
 const R_EG1_VCO: f64 = 1e3 * 2e3 / 3e3;
 /// MASTER TUNE's pot between the rails through R36.
@@ -495,6 +732,110 @@ const R78: f64 = 100e3;
 const FC_TRIM: f64 = 0.8776;
 /// C32 into PEAK's 10k and the VCA's 6.4k.
 const C32_HZ: f64 = 1.0 / (2.0 * PI * 3.3e-6 * 3.9e3);
+
+// The MG (KLM-127): IC14 integrates onto C22; IC15A flips at the triangle's ±2.7 V (R149 20k
+// against R150 100k). FREQUENCY (VR25, 10k linear) between R147 2.2k and R148 to ground across
+// IC15A's output; its wiper through R154 8.2k and Q17 or Q18 into an end of WAVEFORM (VR26, 1M
+// linear), whose wiper is IC14's input.
+const C22: f64 = 0.1e-6;
+const R147: f64 = 2.2e3;
+/// R148 reads "48 Ω", not a standard value.
+const R148: f64 = 47.0;
+const FREQUENCY_POT: f64 = 10e3;
+const R154: f64 = 8.2e3;
+const WAVEFORM_POT: f64 = 1e6;
+/// Q17 (Q18) on, with VR26's end.
+const R_ON_MG: f64 = 3e3;
+const MG_PEAK_V: f64 = V_SWING * 20e3 / 100e3;
+/// The triangle out through R144.
+const R144: f64 = 1e3;
+/// IC15A through D14 onto R145 4.3k and R146 2.7k.
+const RECTANGLE_V: f64 = (V_SWING - DIODE_V) * 2.7e3 / 7e3;
+const R_RECTANGLE: f64 = 4.3e3 * 2.7e3 / 7e3;
+// P.NOISE (KLM-128): IC4B inverts W.NOISE through R35 6.8k into R28 220k with C2 0.022 µF.
+const PINK_GAIN: f64 = 220e3 / 6.8e3;
+const PINK_TAU_S: f64 = 220e3 * 0.022e-6;
+// The EGs' outputs: EG-1 OUT on R19 1k and R18 2k from +15 V; EG 1's REVERSE OUT through R164
+// 2.7k onto R165 2.7k; EG 2's REV OUT through R170 1k.
+const R_EG1_OUT: f64 = 1e3 * 2e3 / 3e3;
+const R_EG1_REVERSE: f64 = 2.7e3 / 2.0;
+const R_EG2_REVERSE: f64 = 1e3;
+/// The trigger inputs: R193 (R158) 220k pulls the jack's node up; on while it is below Q22's base
+/// (D27, R187 100k onto R186 33k) less D31's (D24's) drop.
+const R_TRIGGER_UP: f64 = 220e3;
+const TRIGGER_ON_V: f64 = DIODE_V * (100e3 + 33e3) / 33e3;
+/// KBD TRIG's high time at a change of the sounding key.
+const RETRIGGER_S: f64 = 2e-3;
+/// KBD CV out through R46.
+const R46: f64 = 100.0;
+// The S/H (KLM-128): IN onto R10 100k into IC2A, then R4 470 Ω and F1 (500 Ω on) onto C1 0.1 µF,
+// IC1 following out through R7 1k. IC2B compares CLOCK (R38 220k up, R13 100k down) with R6 10k
+// and R9 1k's 1.36 V: F1 conducts above it.
+const R10: f64 = 100e3;
+const SH_TAU_S: f64 = (470.0 + 500.0) * 0.1e-6;
+const R7: f64 = 1e3;
+const R38: f64 = 220e3;
+const R13: f64 = 100e3;
+const CLOCK_V: f64 = V_RAIL * 1e3 / 11e3;
+// The MVCA (KLM-128): CONTROL through R22 10k onto R25 100k drives TR1, its emitter on R26 1k
+// and R27 33k to −15 V, the LED in its collector; the CdS cell's conductance taken linear in the
+// LED's current, VR2 setting unity at 5 V. Out through R23 470 Ω.
+const R22: f64 = 10e3;
+const R25: f64 = 100e3;
+const R26: f64 = 1e3;
+const R27: f64 = 33e3;
+const CDS_ON_S: f64 = 3e-3;
+const CDS_OFF_S: f64 = 30e-3;
+const R23: f64 = 470.0;
+/// The CONTROL WHEEL's travel.
+const WHEEL_V: f64 = 5.0;
+
+/// The MG's falling and rising slopes in volts a second: FREQUENCY's wiper share of IC15A's
+/// output and its resistance, through either part of WAVEFORM.
+fn mg_slopes(frequency: f64, waveform: f64) -> [f64; 2] {
+    let top = R147 + FREQUENCY_POT * (1.0 - frequency);
+    let bottom = R148 + FREQUENCY_POT * frequency;
+    let (share, ohms) = (bottom / (top + bottom), top * bottom / (top + bottom));
+    let amps_ohms = V_SWING * share / C22;
+    let series = ohms + R154 + R_ON_MG;
+    [
+        amps_ohms / (series + WAVEFORM_POT * (1.0 - waveform)),
+        amps_ohms / (series + WAVEFORM_POT * waveform),
+    ]
+}
+
+/// The LED's current for CONTROL's volts: D2 clamps the base below −0.6 V, the emitter a drop
+/// under it; off below 0.175 V.
+fn led_amps(control_v: f64) -> f64 {
+    let emitter_v = control_v.max(-DIODE_V) * R25 / (R22 + R25) - DIODE_V;
+    (emitter_v / R26 + (emitter_v + V_RAIL) / R27).max(0.0)
+}
+
+/// The LED's current at 5 V, where the MVCA's gain is unity.
+const LED_FULL_AMPS: f64 = {
+    let emitter_v = 5.0 * R25 / (R22 + R25) - DIODE_V;
+    emitter_v / R26 + (emitter_v + V_RAIL) / R27
+};
+
+/// A source's volts and resistance, as an input sees it.
+type Signal = (f64, f64);
+
+/// A node pulled up to +15 V through `up_ohms`, with `extra_siemens` to ground, and a source.
+fn node_v((source_v, ohms): Signal, up_ohms: f64, extra_siemens: f64) -> f64 {
+    // an open switch's infinite ohms leave the node to the pull-up
+    let siemens = 1.0 / ohms.max(1.0);
+    (source_v * siemens + V_RAIL / up_ohms) / (siemens + 1.0 / up_ohms + extra_siemens)
+}
+
+/// TRIG IN and EG1 TRIG IN: on while the jack's node is below the threshold.
+fn trigger_on(source: Signal) -> bool {
+    node_v(source, R_TRIGGER_UP, 0.0) < TRIGGER_ON_V
+}
+
+/// The S/H's CLOCK: C1 follows its input while the node is above IC2B's reference.
+fn clock_tracks(source: Signal) -> bool {
+    node_v(source, R38, 1.0 / R13) > CLOCK_V
+}
 
 /// SUSTAIN's wiper at `p`: its volts and the resistance it adds to the decay's path.
 fn sustain(p: f64) -> (f64, f64) {
@@ -785,6 +1126,14 @@ struct Controls {
     eg1_attack_factor: f64,
     eg1_release_factor: f64,
     filters: [FilterKnobs; 2],
+    /// The MG's falling and rising slopes, volts a sample.
+    mg_steps: [f64; 2],
+    pink_factor: f32,
+    sh_factor: f64,
+    cds_factors: [f32; 2],
+    retrigger_samples: u64,
+    patch: [Option<Source>; INPUTS],
+    order: [Node; 3],
 }
 
 /// A filter's CUTOFF, PEAK and its CV pots' shares.
@@ -797,7 +1146,7 @@ struct FilterKnobs {
 }
 
 impl FilterKnobs {
-    /// Pin 1's volts with EG 2 at `eg2_v` and MG/T.EXT's source at `mg_v`.
+    /// Pin 1's volts with EG2/EXT's source at `eg2_v` and MG/T.EXT's at `mg_v`.
     fn pin1_v(&self, eg2_v: f64, mg_v: f64) -> f64 {
         summer(self.cutoff, (eg2_v, self.eg2_share), (mg_v, self.mg_share))
     }
@@ -814,6 +1163,7 @@ impl Controls {
         let factor = |tau_s: f64| time::one_pole_factor(tau_s, fs);
         let (hold_ohms, hold_toward_v) = hold_source(at(EG2_HOLD));
         let (delay_ohms, delay_flip_v) = delay_source(at(EG1_DELAY));
+        let patch = std::array::from_fn(|input| chosen(input, params[PATCH + input]));
         Self {
             glide_factor: time::one_pole_factor(portamento_tau_s(params[PORTAMENTO]), fs),
             waves,
@@ -842,6 +1192,13 @@ impl Controls {
                 eg2_share: taper_a(at(first + 2)),
                 mg_share: taper_a(at(first + 3)),
             }),
+            mg_steps: mg_slopes(at(MG_FREQUENCY), at(MG_WAVEFORM)).map(|slope| slope / fs),
+            pink_factor: factor(PINK_TAU_S) as f32,
+            sh_factor: factor(SH_TAU_S),
+            cds_factors: [CDS_ON_S, CDS_OFF_S].map(|tau_s| factor(tau_s) as f32),
+            retrigger_samples: time::samples(RETRIGGER_S, fs),
+            patch,
+            order: node_order(&patch),
         }
     }
 }
@@ -866,8 +1223,8 @@ impl Envelopes {
         attacking: false,
     };
 
-    /// One sample on with the gate and the trigger.
-    fn tick(&mut self, c: &Controls, gate: bool, trigger: bool) {
+    /// One sample on with each EG's gate and trigger.
+    fn tick(&mut self, c: &Controls, eg1: (bool, bool), (gate, trigger): (bool, bool)) {
         // EG 2: HOLD keeps the gate up until C42 reaches the Schmitt's threshold
         if gate {
             self.c42 = DIODE_V;
@@ -891,6 +1248,7 @@ impl Envelopes {
         // EG 1: D25 empties C39 at every trigger and with the gate down, so each trigger
         // restarts the delay; after it C38 falls toward 0 while the gate holds, else it charges
         // back toward its rest
+        let (gate, trigger) = eg1;
         if trigger || !gate {
             self.c39 = DIODE_V;
         } else {
@@ -915,6 +1273,55 @@ impl WhiteNoise {
         // platform; upgrade if a test needs its tails
         let sum: f64 = (self.uniform.by_ref().take(4)).map(f64::from).sum();
         NOISE_SIGMA_V * 0.75_f64.sqrt() * sum
+    }
+}
+
+/// The MG: the triangle between ±`MG_PEAK_V` at its two slopes and the rectangle high while it
+/// falls, each band limited at its corners and edges; free running from the triangle's bottom.
+struct Mg {
+    triangle_v: f64,
+    falling: bool,
+    edges: [BlepEdges; 2],
+}
+
+impl Mg {
+    const START: Self = Self {
+        triangle_v: -MG_PEAK_V,
+        falling: false,
+        edges: [BlepEdges::new(), BlepEdges::new()],
+    };
+
+    /// The triangle's and the rectangle's volts one sample on, `LATENCY` late, at the falling
+    /// and rising `steps` (volts a sample).
+    fn tick(&mut self, table: &BlepTable, [fall, rise]: [f64; 2]) -> [f64; 2] {
+        let step = if self.falling { -fall } else { rise };
+        let corner_v = if self.falling { -MG_PEAK_V } else { MG_PEAK_V };
+        let mut v = self.triangle_v + step;
+        let turns = if self.falling {
+            v <= corner_v
+        } else {
+            v >= corner_v
+        };
+        let [triangle, rectangle] = &mut self.edges;
+        if turns {
+            let t = (corner_v - self.triangle_v) / step;
+            self.falling = !self.falling;
+            let after = if self.falling { -fall } else { rise };
+            v = corner_v + after * (1.0 - t);
+            triangle.add(table, 1.0 - t, 0.0, (after - step) as f32);
+            let jump = if self.falling {
+                RECTANGLE_V
+            } else {
+                -RECTANGLE_V
+            };
+            rectangle.add(table, 1.0 - t, jump as f32, 0.0);
+        }
+        self.triangle_v = v;
+        let rectangle_v = if self.falling { RECTANGLE_V } else { 0.0 };
+        [
+            f64::from(triangle.push(v as f32)),
+            f64::from(rectangle.push(rectangle_v as f32)),
+        ]
     }
 }
 
@@ -951,6 +1358,35 @@ struct Orrilo {
     envelopes: Envelopes,
     vca: Oversampled<1>,
     filters: Filters,
+    mg: Mg,
+    /// P.NOISE's volts.
+    pink_v: f32,
+    /// The CONTROL WHEEL, −1 to 1.
+    wheel: f64,
+    /// The MOMENTARY switch.
+    pressed: bool,
+    /// The keyboard's gate at the last sample, and KBD TRIG's samples left high.
+    was_gated: bool,
+    retrigger_left: u64,
+    /// TRIG IN's and EG1 TRIG IN's lines at the last sample, where patched.
+    triggers_on: [bool; 2],
+    /// C1's volts.
+    sh_v: f64,
+    /// The photocell's conductance, as the MVCA's gain.
+    cds: f32,
+    /// Every source's signal at its last evaluation.
+    sources: [Signal; SOURCES.len()],
+}
+
+/// One sample of the voice, in volts: IC8's output and the CVs taken at `fs` by the filters and
+/// the VCA.
+struct Lines {
+    ic8: f64,
+    /// HP and LP CUT OFF FREQ.
+    cutoff: [f64; 2],
+    total_ext: f64,
+    /// EG 2 with INITIAL GAIN, into the VCA.
+    gain: f64,
 }
 
 /// The high pass and the low pass, and C32's charge.
@@ -975,9 +1411,15 @@ impl Filters {
         }
     }
 
-    /// Each filter's control with EG 2 at `eg2_v` and MG/T.EXT's source at `mg_v`.
-    fn controls(&self, knobs: &[FilterKnobs; 2], eg2_v: f64, mg_v: f64) -> [Korg35Control; 2] {
-        knobs.map(|k| K35_PARTS.control(self.rate, k.pin1_v(eg2_v, mg_v)))
+    /// Each filter's control with its CUT OFF FREQ input at `cutoff_v` and TOTAL EXT at
+    /// `total_ext_v`.
+    fn controls(
+        &self,
+        knobs: &[FilterKnobs; 2],
+        cutoff_v: [f64; 2],
+        total_ext_v: f64,
+    ) -> [Korg35Control; 2] {
+        [0, 1].map(|i| K35_PARTS.control(self.rate, knobs[i].pin1_v(cutoff_v[i], total_ext_v)))
     }
 
     /// IC8's volts through both into C32's far end.
@@ -1018,10 +1460,25 @@ impl Orrilo {
             },
             envelopes: Envelopes::REST,
             vca,
+            mg: Mg::START,
+            pink_v: 0.0,
+            wheel: f64::from(state.params[CONTROL_WHEEL]),
+            pressed: state.params[MOMENTARY] >= 0.5,
+            was_gated: false,
+            retrigger_left: 0,
+            triggers_on: [false; 2],
+            sh_v: 0.0,
+            cds: 0.0,
+            sources: [(0.0, 0.0); SOURCES.len()],
         }
     }
 
     fn set_param(&mut self, index: usize, value: f32) {
+        match index {
+            CONTROL_WHEEL => self.wheel = f64::from(value),
+            MOMENTARY => self.pressed = value >= 0.5,
+            _ => {}
+        }
         self.params[index] = value;
         self.controls = Controls::new(&self.params, self.fs);
     }
@@ -1064,6 +1521,14 @@ impl Orrilo {
                     None => self.gate = Gate::Down,
                 }
             }
+            Midi::PitchBend { value, .. } => {
+                self.wheel = ((f64::from(value) - 8192.0) / 8192.0).clamp(-1.0, 1.0);
+            }
+            Midi::Control {
+                controller: 64,
+                value,
+                ..
+            } => self.pressed = value >= 64,
             _ => {}
         }
     }
@@ -1078,38 +1543,115 @@ impl Orrilo {
         (self.gate != Gate::Down, std::mem::take(&mut self.trigger))
     }
 
-    /// IC8's output and EG 2's (C40's) volts, one sample on.
-    fn voice(&mut self) -> (f64, f64) {
+    /// The voice one sample on: the sources, the computed ones in `Controls::order`, then the
+    /// inputs that are not sources.
+    fn voice(&mut self) -> Lines {
         let (gate, trigger) = self.keyboard();
         let c = &self.controls;
-        self.envelopes.tick(c, gate, trigger);
         // Q23 opens with no key down, so C6 holds
         if gate {
             self.cv += (key_cv(self.key) - self.cv) * c.glide_factor;
         }
-        // EG 1's TO VCO on R1 1k and R2 2k; TOTAL EXT 0 V until the MG
-        let (eg1_v, total_v) = (-0.5 * self.envelopes.c38, 0.0);
-        let octaves = fm_octaves(eg1_v, R_EG1_VCO, c.fm_eg1_share)
-            + fm_octaves(total_v, 0.0, c.fm_mg_share)
-            + tune_octaves(TUNE_START);
+        // KBD TRIG goes high with no key and for a while at each change of the sounding key
+        if trigger && self.was_gated {
+            self.retrigger_left = c.retrigger_samples;
+        }
+        let kbd_high = !gate || (self.retrigger_left > 0);
+        self.retrigger_left = self.retrigger_left.saturating_sub(1);
+        self.was_gated = gate;
+        let white_v = self.white.tick();
+        let [triangle_v, rectangle_v] = self.mg.tick(&self.table, c.mg_steps);
+        self.pink_v += ((-PINK_GAIN * white_v) as f32 - self.pink_v) * c.pink_factor;
+        let sources = &mut self.sources;
+        sources[Source::MgTriangle as usize] = (triangle_v, R144);
+        sources[Source::MgRectangle as usize] = (rectangle_v, R_RECTANGLE);
+        sources[Source::Pink as usize] = (f64::from(self.pink_v), 0.0);
+        sources[Source::White as usize] = (white_v, R37);
+        sources[Source::Wheel as usize] = (WHEEL_V * self.wheel, 0.0);
+        let switch_ohms = if self.pressed { 0.0 } else { f64::INFINITY };
+        sources[Source::Switch as usize] = (0.0, switch_ohms);
+        sources[Source::KbdCv as usize] = (self.cv.min(V_SWING), R46);
+        sources[Source::KbdTrig as usize] = (if kbd_high { 5.0 } else { 0.0 }, 0.0);
+        let patched = |input: usize, sources: &[Signal; SOURCES.len()]| {
+            c.patch[input].map(|source| sources[source as usize])
+        };
+        for node in c.order {
+            match node {
+                Node::Envelopes => {
+                    // a patched trigger input is on below its threshold and triggers as it
+                    // turns on
+                    let mut line = |at: usize, input: usize, normal: (bool, bool)| {
+                        patched(input, sources).map_or(normal, |source| {
+                            let on = trigger_on(source);
+                            let was_on = std::mem::replace(&mut self.triggers_on[at], on);
+                            (on, on && !was_on)
+                        })
+                    };
+                    let both = line(0, TRIG_IN, (gate, trigger));
+                    let eg1 = line(1, EG1_TRIG_IN, both);
+                    self.envelopes.tick(c, eg1, both);
+                    let Envelopes { c38, c40, .. } = self.envelopes;
+                    sources[Source::Eg1Out as usize] = (5.0 - 0.5 * c38, R_EG1_OUT);
+                    sources[Source::Eg1Reverse as usize] = (0.5 * c38, R_EG1_REVERSE);
+                    sources[Source::Eg2Reverse as usize] = (-c40, R_EG2_REVERSE);
+                }
+                Node::SampleHold => {
+                    if patched(SH_CLOCK_IN, sources).is_some_and(clock_tracks) {
+                        let (v, ohms) = patched(SH_IN, sources).unwrap_or((0.0, 0.0));
+                        self.sh_v += (v * R10 / (ohms + R10) - self.sh_v) * c.sh_factor;
+                    }
+                    sources[Source::SampleHold as usize] = (self.sh_v.clamp(-V_SWING, V_SWING), R7);
+                }
+                Node::Mvca => {
+                    let control_v = patched(MVCA_CONTROL_IN, sources)
+                        .map_or(sources[Source::Eg1Out as usize].0, |(v, _)| v);
+                    let target = (led_amps(control_v) / LED_FULL_AMPS) as f32;
+                    let [on, off] = c.cds_factors;
+                    self.cds += (target - self.cds) * if target > self.cds { on } else { off };
+                    let in_v = patched(MVCA_IN, sources).map_or(0.0, |(v, _)| v);
+                    let out_v = (in_v * f64::from(self.cds)).clamp(-V_SWING, V_SWING);
+                    sources[Source::Mvca as usize] = (out_v, R23);
+                }
+            }
+        }
+        let c40 = self.envelopes.c40;
+        // EG 1's TO VCO on R1 1k and R2 2k
+        let (freq_v, freq_ohms) =
+            patched(FREQ_IN, sources).unwrap_or((-0.5 * self.envelopes.c38, R_EG1_VCO));
+        let total_ext_v = patched(TOTAL_EXT_IN, sources).map_or(triangle_v, |(v, _)| v);
+        // IC4's output swings to its rails
+        let octaves = (fm_octaves(freq_v, freq_ohms, c.fm_eg1_share)
+            + fm_octaves(total_ext_v, 0.0, c.fm_mg_share)
+            + tune_octaves(TUNE_START))
+        .clamp(-IC4_MOST_OCTAVES, IC4_MOST_OCTAVES);
+        // a core above half the rate is band limited to nothing audible: held there, its edges
+        // stay at most two a sample
         let increments = [
             hz(self.cv, c.scale_octaves[0] + octaves) / self.fs,
             hz(self.cv, c.scale_octaves[1] + octaves + c.pitch_octaves) / self.fs,
-        ];
-        let white_v = self.white.tick();
+        ]
+        .map(|increment| increment.min(0.5));
         let [v1, v2] = (self.vcos).tick(&self.table, increments, c.waves, c.pw_from, white_v);
-        let ic8_v = -R73 * (c.level_amps[0] * v1 + c.level_amps[1] * v2);
-        (ic8_v, self.envelopes.c40)
+        // INITIAL GAIN adds its positive volts through D22, the sum held at EG 2's peak
+        let gain_v = patched(INITIAL_GAIN_IN, sources)
+            .map_or(c40, |(v, _)| (c40 + v.max(0.0)).clamp(0.0, EG2_PEAK_V));
+        Lines {
+            ic8: -R73 * (c.level_amps[0] * v1 + c.level_amps[1] * v2),
+            cutoff: [HP_CUTOFF_IN, LP_CUTOFF_IN]
+                .map(|input| patched(input, sources).map_or(c40, |(v, _)| v)),
+            total_ext: total_ext_v,
+            gain: gain_v,
+        }
     }
 
     fn sample(&mut self) -> f32 {
-        let (ic8_v, eg2_v) = self.voice();
-        // the CVs at `fs`, held over the oversampled frames; MG/T.EXT's source 0 V until the MG
+        let lines = self.voice();
+        // the CVs at `fs`, held over the oversampled frames
         let knobs = self.controls.filters;
-        let controls = self.filters.controls(&knobs, eg2_v, 0.0);
-        let base_amps = BASE_PEAK_AMPS * eg2_v.max(0.0) / EG2_PEAK_V;
+        let controls = self.filters.controls(&knobs, lines.cutoff, lines.total_ext);
+        let base_amps = BASE_PEAK_AMPS * lines.gain.max(0.0) / EG2_PEAK_V;
         let filters = &mut self.filters;
-        let y = (self.vca).tick([ic8_v], |[x]| {
+        let y = (self.vca).tick([lines.ic8], |[x]| {
             vca_v(filters.tick(x, controls, &knobs), base_amps)
         });
         (f64::from(y) / FULL_SCALE_V) as f32
@@ -1462,7 +2004,7 @@ mod tests {
         let mut module = module(params, fs);
         press(&mut module, key);
         (0..4096 + len)
-            .map(|_| module.voice().0 as f32)
+            .map(|_| module.voice().ic8 as f32)
             .skip(4096)
             .collect()
     }
@@ -1639,7 +2181,8 @@ mod tests {
         let mut trigger = true;
         let mut n = 0;
         while !done(envelopes) {
-            envelopes.tick(c, gate, std::mem::take(&mut trigger));
+            let line = (gate, std::mem::take(&mut trigger));
+            envelopes.tick(c, line, line);
             n += 1;
         }
         n
@@ -1655,7 +2198,7 @@ mod tests {
     ) -> Vec<f64> {
         let mut out = vec![level(envelopes)];
         for _ in 0..len {
-            envelopes.tick(c, gate, false);
+            envelopes.tick(c, (gate, false), (gate, false));
             out.push(level(envelopes));
         }
         out
@@ -1722,7 +2265,7 @@ mod tests {
                 near(tau_s(&falling, 0.0, fs), release2, &what("EG 2 release"));
 
                 e = rest;
-                e.tick(&c, true, true);
+                e.tick(&c, (true, true), (true, true));
                 let n = ticks_until(&c, &mut e, false, |e| e.c42 >= SCHMITT_V);
                 near(n as f64 / fs, hold, &what("hold"));
 
@@ -1762,7 +2305,7 @@ mod tests {
         levels(&c, &mut e, false, 14400, |e| e.c40);
         let before = e.c40;
         assert!((before > 0.5) && (before < 4.0), "{before}");
-        e.tick(&c, true, true);
+        e.tick(&c, (true, true), (true, true));
         assert_eq!(
             e.c40,
             before + (EG2_TARGET_V - before) * c.eg2_attack_factor
@@ -1775,7 +2318,7 @@ mod tests {
         let p = 0.2;
         let (c, rest) = envelopes(&[(EG1_DELAY, p)], fs);
         let mut e = rest;
-        e.tick(&c, true, true);
+        e.tick(&c, (true, true), (true, true));
         let fallen = levels(
             &c,
             &mut e,
@@ -1785,11 +2328,11 @@ mod tests {
         );
         assert!(fallen[fallen.len() - 1] < 0.1, "{:?}", fallen.last());
         // a second trigger, the gate still up: C38 rises through RELEASE until the delay ends
-        e.tick(&c, true, true);
+        e.tick(&c, (true, true), (true, true));
         let mut n = 1;
         let mut last = e.c38;
         loop {
-            e.tick(&c, true, false);
+            e.tick(&c, (true, false), (true, false));
             if e.c38 < last {
                 break;
             }
@@ -1991,6 +2534,541 @@ mod tests {
             let y = process(&mut module, skip + (1 << 16), BLOCK, &[(0, note(96, 100))]);
             let alias = alias_db(&y[skip..], hz, fs);
             assert!(alias <= -80.0, "{fs} Hz: {alias}");
+        }
+    }
+
+    /// A take's parameters and events.
+    type Take = (Vec<(usize, f32)>, Vec<(usize, EventKind)>);
+
+    /// Three takes on the normals, each at 48000 Hz for 1.5 s: EG 1 into FREQ, the filters on
+    /// EG 2 with hold and delay, and a legato line with every envelope slow.
+    fn normals_takes() -> [Take; 3] {
+        let at = |s: f64| (s * 48000.0) as usize;
+        let phrase = vec![
+            (at(0.0), note(48, 100)),
+            (at(0.35), note_off(48)),
+            (at(0.5), note(55, 100)),
+            (at(0.85), note_off(55)),
+            (at(1.0), note(63, 100)),
+            (at(1.3), note_off(63)),
+        ];
+        let legato = vec![
+            (at(0.0), note(48, 100)),
+            (at(0.4), note(60, 100)),
+            (at(0.5), note_off(48)),
+            (at(0.8), note(55, 100)),
+            (at(0.9), note_off(60)),
+            (at(1.2), note_off(55)),
+        ];
+        [
+            (
+                vec![
+                    (FM_EG1, 0.35),
+                    (EG1_ATTACK, 0.55),
+                    (EG1_RELEASE, 0.5),
+                    (EG2_SUSTAIN, 0.8),
+                ],
+                phrase.clone(),
+            ),
+            (
+                vec![
+                    (VCO1_SCALE, 0.0),
+                    (VCO2_WAVEFORM, 1.0),
+                    (VCO2_SCALE, 0.0),
+                    (VCO1_LEVEL, 0.8),
+                    (VCO2_LEVEL, 0.6),
+                    (EG2_DECAY, 0.35),
+                    (EG2_SUSTAIN, 0.3),
+                    (EG2_RELEASE, 0.2),
+                    (EG2_HOLD, 0.6),
+                    (EG1_DELAY, 0.6),
+                    (FM_EG1, 0.3),
+                    (HP, 0.15),
+                    (HP + 1, 0.5),
+                    (HP + 2, 0.4),
+                    (LP, 0.3),
+                    (LP + 1, 0.6),
+                    (LP + 2, 0.5),
+                ],
+                phrase,
+            ),
+            (
+                vec![
+                    (EG2_ATTACK, 0.4),
+                    (EG2_DECAY, 0.5),
+                    (EG2_SUSTAIN, 0.3),
+                    (PORTAMENTO, 0.6),
+                    (FM_EG1, 0.2),
+                    (EG1_ATTACK, 0.3),
+                    (LP, 0.5),
+                    (LP + 2, 0.7),
+                ],
+                legato,
+            ),
+        ]
+    }
+
+    /// FNV-1a over the samples' bits.
+    fn hash(y: &[f32]) -> u64 {
+        y.iter().fold(0xcbf2_9ce4_8422_2325, |h, x| {
+            (h ^ u64::from(x.to_bits())).wrapping_mul(0x0100_0000_01b3)
+        })
+    }
+
+    #[test]
+    fn every_input_at_its_normal_renders_as_before_the_patch_panel() {
+        // the hashes of these takes rendered before the patch panel existed
+        let before: [u64; 3] = [
+            0x5687_bd1e_ec92_c922,
+            0x1b60_187c_b5cc_279b,
+            0x0c6c_3912_ef61_5b56,
+        ];
+        for ((params, events), expected) in normals_takes().into_iter().zip(before) {
+            let mut module = module(&params, 48000.0);
+            let y = process(&mut module, 72000, BLOCK, &events);
+            assert_eq!(hash(&y), expected);
+        }
+    }
+
+    /// The selector value that patches `source` into `input`.
+    fn patch(input: usize, source: Source) -> (usize, f32) {
+        let value = (1..=SOURCES.len())
+            .find(|&value| chosen(input, value as f32) == Some(source))
+            .expect("the input takes the source");
+        (PATCH + input, value as f32)
+    }
+
+    fn source(module: &Orrilo, source: Source) -> f64 {
+        module.sources[source as usize].0
+    }
+
+    fn mg_rate_hz(frequency: f64, waveform: f64) -> f64 {
+        let [fall, rise] = mg_slopes(frequency, waveform);
+        1.0 / (2.0 * MG_PEAK_V / fall + 2.0 * MG_PEAK_V / rise)
+    }
+
+    /// The MG's triangle and rectangle over `len` samples.
+    fn mg(frequency: f64, waveform: f64, len: usize, fs: f64) -> Vec<[f64; 2]> {
+        let table = BlepTable::new();
+        let steps = mg_slopes(frequency, waveform).map(|slope| slope / fs);
+        let mut mg = Mg::START;
+        (0..len).map(|_| mg.tick(&table, steps)).collect()
+    }
+
+    #[test]
+    fn the_mgs_rate_is_linear_in_frequency_and_the_simulation_keeps_it() {
+        let list = [
+            (0.0, 0.0938),
+            (0.25, 5.065),
+            (0.5, 10.019),
+            (0.75, 14.983),
+            (1.0, 19.989),
+        ];
+        for (frequency, expected) in list {
+            let rate = mg_rate_hz(frequency, 0.5);
+            assert!(
+                (rate / expected - 1.0).abs() < 0.005,
+                "{frequency}: {rate} Hz"
+            );
+            for fs in RATES {
+                // the rectangle's first two rises, a period apart, between samples linearly
+                let y = mg(frequency, 0.5, (1.6 * fs / rate) as usize, fs);
+                let half = RECTANGLE_V / 2.0;
+                let rises: Vec<f64> = (1..y.len())
+                    .filter(|&i| (y[i - 1][1] < half) && (y[i][1] >= half))
+                    .map(|i| i as f64 - (y[i][1] - half) / (y[i][1] - y[i - 1][1]))
+                    .collect();
+                let period_s = (rises[rises.len() - 1] - rises[0]) / (rises.len() - 1) as f64 / fs;
+                let simulated = 1.0 / period_s;
+                assert!(
+                    (simulated / rate - 1.0).abs() < 0.001,
+                    "{fs} Hz, FREQUENCY {frequency}: {simulated} Hz"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn waveform_shares_the_period_and_the_mgs_levels_hold() {
+        // WAVEFORM at FREQUENCY 0.5: the rise and the fall in ms, the rectangle's high share
+        let list = [
+            (0.0, 1.38, 98.44, 0.9862),
+            (0.25, 25.64, 74.17, 0.7431),
+            (0.5, 49.91, 49.91, 0.5),
+            (0.75, 74.17, 25.64, 0.2569),
+            (1.0, 98.44, 1.38, 0.0138),
+        ];
+        for (waveform, rise_ms, fall_ms, high) in list {
+            let [fall, rise] = mg_slopes(0.5, waveform);
+            let close = |got: f64, expected: f64| (got / expected - 1.0).abs() < 0.005;
+            assert!(
+                close(2e3 * MG_PEAK_V / rise, rise_ms),
+                "WAVEFORM {waveform}: rise"
+            );
+            assert!(
+                close(2e3 * MG_PEAK_V / fall, fall_ms),
+                "WAVEFORM {waveform}: fall"
+            );
+            assert!(
+                close(rise / (rise + fall), high),
+                "WAVEFORM {waveform}: high"
+            );
+        }
+        assert!((MG_PEAK_V / 2.70 - 1.0).abs() < 0.005, "{MG_PEAK_V} V");
+        assert!((RECTANGLE_V / 4.98 - 1.0).abs() < 0.005, "{RECTANGLE_V} V");
+        for fs in RATES {
+            let y = mg(0.5, 0.5, (0.3 * fs) as usize, fs);
+            let settled = &y[1000..];
+            let top = settled.iter().fold(f64::MIN, |a, v| a.max(v[0]));
+            let bottom = settled.iter().fold(f64::MAX, |a, v| a.min(v[0]));
+            assert!((top / MG_PEAK_V - 1.0).abs() < 0.005, "{fs} Hz: {top} V");
+            assert!(
+                (bottom / -MG_PEAK_V - 1.0).abs() < 0.005,
+                "{fs} Hz: {bottom} V"
+            );
+        }
+    }
+
+    #[test]
+    fn each_mg_wave_aliases_at_most_85_db_down_at_frequency_1() {
+        for fs in RATES {
+            for waveform in [0.0, 0.5, 1.0] {
+                // the shortest spectrum that parts 20 Hz's harmonics
+                let skip = 1024;
+                let y = mg(
+                    1.0,
+                    waveform,
+                    skip + ((fs / 0.625) as usize).next_power_of_two(),
+                    fs,
+                );
+                let rate = mg_rate_hz(1.0, waveform);
+                for (wave, name) in [(0, "triangle"), (1, "rectangle")] {
+                    let x: Vec<f32> = y[skip..].iter().map(|v| v[wave] as f32).collect();
+                    let alias = alias_db(&x, rate, fs);
+                    assert!(
+                        alias <= -85.0,
+                        "{fs} Hz, WAVEFORM {waveform}, {name}: {alias}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn pink_falls_6_db_an_octave_above_its_corner() {
+        for fs in RATES {
+            let mut module = module(&[], fs);
+            let len = fs as usize;
+            let (white, pink): (Vec<f64>, Vec<f64>) = (0..len)
+                .map(|_| {
+                    module.voice();
+                    (
+                        source(&module, Source::White),
+                        source(&module, Source::Pink),
+                    )
+                })
+                .unzip();
+            // whole hertz over one second: each bin apart
+            let band = |from: u32| {
+                let power = |y: &[f64]| -> f64 {
+                    (from..from + 20)
+                        .map(|hz| line(y, f64::from(hz), fs).powi(2))
+                        .sum()
+                };
+                power(&pink) / power(&white)
+            };
+            let per_octave = 10.0 * (band(1600) / band(400)).log10() / 2.0;
+            assert!((per_octave + 6.0).abs() < 0.5, "{fs} Hz: {per_octave} dB");
+        }
+    }
+
+    #[test]
+    fn the_sample_and_hold_samples_the_ramp_once_a_period_and_holds_exactly() {
+        for fs in RATES {
+            let params = [
+                (MG_FREQUENCY, 0.75),
+                (MG_WAVEFORM, 1.0),
+                patch(SH_IN, Source::Wheel),
+                patch(SH_CLOCK_IN, Source::MgRectangle),
+            ];
+            let mut module = module(&params, fs);
+            // a ramp of 2 V a second on the wheel
+            let len = (2.0 * fs) as usize;
+            let mut windows = 0;
+            let (mut was_tracking, mut held, mut ramp_v) = (false, 0.0, 0.0);
+            for i in 0..len {
+                module.wheel = (-2.0 + 4.0 * i as f64 / len as f64) / WHEEL_V;
+                module.voice();
+                let tracking = clock_tracks(module.sources[Source::MgRectangle as usize]);
+                let sh_v = source(&module, Source::SampleHold);
+                if tracking {
+                    windows += usize::from(!was_tracking);
+                } else {
+                    assert_eq!(sh_v, held, "{fs} Hz, sample {i}");
+                    if was_tracking {
+                        assert!((sh_v - ramp_v).abs() < 1e-3, "{fs} Hz, sample {i}");
+                    }
+                }
+                (was_tracking, held, ramp_v) = (tracking, sh_v, WHEEL_V * module.wheel);
+            }
+            let expected = 2.0 * mg_rate_hz(0.75, 1.0);
+            assert!(
+                (windows as f64 - expected).abs() <= 1.0,
+                "{fs} Hz: {windows}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_sample_and_hold_holds_with_clock_unpatched_and_takes_a_value_a_note_from_kbd_trig() {
+        let fs = 48000.0;
+        let mut unclocked = module(&[patch(SH_IN, Source::White)], fs);
+        for _ in 0..4800 {
+            unclocked.voice();
+            assert_eq!(source(&unclocked, Source::SampleHold), 0.0);
+        }
+        let params = [
+            patch(SH_IN, Source::Pink),
+            patch(SH_CLOCK_IN, Source::KbdTrig),
+        ];
+        let mut module = module(&params, fs);
+        let held = |module: &mut Orrilo| {
+            // past KBD TRIG's 2 ms, the value held through the note
+            let values: Vec<f64> = (0..4800)
+                .map(|_| {
+                    module.voice();
+                    source(module, Source::SampleHold)
+                })
+                .skip(200)
+                .collect();
+            assert!(values.iter().all(|v| v.to_bits() == values[0].to_bits()));
+            values[0]
+        };
+        press(&mut module, 48);
+        let first = held(&mut module);
+        // a higher key with the first still held: KBD TRIG's retrigger takes a new value
+        press(&mut module, 60);
+        let second = held(&mut module);
+        release(&mut module, 60);
+        let third = held(&mut module);
+        assert_ne!(first, second);
+        assert_ne!(second, third);
+    }
+
+    #[test]
+    fn the_mvca_follows_the_leds_current_with_the_cells_lag() {
+        // CONTROL's volts, the LED's mA
+        let list = [
+            (0.0, 0.0),
+            (0.175, 0.0),
+            (0.5, 0.305),
+            (1.0, 0.773),
+            (2.5, 2.178),
+            (5.0, 4.520),
+        ];
+        for (control_v, ma) in list {
+            let got = 1e3 * led_amps(control_v);
+            // within 0.5 % or the table's last digit
+            let tolerance_ma = f64::max(0.005 * ma, 0.0005);
+            assert!((got - ma).abs() <= tolerance_ma, "{control_v} V: {got} mA");
+            let gain = led_amps(control_v) / LED_FULL_AMPS;
+            assert!(
+                (gain - ma / 4.520).abs() <= tolerance_ma / 4.520,
+                "{control_v} V: {gain}"
+            );
+        }
+        for fs in RATES {
+            let params = [
+                patch(MVCA_IN, Source::White),
+                patch(MVCA_CONTROL_IN, Source::Wheel),
+            ];
+            let mut module = module(&params, fs);
+            for _ in 0..1000 {
+                module.voice();
+                assert_eq!(source(&module, Source::Mvca), 0.0, "{fs} Hz");
+            }
+            // CONTROL from 0 to 5 V and back: 90 % and then 10 %
+            let until = |module: &mut Orrilo, wheel: f64, done: fn(f32) -> bool| {
+                module.wheel = wheel;
+                let n = (1..fs as usize).find(|_| {
+                    module.voice();
+                    done(module.cds)
+                });
+                1e3 * n.expect("the cell gets there") as f64 / fs
+            };
+            let on_ms = until(&mut module, 1.0, |g| g >= 0.9);
+            // settled at unity, as the measurement's half second at 5 V
+            until(&mut module, 1.0, |g| g >= 0.9999);
+            let off_ms = until(&mut module, 0.0, |g| g <= 0.1);
+            assert!((on_ms / 6.89 - 1.0).abs() < 0.02, "{fs} Hz: {on_ms} ms");
+            assert!((off_ms / 69.1 - 1.0).abs() < 0.02, "{fs} Hz: {off_ms} ms");
+        }
+    }
+
+    #[test]
+    fn a_trigger_input_is_on_below_its_threshold() {
+        assert!(trigger_on((0.0, 0.0)));
+        assert!(trigger_on((0.0, 4.3e3)));
+        assert!(!trigger_on((0.0, f64::INFINITY)));
+        assert!(!trigger_on((5.0, 0.0)));
+    }
+
+    #[test]
+    fn the_mgs_rectangle_into_trig_in_triggers_once_a_period() {
+        for fs in RATES {
+            let params = [(MG_FREQUENCY, 0.25), patch(TRIG_IN, Source::MgRectangle)];
+            let mut module = module(&params, fs);
+            let mut was_on = false;
+            let mut triggers = 0;
+            for _ in 0..(2.0 * fs) as usize {
+                module.voice();
+                let on = module.triggers_on[0];
+                triggers += usize::from(on && !was_on);
+                was_on = on;
+            }
+            let expected = 2.0 * mg_rate_hz(0.25, 0.5);
+            assert!(
+                (triggers as f64 - expected).abs() <= 1.0,
+                "{fs} Hz: {triggers}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_patched_trigger_input_takes_the_keyboards_trigger_out() {
+        let fs = 48000.0;
+        // TRIG IN on the switch left open: neither EG moves
+        let run = |params: &[(usize, f32)], midi: Midi| {
+            let mut module = module(params, fs);
+            module.midi(midi);
+            for _ in 0..4800 {
+                module.voice();
+            }
+            module.envelopes
+        };
+        let key = Midi::NoteOn {
+            channel: 0,
+            key: 60,
+            velocity: 100,
+        };
+        let pedal = Midi::Control {
+            channel: 0,
+            controller: 64,
+            value: 127,
+        };
+        let open = run(&[patch(TRIG_IN, Source::Switch)], key);
+        assert_eq!((open.c40, open.c38), (0.0, EG1_REST_V));
+        // EG1 TRIG IN alone: EG 2 attacks, EG 1 stays
+        let split = run(&[patch(EG1_TRIG_IN, Source::Switch)], key);
+        assert!(split.c40 > 1.0, "{}", split.c40);
+        assert_eq!(split.c38, EG1_REST_V);
+        // the switch pressed by CC 64 starts both
+        let pressed = run(&[patch(TRIG_IN, Source::Switch)], pedal);
+        assert!((pressed.c40 > 1.0) && (pressed.c38 < EG1_REST_V));
+    }
+
+    #[test]
+    fn the_momentary_switch_is_no_cv() {
+        for input in 0..INPUTS {
+            let desc = &ORRILO.params[PATCH + input];
+            let takes =
+                (0..=desc.max as usize).any(|v| chosen(input, v as f32) == Some(Source::Switch));
+            assert_eq!(takes, TRIGGER_INPUTS.contains(&input), "input {input}");
+            // every other source on every input, in order
+            let others: Vec<Source> = (1..=desc.max as usize)
+                .filter_map(|v| chosen(input, v as f32))
+                .filter(|&s| s != Source::Switch)
+                .collect();
+            let expected: Vec<Source> = SOURCES
+                .into_iter()
+                .filter(|&s| s != Source::Switch)
+                .collect();
+            assert_eq!(others, expected, "input {input}");
+        }
+    }
+
+    #[test]
+    fn a_feedback_patch_reads_its_input_a_sample_late() {
+        use Node::{Envelopes as E, Mvca as M, SampleHold as S};
+        let patched = |pairs: &[(usize, Source)]| {
+            let mut patch = [None; INPUTS];
+            for &(input, source) in pairs {
+                patch[input] = Some(source);
+            }
+            node_order(&patch)
+        };
+        assert_eq!(patched(&[]), [E, S, M]);
+        assert_eq!(patched(&[(SH_IN, Source::Mvca)]), [E, M, S]);
+        assert_eq!(patched(&[(TRIG_IN, Source::SampleHold)]), [S, E, M]);
+        let cycle = [(SH_IN, Source::Mvca), (MVCA_IN, Source::SampleHold)];
+        assert_eq!(patched(&cycle), [E, S, M]);
+        // EG-1 OUT into TRIG IN: EG 1's rest (0 V) triggers it, its attack lets go, and so on,
+        // each sample's line from the last sample's EG-1 OUT
+        let mut module = module(&[patch(TRIG_IN, Source::Eg1Out)], 48000.0);
+        let mut last = (0.0, 0.0);
+        let mut turns = 0;
+        for _ in 0..48000 {
+            let was_on = module.triggers_on[0];
+            module.voice();
+            assert_eq!(module.triggers_on[0], trigger_on(last));
+            turns += usize::from(module.triggers_on[0] && !was_on);
+            last = module.sources[Source::Eg1Out as usize];
+        }
+        assert!(turns > 10, "{turns}");
+    }
+
+    #[test]
+    fn no_nan_with_every_input_stepping_through_every_source_while_playing() {
+        // one render a rate: every 28 blocks each selector takes its next position, the wheel
+        // and the switch flip every 3 blocks, keys come and go; the MG at its fastest, so it
+        // runs most of a period on each source
+        let params = [
+            (FM_MG, 1.0),
+            (FM_EG1, 1.0),
+            (HP + 3, 1.0),
+            (LP + 3, 1.0),
+            (MG_FREQUENCY, 1.0),
+        ];
+        for fs in RATES {
+            let mut module = module(&params, fs);
+            let mut events = vec![(0, note(36, 100)), (1, note(96, 100))];
+            for block in 0..400 {
+                let frame = block * 64;
+                if block % 28 == 0 {
+                    for input in 0..INPUTS {
+                        let desc = &ORRILO.params[PATCH + input];
+                        let value = ((block / 28) as f32).min(desc.max);
+                        let index = u16::try_from(PATCH + input).unwrap();
+                        events.push((frame, EventKind::Param { index, value }));
+                    }
+                }
+                if block % 3 == 0 {
+                    let up = block % 2 == 0;
+                    let value = if up { 16383 } else { 0 };
+                    events.push((
+                        frame,
+                        EventKind::Midi(Midi::PitchBend { channel: 0, value }),
+                    ));
+                    events.push((
+                        frame,
+                        EventKind::Midi(Midi::Control {
+                            channel: 0,
+                            controller: 64,
+                            value: u8::from(up) * 127,
+                        }),
+                    ));
+                }
+                if block % 50 == 25 {
+                    events.extend([(frame, note_off(96)), (frame + 32, note(96, 100))]);
+                }
+            }
+            let y = process(&mut module, 400 * 64, 64, &events);
+            let at = y.iter().position(|x| !(x.is_finite() && (x.abs() < 15.85)));
+            assert!(
+                at.is_none(),
+                "{fs} Hz: at source position {:?}",
+                at.map(|i| i / 64 / 28)
+            );
         }
     }
 }
