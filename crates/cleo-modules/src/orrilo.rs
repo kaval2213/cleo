@@ -6,19 +6,21 @@
 //! pulse; the exclusive-or of the two comparators as the ring modulator; the two LEVELs into the
 //! mixer's virtual ground; EG 1 (a delay, then an attack toward 0 V and its release, which feeds
 //! the pairs) and EG 2 (attack, hold, decay, sustain, release); the VCA, a transistor in
-//! saturation whose base current EG 2 sets. The parts are the Keio service manual's: the circuit diagrams KLM-127
+//! saturation whose base current EG 2 sets; between the mixer and the VCA two KORG35s in series, the
+//! high pass and the low pass, each with CUTOFF, PEAK and EG2/EXT and MG/T.EXT into its control
+//! summer. The parts are the Keio service manual's: the circuit diagrams KLM-127
 //! and KLM-128, the parts list and the adjustment procedure.
 
 use crate::circuit::{HeldKeys, Oversampled, VT_25C, taper_a};
 use crate::rodomonte::{NOTES, RodomontePattern, STEPS};
 use crate::{PATTERNS, Pattern, State};
-use cleo_dsp::{BlepEdges, BlepTable, Noise, math, time};
+use cleo_dsp::{BlepEdges, BlepTable, Korg35, Korg35Control, Korg35Parts, Noise, math, time};
 use cleo_module::{
     Block, EventKind, Kind, Midi, Module, ModuleType, ParamDesc, Setup, Steps, Unit,
 };
 use serde::{Deserialize, Serialize};
 use std::any::Any;
-use std::f64::consts::LN_2;
+use std::f64::consts::{LN_2, PI};
 
 /// A panel position 0–1.
 const fn position(id: &'static str, name: &'static str, default: f32) -> ParamDesc {
@@ -152,6 +154,14 @@ pub(crate) static ORRILO: ModuleType = ModuleType {
             shown: Some(|p| (1000.0 * eg2_release_tau_s(f64::from(p))) as f32),
             ..position("eg-2-release", "orrilo-eg-2-release", 0.0)
         },
+        position("hp-cutoff", "orrilo-hp-cutoff", 0.0),
+        position("hp-peak", "orrilo-hp-peak", 0.0),
+        position("hp-eg-2", "orrilo-hp-eg-2", 0.0),
+        position("hp-mg", "orrilo-hp-mg", 0.0),
+        position("lp-cutoff", "orrilo-lp-cutoff", 1.0),
+        position("lp-peak", "orrilo-lp-peak", 0.0),
+        position("lp-eg-2", "orrilo-lp-eg-2", 0.0),
+        position("lp-mg", "orrilo-lp-mg", 0.0),
     ],
     indicators: &[],
     uses_patterns: true,
@@ -179,7 +189,11 @@ const EG2_ATTACK: usize = 15;
 const EG2_DECAY: usize = 16;
 const EG2_SUSTAIN: usize = 17;
 const EG2_RELEASE: usize = 18;
-const PARAMS: usize = 19;
+/// Each filter's CUTOFF, PEAK, EG2/EXT and MG/T.EXT from here, the high pass's then the low
+/// pass's.
+const HP: usize = 19;
+const LP: usize = 23;
+const PARAMS: usize = 27;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -311,6 +325,26 @@ fn tune_octaves(p: f64) -> f64 {
     v / (ohms + R36) * R39 * K_BASE / OCTAVE_V
 }
 
+/// IC12's output (pin 1's volts) from CUTOFF at `cutoff` and the volts of EG2/EXT's and
+/// MG/T.EXT's sources through their pots' shares.
+fn summer(cutoff: f64, eg2: (f64, f64), mg: (f64, f64)) -> f64 {
+    let (cutoff_v, cutoff_ohms) = rails_wiper(cutoff, CUTOFF_POT);
+    let (trim_v, trim_ohms) = rails_wiper(FC_TRIM, FC_POT);
+    let [eg2, mg] = [eg2, mg].map(|(v, share)| {
+        let (v, ohms) = wiper(v, 0.0, share, CV_POT);
+        (v, ohms + R78)
+    });
+    let branches = [
+        (cutoff_v, cutoff_ohms + R91),
+        (trim_v, trim_ohms + R76),
+        eg2,
+        mg,
+    ];
+    let amps: f64 = branches.iter().map(|(v, ohms)| v / ohms).sum();
+    let siemens: f64 = 1.0 / R96 + branches.iter().map(|(_, ohms)| 1.0 / ohms).sum::<f64>();
+    (amps / siemens * SUMMER_GAIN).clamp(-V_SWING, V_SWING)
+}
+
 /// VCO 2's PITCH at `p`, in octaves.
 fn pitch_octaves(p: f64) -> f64 {
     let (v, ohms) = rails_wiper(p, PITCH_POT);
@@ -412,6 +446,55 @@ const BETA_R: f64 = 5.0;
 const BASE_PEAK_AMPS: f64 = (EG2_PEAK_V - 0.6) / R124;
 /// The filters' and the VCA's rate, 8 × `fs`.
 const OVERSAMPLE_LOG2: u32 = 3;
+
+// The filters (KLM-127): IC9 the high pass, IC10 the low pass, each a KORG35 with C26 (C29) on
+// pin 4, C15 (C28) on pin 5, R107 (R111) and R106 (R113) with C27 (C30) at the feedback node,
+// the 4558 behind pin 7 with R99 (R117), D9 and D10 (D20, D21; 1S1555 as a 1N4148) across it and
+// R101 (R116) onto C16 (C31), PEAK VR19 (VR22) 10kB with R92 (R127) 2.2k; pin 2 on R103 (R112)
+// 220 to ground and R105 (R115) 15k to R110's node, which both chips load.
+// R101 reads "1K" on both scans; 4.7k as R116, since at 1k the high pass latches from PEAK 0.05.
+const R103: f64 = 220.0;
+const R105: f64 = 15e3;
+const R110: f64 = 470.0;
+const V_NEG: f64 = -V_RAIL + R110 * 2.0 * (V_RAIL - 0.2) / R105;
+const K35_PARTS: Korg35Parts = Korg35Parts {
+    c4: 3300e-12,
+    c5: 1000e-12,
+    r_feedback_down: 220.0,
+    r_feedback: 5.6e3,
+    c_feedback: 1000e-12,
+    r_gain_top: 270e3,
+    r_gain: 4.7e3,
+    c_gain: 10e-6,
+    diode_amps: 2.52e-9,
+    diode_n: 1.752,
+    unity_hz: 3e6,
+    peak_pot: 10e3,
+    r_peak: 2.2e3,
+    pin2_v: V_NEG * R103 / (R105 + R103),
+    pin2_ohms: R105 * R103 / (R105 + R103),
+};
+/// R100 20k onto R104 47 Ω: IC8's output under C15.
+const HP_IN: f64 = 47.0 / (20e3 + 47.0);
+/// R108 2.2k onto R109 47 Ω: the high pass's output into IC10's pin 3.
+const LP_IN: f64 = 47.0 / (2.2e3 + 47.0);
+const HP_SEED: u32 = 3;
+const LP_SEED: u32 = 4;
+// IC12 (IC12B): a non-inverting summer, R96 (R95) 10k at its + input, gain 1 + R93 / R98; CUTOFF
+// (VR20, VR21, 100kB between the rails) through R91 (R129) 470k, FC ADJ (VR7, VR8, 100kB
+// trimmers) through R76 (R128) 1M, EG2/EXT and MG/T.EXT (100kA each) through 100k.
+const R96: f64 = 10e3;
+const SUMMER_GAIN: f64 = 1.0 + 100e3 / 4.7e3;
+const CUTOFF_POT: f64 = 100e3;
+const R91: f64 = 470e3;
+const FC_POT: f64 = 100e3;
+const R76: f64 = 1e6;
+const CV_POT: f64 = 100e3;
+const R78: f64 = 100e3;
+/// FC ADJ set by the adjustment 7-4: 500 Hz self-oscillation at CUTOFF 5, PEAK 10.
+const FC_TRIM: f64 = 0.8776;
+/// C32 into PEAK's 10k and the VCA's 6.4k.
+const C32_HZ: f64 = 1.0 / (2.0 * PI * 3.3e-6 * 3.9e3);
 
 /// SUSTAIN's wiper at `p`: its volts and the resistance it adds to the decay's path.
 fn sustain(p: f64) -> (f64, f64) {
@@ -701,6 +784,23 @@ struct Controls {
     delay_flip_v: f64,
     eg1_attack_factor: f64,
     eg1_release_factor: f64,
+    filters: [FilterKnobs; 2],
+}
+
+/// A filter's CUTOFF, PEAK and its CV pots' shares.
+#[derive(Clone, Copy)]
+struct FilterKnobs {
+    cutoff: f64,
+    peak: f64,
+    eg2_share: f64,
+    mg_share: f64,
+}
+
+impl FilterKnobs {
+    /// Pin 1's volts with EG 2 at `eg2_v` and MG/T.EXT's source at `mg_v`.
+    fn pin1_v(&self, eg2_v: f64, mg_v: f64) -> f64 {
+        summer(self.cutoff, (eg2_v, self.eg2_share), (mg_v, self.mg_share))
+    }
 }
 
 impl Controls {
@@ -736,6 +836,12 @@ impl Controls {
             delay_flip_v,
             eg1_attack_factor: factor(eg1_attack_tau_s(at(EG1_ATTACK))),
             eg1_release_factor: factor(eg1_release_tau_s(at(EG1_RELEASE))),
+            filters: [HP, LP].map(|first| FilterKnobs {
+                cutoff: at(first),
+                peak: at(first + 1),
+                eg2_share: taper_a(at(first + 2)),
+                mg_share: taper_a(at(first + 3)),
+            }),
         }
     }
 }
@@ -844,18 +950,59 @@ struct Orrilo {
     white: WhiteNoise,
     envelopes: Envelopes,
     vca: Oversampled<1>,
+    filters: Filters,
+}
+
+/// The high pass and the low pass, and C32's charge.
+struct Filters {
+    rate: f64,
+    chips: [Korg35; 2],
+    c32_v: f64,
+    c32_factor: f64,
+}
+
+impl Filters {
+    fn new(knobs: &[FilterKnobs; 2], rate: f64) -> Self {
+        let chip = |k: &FilterKnobs, seed| {
+            let control = K35_PARTS.control(rate, k.pin1_v(0.0, 0.0));
+            Korg35::new(K35_PARTS, rate, Some(seed), control, k.peak)
+        };
+        Self {
+            rate,
+            chips: [chip(&knobs[0], HP_SEED), chip(&knobs[1], LP_SEED)],
+            c32_v: 0.0,
+            c32_factor: 1.0 - math::exp(-2.0 * PI * C32_HZ / rate),
+        }
+    }
+
+    /// Each filter's control with EG 2 at `eg2_v` and MG/T.EXT's source at `mg_v`.
+    fn controls(&self, knobs: &[FilterKnobs; 2], eg2_v: f64, mg_v: f64) -> [Korg35Control; 2] {
+        knobs.map(|k| K35_PARTS.control(self.rate, k.pin1_v(eg2_v, mg_v)))
+    }
+
+    /// IC8's volts through both into C32's far end.
+    fn tick(&mut self, ic8_v: f64, controls: [Korg35Control; 2], knobs: &[FilterKnobs; 2]) -> f64 {
+        let [high_pass, low_pass] = &mut self.chips;
+        let hp_v = high_pass.tick(0.0, HP_IN * ic8_v, controls[0], knobs[0].peak);
+        let lp_v = low_pass.tick(LP_IN * hp_v, 0.0, controls[1], knobs[1].peak);
+        self.c32_v += (lp_v - self.c32_v) * self.c32_factor;
+        lp_v - self.c32_v
+    }
 }
 
 impl Orrilo {
     fn new(state: &OrriloState, fs: f64) -> Self {
+        let controls = Controls::new(&state.params, fs);
+        let vca = Oversampled::times(OVERSAMPLE_LOG2, fs);
         Self {
+            filters: Filters::new(&controls.filters, vca.rate(fs)),
             fs,
             table: BlepTable::new(),
             patterns: state.patterns.clone(),
             playing: 0,
             chord: 0,
             params: state.params,
-            controls: Controls::new(&state.params, fs),
+            controls,
             tempo_bpm: 120.0,
             key: START_KEY,
             gate: Gate::Down,
@@ -870,7 +1017,7 @@ impl Orrilo {
                 uniform: Noise::new(NOISE_SEED),
             },
             envelopes: Envelopes::REST,
-            vca: Oversampled::times(OVERSAMPLE_LOG2, fs),
+            vca,
         }
     }
 
@@ -955,12 +1102,16 @@ impl Orrilo {
         (ic8_v, self.envelopes.c40)
     }
 
-    // The filters pass IC8's output until their step.
     fn sample(&mut self) -> f32 {
         let (ic8_v, eg2_v) = self.voice();
-        // the base current at `fs`, held over the oversampled frames
+        // the CVs at `fs`, held over the oversampled frames; MG/T.EXT's source 0 V until the MG
+        let knobs = self.controls.filters;
+        let controls = self.filters.controls(&knobs, eg2_v, 0.0);
         let base_amps = BASE_PEAK_AMPS * eg2_v.max(0.0) / EG2_PEAK_V;
-        let y = (self.vca).tick([ic8_v], |[x]| vca_v(x, base_amps));
+        let filters = &mut self.filters;
+        let y = (self.vca).tick([ic8_v], |[x]| {
+            vca_v(filters.tick(x, controls, &knobs), base_amps)
+        });
         (f64::from(y) / FULL_SCALE_V) as f32
     }
 }
@@ -1748,7 +1899,98 @@ mod tests {
                 );
                 let peak = y.iter().fold(0.0f32, |a, &b| a.max(b.abs()));
                 assert!(peak.is_finite() && (peak < 15.85), "{fs} Hz: {peak}");
+                for (chip, first) in module.filters.chips.iter().zip([HP, LP]) {
+                    // at 8 × 44100 and 48000 Hz Newton stalls at PEAK 1 with CUTOFF at the
+                    // top, as the model's does
+                    let stalls = (fs < 96000.0) && pick(first) && pick(first + 1);
+                    if !stalls {
+                        assert_eq!(chip.unconverged(), 0, "{fs} Hz, control {first}");
+                    }
+                }
             }
+        }
+    }
+
+    #[test]
+    fn ic12_gives_pin_1_its_volts() {
+        for (cutoff, expected) in [(0.0, -3.746_742), (0.5, 2.029_658), (1.0, 7.802_516)] {
+            let got = summer(cutoff, (0.0, 0.0), (0.0, 0.0));
+            assert!((got - expected).abs() < 1e-3, "CUTOFF {cutoff}: {got} V");
+        }
+    }
+
+    #[test]
+    fn a_loud_sine_through_the_open_filters_bends_in_the_diodes_odd_harmonics() {
+        // the 2nd and the 3rd harmonic in dB re the fundamental, at the high pass and then the
+        // low pass, for a sine of 1, 2 and 4 V at IC8
+        let list = [
+            (1.0, [-64.2, -37.3], [-56.6, -30.0]),
+            (2.0, [-59.7, -23.9], [-53.8, -18.8]),
+            (4.0, [-57.1, -16.5], [-53.9, -13.4]),
+        ];
+        let hz = 220.0;
+        for fs in RATES {
+            let rate = 8.0 * fs;
+            let open = |cutoff| K35_PARTS.control(rate, summer(cutoff, (0.0, 0.0), (0.0, 0.0)));
+            let (hp_control, lp_control) = (open(0.0), open(1.0));
+            for (amplitude, hp_db, lp_db) in list {
+                let mut high_pass = Korg35::new(K35_PARTS, rate, None, hp_control, 0.0);
+                let mut low_pass = Korg35::new(K35_PARTS, rate, None, lp_control, 0.0);
+                // 0.3 s each half, 66 whole periods
+                let len = (0.6 * rate) as usize;
+                let (hp, lp): (Vec<f64>, Vec<f64>) = (0..len)
+                    .map(|i| {
+                        let x = amplitude * (TAU * hz * i as f64 / rate).sin();
+                        let h = high_pass.tick(0.0, HP_IN * x, hp_control, 0.0);
+                        (h, low_pass.tick(LP_IN * h, 0.0, lp_control, 0.0))
+                    })
+                    .skip(len / 2)
+                    .unzip();
+                for (name, y, expected) in [("high", hp, hp_db), ("low", lp, lp_db)] {
+                    let fundamental = line(&y, hz, rate);
+                    for (k, expected) in [2.0, 3.0].into_iter().zip(expected) {
+                        let got = db(line(&y, k * hz, rate) / fundamental);
+                        assert!(
+                            (got - expected).abs() < 0.5,
+                            "{fs} Hz, {amplitude} V, {name} pass, harmonic {k}: {got} dB"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn signal_out_gives_0_434_v_rms_for_vco_1s_saw_through_the_open_filters() {
+        // the level as rms: the peak to peak hangs on the decimator's ringing at the saw's reset
+        for fs in RATES {
+            let mut module = module(&[], fs);
+            let len = (0.7 * fs) as usize;
+            let y = process(&mut module, len, BLOCK, &[(0, note(48, 100))]);
+            let window = &y[(0.2 * fs) as usize..];
+            let count = window.len() as f64;
+            let mean = window.iter().map(|&x| f64::from(x)).sum::<f64>() / count;
+            let square: f64 = window.iter().map(|&x| (f64::from(x) - mean).powi(2)).sum();
+            let rms = (square / count).sqrt() * FULL_SCALE_V;
+            assert!((rms / 0.433_864 - 1.0).abs() < 0.01, "{fs} Hz: {rms} V");
+        }
+    }
+
+    #[test]
+    fn vco_2s_saw_at_midi_96_through_both_filters_aliases_at_most_80_db_down() {
+        let hz = 440.0 * (27.0_f64 / 12.0).exp2();
+        for fs in RATES {
+            let params = [
+                (VCO1_LEVEL, 0.0),
+                (VCO2_LEVEL, 1.0),
+                (LP, 0.95),
+                (LP + 1, 0.6),
+            ];
+            let mut module = module(&params, fs);
+            let skip = 8192;
+            let y = process(&mut module, skip + (1 << 16), BLOCK, &[(0, note(96, 100))]);
+            let alias = alias_db(&y[skip..], hz, fs);
+            assert!(alias <= -80.0, "{fs} Hz: {alias}");
         }
     }
 }
