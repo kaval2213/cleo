@@ -9,7 +9,7 @@
 //! random signal generator 1431, the VCF and audio mixer 1446, the dual VCA 1445, the modulation
 //! mix amplifier 1444 and the left-hand controller 1443.
 
-use crate::circuit::{LowestKey, Oversampled, VT_25C, high_pass, taper_a};
+use crate::circuit::{HeldKeys, Oversampled, VT_25C, high_pass, taper_a};
 use crate::rabicano::{Analog, Section};
 use crate::rodomonte::{NOTES, RodomontePattern, STEPS};
 use crate::{PATTERNS, Pattern, State};
@@ -918,7 +918,7 @@ struct Gradasso {
     gate: Gate,
     /// A contour attack to start at the next sample.
     trigger: bool,
-    keys: LowestKey,
+    keys: HeldKeys,
     /// CC 64 and CC 65: the DECAY and GLIDE foot switches.
     decay_pedal: bool,
     glide_pedal: bool,
@@ -960,7 +960,7 @@ impl Gradasso {
             key: START_KEY,
             gate: Gate::Down,
             trigger: false,
-            keys: LowestKey::default(),
+            keys: HeldKeys::default(),
             decay_pedal: false,
             glide_pedal: false,
             wheel: f64::from(params[MOD_WHEEL]),

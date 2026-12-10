@@ -8,7 +8,7 @@
 //! pp. 25-29) and the owner's manual's.
 
 use crate::circuit::{
-    Ir3r01, Ir3r01Rates, LowestKey, Oversampled, Table, grounded_emitter, taper_a,
+    HeldKeys, Ir3r01, Ir3r01Rates, Oversampled, Table, grounded_emitter, taper_a,
 };
 use crate::erminia::{R_SHUNT, R_STAGE, STAGE_WEIGHT};
 use crate::note_block::{NotePattern, NotePlayer, Play};
@@ -1484,7 +1484,7 @@ struct Assigner {
     /// The keys down that took voices, in the order pressed; at most one a voice.
     down: Vec<u8>,
     /// SOLO's keys down.
-    lowest: LowestKey,
+    lowest: HeldKeys,
 }
 
 impl Assigner {
@@ -1498,7 +1498,7 @@ impl Assigner {
             taken: VOICES as u64,
             pedal: false,
             down: Vec::with_capacity(VOICES),
-            lowest: LowestKey::default(),
+            lowest: HeldKeys::default(),
         }
     }
 

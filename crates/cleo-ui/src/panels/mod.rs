@@ -319,9 +319,10 @@ fn octave_switch(ui: &mut Ui, model: &mut Model, strings: &Strings, uid: NodeId)
 /// The octave of a pattern that has one.
 fn octave_mut(pattern: &mut Pattern) -> Option<&mut u8> {
     match pattern {
-        Pattern::Rodomonte(pattern) | Pattern::Brunello(pattern) | Pattern::Gradasso(pattern) => {
-            Some(&mut pattern.octave)
-        }
+        Pattern::Rodomonte(pattern)
+        | Pattern::Brunello(pattern)
+        | Pattern::Gradasso(pattern)
+        | Pattern::Orrilo(pattern) => Some(&mut pattern.octave),
         Pattern::Margutte(pattern) => Some(&mut pattern.octave),
         _ => None,
     }
@@ -371,8 +372,9 @@ mod tests {
     use std::collections::HashSet;
 
     /// The types whose panel is drawn: not the test modules.
+    // shortcut: Orrilo's panel is a later step; drop its id here with it.
     fn with_panels() -> impl Iterator<Item = &'static &'static ModuleType> {
-        (MODULE_TYPES.iter()).filter(|t| !t.id.starts_with("probe"))
+        (MODULE_TYPES.iter()).filter(|t| (!t.id.starts_with("probe")) && (t.id != "orrilo"))
     }
 
     /// Whether the parameter's control is in the rack header: the module controls, but

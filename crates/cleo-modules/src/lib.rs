@@ -36,6 +36,7 @@ mod melissa;
 mod memoria;
 mod metal;
 mod note_block;
+mod orrilo;
 mod rabicano;
 mod rinaldo;
 mod rodomonte;
@@ -78,6 +79,7 @@ pub use memoria::{
     recorder,
 };
 pub use note_block::{Note, NotePattern};
+pub use orrilo::OrriloState;
 #[cfg(any(test, feature = "test-module"))]
 pub use probe::{ProbeEffectState, ProbeState};
 #[cfg(any(test, feature = "test-module"))]
@@ -169,6 +171,7 @@ pub static MODULE_TYPES: &[&ModuleType] = &[
     &gradasso::GRADASSO,
     &rinaldo::RINALDO,
     &clorinda::CLORINDA,
+    &orrilo::ORRILO,
     #[cfg(any(test, feature = "test-module"))]
     &probe::PROBE,
     #[cfg(any(test, feature = "test-module"))]
@@ -203,6 +206,7 @@ pub enum ModuleState {
     Gradasso(gradasso::GradassoState),
     Rinaldo(rinaldo::RinaldoState),
     Clorinda(clorinda::ClorindaState),
+    Orrilo(orrilo::OrriloState),
     #[cfg(any(test, feature = "test-module"))]
     Probe(probe::ProbeState),
     #[cfg(any(test, feature = "test-module"))]
@@ -233,6 +237,7 @@ pub enum Pattern {
     Gradasso(rodomonte::RodomontePattern),
     Rinaldo(note_block::NotePattern),
     Clorinda(note_block::NotePattern),
+    Orrilo(rodomonte::RodomontePattern),
     #[cfg(any(test, feature = "test-module"))]
     Probe([Option<u8>; probe::STEPS]),
     #[cfg(any(test, feature = "test-module"))]
@@ -265,6 +270,7 @@ impl Pattern {
             Self::Gradasso(ref pattern) => Some(pattern),
             Self::Rinaldo(ref pattern) => Some(pattern),
             Self::Clorinda(ref pattern) => Some(pattern),
+            Self::Orrilo(ref pattern) => Some(pattern),
             Self::Ruscello(_) => None,
         }
     }
@@ -293,6 +299,7 @@ impl Pattern {
             Self::Gradasso(ref mut pattern) => Some(pattern),
             Self::Rinaldo(ref mut pattern) => Some(pattern),
             Self::Clorinda(ref mut pattern) => Some(pattern),
+            Self::Orrilo(ref mut pattern) => Some(pattern),
             Self::Ruscello(_) => None,
         }
     }
@@ -333,6 +340,7 @@ impl Pattern {
             | Self::Gradasso(_)
             | Self::Rinaldo(_)
             | Self::Clorinda(_)
+            | Self::Orrilo(_)
             | Self::Ruscello(_) => None,
         }
     }
@@ -361,6 +369,7 @@ impl Pattern {
             | Self::Gradasso(_)
             | Self::Rinaldo(_)
             | Self::Clorinda(_)
+            | Self::Orrilo(_)
             | Self::Ruscello(_) => None,
         }
     }
@@ -702,6 +711,7 @@ impl ModuleState {
             "gradasso" => Some(Self::Gradasso(gradasso::GradassoState::default())),
             "rinaldo" => Some(Self::Rinaldo(rinaldo::RinaldoState::default())),
             "clorinda" => Some(Self::Clorinda(clorinda::ClorindaState::default())),
+            "orrilo" => Some(Self::Orrilo(orrilo::OrriloState::default())),
             #[cfg(any(test, feature = "test-module"))]
             "probe" => Some(Self::Probe(probe::ProbeState::default())),
             #[cfg(any(test, feature = "test-module"))]
@@ -744,6 +754,7 @@ impl ModuleState {
             "gradasso" => Some(Self::Gradasso(Deserialize::deserialize(deserializer)?)),
             "rinaldo" => Some(Self::Rinaldo(Deserialize::deserialize(deserializer)?)),
             "clorinda" => Some(Self::Clorinda(Deserialize::deserialize(deserializer)?)),
+            "orrilo" => Some(Self::Orrilo(Deserialize::deserialize(deserializer)?)),
             #[cfg(any(test, feature = "test-module"))]
             "probe" => Some(Self::Probe(Deserialize::deserialize(deserializer)?)),
             #[cfg(any(test, feature = "test-module"))]
@@ -845,6 +856,7 @@ impl ModuleState {
             Self::Gradasso(_) => Some(Pattern::Gradasso(rodomonte::RodomontePattern::default())),
             Self::Rinaldo(_) => Some(Pattern::Rinaldo(note_block::NotePattern::default())),
             Self::Clorinda(_) => Some(Pattern::Clorinda(note_block::NotePattern::default())),
+            Self::Orrilo(_) => Some(Pattern::Orrilo(rodomonte::RodomontePattern::default())),
             #[cfg(any(test, feature = "test-module"))]
             Self::Probe(_) => Some(Pattern::Probe([None; probe::STEPS])),
             #[cfg(any(test, feature = "test-module"))]
@@ -933,6 +945,7 @@ impl ModuleState {
             Self::Gradasso(ref state) => state,
             Self::Rinaldo(ref state) => state,
             Self::Clorinda(ref state) => state,
+            Self::Orrilo(ref state) => state,
             #[cfg(any(test, feature = "test-module"))]
             Self::Probe(ref state) => state,
             #[cfg(any(test, feature = "test-module"))]
@@ -965,6 +978,7 @@ impl ModuleState {
             Self::Gradasso(ref mut state) => state,
             Self::Rinaldo(ref mut state) => state,
             Self::Clorinda(ref mut state) => state,
+            Self::Orrilo(ref mut state) => state,
             #[cfg(any(test, feature = "test-module"))]
             Self::Probe(ref mut state) => state,
             #[cfg(any(test, feature = "test-module"))]

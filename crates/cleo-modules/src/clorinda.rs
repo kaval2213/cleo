@@ -9,7 +9,7 @@
 //! control board 1517C, the lower control board 1516C, the mother board 1519C) and the owner's
 //! manual's.
 
-use crate::circuit::{LowestKey, OVERSAMPLE_LOG2, Oversampled, Table, VT_25C, grounded_emitter};
+use crate::circuit::{HeldKeys, OVERSAMPLE_LOG2, Oversampled, Table, VT_25C, grounded_emitter};
 use crate::note_block::{NotePattern, NotePlayer, Play, Slot, Turn, VoicePolicy};
 use crate::{PATTERNS, Pattern, State};
 use cleo_dsp::math::{exp, tanh};
@@ -1464,7 +1464,7 @@ struct Front {
     down: u128,
     pedal: bool,
     /// UNISON's keys; `None` in poly.
-    unison: Option<LowestKey>,
+    unison: Option<HeldKeys>,
     /// The key all eight voices play in UNISON.
     unison_key: u8,
 }
@@ -1477,7 +1477,7 @@ impl Front {
             next: 0,
             down: 0,
             pedal: false,
-            unison: unison.then(LowestKey::default),
+            unison: unison.then(HeldKeys::default),
             unison_key: 60,
         }
     }
@@ -1540,7 +1540,7 @@ impl Front {
     fn set_unison(&mut self, on: bool) {
         if on != self.unison.is_some() {
             self.release_all();
-            self.unison = on.then(LowestKey::default);
+            self.unison = on.then(HeldKeys::default);
         }
     }
 

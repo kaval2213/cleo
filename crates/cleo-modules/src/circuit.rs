@@ -548,15 +548,16 @@ impl Ir3r01 {
     }
 }
 
-/// A monophonic keyboard's rule: the lowest held key sounds, and only a key struck with none held
-/// triggers (single trigger).
+/// A monophonic keyboard's held keys. The lowest or the highest sounds; with single trigger only a
+/// key struck with none held triggers, a retriggering keyboard also triggers at every change of
+/// the sounding key.
 #[derive(Default)]
-pub(crate) struct LowestKey {
+pub(crate) struct HeldKeys {
     held: u128,
 }
 
-impl LowestKey {
-    /// Whether the key triggers.
+impl HeldKeys {
+    /// Whether the key triggers (single trigger).
     pub(crate) const fn press(&mut self, key: u8) -> bool {
         let triggers = self.held == 0;
         self.held |= 1 << key;
@@ -567,8 +568,28 @@ impl LowestKey {
         self.held &= !(1 << key);
     }
 
+    /// Whether the key triggers with the highest key sounding: struck with none held or above them.
+    pub(crate) fn press_retriggering(&mut self, key: u8) -> bool {
+        let before = self.highest();
+        self.held |= 1 << key;
+        self.highest() != before
+    }
+
+    /// Whether the release triggers with the highest key sounding: the fall back to a lower held
+    /// key.
+    pub(crate) fn release_retriggering(&mut self, key: u8) -> bool {
+        let before = self.highest();
+        self.release(key);
+        let after = self.highest();
+        after.is_some() && (after != before)
+    }
+
     pub(crate) fn lowest(&self) -> Option<u8> {
         (self.held != 0).then(|| self.held.trailing_zeros() as u8)
+    }
+
+    pub(crate) fn highest(&self) -> Option<u8> {
+        (self.held != 0).then(|| 127 - self.held.leading_zeros() as u8)
     }
 
     pub(crate) const fn clear(&mut self) {
@@ -692,6 +713,27 @@ mod tests {
         let t = (frame - onset) as f64 + 0.5;
         let envelope = (-t / (44100.0 * decay_tau_s(DECAY.max))).exp();
         near(mean, accent * envelope, 0.002)
+    }
+
+    #[test]
+    fn the_highest_key_sounds_and_every_change_of_it_triggers() {
+        let mut keys = HeldKeys::default();
+        assert!(keys.press_retriggering(60), "a key with none held");
+        assert!(keys.press_retriggering(67), "a higher key takes over");
+        assert_eq!(keys.highest(), Some(67));
+        assert!(!keys.press_retriggering(55), "a lower key changes nothing");
+        assert_eq!(keys.highest(), Some(67));
+        assert!(keys.release_retriggering(67), "the fall back to 60");
+        assert_eq!(keys.highest(), Some(60));
+        assert!(!keys.release_retriggering(55), "a key that does not sound");
+        assert!(!keys.release_retriggering(60), "the last key up");
+        assert_eq!(keys.highest(), None);
+        assert!(keys.press_retriggering(48), "a key after all are up");
+        // single trigger: a higher key takes over silently
+        let mut keys = HeldKeys::default();
+        assert!(keys.press(60));
+        assert!(!keys.press(67));
+        assert_eq!(keys.highest(), Some(67));
     }
 
     #[test]
