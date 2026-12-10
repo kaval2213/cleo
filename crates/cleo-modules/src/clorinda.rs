@@ -1,7 +1,8 @@
 //! Clorinda: an 8-voice polyphonic synthesizer whose voice is a circuit model: two CEM3340s running
 //! free, the second restarted by the first and raised by the filter envelope through a diode, each
-//! filter's input node of resistors with one pink noise for the instrument, two CEM3310
-//! envelopes and a CA3080 VCA a voice; each voice panned, VOLUME on their sum. Voices are given
+//! filter's input node of resistors with one pink noise for the instrument, a CEM3320 at four
+//! poles or one wired as a two-pole state variable, two CEM3310 envelopes and a CA3080 VCA a
+//! voice; each voice panned, VOLUME on their sum. Voices are given
 //! in rotation, a key struck again on the next voice too. The voices render in two groups of
 //! four. The cited parts are the service manual's (third edition: the voice card 1520C, the upper
 //! control board 1517C, the lower control board 1516C, the mother board 1519C) and the owner's
@@ -11,13 +12,16 @@ use crate::circuit::{OVERSAMPLE_LOG2, Oversampled, Table, VT_25C, grounded_emitt
 use crate::note_block::{NotePattern, NotePlayer, Play, Slot, Turn, VoicePolicy};
 use crate::{PATTERNS, Pattern, State};
 use cleo_dsp::math::{exp, tanh};
-use cleo_dsp::{BlepTable, CEM3310_PEAK_V, Cem3310, Cem3310Rates, Cem3340, Cem3340Out, Noise};
+use cleo_dsp::{
+    BlepTable, CEM3310_PEAK_V, CORNER_LIMIT, Cem3310, Cem3310Rates, Cem3320, Cem3320Parts, Cem3340,
+    Cem3340Out, Hiss, Noise, buffer, cell_floor, nodal, time,
+};
 use cleo_module::{
     Block, EventKind, Kind, Midi, Module, ModuleType, ParamDesc, Setup, Steps, Unit, VoiceGroup,
 };
 use serde::{Deserialize, Serialize};
 use std::any::Any;
-use std::f64::consts::{FRAC_PI_4, LN_2, TAU};
+use std::f64::consts::{FRAC_PI_4, LN_2, PI, TAU};
 use std::ops::Range;
 use std::sync::LazyLock;
 
@@ -122,6 +126,10 @@ pub(crate) static CLORINDA: ModuleType = ModuleType {
         button("filter-osc-2-full", "clorinda-filter-osc-2-full", 1.0),
         button("noise", "clorinda-noise", 0.0),
         position("modulation", "clorinda-modulation", 0.0),
+        position("cutoff", "clorinda-cutoff", 1.0),
+        position("resonance", "clorinda-resonance", 0.0),
+        button("four-pole", "clorinda-four-pole", 1.0),
+        button("track", "clorinda-track", 1.0),
         rate("filter-attack", "clorinda-filter-attack", 0.0),
         rate("filter-decay", "clorinda-filter-decay", 0.5),
         position("filter-sustain", "clorinda-filter-sustain", 1.0),
@@ -152,12 +160,16 @@ const OSC2_HALF: usize = 9;
 const OSC2_FULL: usize = 10;
 const NOISE: usize = 11;
 const MODULATION: usize = 12;
+const CUTOFF: usize = 13;
+const RESONANCE: usize = 14;
+const FOUR_POLE: usize = 15;
+const TRACK: usize = 16;
 /// The filter envelope's ATTACK, DECAY, SUSTAIN and RELEASE; the loudness envelope's from
 /// `LOUDNESS_ENV`.
-const FILTER_ENV: usize = 13;
-const LOUDNESS_ENV: usize = 17;
-const VOLUME: usize = 21;
-const PARAMS: usize = 22;
+const FILTER_ENV: usize = 17;
+const LOUDNESS_ENV: usize = 21;
+const VOLUME: usize = 25;
+const PARAMS: usize = 26;
 
 /// An envelope's controls from its first.
 const ATTACK: usize = 0;
@@ -267,9 +279,43 @@ const G_OSC2: f64 = 1.0 / 51e3;
 const G_HALF: f64 = 1.0 / 27e3;
 const G_NOISE: f64 = 1.0 / 330e3;
 
-/// The 4-pole's pass band from its input current, `R_EQ (R_EQ / 91 kΩ)³`: the filters' stand-in.
+/// C15 and C14 15 µF into each filter's summing node: their corner, 0.13 Hz.
+const COUPLING_TAU_S: f64 = 1.0 / (TAU * 0.13);
+/// U6, the 4-pole: `R_F` 100k with the cell's reflected 1 MΩ, `R_C` 91k, `R_B` 82k.
 const R_EQ: f64 = 100e3 * 1e6 / 1.1e6;
-const R_STANDIN: f64 = R_EQ * (R_EQ / 91e3) * (R_EQ / 91e3) * (R_EQ / 91e3);
+const U6_PARTS: Cem3320Parts = Cem3320Parts {
+    r_eq: R_EQ,
+    beta: R_EQ / 91e3,
+    knee_v: VT_25C * R_EQ * (1.0 / 100e3 + 1.0 / 91e3 + 1.0 / 82e3),
+};
+/// Pin 8's impedance, the sheet's nominal; U6's pin 10 reaches it through C18 15 µF and R62 51k.
+const PIN8_OHMS: f64 = 3.6e3;
+const U6_LOOP: f64 = PIN8_OHMS / (51e3 + PIN8_OHMS);
+const C18_TAU_S: f64 = (51e3 + PIN8_OHMS) * 15e-6;
+/// U5, the 2-pole: stage 1 sums the node's current, pin 15 through R70, P through R58 + T10 and
+/// the resonance cell's current; stage 2 integrates pin 7 through R65, stage 3 pin 6 through R83,
+/// both on the cells' 1 MΩ; P is pin 6 through C21 into R58 + T10, R66 onto pin 8, and R56 onto
+/// R69 into D3 and D4 with C19 across them, then R57 into stage 2's node.
+const R70: f64 = 91e3;
+const R_INTEGRATOR: f64 = 100e3;
+const R_CELL: f64 = 1e6;
+const PIN8_SHARE: f64 = PIN8_OHMS / (220e3 + PIN8_OHMS);
+const DIODE_SHARE: f64 = 18e3 / (75e3 + 18e3);
+const R_DIODES: f64 = 75e3 * 18e3 / 93e3 + 100e3;
+const C19: f64 = 100e-12;
+const C21_TAU_S: f64 = 57.5e3 * 15e-6;
+/// The cells' diodes' knees seen through stage 2's node (R65, R57) and stage 3's (R83).
+const KNEE2_V: f64 = VT_25C * R_INTEGRATOR * (1.0 / R_INTEGRATOR + 1.0 / 100e3);
+const KNEE3_V: f64 = VT_25C;
+/// R58 + T10, RES ADJ set 2 % above the onset at C3 with RESONANCE full; the integrators' unity
+/// frequency over the cutoff that puts that ring on the cutoff. Both from the small-signal
+/// system's eigenvalues.
+const R_RES_ADJ: f64 = 458_346.248_353_789_27;
+const U5_SCALE: f64 = 1.006_132_774_778_440_3;
+/// Newton's iterations at most, the step under which it stops and the largest step, in volts.
+const ITERATIONS: usize = 40;
+const TOLERANCE: f64 = 1e-10;
+const STEP_LIMIT: f64 = 1.0;
 
 /// The pink bus: a pole each octave from 2.5 Hz, a zero half an octave above each, at the
 /// circuit's rate; its rms from 20 Hz to 20 kHz.
@@ -277,6 +323,8 @@ const PINK_SECTIONS: usize = 15;
 const PINK_LOWEST_HZ: f64 = 2.5;
 const NOISE_RMS_V: f64 = 1.4;
 const NOISE_SEED: u32 = 2463534242;
+/// The filters' own noise: voice `k`'s seed is this plus `k`.
+const CHIP_SEED: u32 = 5;
 const BAND_HZ: [f64; 2] = [20.0, 20e3];
 
 /// The CEM3310s' `R_X C_X` (R93, R106 24k; C29, C34 0.047 µF); a rate knob's S/H CV inverted onto
@@ -342,6 +390,17 @@ fn pulse_width(p: f64, m: f64) -> f64 {
 /// VOLUME's gain: linear in the pot's volts less D1's, 1 at full.
 fn volume_gain(p: f64) -> f64 {
     ((VOLUME_TOP_V * p - VOLUME_DIODE_V) / (VOLUME_TOP_V - VOLUME_DIODE_V)).clamp(0.0, 1.0)
+}
+
+/// Pin 9's currents, U6's and U5's, at RESONANCE `p`: E7 `5 (1 − p)` V into U5's through R85
+/// 33k less 5 V through R82 330k, and into U10 (R86, R88 100k, R84 90.9k to −5 V), whose
+/// `5.5 V − E7` reaches U6's through R87 100k.
+fn res_currents(p: f64) -> [f64; 2] {
+    let e7 = KNOB_V * (1.0 - p);
+    [
+        ((5.0 * 100e3 / 90.9e3 - e7) / 100e3).max(0.0),
+        (e7 / 33e3 - 5.0 / 330e3).max(0.0),
+    ]
 }
 
 /// A pan trim's left and right gains, the sine law, exact at the ends.
@@ -438,6 +497,12 @@ struct Controls {
     gains: [[f64; 2]; 2],
     /// The noise bus's conductance into each node, 0 with NOISE off.
     noise_gain: f64,
+    /// FREQUENCY's octaves above C0, KEYCV's share in the cutoff (1 with TRACK, else 0), the
+    /// 4-POLE switch, pin 9's currents (U6's, U5's).
+    cutoff_octaves: f64,
+    key_share: f64,
+    four_pole: bool,
+    i_cr: [f64; 2],
     filter_rates: Cem3310Rates,
     filter_sustain_v: f64,
     loudness_rates: Cem3310Rates,
@@ -477,6 +542,10 @@ impl Controls {
             f_env_gain: PIN15_OHMS / r_sum,
             gains: [G_OSC1.map(|g| osc1_on * g), G_N2.map(|g| n2 * g)],
             noise_gain: if on(NOISE) { G_NOISE } else { 0.0 },
+            cutoff_octaves: KNOB_V * p(CUTOFF),
+            key_share: if on(TRACK) { 1.0 } else { 0.0 },
+            four_pole: on(FOUR_POLE),
+            i_cr: res_currents(p(RESONANCE)),
             filter_rates: envelope(FILTER_ENV),
             filter_sustain_v: CEM3310_PEAK_V * p(FILTER_ENV + SUSTAIN),
             loudness_rates: envelope(LOUDNESS_ENV),
@@ -504,10 +573,16 @@ impl Controls {
         [0, 1].map(|node| osc1[node] * v1 + osc2[node] * v2)
     }
 
-    /// C28 settled for a voice from silence: the stand-in's mean over a period of each wave.
+    /// The selected filter's node current, without the noise.
+    fn selected_amps(&self, v1: f64, v2: f64) -> f64 {
+        self.node_amps(v1, v2)[usize::from(!self.four_pole)]
+    }
+
+    /// The selected filter's coupling settled: its node's mean current over a period of each
+    /// wave.
     // shortcut: a synced OSC 2's saw is taken at its free mean, so a smaller thump stays under
     // SYNC; run the cores as the voice does if it is heard.
-    fn settled_c28_v(&self) -> f64 {
+    fn settled_amps(&self) -> f64 {
         let mean = |osc: usize| {
             if self.pulse[osc] {
                 PULSE_TOP_V * self.width
@@ -515,7 +590,13 @@ impl Controls {
                 5.0
             }
         };
-        R_STANDIN * self.node_amps(mean(0), mean(1))[0]
+        self.selected_amps(mean(0), mean(1))
+    }
+
+    /// U11A's cutoff: FREQUENCY, KEYCV at `key_v` with TRACK and U11B's `envelope_v`, each 1 V an
+    /// octave from C0.
+    fn cutoff_hz(&self, key_v: f64, envelope_v: f64) -> f64 {
+        C0_HZ * exp(LN_2 * (self.cutoff_octaves + self.key_share * key_v + envelope_v))
     }
 }
 
@@ -609,10 +690,153 @@ impl NoiseBus {
     }
 }
 
+/// U6: the CEM3320 at four poles, pin 10 back through C18 onto pin 8.
+struct FourPole {
+    chip: Cem3320,
+    /// C18's charge as pin 10's volts it follows.
+    c18_v: f64,
+    c18_factor: f64,
+}
+
+impl FourPole {
+    fn new(rate: f64, seed: Option<u32>) -> Self {
+        Self {
+            chip: Cem3320::new(U6_PARTS, rate, seed),
+            c18_v: 0.0,
+            c18_factor: time::one_pole_factor(C18_TAU_S, rate),
+        }
+    }
+
+    fn rest(&mut self) {
+        self.chip.rest();
+        self.c18_v = 0.0;
+    }
+
+    /// Pin 10's volts one instant on, `amps` into stage A's node; C18 is the last instant's in
+    /// the loop.
+    fn tick(&mut self, amps: f64, corner_hz: f64, i_cr: f64) -> f64 {
+        let out = (self.chip).tick(corner_hz, amps, i_cr, U6_LOOP, -U6_LOOP * self.c18_v);
+        self.c18_v += (out - self.c18_v) * self.c18_factor;
+        out
+    }
+}
+
+/// U5: the CEM3320's stages as a state variable filter, its band pass limited by D3 and D4.
+struct TwoPole {
+    rate: f64,
+    /// C20's and C24's volts and D3's.
+    x: [f64; 3],
+    /// Their slopes at the last instant, the trapezoid's history.
+    slopes: [f64; 3],
+    /// C21's charge as pin 6's volts it follows.
+    c21_v: f64,
+    c21_factor: f64,
+    hiss: Option<Hiss>,
+}
+
+impl TwoPole {
+    fn new(rate: f64, seed: Option<u32>) -> Self {
+        Self {
+            rate,
+            x: [0.0; 3],
+            slopes: [0.0; 3],
+            c21_v: 0.0,
+            c21_factor: time::one_pole_factor(C21_TAU_S, rate),
+            hiss: seed.map(|seed| Hiss::new(seed, R_EQ)),
+        }
+    }
+
+    const fn rest(&mut self) {
+        self.x = [0.0; 3];
+        self.slopes = [0.0; 3];
+        self.c21_v = 0.0;
+    }
+
+    /// Pin 15's volts one instant on, `amps` into stage 1's node, `i_cr` into pin 9; C21 is the
+    /// last instant's. The integrators trapezoidal, prewarped at their corner, C19 trapezoidal;
+    /// Newton from the last instant's solution.
+    fn tick(&mut self, amps: f64, corner_hz: f64, i_cr: f64) -> f64 {
+        let hz = (U5_SCALE * corner_hz).min(CORNER_LIMIT * self.rate);
+        let omega = TAU * hz;
+        let g = (PI * hz / self.rate).tan();
+        let steps = [g / omega, g / omega, 0.5 / self.rate];
+        let i_node = amps + (self.hiss.as_mut()).map_or(0.0, Hiss::amps);
+        let gm = (Cem3320::transconductance(i_cr) - 1.0 / R_EQ).max(0.0) * PIN8_SHARE;
+        let c21_v = self.c21_v;
+        let nvt = DIODE_N * VT_25C;
+        // the three states' slopes, C20's and C24's over their `ω`, and their Jacobian; and pin 6
+        let slopes = |[c2, c3, diode_v]: [f64; 3]| {
+            let ((b2, db2), (b3, db3)) = (buffer(c2), buffer(c3));
+            let p = b2 - c21_v;
+            let (fed, d_fed) = if i_cr > 0.0 {
+                let t = tanh(gm * p / i_cr);
+                (-i_cr * t, -gm * (1.0 - t * t))
+            } else {
+                (0.0, 0.0)
+            };
+            let (b1, db1) = buffer(-R_EQ * (i_node + b3 / R70 + p / R_RES_ADJ + fed));
+            let (db1_2, db1_3) = (
+                -db1 * R_EQ * (1.0 / R_RES_ADJ + d_fed) * db2,
+                -db1 * R_EQ / R70 * db3,
+            );
+            let branch = (DIODE_SHARE * p - diode_v) / R_DIODES;
+            let cell = R_INTEGRATOR / R_CELL;
+            let (l2, dl2) = cell_floor(
+                b1 + cell * b2 + R_INTEGRATOR * branch,
+                R_INTEGRATOR,
+                KNEE2_V,
+            );
+            let (l3, dl3) = cell_floor(b2 + cell * b3, R_INTEGRATOR, KNEE3_V);
+            let e = exp((diode_v / nvt).clamp(-40.0, 40.0));
+            let (diodes, d_diodes) = (DIODE_IS * (e - 1.0 / e), DIODE_IS * (e + 1.0 / e) / nvt);
+            let rates = [-l2, -l3, (branch - diodes) / C19];
+            let jacobian = [
+                [
+                    -dl2 * (db1_2 + cell * db2 + R_INTEGRATOR * DIODE_SHARE * db2 / R_DIODES),
+                    -dl2 * db1_3,
+                    dl2 * R_INTEGRATOR / R_DIODES,
+                ],
+                [-dl3 * db2, -dl3 * cell * db3, 0.0],
+                [
+                    DIODE_SHARE * db2 / (R_DIODES * C19),
+                    0.0,
+                    -(1.0 / R_DIODES + d_diodes) / C19,
+                ],
+            ];
+            (rates, jacobian, b2, b3)
+        };
+        let weights = [omega, omega, 1.0];
+        let start: [f64; 3] = std::array::from_fn(|k| self.x[k] + steps[k] * self.slopes[k]);
+        nodal::dense_newton(&mut self.x, &[STEP_LIMIT; 3], TOLERANCE, ITERATIONS, |x| {
+            let (rates, jacobian, ..) = slopes(*x);
+            let half: [f64; 3] = std::array::from_fn(|k| steps[k] * weights[k]);
+            let residual = std::array::from_fn(|k| x[k] - start[k] - half[k] * rates[k]);
+            let jacobian = std::array::from_fn(|row| {
+                std::array::from_fn(|k| {
+                    f64::from(u8::from(row == k)) - half[row] * jacobian[row][k]
+                })
+            });
+            (residual, jacobian)
+        });
+        let (rates, _, b2, b3) = slopes(self.x);
+        self.slopes = std::array::from_fn(|k| weights[k] * rates[k]);
+        self.c21_v += (b2 - c21_v) * self.c21_factor;
+        b3
+    }
+}
+
 struct Voice {
     osc1: Cem3340,
     osc2: Cem3340,
+    /// The selected filter's node current, band-limited and up at the circuit's rate.
     vca_in: Oversampled<1>,
+    /// The selected node's coupling's charge as the amperes it follows.
+    coupling_amps: f64,
+    coupling_factor: f64,
+    four: FourPole,
+    two: TwoPole,
+    /// The filter that runs, U6 rather than U5.
+    four_pole: bool,
     /// C28's charge as the volts it follows, U9's pole as the amperes it follows.
     c28_v: f64,
     c28_factor: f64,
@@ -631,7 +855,8 @@ struct Voice {
 }
 
 impl Voice {
-    fn new(c: &Controls, index: usize) -> Self {
+    /// Voice `index`, its filters' noise from `seed`.
+    fn new(c: &Controls, index: usize, seed: Option<u32>) -> Self {
         let vca_in = Oversampled::new(c.fs);
         let rate = vca_in.rate(c.fs);
         let factor = |hz: f64| 1.0 - exp(-TAU * hz / rate);
@@ -639,6 +864,11 @@ impl Voice {
             osc1: Cem3340::at_phase(PHASE0[index][0]),
             osc2: Cem3340::at_phase(PHASE0[index][1]),
             vca_in,
+            coupling_amps: 0.0,
+            coupling_factor: time::one_pole_factor(COUPLING_TAU_S, rate),
+            four: FourPole::new(rate, seed),
+            two: TwoPole::new(rate, seed),
+            four_pole: c.four_pole,
             c28_v: 0.0,
             c28_factor: factor(C28_HZ),
             pole_amps: 0.0,
@@ -653,11 +883,15 @@ impl Voice {
         }
     }
 
-    /// Its note starts: both envelopes attack from where they stand, from 0 after a fade; C28
-    /// settled for a voice from silence.
+    /// Its note starts: both envelopes attack from where they stand, from 0 after a fade; a
+    /// voice from silence starts its filter at rest, its coupling settled and C28 empty.
     fn start(&mut self, c: &Controls, key: u8) {
         if !self.sounding {
-            self.c28_v = c.settled_c28_v();
+            self.select(c);
+            // shortcut: C28 starts empty, so the filter's own DC (up to 0.13 V at RES 0, the
+            // resonance cell saturating on a narrow pulse) passes for its 10 ms; run the filter
+            // ahead of the note if it is heard.
+            self.c28_v = 0.0;
         }
         if self.faded {
             self.filter_env = Cem3310::new();
@@ -669,23 +903,38 @@ impl Voice {
         (self.key, self.sounding) = (key, true);
     }
 
-    /// F-ENV's octaves on OSC 2 for the filter envelope at `envelope_v`.
-    fn f_env_octaves(&mut self, c: &Controls, envelope_v: f64) -> f64 {
-        let u = ota_volts(envelope_v, c.modulation_amps);
+    /// The 4053's choice: the selected filter from rest, its node's coupling settled.
+    fn select(&mut self, c: &Controls) {
+        self.four_pole = c.four_pole;
+        if c.four_pole {
+            self.four.rest();
+        } else {
+            self.two.rest();
+        }
+        self.coupling_amps = c.settled_amps();
+    }
+
+    /// F-ENV's octaves on OSC 2 for U11B's `u` volts.
+    fn f_env_octaves(&mut self, c: &Controls, u: f64) -> f64 {
         self.d1_v = after_d1(u, c.d1_load, self.d1_v);
         c.f_env_gain * self.d1_v
     }
 
     /// U9's volts one sample on, the noise bus at `noise_v` for the sample's instants: the
-    /// oscillators, the mixer, the filters' stand-in and the VCA at the circuit's rate. A released
-    /// voice below `RELEASED_V` of its loudness envelope is free and gives exactly 0.0.
+    /// oscillators, the mixer, the selected filter and the VCA at the circuit's rate, the cutoff
+    /// held over the sample. A released voice below `RELEASED_V` of its loudness envelope is free
+    /// and gives exactly 0.0.
     fn tick(&mut self, table: &BlepTable, c: &Controls, gate: bool, noise_v: &[f64]) -> f64 {
+        if c.four_pole != self.four_pole {
+            self.select(c);
+        }
         let filter_v = self
             .filter_env
             .tick(gate, &c.filter_rates, c.filter_sustain_v);
         let loudness_v = (self.loudness_env).tick(gate, &c.loudness_rates, c.loudness_sustain_v);
+        let u = ota_volts(filter_v, c.modulation_amps);
         let e = if c.f_env {
-            self.f_env_octaves(c, filter_v)
+            self.f_env_octaves(c, u)
         } else {
             0.0
         };
@@ -694,10 +943,16 @@ impl Voice {
         let out1 = (self.osc1).tick(table, c.increment(key_v + octaves1), c.width, None);
         let sync = self.osc1.wrap().filter(|_| c.sync);
         let out2 = (self.osc2).tick(table, c.increment(key_v + octaves2 + e), c.width, sync);
-        let [amps4, _] = c.node_amps(c.wave(0, &out1), c.wave(1, &out2));
+        let amps = c.selected_amps(c.wave(0, &out1), c.wave(1, &out2));
+        let corner_hz = c.cutoff_hz(key_v, u);
+        let i_cr = c.i_cr[usize::from(!c.four_pole)];
         let i_abc = VCA_AMPS.at(loudness_v).0;
         let Self {
             vca_in,
+            coupling_amps,
+            coupling_factor,
+            four,
+            two,
             c28_v,
             c28_factor,
             pole_amps,
@@ -705,9 +960,15 @@ impl Voice {
             ..
         } = self;
         let mut noise_v = noise_v.iter();
-        let y = vca_in.tick([amps4], |[amps4]| {
+        let y = vca_in.tick([amps], |[amps]| {
             let noise = noise_v.next().expect("a noise value an instant");
-            let v = R_STANDIN * (amps4 + c.noise_gain * noise);
+            let coupled = amps + c.noise_gain * noise - *coupling_amps;
+            *coupling_amps += coupled * *coupling_factor;
+            let v = if c.four_pole {
+                four.tick(coupled, corner_hz, i_cr)
+            } else {
+                two.tick(coupled, corner_hz, i_cr)
+            };
             *c28_v += (v - *c28_v) * *c28_factor;
             let amps = i_abc * tanh(K_VCA * (v - *c28_v) / (2.0 * VT_25C));
             *pole_amps += (amps - *pole_amps) * *pole_factor;
@@ -827,7 +1088,10 @@ impl Group {
         let controls = Controls::new(&params, fs);
         Self {
             table: BlepTable::new(),
-            voices: std::array::from_fn(|i| Voice::new(&controls, first + i)),
+            voices: std::array::from_fn(|i| {
+                let index = first + i;
+                Voice::new(&controls, index, Some(CHIP_SEED + index as u32))
+            }),
             params,
             controls,
             first,
@@ -1049,8 +1313,9 @@ mod tests {
     use super::*;
     use crate::test_events::{BLOCK, note, note_off, process_stereo};
     use cleo_dsp::test_util::{RATES, alias_db, period_frequency, silent_from};
-    use cleo_dsp::{DenormalGuard, LATENCY};
+    use cleo_dsp::{DenormalGuard, LATENCY, MAX_FACTOR, Oversampler};
     use cleo_engine::{Command, Engine, EngineSetup, NodeId};
+    use realfft::num_complex::Complex64;
     use std::time::Instant;
 
     fn state(params: &[(usize, f32)]) -> ClorindaState {
@@ -1077,7 +1342,7 @@ mod tests {
     /// U9's volts of voice `index` held on `key` for `seconds`, the noise bus running.
     fn held(c: &Controls, index: usize, key: u8, seconds: f64) -> Vec<f32> {
         let table = BlepTable::new();
-        let mut voice = Voice::new(c, index);
+        let mut voice = Voice::new(c, index, None);
         voice.start(c, key);
         let mut noise = NoiseBus::new(FACTOR as f64 * c.fs);
         (0..(seconds * c.fs) as usize)
@@ -1374,11 +1639,15 @@ mod tests {
         }
     }
 
+    fn f_env(voice: &mut Voice, c: &Controls, envelope_v: f64) -> f64 {
+        voice.f_env_octaves(c, ota_volts(envelope_v, c.modulation_amps))
+    }
+
     #[test]
     fn f_env_moves_osc_2_an_octave_at_full_modulation_and_the_5_v_peak_past_d1s_threshold() {
         let octaves = |envelope_v: f64, modulation: f32| {
             let c = controls(&[(MODULATION, modulation), (F_ENV, 1.0)], 48000.0);
-            Voice::new(&c, 0).f_env_octaves(&c, envelope_v)
+            f_env(&mut Voice::new(&c, 0, None), &c, envelope_v)
         };
         for (modulation, expected) in [
             (0.2, 0.057_078),
@@ -1408,10 +1677,10 @@ mod tests {
         let drop = DIODE_N * VT_25C * (15.0 / (R_D1 * DIODE_IS)).ln_1p();
         assert!(drop < D1_MOST_V, "{drop}");
         let c = controls(&[(MODULATION, 1.0), (F_ENV, 1.0)], 48000.0);
-        let mut voice = Voice::new(&c, 0);
+        let mut voice = Voice::new(&c, 0, None);
         for envelope_v in [5.0, 0.1, 2.5, 0.0, 4.0] {
-            let warm = voice.f_env_octaves(&c, envelope_v);
-            let cold = Voice::new(&c, 0).f_env_octaves(&c, envelope_v);
+            let warm = f_env(&mut voice, &c, envelope_v);
+            let cold = f_env(&mut Voice::new(&c, 0, None), &c, envelope_v);
             assert!(
                 (warm - cold).abs() < 1e-12,
                 "{envelope_v} V: {warm} against {cold}"
@@ -1566,7 +1835,12 @@ mod tests {
         let c = controls(&[], 48000.0);
         for index in 0..VOICES {
             let expected = if index < 4 { [1.0, 0.0] } else { [0.0, 1.0] };
-            assert_eq!(Voice::new(&c, index).pan, expected, "voice {}", index + 1);
+            assert_eq!(
+                Voice::new(&c, index, None).pan,
+                expected,
+                "voice {}",
+                index + 1
+            );
         }
         for gain in pan_gains(0.0) {
             let db = 20.0 * gain.log10();
@@ -1589,7 +1863,7 @@ mod tests {
     }
 
     #[test]
-    fn a_voice_from_silence_starts_c28_settled_on_its_waves() {
+    fn a_voice_from_silence_starts_its_coupling_settled_on_its_waves() {
         let fs = 48000.0;
         for params in [
             &[OSC1_ALONE[0]][..],
@@ -1598,13 +1872,369 @@ mod tests {
             &[(OSC2_HALF, 1.0), (OSC2_FULL, 0.0)],
         ] {
             let y = held(&controls(params, fs), 0, 57, 0.6);
-            // 22 periods of A3 from past the attack, and 0.5 s on
+            // 22 periods of A3 from past C28's 10 ms, and 0.5 s on
             let periods = |from: usize| mean(&y[from..from + 4800]);
-            let (start, settled) = (periods(100), periods(24000));
+            let (start, settled) = (periods(1000), periods(24000));
             assert!(
                 (start - settled).abs() < 0.01,
                 "{params:?}: {start} against {settled}"
             );
+        }
+    }
+
+    #[test]
+    fn resonance_currents_cutoff_and_modulations_octaves_at_the_listed_points() {
+        for (p, expected) in [
+            (0.0, [5.005_501e-6, 136.363_636e-6]),
+            (0.5, [30.005_501e-6, 60.606_061e-6]),
+            (0.9, [50.005_501e-6, 0.0]),
+            (1.0, [55.005_501e-6, 0.0]),
+        ] {
+            for (amps, expected) in res_currents(p).into_iter().zip(expected) {
+                assert!(
+                    (amps - expected).abs() <= 1e-3 * expected,
+                    "RES {p}: {amps}"
+                );
+            }
+        }
+        let fs = 48000.0;
+        for (p, track, expected) in [
+            (0.0, 0.0, 16.351_598),
+            (0.5, 0.0, 92.498_606),
+            (1.0, 0.0, 523.251_131),
+            (0.0, 1.0, 130.812_783),
+            (1.0, 1.0, 4_186.009_045),
+        ] {
+            let c = controls(&[(CUTOFF, p), (TRACK, track)], fs);
+            let hz = c.cutoff_hz(key_cv(72.0), 0.0);
+            assert!(
+                (hz / expected - 1.0).abs() < 1e-3,
+                "FREQUENCY {p}, TRACK {track}: {hz}"
+            );
+        }
+        for (modulation, expected) in [
+            (0.1, 0.070_939),
+            (0.25, 1.452_737),
+            (0.5, 3.968_436),
+            (0.75, 6.511_060),
+            (1.0, 9.062_371),
+        ] {
+            let c = controls(&[(MODULATION, modulation), (CUTOFF, 0.0)], fs);
+            let u = ota_volts(CEM3310_PEAK_V, c.modulation_amps);
+            let octaves = (c.cutoff_hz(0.0, u) / C0_HZ).log2();
+            assert!(
+                (octaves / expected - 1.0).abs() < 0.01,
+                "MODULATION {modulation}: {octaves}"
+            );
+        }
+    }
+
+    /// The selected filter at `rate`, its noise from `seed`: pin 10's or pin 15's volts for an
+    /// instant's node current, the corner and RESONANCE.
+    fn filter(four_pole: bool, rate: f64, seed: Option<u32>) -> impl FnMut(f64, f64, f64) -> f64 {
+        let (mut four, mut two) = (FourPole::new(rate, seed), TwoPole::new(rate, seed));
+        move |amps, corner_hz, res| {
+            let i_cr = res_currents(res)[usize::from(!four_pole)];
+            if four_pole {
+                four.tick(amps, corner_hz, i_cr)
+            } else {
+                two.tick(amps, corner_hz, i_cr)
+            }
+        }
+    }
+
+    fn det3(m: [[Complex64; 3]; 3]) -> Complex64 {
+        m[0][0] * (m[1][1] * m[2][2] - m[1][2] * m[2][1])
+            - m[0][1] * (m[1][0] * m[2][2] - m[1][2] * m[2][0])
+            + m[0][2] * (m[1][0] * m[2][1] - m[1][1] * m[2][0])
+    }
+
+    /// The small-signal transfer from the node's current to the filter's output, re `R_EQ`, dB:
+    /// U6's four stages in their loop, U5's state variable with C19's branch (D3 and D4 at rest)
+    /// and C21.
+    fn linear_db(four_pole: bool, corner_hz: f64, res: f64, hz: f64) -> f64 {
+        let [i_cr4, i_cr2] = res_currents(res);
+        let gain = if four_pole {
+            let stage = -1.0 / (1.0 + Complex64::new(0.0, hz / corner_hz));
+            let k = U6_LOOP * (Cem3320::transconductance(i_cr4) * R_EQ - 1.0).max(0.0);
+            let h = stage.powi(4) * U6_PARTS.beta.powi(3);
+            (h / (1.0 + k * h)).norm()
+        } else {
+            let w = TAU * U5_SCALE * corner_hz;
+            let q = (Cem3320::transconductance(i_cr2) - 1.0 / R_EQ).max(0.0) * PIN8_SHARE;
+            let cell = R_INTEGRATOR / R_CELL;
+            let g_d = 2.0 * DIODE_IS / (DIODE_N * VT_25C);
+            let k1 = -R_EQ * (1.0 / R_RES_ADJ - q);
+            let s = Complex64::new(0.0, TAU * hz);
+            // P, pin 6 through C21
+            let p = s / (s + 1.0 / C21_TAU_S);
+            let a = [
+                [
+                    -w * ((k1 + R_INTEGRATOR * DIODE_SHARE / R_DIODES) * p + cell),
+                    (w * R_EQ / R70).into(),
+                    (w * R_INTEGRATOR / R_DIODES).into(),
+                ],
+                [(-w).into(), (-w * cell).into(), 0.0.into()],
+                [
+                    DIODE_SHARE / (R_DIODES * C19) * p,
+                    0.0.into(),
+                    (-(1.0 / R_DIODES + g_d) / C19).into(),
+                ],
+            ];
+            let m: [[Complex64; 3]; 3] = std::array::from_fn(|row| {
+                std::array::from_fn(|k| f64::from(u8::from(row == k)) * s - a[row][k])
+            });
+            let b = [Complex64::from(w * R_EQ), 0.0.into(), 0.0.into()];
+            let mut m1 = m;
+            for row in 0..3 {
+                m1[row][1] = b[row];
+            }
+            (det3(m1) / det3(m)).norm() / R_EQ
+        };
+        20.0 * gain.log10()
+    }
+
+    /// The filter's gain for a sine current of `level` at `hz`, re `R_EQ`, dB, over the second
+    /// half of `seconds`; without the chip's noise.
+    fn filter_db(
+        four_pole: bool,
+        corner_hz: f64,
+        res: f64,
+        [hz, level, seconds]: [f64; 3],
+        rate: f64,
+    ) -> f64 {
+        let mut filter = filter(four_pole, rate, None);
+        let len = (seconds * rate) as usize;
+        let phase = |n: usize| TAU * hz * n as f64 / rate;
+        let y: Vec<f64> = (0..len)
+            .map(|n| filter(level * phase(n).sin(), corner_hz, res))
+            .collect();
+        let tail = &y[len / 2..];
+        let mean = tail.iter().sum::<f64>() / tail.len() as f64;
+        let sum: Complex64 = (tail.iter().enumerate())
+            .map(|(n, &y)| (y - mean) * Complex64::from_polar(1.0, -phase(len / 2 + n)))
+            .sum();
+        20.0 * (sum.norm() / tail.len() as f64 / (level / 2.0 * R_EQ)).log10()
+    }
+
+    #[test]
+    fn small_signal_follows_the_linear_responses_within_0_1_db_to_twice_the_corner() {
+        for fs in RATES {
+            for four_pole in [true, false] {
+                for corner_hz in [100.0, 1000.0_f64] {
+                    for res in [0.0, 0.5, 0.9] {
+                        for (ratio, at_peak) in
+                            [(0.1, false), (0.5, false), (1.0, true), (2.0, false)]
+                        {
+                            let hz = corner_hz * ratio;
+                            // the peaks at RES 0.9 settle in about 0.5 s (4-pole) and 8 s
+                            // (2-pole, Q about 300) at 100 Hz; there 10 nA drives D3 and D4 to
+                            // their n V_T, 1 nA does not
+                            let [level, seconds] = match (four_pole, (res >= 0.9) && at_peak) {
+                                (true, true) => [1e-8, 100.0 / hz],
+                                (false, true) => [1e-9, 800.0 / hz],
+                                (_, false) => [1e-8, (40.0 / hz).max(0.3)],
+                            };
+                            let db = filter_db(
+                                four_pole,
+                                corner_hz,
+                                res,
+                                [hz, level, seconds],
+                                4.0 * fs,
+                            );
+                            let off = db - linear_db(four_pole, corner_hz, res, hz);
+                            assert!(
+                                off.abs() < 0.1,
+                                "{fs} Hz, 4-pole {four_pole}, corner {corner_hz} × {ratio}, \
+                                 RES {res}: {db} off by {off}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// The filter with nothing in but the chip's noise: its pitch and peak-to-peak over the last 0.2 s of `seconds`, no pitch below 0.05 Vpp.
+    fn ringing(
+        four_pole: bool,
+        corner_hz: f64,
+        res: f64,
+        seconds: f64,
+        fs: f64,
+    ) -> (Option<f64>, f64) {
+        let rate = 4.0 * fs;
+        let mut filter = filter(four_pole, rate, Some(CHIP_SEED));
+        let y: Vec<f32> = (0..(seconds * rate) as usize)
+            .map(|_| filter(0.0, corner_hz, res) as f32)
+            .collect();
+        let tail = &y[y.len() - (0.2 * rate) as usize..];
+        let top = tail.iter().fold(f32::MIN, |a, &b| a.max(b));
+        let bottom = tail.iter().fold(f32::MAX, |a, &b| a.min(b));
+        let pp = f64::from(top - bottom);
+        let hz = (pp >= 0.05).then(|| period_frequency(tail, rate)).flatten();
+        (hz, pp)
+    }
+
+    #[test]
+    fn the_4_pole_oscillates_from_resonance_0_986_at_its_corner_from_1_to_18_khz() {
+        for fs in RATES {
+            for (res, oscillates) in [(0.981, false), (0.991, true)] {
+                let (hz, pp) = ringing(true, 1000.0, res, 1.5, fs);
+                assert_eq!(hz.is_some(), oscillates, "{fs} Hz, RES {res}: {pp} Vpp");
+            }
+            for corner_hz in [1000.0, 10e3, 18e3] {
+                let (hz, pp) = ringing(true, corner_hz, 1.0, 1.0, fs);
+                let hz = hz.unwrap_or_else(|| panic!("{fs} Hz, {corner_hz}: {pp} Vpp"));
+                assert!(
+                    (hz / corner_hz - 1.0).abs() < 1e-3,
+                    "{fs} Hz, {corner_hz}: {hz}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_2_pole_never_oscillates_at_resonance_1_from_30_hz_to_18_khz() {
+        for fs in RATES {
+            for corner_hz in [30.0, 130.81, 1000.0, 10e3, 18e3] {
+                let (_, pp) = ringing(false, corner_hz, 1.0, (60.0 / corner_hz).max(1.0), fs);
+                assert!(pp < 0.01, "{fs} Hz, {corner_hz}: {pp} Vpp");
+            }
+        }
+    }
+
+    #[test]
+    fn both_filters_ring_at_c3_at_the_calibrations_setting() {
+        for fs in RATES {
+            let rate = 4.0 * fs;
+            let c = controls(&[(CUTOFF, 0.0), (TRACK, 1.0)], fs);
+            let corner_hz = c.cutoff_hz(key_cv(72.0), 0.0);
+            for four_pole in [true, false] {
+                // the free ring after a 1 ms kick, from 0.3 s to 1.3 s
+                let mut filter = filter(four_pole, rate, None);
+                let kick = (1e-3 * rate) as usize;
+                let y: Vec<f32> = (0..(1.3 * rate) as usize)
+                    .map(|n| filter(if n < kick { 1e-6 } else { 0.0 }, corner_hz, 1.0) as f32)
+                    .collect();
+                let hz = period_frequency(&y[(0.3 * rate) as usize..], rate)
+                    .unwrap_or_else(|| panic!("{fs} Hz, 4-pole {four_pole}: no ring"));
+                assert!(
+                    (hz / 130.81 - 1.0).abs() < 5e-3,
+                    "{fs} Hz, 4-pole {four_pole}: {hz}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_2_poles_diodes_hold_a_10_ua_sine_at_its_corner_below_12_vpp() {
+        for fs in RATES {
+            let rate = 4.0 * fs;
+            let mut filter = filter(false, rate, None);
+            let y: Vec<f64> = (0..(0.3 * rate) as usize)
+                .map(|n| filter(1e-5 * (TAU * 1000.0 * n as f64 / rate).sin(), 1000.0, 1.0))
+                .collect();
+            let tail = &y[(0.1 * rate) as usize..];
+            let pp = tail.iter().fold(f64::MIN, |a, &b| a.max(b))
+                - tail.iter().fold(f64::MAX, |a, &b| a.min(b));
+            assert!((pp > 5.0) && (pp < 12.0), "{fs} Hz: {pp} Vpp");
+        }
+    }
+
+    #[test]
+    fn resonance_lowers_the_4_pole_and_raises_the_2_pole() {
+        for fs in RATES {
+            // a 1 kHz corner on A3
+            let cutoff = ((1000.0 / C0_HZ).log2() - key_cv(57.0)) / KNOB_V;
+            for four_pole in [1.0, 0.0] {
+                let levels: Vec<f64> = [0.0, 0.5, 0.9, 1.0]
+                    .iter()
+                    .map(|&res| {
+                        let params = [
+                            OSC1_ALONE[0],
+                            (CUTOFF, cutoff as f32),
+                            (RESONANCE, res),
+                            (FOUR_POLE, four_pole),
+                        ];
+                        let y = held(&controls(&params, fs), 0, 57, 0.6);
+                        let y: Vec<f64> = steady(&y, fs).iter().map(|&y| f64::from(y)).collect();
+                        ac_rms(&y)
+                    })
+                    .collect();
+                let order = if four_pole > 0.5 {
+                    levels.windows(2).all(|w| w[1] < w[0])
+                } else {
+                    (levels[1] > levels[0])
+                        && (levels[2] > levels[1])
+                        && (levels[3].to_bits() == levels[2].to_bits())
+                };
+                assert!(order, "{fs} Hz, 4-pole {four_pole}: {levels:?}");
+            }
+        }
+    }
+
+    /// C7's saw through the filter at a 20 kHz corner and RES 0.6 at `1 << factor_log2` times
+    /// the rate.
+    fn c7_through_the_filter(four_pole: bool, factor_log2: u32, fs: f64) -> Vec<f32> {
+        let c = controls(&OSC1_ALONE, fs);
+        let table = BlepTable::new();
+        let mut osc = Cem3340::new();
+        let increment = c.increment(key_cv(96.0) + c.octaves[0]);
+        let (mut up, mut down) = (
+            Oversampler::new(factor_log2, fs),
+            Oversampler::new(factor_log2, fs),
+        );
+        let factor = up.factor();
+        let mut filter = filter(four_pole, factor as f64 * fs, None);
+        let mut band = crate::circuit::band_limit(fs);
+        let g = G_OSC1[usize::from(!four_pole)];
+        let skip = (0.15 * fs) as usize;
+        let mut high = [0.0; MAX_FACTOR];
+        let y: Vec<f32> = (0..skip + 65536)
+            .map(|_| {
+                let saw = f64::from(osc.tick(&table, increment, 0.5, None).saw);
+                let x = (band.iter_mut()).fold(saw, |x, svf| svf.tick(x));
+                up.up(x as f32, &mut high[..factor]);
+                for x in &mut high[..factor] {
+                    *x = filter(g * (f64::from(*x) - 5.0), 20e3, 0.6) as f32;
+                }
+                down.down(&high[..factor])
+            })
+            .collect();
+        y[skip..].to_vec()
+    }
+
+    #[test]
+    fn four_times_is_within_30_db_of_eight_and_aliases_80_db_down_on_c7s_saw() {
+        for fs in RATES {
+            let c = controls(&OSC1_ALONE, fs);
+            let fundamental = osc_hz(&c, 0, 96.0);
+            for four_pole in [true, false] {
+                let four = c7_through_the_filter(four_pole, 2, fs);
+                let eight = c7_through_the_filter(four_pole, 3, fs);
+                let alias = alias_db(&four, fundamental, fs);
+                assert!(alias <= -80.0, "{fs} Hz, 4-pole {four_pole}: {alias}");
+                // the harmonics' levels below 20 kHz: the resamplers' phases differ
+                let level = |y: &[f32], m: f64| {
+                    let sum: Complex64 = (y.iter().enumerate())
+                        .map(|(n, &y)| {
+                            let phase = TAU * m * fundamental * n as f64 / fs;
+                            f64::from(y) * Complex64::from_polar(1.0, -phase)
+                        })
+                        .sum();
+                    sum.norm()
+                };
+                let harmonics = (1..).map(f64::from).take_while(|m| m * fundamental < 20e3);
+                let (mut off, mut total) = (0.0, 0.0);
+                for m in harmonics {
+                    let (l4, l8) = (level(&four, m), level(&eight, m));
+                    off += (l4 - l8).powi(2);
+                    total += l8 * l8;
+                }
+                let db = 10.0 * (off / total).log10();
+                assert!(db <= -30.0, "{fs} Hz, 4-pole {four_pole}: {db}");
+            }
         }
     }
 

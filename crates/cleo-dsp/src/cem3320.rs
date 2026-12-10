@@ -49,9 +49,38 @@ pub struct Cem3320 {
     c: [f64; 4],
     /// Each capacitor's `ċ` at the last sample, the trapezoid's history.
     slopes: [f64; 4],
-    noise: Option<Noise>,
-    /// The noise's peak current, uniform: `√3` times its rms.
-    noise_amps: f64,
+    hiss: Option<Hiss>,
+}
+
+/// The chip's noise as a current into a stage's node of `R_EQ`: uniform, so its peak is `√3`
+/// times its rms.
+#[derive(Clone, Debug)]
+pub struct Hiss {
+    noise: Noise,
+    peak_amps: f64,
+}
+
+impl Hiss {
+    pub fn new(seed: u32, r_eq: f64) -> Self {
+        Self {
+            noise: Noise::new(seed),
+            peak_amps: 3.0_f64.sqrt() * SWING_V / 2.0_f64.sqrt() / NOISE_BELOW_CLIPPING / r_eq,
+        }
+    }
+
+    /// The next instant's current.
+    pub fn amps(&mut self) -> f64 {
+        self.peak_amps * f64::from(self.noise.next().expect("endless"))
+    }
+}
+
+/// A cell's input current against its diode, as volts through `ohms`: `x` the node's current
+/// change from `I_REF` times `ohms`, a softplus at `−ohms · I_REF` with the knee `knee_v`; and its
+/// slope.
+pub fn cell_floor(x: f64, ohms: f64, knee_v: f64) -> (f64, f64) {
+    let floor_v = -ohms * I_REF;
+    let z = (x - floor_v) / knee_v;
+    (floor_v + knee_v * softplus(z), 1.0 / (1.0 + exp(-z)))
 }
 
 impl Cem3320 {
@@ -62,12 +91,14 @@ impl Cem3320 {
             rate,
             c: [0.0; 4],
             slopes: [0.0; 4],
-            noise: seed.map(Noise::new),
-            noise_amps: 3.0_f64.sqrt() * SWING_V
-                / 2.0_f64.sqrt()
-                / NOISE_BELOW_CLIPPING
-                / parts.r_eq,
+            hiss: seed.map(|seed| Hiss::new(seed, parts.r_eq)),
         }
+    }
+
+    /// Every capacitor discharged.
+    pub const fn rest(&mut self) {
+        self.c = [0.0; 4];
+        self.slopes = [0.0; 4];
     }
 
     /// The resonance cell's transconductance at pin 9's current.
@@ -91,15 +122,9 @@ impl Cem3320 {
         let omega = 2.0 * PI * hz;
         let g = (PI * hz / self.rate).tan();
         let half_step = g / omega;
-        let hiss = (self.noise.as_mut()).map_or(0.0, |noise| {
-            self.noise_amps * f64::from(noise.next().expect("endless"))
-        });
+        let hiss = (self.hiss.as_mut()).map_or(0.0, Hiss::amps);
         let x_in = r_eq * (input_amps + hiss);
-        let floor_v = -r_eq * I_REF;
-        let floor = |x: f64| {
-            let z = (x - floor_v) / knee_v;
-            (floor_v + knee_v * softplus(z), 1.0 / (1.0 + exp(-z)))
-        };
+        let floor = |x: f64| cell_floor(x, r_eq, knee_v);
         let gm = (Self::transconductance(i_cr) - 1.0 / r_eq).max(0.0);
         // the feedback into stage A's node, `−I_CR tanh(G v_8 / I_CR)`, in volts through R_EQ
         let feedback = |b4: f64| {
@@ -150,7 +175,7 @@ impl Cem3320 {
 }
 
 /// A buffer at its capacitor's `c`, `c / (1 + (c / 6 V)^8)^(1/8)`, and its slope.
-fn buffer(c: f64) -> (f64, f64) {
+pub fn buffer(c: f64) -> (f64, f64) {
     let r2 = (c / SWING_V) * (c / SWING_V);
     let r8 = (r2 * r2) * (r2 * r2);
     let root = (1.0 + r8).sqrt().sqrt().sqrt();
