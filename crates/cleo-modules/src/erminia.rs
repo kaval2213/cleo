@@ -1250,7 +1250,7 @@ impl Erminia {
 /// A pattern's or a MIDI note on the voices; velocity, cutoff and balance are not heard.
 fn play(policy: &mut VoicePolicy, slots: &mut [Slot<u8>], next: &mut usize, play: Play) {
     match play {
-        Play::On { key, .. } => policy.note_on_cyclic(slots, next, key),
+        Play::On { key, .. } => policy.note_on_cyclic(slots, next, |_| false, key),
         Play::Off { key } => VoicePolicy::release(slots, |&note| note == key),
     }
 }

@@ -422,23 +422,33 @@ impl VoicePolicy {
     }
 
     /// The cyclic assignment: the note takes the first voice from `next` on whose key is not
-    /// held, at once and from where its sound stands; with every key held, the voice whose key
-    /// was taken first, its note fading out as `note_on`'s. `next` moves past the voice taken.
-    pub(crate) fn note_on_cyclic<N>(&mut self, slots: &mut [Slot<N>], next: &mut usize, note: N) {
+    /// held, at once and from where its sound stands; else the voice taken first among those a
+    /// pedal holds, their notes' keys up by `key_up`, at once too; else the voice whose key was
+    /// taken first, its note fading out as `note_on`'s. `next` moves past the voice taken.
+    pub(crate) fn note_on_cyclic<N>(
+        &mut self,
+        slots: &mut [Slot<N>],
+        next: &mut usize,
+        key_up: impl Fn(&N) -> bool,
+        note: N,
+    ) {
         let count = slots.len();
         let free = (0..count)
             .map(|offset| (*next + offset) % count)
             .find(|&index| !slots[index].held());
-        let oldest = (slots.iter().enumerate())
-            .filter(|(_, slot)| slot.next.is_none())
-            .min_by_key(|(_, slot)| slot.taken)
-            .map(|(index, _)| index);
+        let oldest = |sustained: bool| {
+            (slots.iter().enumerate())
+                .filter(|(_, slot)| slot.next.is_none() && (!sustained || key_up(&slot.note)))
+                .min_by_key(|(_, slot)| slot.taken)
+                .map(|(index, _)| index)
+        };
+        let unstolen = free.or_else(|| oldest(true));
         // Every voice is already taken at this instant: more notes at once than voices.
-        let Some(index) = free.or(oldest) else {
+        let Some(index) = unstolen.or_else(|| oldest(false)) else {
             return;
         };
         *next = (index + 1) % count;
-        self.take(slots, index, note, free.is_none());
+        self.take(slots, index, note, unstolen.is_none());
     }
 
     /// The assignment by the keys' age: a key struck again takes the voice it had; a new key the
