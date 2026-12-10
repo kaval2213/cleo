@@ -1594,3 +1594,4 @@ clorinda-portamento-mode = MODE
 clorinda-portamento-linear = Linear
 clorinda-portamento-quantized = Quantized
 clorinda-portamento-offset = OFFSET
+clorinda-unison = UNISON

@@ -9,7 +9,7 @@
 //! control board 1517C, the lower control board 1516C, the mother board 1519C) and the owner's
 //! manual's.
 
-use crate::circuit::{OVERSAMPLE_LOG2, Oversampled, Table, VT_25C, grounded_emitter};
+use crate::circuit::{LowestKey, OVERSAMPLE_LOG2, Oversampled, Table, VT_25C, grounded_emitter};
 use crate::note_block::{NotePattern, NotePlayer, Play, Slot, Turn, VoicePolicy};
 use crate::{PATTERNS, Pattern, State};
 use cleo_dsp::math::{exp, tanh};
@@ -194,6 +194,7 @@ pub(crate) static CLORINDA: ModuleType = ModuleType {
             0.0,
         ),
         button("portamento-offset", "clorinda-portamento-offset", 1.0),
+        button("unison", "clorinda-unison", 0.0),
     ],
     indicators: &[],
     uses_patterns: true,
@@ -245,7 +246,8 @@ const OSC2_ONLY: usize = 43;
 const PORTAMENTO: usize = 44;
 const QUANTIZED: usize = 45;
 const OFFSET: usize = 46;
-const PARAMS: usize = 47;
+const UNISON: usize = 47;
+const PARAMS: usize = 48;
 
 /// An envelope's controls from its first.
 const ATTACK: usize = 0;
@@ -1168,7 +1170,8 @@ impl Voice {
 /// What a voice does at a frame: its note starts, the share of its level, its gate.
 #[derive(Clone, Copy, Debug, Default)]
 struct VoiceTurn {
-    start: Option<u8>,
+    start: bool,
+    key: u8,
     share: f32,
     gate: bool,
 }
@@ -1357,31 +1360,57 @@ struct Front {
     /// The keys held, a bit each.
     down: u128,
     pedal: bool,
+    /// UNISON's keys; `None` in poly.
+    unison: Option<LowestKey>,
+    /// The key all eight voices play in UNISON.
+    unison_key: u8,
 }
 
 impl Front {
-    fn new(fs: f64) -> Self {
+    fn new(fs: f64, unison: bool) -> Self {
         Self {
             policy: VoicePolicy::new(fs),
             slots: std::array::from_fn(|_| Slot::new(60)),
             next: 0,
             down: 0,
             pedal: false,
+            unison: unison.then(LowestKey::default),
+            unison_key: 60,
         }
     }
 
     /// A key on the voices; velocity, cutoff and balance are not heard. A key struck again is a
     /// new key; the footswitch's voices are given up, in the order taken, before a held one is
-    /// stolen.
+    /// stolen. In UNISON all eight play the lowest held key and only a key struck with none held
+    /// starts them.
     fn play(&mut self, play: Play) {
-        match play {
-            Play::On { key, .. } => {
+        match (play, self.unison.as_mut()) {
+            (Play::On { key, .. }, Some(keys)) => {
+                self.down |= 1 << key;
+                let triggers = keys.press(key);
+                self.unison_key = keys.lowest().expect("the key just pressed");
+                if triggers {
+                    for voice in 0..VOICES {
+                        self.policy.take(&mut self.slots, voice, key, false);
+                    }
+                }
+            }
+            (Play::Off { key }, Some(keys)) => {
+                self.down &= !(1 << key);
+                keys.release(key);
+                match keys.lowest() {
+                    Some(lowest) => self.unison_key = lowest,
+                    None if !self.pedal => VoicePolicy::release_all(&mut self.slots),
+                    None => {}
+                }
+            }
+            (Play::On { key, .. }, None) => {
                 self.down |= 1 << key;
                 let down = self.down;
                 let key_up = |&note: &u8| down & (1 << note) == 0;
                 (self.policy).note_on_cyclic(&mut self.slots, &mut self.next, key_up, key);
             }
-            Play::Off { key } => {
+            (Play::Off { key }, None) => {
                 self.down &= !(1 << key);
                 if !self.pedal {
                     VoicePolicy::release(&mut self.slots, |&note| note == key);
@@ -1394,12 +1423,29 @@ impl Front {
         self.pedal = down;
         if !down {
             let held = self.down;
-            VoicePolicy::release(&mut self.slots, |&note| held & (1 << note) == 0);
+            if self.unison.is_some() {
+                if held == 0 {
+                    VoicePolicy::release_all(&mut self.slots);
+                }
+            } else {
+                VoicePolicy::release(&mut self.slots, |&note| held & (1 << note) == 0);
+            }
+        }
+    }
+
+    /// UNISON switched under held keys sends their notes to their release.
+    fn set_unison(&mut self, on: bool) {
+        if on != self.unison.is_some() {
+            self.release_all();
+            self.unison = on.then(LowestKey::default);
         }
     }
 
     fn release_all(&mut self) {
         self.down = 0;
+        if let Some(keys) = self.unison.as_mut() {
+            keys.clear();
+        }
         VoicePolicy::release_all(&mut self.slots);
     }
 
@@ -1407,11 +1453,16 @@ impl Front {
         std::array::from_fn(|voice| {
             let slot = &mut self.slots[voice];
             let (start, share) = match self.policy.tick(slot) {
-                Turn::Start => (Some(slot.note), 1.0),
-                Turn::Sound(share) => (None, share),
+                Turn::Start => (true, 1.0),
+                Turn::Sound(share) => (false, share),
             };
             VoiceTurn {
                 start,
+                key: if self.unison.is_some() {
+                    self.unison_key
+                } else {
+                    slot.note
+                },
                 share,
                 gate: slot.gate,
             }
@@ -1474,9 +1525,10 @@ impl Group {
             let mut sum = [0.0; 2];
             for (i, voice) in self.voices.iter_mut().enumerate() {
                 let turn = turns[self.first + i];
-                if let Some(key) = turn.start {
-                    voice.start(&self.controls, key);
+                if turn.start {
+                    voice.start(&self.controls, turn.key);
                 }
+                voice.key = turn.key;
                 if !voice.sounding {
                     continue;
                 }
@@ -1538,7 +1590,7 @@ impl Clorinda {
         Self {
             patterns: state.patterns.clone(),
             player: NotePlayer::new(),
-            front: Front::new(fs),
+            front: Front::new(fs, state.params[UNISON] >= 0.5),
             noise: NoiseBus::new(FACTOR as f64 * fs),
             modulator: Modulator::new(state.params, fs),
             volume: volume_gain(f64::from(state.params[VOLUME])) / FULL_SCALE_V,
@@ -1588,6 +1640,9 @@ impl Clorinda {
             EventKind::Param { index, value } => {
                 let index = usize::from(index);
                 modulator.set_param(index, value);
+                if index == UNISON {
+                    front.set_unison(value >= 0.5);
+                }
                 if index == VOLUME {
                     self.volume = volume_gain(f64::from(value)) / FULL_SCALE_V;
                 }
@@ -2121,7 +2176,7 @@ mod tests {
 
     #[test]
     fn keys_take_the_voices_in_rotation_and_a_ninth_steals_the_oldest_held() {
-        let mut front = Front::new(48000.0);
+        let mut front = Front::new(48000.0, false);
         let keys: Vec<usize> = [60, 62, 64].map(|key| press(&mut front, key)).to_vec();
         assert_eq!(keys, [0, 1, 2], "in turn");
         release(&mut front, 60);
@@ -2138,7 +2193,7 @@ mod tests {
         release(&mut front, 67);
         assert_eq!(press(&mut front, 77), 2, "released voices first, in turn");
         assert_eq!(fading(&mut front), [], "none stolen");
-        let mut front = Front::new(48000.0);
+        let mut front = Front::new(48000.0, false);
         for expected in 0..=VOICES {
             assert_eq!(press(&mut front, 60), expected % VOICES, "struck again");
             settle(&mut front);
@@ -2147,8 +2202,80 @@ mod tests {
     }
 
     #[test]
+    fn unison_plays_the_lowest_held_key_on_all_eight_with_a_single_trigger() {
+        let starts = |turns: &[VoiceTurn; VOICES]| turns.iter().filter(|t| t.start).count();
+        let keys = |turns: &[VoiceTurn; VOICES]| turns.map(|t| t.key);
+        let gates = |turns: &[VoiceTurn; VOICES]| turns.map(|t| t.gate);
+        let mut front = Front::new(48000.0, true);
+        press(&mut front, 60);
+        let turns = front.tick();
+        assert_eq!(starts(&turns), VOICES, "all eight start");
+        assert_eq!(keys(&turns), [60; VOICES]);
+        settle(&mut front);
+        press(&mut front, 55);
+        let turns = front.tick();
+        assert_eq!(
+            (starts(&turns), keys(&turns)),
+            (0, [55; VOICES]),
+            "lower, no retrigger"
+        );
+        press(&mut front, 64);
+        assert_eq!(keys(&front.tick()), [55; VOICES], "the lowest has priority");
+        release(&mut front, 55);
+        let turns = front.tick();
+        assert_eq!(
+            (starts(&turns), keys(&turns)),
+            (0, [60; VOICES]),
+            "falls back"
+        );
+        release(&mut front, 60);
+        release(&mut front, 64);
+        let turns = front.tick();
+        assert_eq!(
+            gates(&turns),
+            [false; VOICES],
+            "the gate falls with the last key"
+        );
+        assert_eq!(keys(&turns), [64; VOICES], "its pitch kept");
+        front.set_pedal(true);
+        press(&mut front, 48);
+        assert_eq!(
+            starts(&front.tick()),
+            VOICES,
+            "a key with none held retriggers"
+        );
+        release(&mut front, 48);
+        assert_eq!(gates(&front.tick()), [true; VOICES], "the pedal holds");
+        front.set_pedal(false);
+        assert_eq!(gates(&front.tick()), [false; VOICES]);
+        press(&mut front, 50);
+        front.tick();
+        front.set_unison(false);
+        assert_eq!(
+            gates(&front.tick()),
+            [false; VOICES],
+            "switched off: released"
+        );
+        press(&mut front, 50);
+        press(&mut front, 52);
+        front.set_unison(true);
+        assert_eq!(
+            gates(&front.tick()),
+            [false; VOICES],
+            "switched on: released"
+        );
+        press(&mut front, 62);
+        let turns = front.tick();
+        assert_eq!(
+            (starts(&turns), keys(&turns)),
+            (VOICES, [62; VOICES]),
+            "held keys forgotten"
+        );
+    }
+
+    #[test]
     fn the_hold_footswitch_keeps_released_voices_and_gives_them_up_before_held_ones() {
-        let mut front = Front::new(48000.0);
+        let mut front = Front::new(48000.0, false);
         front.set_pedal(true);
         for key in 60..64 {
             press(&mut front, key);
