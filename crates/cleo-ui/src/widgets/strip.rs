@@ -66,7 +66,7 @@ pub(super) fn published(model: &Model, strip: StripId, control: Control) -> f32 
 }
 
 /// The song's value.
-pub(super) fn song_value(model: &Model, strip: StripId, control: Control) -> f32 {
+pub(crate) fn song_value(model: &Model, strip: StripId, control: Control) -> f32 {
     let song = model.song();
     match (strip, control) {
         (StripId::Node(uid), Control::Param(index)) => {

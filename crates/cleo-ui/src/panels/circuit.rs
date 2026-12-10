@@ -6,10 +6,10 @@
 
 use super::{column, group, knob, named, param, slider};
 use crate::strings::Strings;
-use crate::widgets::{self, Param, Size, count};
+use crate::widgets::{self, Lit, Param, Size, count};
 use cleo_engine::NodeId;
 use cleo_model::Model;
-use cleo_module::Steps;
+use cleo_module::{ParamDesc, Steps};
 use egui::{Ui, vec2};
 
 /// A slider's length on the panel.
@@ -26,6 +26,8 @@ pub(super) enum Kind {
     Switch,
     Momentary,
     Bend,
+    /// A knob with an LED beside it, out where the knob's shown value is 0: its dead zone.
+    CentreLed,
 }
 
 /// A group titled `title` holding the module's parameters of these ids, each drawn by its kind.
@@ -68,7 +70,26 @@ fn control(ui: &mut Ui, model: &mut Model, strings: &Strings, param: Param<'_>, 
             let size = vec2(widgets::SLIDER_WIDTH, SLIDER_LENGTH);
             widgets::bend(ui, model, strings, param, size);
         }),
+        Kind::CentreLed => {
+            knob(ui, model, strings, param);
+            let desc = widgets::desc_of(model.song(), param.strip, param.control);
+            let value = widgets::song_value(model, param.strip, param.control);
+            widgets::led(
+                ui,
+                if off_centre(desc, value) {
+                    Lit::On
+                } else {
+                    Lit::Off
+                },
+            );
+        }
     }
+}
+
+/// Whether a `Kind::CentreLed` knob at `value` is out of its dead zone.
+pub(super) fn off_centre(desc: &ParamDesc, value: f32) -> bool {
+    let shown = desc.shown.expect("a centred knob shows its value");
+    shown(value) != 0.0
 }
 
 /// The module's controls a preset leaves out, each a 24-point knob after its name, in the

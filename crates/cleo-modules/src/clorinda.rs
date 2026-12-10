@@ -101,6 +101,14 @@ const fn pan(id: &'static str, name: &'static str, voice: usize) -> ParamDesc {
     }
 }
 
+/// OSC 1 FREQUENCY's five positions, named as on the machine's panel.
+const OSC1_OCTAVES: &[&str] = &[
+    "clorinda-octave-0",
+    "clorinda-octave-1",
+    "clorinda-octave-2",
+    "clorinda-octave-3",
+    "clorinda-octave-4",
+];
 const WAVES: &[&str] = &["clorinda-wave-saw", "clorinda-wave-pulse"];
 const LFO_WAVES: &[&str] = &[
     "clorinda-lfo-sine",
@@ -118,13 +126,17 @@ pub(crate) static CLORINDA: ModuleType = ModuleType {
     kind: Kind::Instrument,
     inputs: 0,
     params: &[
-        frequency(
-            "osc-1-frequency",
-            "clorinda-osc-1-frequency",
-            -24.0,
-            24.0,
-            5,
-        ),
+        ParamDesc {
+            steps: Steps::Labels(OSC1_OCTAVES),
+            unit: None,
+            ..frequency(
+                "osc-1-frequency",
+                "clorinda-osc-1-frequency",
+                -24.0,
+                24.0,
+                5,
+            )
+        },
         switch("osc-1-wave", "clorinda-osc-1-wave", WAVES, 0.0),
         position("pulse-width", "clorinda-pulse-width", 0.0),
         button("sync", "clorinda-sync", 0.0),

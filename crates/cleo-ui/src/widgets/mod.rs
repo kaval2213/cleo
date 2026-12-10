@@ -34,7 +34,7 @@ pub use scope::{Channels, Scope, ScopeSettings, ScopeState, Trigger, View};
 pub use selector::selector;
 pub use slider::{WIDTH as SLIDER_WIDTH, bend, slider};
 pub use stepper::{field, stepper};
-pub(crate) use strip::desc_of;
+pub(crate) use strip::{desc_of, song_value};
 pub use switch::{momentary, switch, switch_lit};
 pub use xy_pad::xy_pad;
 
