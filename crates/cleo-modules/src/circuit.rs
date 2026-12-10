@@ -54,7 +54,8 @@ pub(crate) fn high_pass(state: &mut (f64, f64), pole: f64, x: f64) -> f64 {
     *y
 }
 
-/// A nonlinear block of `N` inputs at 4 times the rate, at every rate: each input band-limited
+/// A nonlinear block of `N` inputs at 4 times the rate (`times` for another factor), at every
+/// rate: each input band-limited
 /// to `Oversampler`'s pass band by a fourth-order Butterworth low pass, so no image of the band
 /// above it enters the nonlinear stages.
 pub(crate) struct Oversampled<const N: usize> {
@@ -74,9 +75,14 @@ pub(crate) fn band_limit(fs: f64) -> [Svf; 2] {
 
 impl<const N: usize> Oversampled<N> {
     pub(crate) fn new(fs: f64) -> Self {
+        Self::times(OVERSAMPLE_LOG2, fs)
+    }
+
+    /// At `2^factor_log2` times the rate.
+    pub(crate) fn times(factor_log2: u32, fs: f64) -> Self {
         Self {
             band: std::array::from_fn(|_| band_limit(fs)),
-            oversamplers: std::array::from_fn(|_| Oversampler::new(OVERSAMPLE_LOG2, fs)),
+            oversamplers: std::array::from_fn(|_| Oversampler::new(factor_log2, fs)),
         }
     }
 

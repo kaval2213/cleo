@@ -4,13 +4,15 @@
 //! take VCO 2's PITCH and the FM of MG/T.EXT and EG1/EXT; VCO 1's triangle folded by two diodes,
 //! its saw, its comparator's pulse with PW and the white noise; VCO 2's saw, square and narrow
 //! pulse; the exclusive-or of the two comparators as the ring modulator; the two LEVELs into the
-//! mixer's virtual ground. The parts are the Keio service manual's: the circuit diagrams KLM-127
+//! mixer's virtual ground; EG 1 (a delay, then an attack toward 0 V and its release, which feeds
+//! the pairs) and EG 2 (attack, hold, decay, sustain, release); the VCA, a transistor in
+//! saturation whose base current EG 2 sets. The parts are the Keio service manual's: the circuit diagrams KLM-127
 //! and KLM-128, the parts list and the adjustment procedure.
 
-use crate::circuit::{HeldKeys, VT_25C, taper_a};
+use crate::circuit::{HeldKeys, Oversampled, VT_25C, taper_a};
 use crate::rodomonte::{NOTES, RodomontePattern, STEPS};
 use crate::{PATTERNS, Pattern, State};
-use cleo_dsp::{BlepEdges, BlepTable, Noise, time};
+use cleo_dsp::{BlepEdges, BlepTable, Noise, math, time};
 use cleo_module::{
     Block, EventKind, Kind, Midi, Module, ModuleType, ParamDesc, Setup, Steps, Unit,
 };
@@ -113,6 +115,43 @@ pub(crate) static ORRILO: ModuleType = ModuleType {
         position("fm-eg-1", "orrilo-fm-eg-1", 0.0),
         position("vco-1-level", "orrilo-vco-1-level", 1.0),
         position("vco-2-level", "orrilo-vco-2-level", 0.0),
+        ParamDesc {
+            unit: Some(Unit::Ms),
+            shown: Some(|p| (1000.0 * delay_s(f64::from(p))) as f32),
+            ..position("eg-1-delay", "orrilo-eg-1-delay", 0.0)
+        },
+        ParamDesc {
+            unit: Some(Unit::Ms),
+            shown: Some(|p| (1000.0 * eg1_attack_tau_s(f64::from(p))) as f32),
+            ..position("eg-1-attack", "orrilo-eg-1-attack", 0.0)
+        },
+        ParamDesc {
+            unit: Some(Unit::Ms),
+            shown: Some(|p| (1000.0 * eg1_release_tau_s(f64::from(p))) as f32),
+            ..position("eg-1-release", "orrilo-eg-1-release", 0.0)
+        },
+        ParamDesc {
+            unit: Some(Unit::Ms),
+            shown: Some(|p| (1000.0 * hold_s(f64::from(p))) as f32),
+            ..position("eg-2-hold", "orrilo-eg-2-hold", 0.0)
+        },
+        ParamDesc {
+            unit: Some(Unit::Ms),
+            shown: Some(|p| (1000.0 * eg2_attack_s(f64::from(p))) as f32),
+            ..position("eg-2-attack", "orrilo-eg-2-attack", 0.0)
+        },
+        ParamDesc {
+            unit: Some(Unit::Ms),
+            // the time constant at SUSTAIN's middle
+            shown: Some(|p| (1000.0 * decay_tau_s(f64::from(p), 0.5)) as f32),
+            ..position("eg-2-decay", "orrilo-eg-2-decay", 0.5)
+        },
+        position("eg-2-sustain", "orrilo-eg-2-sustain", 1.0),
+        ParamDesc {
+            unit: Some(Unit::Ms),
+            shown: Some(|p| (1000.0 * eg2_release_tau_s(f64::from(p))) as f32),
+            ..position("eg-2-release", "orrilo-eg-2-release", 0.0)
+        },
     ],
     indicators: &[],
     uses_patterns: true,
@@ -132,7 +171,15 @@ const FM_MG: usize = 7;
 const FM_EG1: usize = 8;
 const VCO1_LEVEL: usize = 9;
 const VCO2_LEVEL: usize = 10;
-const PARAMS: usize = 11;
+const EG1_DELAY: usize = 11;
+const EG1_ATTACK: usize = 12;
+const EG1_RELEASE: usize = 13;
+const EG2_HOLD: usize = 14;
+const EG2_ATTACK: usize = 15;
+const EG2_DECAY: usize = 16;
+const EG2_SUSTAIN: usize = 17;
+const EG2_RELEASE: usize = 18;
+const PARAMS: usize = 19;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -317,6 +364,149 @@ const LEVEL_POT: f64 = 100e3;
 const R75: f64 = 100e3;
 const R73: f64 = 100e3;
 
+// EG 2 on C40 6.8 µF through IC22's (a 4007's) switches.
+const C40: f64 = 6.8e-6;
+/// A 4007 switch on, at 15 V.
+const R_SWITCH: f64 = 300.0;
+/// The attack's target on R180 470 Ω and R179 680 Ω.
+const EG2_TARGET_V: f64 = V_RAIL * 680.0 / (470.0 + 680.0);
+const R_EG2_ATTACK: f64 = 470.0 * 680.0 / (470.0 + 680.0) + R_SWITCH;
+const EG2_ATTACK_POT: f64 = 2e6;
+/// R178.
+const R_EG2_DECAY: f64 = 1e3 + R_SWITCH;
+const EG2_DECAY_POT: f64 = 1e6;
+const EG2_RELEASE_POT: f64 = 1e6;
+/// Q21 turns on and ends the attack: R181 43k from the output, R176 150k to −15 V.
+const EG2_PEAK_V: f64 = (0.6 + V_RAIL * 43e3 / 193e3) / (150e3 / 193e3);
+/// SUSTAIN (VR31, 10k linear) on R168 2.7k, from +15 V through R169 4.3k.
+const SUSTAIN_POT: f64 = 10e3;
+const SUSTAIN_SOURCE_V: f64 = V_RAIL * 2.7e3 / 7e3;
+const R_SUSTAIN_SOURCE: f64 = 4.3e3 * 2.7e3 / 7e3;
+// HOLD TIME (VR34, 2M audio) from the 4069's output onto C42 10 µF, from D30's drop to the
+// Schmitt's threshold behind R190 1M with R188 10M back.
+const C42: f64 = 10e-6;
+const R_CMOS: f64 = 500.0;
+const HOLD_POT: f64 = 2e6;
+const SCHMITT_V: f64 = 7.5 * 11.0 / 10.0;
+const R_SCHMITT: f64 = 11e6;
+const DIODE_V: f64 = 0.6;
+// EG 1: DELAY (VR27, 2M audio) charging C39 6.8 µF through R155 2.2k, R194 3.3k in series with
+// C39; C38 3.3 µF at 10 V at rest (R159 1k, R160 2k), ATTACK and RELEASE (VR28, VR29, 2M audio).
+const C39: f64 = 6.8e-6;
+const R155: f64 = 2.2e3;
+const R194: f64 = 3.3e3;
+const DELAY_POT: f64 = 2e6;
+const C38: f64 = 3.3e-6;
+const EG1_REST_V: f64 = V_RAIL * 2e3 / 3e3;
+const R_EG1_RELEASE: f64 = 1e3 * 2e3 / 3e3 + R_SWITCH;
+const EG1_POT: f64 = 2e6;
+// The VCA: the signal through R123 6.2k onto R121 220 Ω at Q19's emitter, the collector into
+// IC11B's virtual ground with R118 180k back, the base fed from EG 2 through R124 1M.
+const R123: f64 = 6.2e3;
+const R121: f64 = 220.0;
+const R118: f64 = 180e3;
+const R124: f64 = 1e6;
+/// The selected C945's (GR rank) forward and reverse gains.
+const BETA_F: f64 = 300.0;
+const BETA_R: f64 = 5.0;
+const BASE_PEAK_AMPS: f64 = (EG2_PEAK_V - 0.6) / R124;
+/// The filters' and the VCA's rate, 8 × `fs`.
+const OVERSAMPLE_LOG2: u32 = 3;
+
+/// SUSTAIN's wiper at `p`: its volts and the resistance it adds to the decay's path.
+fn sustain(p: f64) -> (f64, f64) {
+    wiper(SUSTAIN_SOURCE_V, R_SUSTAIN_SOURCE, p, SUSTAIN_POT)
+}
+
+fn eg2_attack_tau_s(p: f64) -> f64 {
+    (R_EG2_ATTACK + EG2_ATTACK_POT * taper_a(p)) * C40
+}
+
+/// EG 2's attack from 0 to the peak.
+fn eg2_attack_s(p: f64) -> f64 {
+    eg2_attack_tau_s(p) * (EG2_TARGET_V / (EG2_TARGET_V - EG2_PEAK_V)).ln()
+}
+
+fn decay_tau_s(p: f64, sustain_p: f64) -> f64 {
+    (R_EG2_DECAY + EG2_DECAY_POT * taper_a(p) + sustain(sustain_p).1) * C40
+}
+
+fn eg2_release_tau_s(p: f64) -> f64 {
+    (R_SWITCH + EG2_RELEASE_POT * taper_a(p)) * C40
+}
+
+/// HOLD's charge of C42: the resistance, and the volts toward which it charges with the
+/// Schmitt's load.
+fn hold_source(p: f64) -> (f64, f64) {
+    let ohms = R_CMOS + HOLD_POT * taper_a(p);
+    (
+        ohms * R_SCHMITT / (ohms + R_SCHMITT),
+        V_RAIL * R_SCHMITT / (R_SCHMITT + ohms),
+    )
+}
+
+/// How long HOLD holds the gate after its end.
+fn hold_s(p: f64) -> f64 {
+    let (ohms, toward_v) = hold_source(p);
+    C42 * ohms * ((toward_v - DIODE_V) / (toward_v - SCHMITT_V)).ln()
+}
+
+/// DELAY's charge of C39: the resistance to +15 V, and C39's volts below the rail at which the
+/// node above R194 reaches the Schmitt's threshold.
+fn delay_source(p: f64) -> (f64, f64) {
+    let source = R155 + DELAY_POT * taper_a(p);
+    let ohms = source + R194;
+    (ohms, (V_RAIL - SCHMITT_V) * ohms / source)
+}
+
+fn delay_s(p: f64) -> f64 {
+    let (ohms, flip_v) = delay_source(p);
+    // at DELAY 0 the step across R194 flips it at once
+    C39 * ohms * ((V_RAIL - DIODE_V) / flip_v).ln().max(0.0)
+}
+
+fn eg1_attack_tau_s(p: f64) -> f64 {
+    (R_SWITCH + EG1_POT * taper_a(p)) * C38
+}
+
+fn eg1_release_tau_s(p: f64) -> f64 {
+    (R_EG1_RELEASE + EG1_POT * taper_a(p)) * C38
+}
+
+/// Q19 in saturation (Ebers–Moll, the collector at IC11B's virtual ground, `I_S` negligible
+/// beside the base current): the collector current for the emitter at `emitter_v`.
+fn q19_amps(emitter_v: f64, base_amps: f64) -> f64 {
+    let u = math::exp(-emitter_v / VT_25C);
+    base_amps * (u - 1.0 - 1.0 / BETA_R) / (u / BETA_F + 1.0 / BETA_R)
+}
+
+const VCA_NEWTON_STEPS: usize = 50;
+
+/// The VCA's output for `input_v` behind C32 and Q19's base current: the emitter node by Newton,
+/// the collector's signal current into R118, its DC (the base current's share) left out.
+fn vca_v(input_v: f64, base_amps: f64) -> f64 {
+    let ohms = R123 * R121 / (R123 + R121);
+    let source_v = input_v * R121 / (R123 + R121);
+    // the emitter's current `base_amps · (g + 1)` and its slope
+    let gain = |v: f64| {
+        let u = math::exp(-v / VT_25C);
+        let den = u / BETA_F + 1.0 / BETA_R;
+        let slope = -(1.0 / BETA_R + (1.0 + 1.0 / BETA_R) / BETA_F) / (den * den) * u / VT_25C;
+        ((u - 1.0 - 1.0 / BETA_R) / den, slope)
+    };
+    let mut v = source_v;
+    for _ in 0..VCA_NEWTON_STEPS {
+        let (g, slope) = gain(v);
+        let step = (v - source_v - ohms * base_amps * (g + 1.0)) / (1.0 - ohms * base_amps * slope);
+        v -= step;
+        if step.abs() < 1e-12 {
+            break;
+        }
+    }
+    let collector_amps = q19_amps(v, base_amps) - q19_amps(0.0, base_amps);
+    (-R118 * collector_amps).clamp(-V_SWING, V_SWING)
+}
+
 const TRIANGLE: usize = 0;
 const SAW1: usize = 1;
 const PULSE: usize = 2;
@@ -499,6 +689,18 @@ struct Controls {
     fm_eg1_share: f64,
     /// Each VCO's current into IC8 a volt of its selected wave.
     level_amps: [f64; 2],
+    eg2_attack_factor: f64,
+    decay_factor: f64,
+    eg2_release_factor: f64,
+    sustain_v: f64,
+    hold_factor: f64,
+    /// The volts toward which C42 charges.
+    hold_toward_v: f64,
+    delay_factor: f64,
+    /// C39's volts below the rail at which the delay ends.
+    delay_flip_v: f64,
+    eg1_attack_factor: f64,
+    eg1_release_factor: f64,
 }
 
 impl Controls {
@@ -507,9 +709,11 @@ impl Controls {
             params[VCO1_WAVEFORM] as usize,
             params[VCO2_WAVEFORM] as usize,
         ];
-        let level = |vco: usize, index: usize| {
-            level_amps(SOURCE_OHMS[vco][waves[vco]], f64::from(params[index]))
-        };
+        let at = |index: usize| f64::from(params[index]);
+        let level = |vco: usize, index: usize| level_amps(SOURCE_OHMS[vco][waves[vco]], at(index));
+        let factor = |tau_s: f64| time::one_pole_factor(tau_s, fs);
+        let (hold_ohms, hold_toward_v) = hold_source(at(EG2_HOLD));
+        let (delay_ohms, delay_flip_v) = delay_source(at(EG1_DELAY));
         Self {
             glide_factor: time::one_pole_factor(portamento_tau_s(params[PORTAMENTO]), fs),
             waves,
@@ -522,6 +726,74 @@ impl Controls {
             fm_mg_share: taper_a(f64::from(params[FM_MG])),
             fm_eg1_share: taper_a(f64::from(params[FM_EG1])),
             level_amps: [level(0, VCO1_LEVEL), level(1, VCO2_LEVEL)],
+            eg2_attack_factor: factor(eg2_attack_tau_s(at(EG2_ATTACK))),
+            decay_factor: factor(decay_tau_s(at(EG2_DECAY), at(EG2_SUSTAIN))),
+            eg2_release_factor: factor(eg2_release_tau_s(at(EG2_RELEASE))),
+            sustain_v: sustain(at(EG2_SUSTAIN)).0,
+            hold_factor: factor(C42 * hold_ohms),
+            hold_toward_v,
+            delay_factor: factor(C39 * delay_ohms),
+            delay_flip_v,
+            eg1_attack_factor: factor(eg1_attack_tau_s(at(EG1_ATTACK))),
+            eg1_release_factor: factor(eg1_release_tau_s(at(EG1_RELEASE))),
+        }
+    }
+}
+
+/// EG 1's C39 and C38 and EG 2's C40 and C42, in volts.
+#[derive(Clone, Copy)]
+struct Envelopes {
+    c39: f64,
+    c38: f64,
+    c40: f64,
+    c42: f64,
+    /// EG 2's attack runs until Q21 sees the peak.
+    attacking: bool,
+}
+
+impl Envelopes {
+    const REST: Self = Self {
+        c39: DIODE_V,
+        c38: EG1_REST_V,
+        c40: 0.0,
+        c42: V_RAIL,
+        attacking: false,
+    };
+
+    /// One sample on with the gate and the trigger.
+    fn tick(&mut self, c: &Controls, gate: bool, trigger: bool) {
+        // EG 2: HOLD keeps the gate up until C42 reaches the Schmitt's threshold
+        if gate {
+            self.c42 = DIODE_V;
+        } else {
+            self.c42 += (c.hold_toward_v - self.c42) * c.hold_factor;
+        }
+        let held = gate || (self.c42 < SCHMITT_V);
+        // a trigger restarts the attack from where C40 stands
+        self.attacking |= trigger;
+        if held && self.attacking {
+            self.c40 += (EG2_TARGET_V - self.c40) * c.eg2_attack_factor;
+            if self.c40 >= EG2_PEAK_V {
+                (self.c40, self.attacking) = (EG2_PEAK_V, false);
+            }
+        } else if held {
+            self.c40 += (c.sustain_v - self.c40) * c.decay_factor;
+        } else {
+            self.c40 -= self.c40 * c.eg2_release_factor;
+            self.attacking = false;
+        }
+        // EG 1: D25 empties C39 at every trigger and with the gate down, so each trigger
+        // restarts the delay; after it C38 falls toward 0 while the gate holds, else it charges
+        // back toward its rest
+        if trigger || !gate {
+            self.c39 = DIODE_V;
+        } else {
+            self.c39 += (V_RAIL - self.c39) * c.delay_factor;
+        }
+        if gate && (V_RAIL - self.c39 <= c.delay_flip_v) {
+            self.c38 -= self.c38 * c.eg1_attack_factor;
+        } else {
+            self.c38 += (EG1_REST_V - self.c38) * c.eg1_release_factor;
         }
     }
 }
@@ -570,6 +842,8 @@ struct Orrilo {
     cv: f64,
     vcos: Vcos,
     white: WhiteNoise,
+    envelopes: Envelopes,
+    vca: Oversampled<1>,
 }
 
 impl Orrilo {
@@ -595,6 +869,8 @@ impl Orrilo {
             white: WhiteNoise {
                 uniform: Noise::new(NOISE_SEED),
             },
+            envelopes: Envelopes::REST,
+            vca: Oversampled::times(OVERSAMPLE_LOG2, fs),
         }
     }
 
@@ -645,22 +921,27 @@ impl Orrilo {
         }
     }
 
-    /// IC8's output in volts, the gate and the trigger.
-    fn voice(&mut self) -> (f64, bool, bool) {
+    /// The gate and the trigger, one sample on.
+    fn keyboard(&mut self) -> (bool, bool) {
         match &mut self.gate {
             Gate::Step(Some(0)) => self.gate = Gate::Down,
             Gate::Step(Some(left)) => *left -= 1,
             _ => {}
         }
-        let gate = self.gate != Gate::Down;
-        let trigger = std::mem::take(&mut self.trigger);
+        (self.gate != Gate::Down, std::mem::take(&mut self.trigger))
+    }
+
+    /// IC8's output and EG 2's (C40's) volts, one sample on.
+    fn voice(&mut self) -> (f64, f64) {
+        let (gate, trigger) = self.keyboard();
         let c = &self.controls;
+        self.envelopes.tick(c, gate, trigger);
         // Q23 opens with no key down, so C6 holds
         if gate {
             self.cv += (key_cv(self.key) - self.cv) * c.glide_factor;
         }
-        // EG 1's TO VCO and TOTAL EXT: 0 V until the envelopes and the MG
-        let (eg1_v, total_v) = (0.0, 0.0);
+        // EG 1's TO VCO on R1 1k and R2 2k; TOTAL EXT 0 V until the MG
+        let (eg1_v, total_v) = (-0.5 * self.envelopes.c38, 0.0);
         let octaves = fm_octaves(eg1_v, R_EG1_VCO, c.fm_eg1_share)
             + fm_octaves(total_v, 0.0, c.fm_mg_share)
             + tune_octaves(TUNE_START);
@@ -671,12 +952,16 @@ impl Orrilo {
         let white_v = self.white.tick();
         let [v1, v2] = (self.vcos).tick(&self.table, increments, c.waves, c.pw_from, white_v);
         let ic8_v = -R73 * (c.level_amps[0] * v1 + c.level_amps[1] * v2);
-        (ic8_v, gate, trigger)
+        (ic8_v, self.envelopes.c40)
     }
 
-    // The filters and the VCA pass IC8's output until their steps.
+    // The filters pass IC8's output until their step.
     fn sample(&mut self) -> f32 {
-        (self.voice().0 / FULL_SCALE_V) as f32
+        let (ic8_v, eg2_v) = self.voice();
+        // the base current at `fs`, held over the oversampled frames
+        let base_amps = BASE_PEAK_AMPS * eg2_v.max(0.0) / EG2_PEAK_V;
+        let y = (self.vca).tick([ic8_v], |[x]| vca_v(x, base_amps));
+        (f64::from(y) / FULL_SCALE_V) as f32
     }
 }
 
@@ -817,9 +1102,9 @@ mod tests {
         let sixteenth = time::samples(time::sixteenths_s(1.0, 120.0), fs) as usize;
         let run = |module: &mut Orrilo, index: usize| {
             module.play_step(index);
-            let (_, gate, trigger) = module.voice();
+            let (gate, trigger) = module.keyboard();
             for _ in 1..sixteenth {
-                module.voice();
+                module.keyboard();
             }
             (gate, trigger)
         };
@@ -1184,6 +1469,254 @@ mod tests {
         for (p, expected) in [(0.75, -9.8), (0.5, -17.5), (0.25, -27.4)] {
             let got = db(level_amps(R_FOLLOW, p) / level_amps(R_FOLLOW, 1.0));
             assert!((got - expected).abs() < 0.1, "LEVEL {p}: {got}");
+        }
+    }
+
+    /// The controls and the envelopes at rest for `params`.
+    fn envelopes(params: &[(usize, f32)], fs: f64) -> (Controls, Envelopes) {
+        (module(params, fs).controls, Envelopes::REST)
+    }
+
+    /// The samples from the first tick until `done` holds, the first tick triggered and every
+    /// tick with `gate`.
+    fn ticks_until(
+        c: &Controls,
+        envelopes: &mut Envelopes,
+        gate: bool,
+        done: impl Fn(&Envelopes) -> bool,
+    ) -> usize {
+        let mut trigger = true;
+        let mut n = 0;
+        while !done(envelopes) {
+            envelopes.tick(c, gate, std::mem::take(&mut trigger));
+            n += 1;
+        }
+        n
+    }
+
+    /// `level` before the first tick and after each of `len` ticks with `gate` and no trigger.
+    fn levels(
+        c: &Controls,
+        envelopes: &mut Envelopes,
+        gate: bool,
+        len: usize,
+        level: fn(&Envelopes) -> f64,
+    ) -> Vec<f64> {
+        let mut out = vec![level(envelopes)];
+        for _ in 0..len {
+            envelopes.tick(c, gate, false);
+            out.push(level(envelopes));
+        }
+        out
+    }
+
+    #[test]
+    fn eg_2_peaks_at_5_07_v_and_sustains_up_to_4_96_v() {
+        assert!((EG2_PEAK_V - 5.07).abs() < 0.005, "{EG2_PEAK_V}");
+        for (p, expected) in [(0.0, 0.0), (0.5, 2.48), (1.0, 4.96)] {
+            let got = sustain(p).0;
+            assert!((got - expected).abs() < 0.005, "SUSTAIN {p}: {got}");
+        }
+        let (c, mut envelopes) = envelopes(&[(EG2_DECAY, 0.0)], 48000.0);
+        ticks_until(&c, &mut envelopes, true, |e| e.c40 >= EG2_PEAK_V);
+        assert!(!envelopes.attacking);
+        assert_eq!(envelopes.c40, EG2_PEAK_V, "the attack ends at the peak");
+        let settled = levels(&c, &mut envelopes, true, 48000, |e| e.c40);
+        let last = settled[settled.len() - 1];
+        assert!((last - sustain(1.0).0).abs() < 1e-6, "{last}");
+    }
+
+    #[test]
+    fn the_envelopes_take_their_times() {
+        // the design's table, to the model's precision
+        let near = |got: f64, expected: f64, what: &str| {
+            assert!((got / expected - 1.0).abs() < 0.01, "{what}: {got}");
+        };
+        for fs in RATES {
+            let rows = [
+                (
+                    0.0,
+                    [3.334e-3, 28.26e-3, 2.04e-3, 3.789e-3, 0.0, 0.99e-3, 3.19e-3],
+                ),
+                (0.5, [1.734, 1.048, 1.022, 2.312, 1.551, 0.991, 0.9932]),
+                (1.0, [11.54, 6.828, 6.802, 16.95, 10.31, 6.601, 6.603]),
+            ];
+            for (p, [attack2, decay, release2, hold, delay, attack1, release1]) in rows {
+                let params: Vec<(usize, f32)> = [
+                    EG1_DELAY,
+                    EG1_ATTACK,
+                    EG1_RELEASE,
+                    EG2_HOLD,
+                    EG2_ATTACK,
+                    EG2_DECAY,
+                    EG2_RELEASE,
+                ]
+                .map(|index| (index, p))
+                .into_iter()
+                .chain([(EG2_SUSTAIN, 0.5)])
+                .collect();
+                let (c, rest) = envelopes(&params, fs);
+                let what = |name: &str| format!("{fs} Hz, {p}: {name}");
+
+                let mut e = rest;
+                let n = ticks_until(&c, &mut e, true, |e| e.c40 >= EG2_PEAK_V);
+                near(n as f64 / fs, attack2, &what("EG 2 attack"));
+                let len = (1.5 * decay * fs) as usize;
+                let to_sustain = levels(&c, &mut e, true, len, |e| e.c40);
+                near(tau_s(&to_sustain, c.sustain_v, fs), decay, &what("decay"));
+
+                e = Envelopes { c40: 4.0, ..rest };
+                let len = (1.5 * release2 * fs) as usize;
+                let falling = levels(&c, &mut e, false, len, |e| e.c40);
+                near(tau_s(&falling, 0.0, fs), release2, &what("EG 2 release"));
+
+                e = rest;
+                e.tick(&c, true, true);
+                let n = ticks_until(&c, &mut e, false, |e| e.c42 >= SCHMITT_V);
+                near(n as f64 / fs, hold, &what("hold"));
+
+                e = rest;
+                let n = ticks_until(&c, &mut e, true, |e| e.c38 < EG1_REST_V) - 1;
+                if delay == 0.0 {
+                    assert_eq!(n, 0, "{}", what("delay"));
+                } else {
+                    near(n as f64 / fs, delay, &what("delay"));
+                }
+                e = Envelopes {
+                    c39: V_RAIL,
+                    ..rest
+                };
+                let len = (1.5 * attack1 * fs) as usize;
+                let falling = levels(&c, &mut e, true, len, |e| e.c38);
+                near(tau_s(&falling, 0.0, fs), attack1, &what("EG 1 attack"));
+                e = Envelopes { c38: 0.0, ..rest };
+                let len = (1.5 * release1 * fs) as usize;
+                let rising = levels(&c, &mut e, false, len, |e| e.c38);
+                near(
+                    tau_s(&rising, EG1_REST_V, fs),
+                    release1,
+                    &what("EG 1 release"),
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_trigger_mid_release_restarts_the_attack_from_where_c40_stands() {
+        let (c, rest) = envelopes(&[(EG2_RELEASE, 0.5)], 48000.0);
+        let mut e = Envelopes {
+            c40: EG2_PEAK_V,
+            ..rest
+        };
+        levels(&c, &mut e, false, 14400, |e| e.c40);
+        let before = e.c40;
+        assert!((before > 0.5) && (before < 4.0), "{before}");
+        e.tick(&c, true, true);
+        assert_eq!(
+            e.c40,
+            before + (EG2_TARGET_V - before) * c.eg2_attack_factor
+        );
+    }
+
+    #[test]
+    fn each_trigger_restarts_eg_1s_delay_and_c38_releases_during_it() {
+        let fs = 48000.0;
+        let p = 0.2;
+        let (c, rest) = envelopes(&[(EG1_DELAY, p)], fs);
+        let mut e = rest;
+        e.tick(&c, true, true);
+        let fallen = levels(
+            &c,
+            &mut e,
+            true,
+            (delay_s(f64::from(p)) * fs) as usize + 960,
+            |e| e.c38,
+        );
+        assert!(fallen[fallen.len() - 1] < 0.1, "{:?}", fallen.last());
+        // a second trigger, the gate still up: C38 rises through RELEASE until the delay ends
+        e.tick(&c, true, true);
+        let mut n = 1;
+        let mut last = e.c38;
+        loop {
+            e.tick(&c, true, false);
+            if e.c38 < last {
+                break;
+            }
+            (last, n) = (e.c38, n + 1);
+        }
+        assert!(last > 9.9, "released to {last}");
+        let got = f64::from(n) / fs;
+        let expected = delay_s(f64::from(p));
+        assert!(
+            (got / expected - 1.0).abs() < 0.01,
+            "{got} against {expected}"
+        );
+    }
+
+    #[test]
+    fn eg_1_at_rest_lowers_both_vcos_5_85_octaves_at_full() {
+        let fs = 48000.0;
+        let mut module = module(&[(FM_EG1, 1.0), (EG1_DELAY, 1.0)], fs);
+        press(&mut module, START_KEY);
+        module.voice();
+        let octaves = (module.vcos.phases[0] * fs / hz(key_cv(START_KEY), 0.0)).log2();
+        assert!((octaves / -5.85 - 1.0).abs() < 0.005, "{octaves}");
+    }
+
+    #[test]
+    fn the_vcas_small_signal_gain_follows_eg_2() {
+        for (share, expected) in [(1.0, 4.48), (0.5, 2.43), (0.25, 1.27)] {
+            let base = BASE_PEAK_AMPS * share;
+            let got = (vca_v(1e-3, base) - vca_v(-1e-3, base)).abs() / 2e-3;
+            assert!(
+                (got / expected - 1.0).abs() < 0.01,
+                "EG 2 at {share}: {got}"
+            );
+        }
+    }
+
+    /// `input` through the VCA at 8 × `fs` with EG 2 at its peak, after its first 4096 samples.
+    fn through_vca(input: impl Iterator<Item = f64>, fs: f64) -> Vec<f64> {
+        let mut vca = Oversampled::<1>::times(OVERSAMPLE_LOG2, fs);
+        input
+            .map(|x| f64::from(vca.tick([x], |[x]| vca_v(x, BASE_PEAK_AMPS))))
+            .skip(4096)
+            .collect()
+    }
+
+    #[test]
+    fn the_vcas_second_harmonic_grows_with_the_drive() {
+        for fs in RATES {
+            for (amplitude, expected_db) in [(0.16, -28.7), (0.32, -22.8), (0.64, -17.0)] {
+                let sine = (0..4096 + fs as usize)
+                    .map(|i| amplitude * (TAU * 220.0 * i as f64 / fs).sin());
+                let y = through_vca(sine, fs);
+                let got = db(line(&y, 440.0, fs) / line(&y, 220.0, fs));
+                assert!(
+                    (got - expected_db).abs() < 0.5,
+                    "{fs} Hz, {amplitude} V: {got}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_vca_is_shut_with_eg_2_at_0() {
+        for i in -300..=300 {
+            assert_eq!(vca_v(f64::from(i) / 100.0, 0.0), 0.0);
+        }
+    }
+
+    #[test]
+    fn the_vca_aliases_at_most_80_db_down() {
+        // VCO 2's saw at MIDI 96, 0.5 Vpp behind C32
+        let hz = 440.0 * (27.0_f64 / 12.0).exp2();
+        for fs in RATES {
+            let saw = vcos([hz; 2], [SAW1, SAW2], 0.5, 4096 + (1 << 16), fs);
+            let y = through_vca(saw.iter().map(|v| 0.25 * v[1] / SAW_PEAK_V), fs);
+            let y: Vec<f32> = y.iter().map(|&v| v as f32).collect();
+            let alias = alias_db(&y, hz, fs);
+            assert!(alias <= -80.0, "{fs} Hz: {alias}");
         }
     }
 
