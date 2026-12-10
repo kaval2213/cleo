@@ -16,7 +16,7 @@ use crate::rodomonte::{NOTES, RodomontePattern, STEPS};
 use crate::{PATTERNS, Pattern, State};
 use cleo_dsp::{BlepEdges, BlepTable, Korg35, Korg35Control, Korg35Parts, Noise, math, time};
 use cleo_module::{
-    Block, EventKind, Kind, Midi, Module, ModuleType, ParamDesc, Setup, Steps, Unit,
+    Block, EventKind, IndicatorDesc, Kind, Midi, Module, ModuleType, ParamDesc, Setup, Steps, Unit,
 };
 use serde::{Deserialize, Serialize};
 use std::any::Any;
@@ -285,7 +285,10 @@ pub(crate) static ORRILO: ModuleType = ModuleType {
             ..position("master-tune", "orrilo-master-tune", 0.5)
         },
     ],
-    indicators: &[],
+    indicators: &[
+        IndicatorDesc { id: "trigger" },
+        IndicatorDesc { id: "mg-rate" },
+    ],
     uses_patterns: true,
     follows: true,
     sequences: true,
@@ -775,6 +778,9 @@ const R_TRIGGER_UP: f64 = 220e3;
 const TRIGGER_ON_V: f64 = DIODE_V * (100e3 + 33e3) / 33e3;
 /// KBD TRIG's high time at a change of the sounding key.
 const RETRIGGER_S: f64 = 2e-3;
+/// The TRIGGER lamp's shortest lit time from a turn-on of TRIG IN's line, so a trigger shorter
+/// than a screen's frame shows.
+const TRIGGER_LAMP_S: f64 = 0.05;
 /// KBD CV out through R46.
 const R46: f64 = 100.0;
 // The S/H (KLM-128): IN onto R10 100k into IC2A, then R4 470 Ω and F1 (500 Ω on) onto C1 0.1 µF,
@@ -1143,6 +1149,7 @@ struct Controls {
     sh_factor: f64,
     cds_factors: [f32; 2],
     retrigger_samples: u64,
+    trigger_lamp_samples: u64,
     patch: [Option<Source>; INPUTS],
     order: [Node; 3],
 }
@@ -1209,6 +1216,7 @@ impl Controls {
             sh_factor: factor(SH_TAU_S),
             cds_factors: [CDS_ON_S, CDS_OFF_S].map(|tau_s| factor(tau_s) as f32),
             retrigger_samples: time::samples(RETRIGGER_S, fs),
+            trigger_lamp_samples: time::samples(TRIGGER_LAMP_S, fs),
             patch,
             order: node_order(&patch),
         }
@@ -1382,6 +1390,8 @@ struct Orrilo {
     retrigger_left: u64,
     /// TRIG IN's and EG1 TRIG IN's lines at the last sample, where patched.
     triggers_on: [bool; 2],
+    /// The TRIGGER lamp's samples left: from TRIG IN's last turn-on, at least 1 while it is on.
+    trigger_lamp_left: u64,
     /// C1's volts.
     sh_v: f64,
     /// The photocell's conductance, as the MVCA's gain.
@@ -1479,6 +1489,7 @@ impl Orrilo {
             was_gated: false,
             retrigger_left: 0,
             triggers_on: [false; 2],
+            trigger_lamp_left: 0,
             sh_v: 0.0,
             cds: 0.0,
             sources: [(0.0, 0.0); SOURCES.len()],
@@ -1602,6 +1613,11 @@ impl Orrilo {
                     let both = line(0, TRIG_IN, (gate, trigger));
                     let eg1 = line(1, EG1_TRIG_IN, both);
                     self.envelopes.tick(c, eg1, both);
+                    self.trigger_lamp_left = if both.1 {
+                        c.trigger_lamp_samples
+                    } else {
+                        (self.trigger_lamp_left.saturating_sub(1)).max(u64::from(both.0))
+                    };
                     let Envelopes { c38, c40, .. } = self.envelopes;
                     sources[Source::Eg1Out as usize] = (5.0 - 0.5 * c38, R_EG1_OUT);
                     sources[Source::Eg1Reverse as usize] = (0.5 * c38, R_EG1_REVERSE);
@@ -1705,6 +1721,11 @@ impl Module for Orrilo {
             block.outputs[0][frame] = y;
             block.outputs[1][frame] = y;
         }
+        // the machine's MG RATE LED hangs on IC15B, lit while the triangle rises
+        let lamps = [self.trigger_lamp_left > 0, !self.mg.falling];
+        for (indicator, lit) in block.indicators.iter_mut().zip(lamps) {
+            *indicator = f32::from(u8::from(lit));
+        }
     }
 
     /// The edit is the state's `(index, pattern)`; it goes back holding the pattern it replaced.
@@ -1727,6 +1748,7 @@ mod tests {
     use crate::rodomonte::Step;
     use crate::test_events::{BLOCK, note, note_off, process};
     use cleo_dsp::test_util::{RATES, alias_db};
+    use cleo_module::{Event, Transport};
     use std::f64::consts::TAU;
 
     fn module(params: &[(usize, f32)], fs: f64) -> Orrilo {
@@ -3203,6 +3225,99 @@ mod tests {
                 "{fs} Hz: at source position {:?}",
                 at.map(|i| i / 64 / 28)
             );
+        }
+    }
+
+    /// Both lamps at the end of each block of `frames` over `len` samples.
+    fn lamps(
+        module: &mut Orrilo,
+        len: usize,
+        frames: usize,
+        events: &[(usize, EventKind)],
+    ) -> Vec<[f32; 2]> {
+        let mut lit = Vec::new();
+        for start in (0..len).step_by(frames) {
+            let end = (start + frames).min(len);
+            let mut block_events: Vec<Event> = (events.iter())
+                .filter(|(frame, _)| (start..end).contains(frame))
+                .map(|&(frame, kind)| Event {
+                    frame: frame - start,
+                    kind,
+                })
+                .collect();
+            let (mut left, mut right) = (vec![0.0; end - start], vec![0.0; end - start]);
+            let mut indicators = [0.0; 2];
+            module.process(&mut Block::new(
+                &[],
+                [&mut left, &mut right],
+                Transport::default(),
+                &mut block_events,
+                &mut [],
+                &mut indicators,
+            ));
+            lit.push(indicators);
+        }
+        lit
+    }
+
+    #[test]
+    fn the_trigger_lamp_shows_a_1_ms_trigger_for_50_ms_and_a_held_key_while_held() {
+        let fs = 48000.0;
+        let frames = 64;
+        let at = |ms: f64| (ms * fs / 1000.0) as usize;
+        // a 1 ms key at 20 ms, then a key held from 100 ms to 250 ms
+        let events = [
+            (at(20.0), note(60, 100)),
+            (at(21.0), note_off(60)),
+            (at(100.0), note(62, 100)),
+            (at(250.0), note_off(62)),
+        ];
+        let mut module = module(&[], fs);
+        let lit = lamps(&mut module, at(300.0), frames, &events);
+        for (block, [trigger, _]) in lit.into_iter().enumerate() {
+            let ms = 1000.0 * ((block + 1) * frames) as f64 / fs;
+            let expected = match ms {
+                ..=20.0 | 70.1..=100.0 | 250.1.. => 0.0,
+                20.1..69.9 | 100.1..250.0 => 1.0,
+                _ => continue,
+            };
+            assert_eq!(trigger, expected, "{ms} ms");
+        }
+    }
+
+    #[test]
+    fn the_mg_rate_lamp_lights_once_a_period() {
+        // FREQUENCY 0.5's 10 Hz keeps the rectangle's shorter part over 1 ms at either end of
+        // WAVEFORM, longer than a block of 16
+        let frames = 16;
+        let waveforms = [0.0, 0.5, 1.0];
+        for fs in RATES {
+            let segment = (0.5 * fs) as usize;
+            let events: Vec<(usize, EventKind)> = (waveforms.iter().enumerate())
+                .map(|(i, &value)| {
+                    let index = u16::try_from(MG_WAVEFORM).unwrap();
+                    (i * segment, EventKind::Param { index, value })
+                })
+                .collect();
+            let mut module = module(&[(MG_FREQUENCY, 0.5)], fs);
+            let lit = lamps(&mut module, waveforms.len() * segment, frames, &events);
+            let rises: Vec<usize> = (1..lit.len())
+                .filter(|&block| (lit[block - 1][1] < 0.5) && (lit[block][1] > 0.5))
+                .map(|block| block * frames)
+                .collect();
+            for (i, &waveform) in waveforms.iter().enumerate() {
+                // the first rise after the switch starts a whole period
+                let within: Vec<usize> = (rises.iter().copied())
+                    .filter(|&rise| (i * segment..(i + 1) * segment).contains(&rise))
+                    .collect();
+                let (first, last) = (within[0], within[within.len() - 1]);
+                let hz = (within.len() - 1) as f64 * fs / (last - first) as f64;
+                let expected = mg_rate_hz(0.5, f64::from(waveform));
+                assert!(
+                    (hz / expected - 1.0).abs() < 0.01,
+                    "{fs} Hz, WAVEFORM {waveform}: {hz} against {expected}"
+                );
+            }
         }
     }
 }
