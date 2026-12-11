@@ -1,0 +1,1086 @@
+//! Francesca: an 8-voice synthesizer of two channels a voice whose voice is a circuit model: the
+//! key assigner's rotation of eight voices, nothing stolen; the key voltage linear in frequency,
+//! held after the key; each channel a linear VCO under its FEET lever with its rising saw, its
+//! pulse under the channel's PWM oscillator, its triangle and the triangle's sine; each channel's
+//! white noise for every voice; the mixer's node and the sine beside it. The voices render in two
+//! groups of four. The cited parts are the service manual's (the M board p. 41, its chips p. 42,
+//! the pitch adjustment p. 43, the SUB board p. 29) and the owner's manual's.
+
+use crate::circuit::{Ramp, comparator_edges, passes};
+use crate::note_block::{NotePattern, NotePlayer, Play};
+use crate::{PATTERNS, Pattern, State};
+use cleo_dsp::math::tanh;
+use cleo_dsp::{BlepEdges, BlepTable, Noise, Oversampler};
+use cleo_module::{
+    Block, EventKind, Kind, Midi, Module, ModuleType, ParamDesc, Setup, Steps, Unit, VoiceGroup,
+};
+use serde::{Deserialize, Serialize};
+use std::any::Any;
+use std::ops::Range;
+
+/// A panel position 0–1.
+const fn position(id: &'static str, name: &'static str, default: f32) -> ParamDesc {
+    ParamDesc {
+        id,
+        name,
+        min: 0.0,
+        max: 1.0,
+        default,
+        steps: Steps::Continuous,
+        unit: Some(Unit::Position),
+        smoothing_ms: None,
+        shown: None,
+        automated: true,
+    }
+}
+
+const fn button(id: &'static str, name: &'static str, default: f32) -> ParamDesc {
+    ParamDesc {
+        steps: Steps::Count(2),
+        unit: None,
+        ..position(id, name, default)
+    }
+}
+
+/// Each channel's parameters in the order of the indices below, then the global ones.
+macro_rules! params {
+    ($($channel:literal),*) => {
+        &[
+            $(
+                ParamDesc {
+                    max: (FEET_LABELS.len() - 1) as f32,
+                    steps: Steps::Labels(FEET_LABELS),
+                    unit: None,
+                    ..position(concat!("feet-", $channel), "francesca-feet", 1.0)
+                },
+                ParamDesc {
+                    unit: Some(Unit::Hz),
+                    shown: Some(|p| pwm_hz(f64::from(p)) as f32),
+                    ..position(concat!("pwm-speed-", $channel), "francesca-pwm-speed", 0.3)
+                },
+                position(concat!("pw-", $channel), "francesca-pw", 0.0),
+                position(concat!("pwm-", $channel), "francesca-pwm", 0.0),
+                button(concat!("square-", $channel), "francesca-square", 0.0),
+                button(concat!("saw-", $channel), "francesca-saw", 1.0),
+                position(concat!("noise-", $channel), "francesca-noise", 0.0),
+                position(concat!("sine-", $channel), "francesca-sine", 0.0),
+            )*
+            ParamDesc {
+                unit: Some(Unit::Cents),
+                shown: Some(|p| (1200.0 * detune_ratio(f64::from(p)).log2()) as f32),
+                ..position("detune", "francesca-detune", 0.5)
+            },
+        ]
+    };
+}
+
+const FEET_LABELS: &[&str] = &[
+    "francesca-feet-16",
+    "francesca-feet-8",
+    "francesca-feet-5-1-3",
+    "francesca-feet-4",
+    "francesca-feet-2-2-3",
+    "francesca-feet-2",
+];
+
+pub(crate) static FRANCESCA: ModuleType = ModuleType {
+    id: "francesca",
+    kind: Kind::Instrument,
+    inputs: 0,
+    params: params!("1", "2"),
+    indicators: &[],
+    uses_patterns: true,
+    follows: true,
+    sequences: true,
+    presets: &[],
+};
+
+// A channel's parameters, from its first (`CHANNEL`).
+const FEET: usize = 0;
+const PWM_SPEED: usize = 1;
+const PW: usize = 2;
+const PWM: usize = 3;
+const SQUARE: usize = 4;
+const SAW: usize = 5;
+const NOISE: usize = 6;
+const SINE: usize = 7;
+const CHANNEL_PARAMS: usize = 8;
+/// Channel I's and channel II's first parameter.
+const CHANNEL: [usize; 2] = [0, CHANNEL_PARAMS];
+const DETUNE: usize = 2 * CHANNEL_PARAMS;
+const PARAMS: usize = DETUNE + 1;
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FrancescaState {
+    #[serde(skip)]
+    params: [f32; PARAMS],
+    #[serde(with = "crate::patterns")]
+    patterns: Vec<NotePattern>,
+}
+
+impl Default for FrancescaState {
+    fn default() -> Self {
+        Self {
+            params: std::array::from_fn(|i| FRANCESCA.params[i].default),
+            patterns: vec![NotePattern::default(); usize::from(PATTERNS)],
+        }
+    }
+}
+
+impl State for FrancescaState {
+    fn module_type(&self) -> &'static ModuleType {
+        &FRANCESCA
+    }
+
+    fn params(&self) -> &[f32] {
+        &self.params
+    }
+
+    fn params_mut(&mut self) -> &mut [f32] {
+        &mut self.params
+    }
+
+    fn build(&self, setup: &Setup) -> Box<dyn Module> {
+        Box::new(Francesca::new(self, setup.fs, setup.max_block))
+    }
+
+    fn pattern(&self, index: u8) -> Option<Pattern> {
+        Some(Pattern::Francesca(
+            self.patterns[usize::from(index)].clone(),
+        ))
+    }
+
+    fn factory_pattern(&self, _index: u8) -> Option<Pattern> {
+        Some(Pattern::Francesca(NotePattern::default()))
+    }
+
+    fn set_pattern(&mut self, index: u8, pattern: Pattern) -> Box<dyn Any + Send> {
+        let Pattern::Francesca(pattern) = pattern else {
+            unreachable!("ModuleState::set_pattern checks the type")
+        };
+        self.patterns[usize::from(index)] = pattern.clone();
+        Box::new((index, pattern))
+    }
+}
+
+const VOICES: usize = 8;
+/// The voices of a `VoiceGroup`.
+const GROUP_VOICES: usize = 4;
+
+// The key voltage: the octave and note ladders from TU, 4.000 V at the C6 key (MIDI 96, p. 43
+// step 1); the IG00153 linear in it, the C6 key at C6 at 8' (p. 43 step 5).
+const TU_V: f64 = 4.0;
+const KEY_TOP: f64 = 96.0;
+const C6_HZ: f64 = 2093.004522404789;
+const HZ_PER_V: f64 = C6_HZ / TU_V;
+/// FEET's multiples of 8': FT's currents through 80k, 40k, 20k, 10k, the D. MATRIX joining 5⅓'
+/// and 2⅔' to two of them, so its fifths are just.
+const FEET_RATIO: [f64; 6] = [0.5, 1.0, 1.5, 2.0, 3.0, 4.0];
+/// DETUNE CH II's ±1 semitone at its ends, a linear ratio ("check").
+const DETUNE_SPAN: f64 = 0.059_463_094_359_295_26;
+/// Each voice's and channel's residual after VR2 and VR3, uniform in ±1 cent (p. 43 step 3).
+const SPREAD_CENTS: [[f64; 2]; VOICES] = [
+    [-0.7428595944616008, -0.0014442751197700776],
+    [0.20299671524671492, -0.9426219832561109],
+    [-0.7041478308450881, 0.856422045920739],
+    [-0.8591588476916063, -0.740452101201404],
+    [0.8966569065835501, 0.24376718559276567],
+    [-0.26201375254041803, 0.022780043606525302],
+    [0.3256859050335985, -0.4493823684777414],
+    [-0.7240638542660893, 0.5760791890079837],
+];
+/// The core's increment's ceiling: a key past the keyboard at 2' asks for more than the rate.
+// shortcut: the pitch stops rising past it (MIDI 118 at 2' and 44100 Hz); fold it if a test needs
+// those keys
+const MOST_INCREMENT: f64 = 0.45;
+
+// The IG00158's waves in volts: SO the saw inverted, rising; PO against PWO; TO the fold; SIO its
+// sine through a pair's tanh, set for the least distortion, at twice the rate.
+const SAW_PP: f64 = 3.5;
+/// Not given ("check").
+const PULSE_PP: f64 = 3.5;
+const TRI_PP: f64 = 3.2;
+const SINE_PP: f64 = 3.0;
+const K_SINE: f64 = 1.40;
+const SINE_OVERSAMPLE_LOG2: u32 = 1;
+/// PW's 50 % to 90 %, PWM 10 swinging ±20 % (the owner's: PW at 75 % with PWM 10 sweeps PW's
+/// whole range).
+const PW_LOW: f64 = 0.5;
+const PW_HIGH: f64 = 0.9;
+const PWM_DEPTH: f64 = 0.2;
+
+// The SUB board's PWM oscillators (IG00150s): a triangle ±1, exponential in SPEED.
+const SPEED_LOW_HZ: f64 = 0.7;
+const SPEED_HIGH_HZ: f64 = 60.0;
+/// Each channel's PWM oscillator's phase at the module's start.
+const PWM_PHASE: [f64; 2] = [0.25, 0.35];
+
+// The noise: one white source a channel into its NOISE VCA, σ 1.0 V at NOISE 10 ("check").
+const NOISE_SIGMA_V: f64 = 1.0;
+const NOISE_SEEDS: [u32; 2] = [2463534242, 88675123];
+
+/// The voices' sum at full scale.
+const FULL_SCALE_V: f64 = 5.0;
+
+fn pwm_hz(p: f64) -> f64 {
+    SPEED_LOW_HZ * (SPEED_HIGH_HZ / SPEED_LOW_HZ).powf(p)
+}
+
+fn detune_ratio(p: f64) -> f64 {
+    1.0 + DETUNE_SPAN * (2.0 * p - 1.0)
+}
+
+/// The YM26700's key voltage of a MIDI key; keys past the 61 continue the rule.
+fn key_v(key: u8) -> f64 {
+    TU_V * ((f64::from(key) - KEY_TOP) / 12.0).exp2()
+}
+
+/// PO's high share at the PWM oscillator's `lfo` (±1).
+fn width(pw: f64, pwm: f64, lfo: f64) -> f64 {
+    PW_LOW + (PW_HIGH - PW_LOW) * pw + PWM_DEPTH * pwm * lfo
+}
+
+/// The mixer's node: each wave switched on and NI through 150k onto it, 150k to ground, so NI
+/// always loads it.
+fn node_gain(waves_on: usize) -> f64 {
+    1.0 / (waves_on as f64 + 2.0)
+}
+
+fn triangle(phase: f64) -> f64 {
+    TRI_PP / 2.0 * (2.0 * (2.0 * phase - 1.0).abs() - 1.0)
+}
+
+fn sine_of(triangle_v: f64) -> f64 {
+    SINE_PP / 2.0 * tanh(K_SINE * triangle_v / (TRI_PP / 2.0)) / tanh(K_SINE)
+}
+
+/// A channel's panel.
+#[derive(Clone, Copy)]
+struct ChannelControls {
+    feet: f64,
+    pw: f64,
+    pwm: f64,
+    saw: bool,
+    square: bool,
+    node_gain: f64,
+    sine: f64,
+}
+
+struct Controls {
+    fs: f64,
+    channels: [ChannelControls; 2],
+    /// Channel II's ratio.
+    detune: f64,
+}
+
+impl Controls {
+    fn new(params: &[f32; PARAMS], fs: f64) -> Self {
+        let channels = CHANNEL.map(|first| {
+            let p = |index: usize| f64::from(params[first + index]);
+            let on = |index: usize| p(index) >= 0.5;
+            ChannelControls {
+                feet: FEET_RATIO[(p(FEET).round() as usize).min(FEET_RATIO.len() - 1)],
+                pw: p(PW),
+                pwm: p(PWM),
+                saw: on(SAW),
+                square: on(SQUARE),
+                node_gain: node_gain(usize::from(on(SAW)) + usize::from(on(SQUARE))),
+                sine: p(SINE),
+            }
+        });
+        Self {
+            fs,
+            channels,
+            detune: detune_ratio(f64::from(params[DETUNE])),
+        }
+    }
+}
+
+/// The waves of a core, in volts: SO, PO, TO, SIO.
+type Waves = [f64; 4];
+
+/// A channel's IG00153 core, a falling ramp read as SO's rising phase, and its IG00158's waves
+/// band limited by their edges' residuals.
+struct Core {
+    phase: f64,
+    /// SO's, PO's and TO's.
+    edges: [BlepEdges; 3],
+    sine: Oversampler,
+}
+
+impl Core {
+    fn new(fs: f64) -> Self {
+        Self {
+            phase: 0.0,
+            edges: [const { BlepEdges::new() }; 3],
+            sine: Oversampler::new(SINE_OVERSAMPLE_LOG2, fs),
+        }
+    }
+
+    /// The waves one sample on, `cleo_dsp`'s `LATENCY` late (SIO the oversampler's later), PO
+    /// high for the share `width`, vanishing past 100 %.
+    // shortcut: a moved width changes the naive pulse without a residual, as Casella's; add one
+    // if a take clicks
+    fn tick(&mut self, table: &BlepTable, increment: f64, width: f64) -> Waves {
+        let phase = self.phase;
+        let [saw, pulse, tri] = &mut self.edges;
+        let add = |edges: &mut BlepEdges, t: f64, jump: f64, slope: f64| {
+            edges.add(table, 1.0 - t, jump as f32, slope as f32);
+        };
+        passes(phase, increment, 0.0, |t| add(saw, t, -SAW_PP, 0.0));
+        // the falling ramp below its value at `at` from there to its reset
+        let at = (1.0 - width).max(0.0);
+        if at > 0.0 {
+            for (t, rises) in comparator_edges(Ramp::Falling, phase, increment, at) {
+                add(pulse, t, if rises { PULSE_PP } else { -PULSE_PP }, 0.0);
+            }
+        }
+        let corner = 4.0 * TRI_PP * increment;
+        passes(phase, increment, 0.5, |t| add(tri, t, 0.0, corner));
+        passes(phase, increment, 0.0, |t| add(tri, t, 0.0, -corner));
+        let p = (phase + increment).fract();
+        self.phase = p;
+        let so = f64::from(saw.push((SAW_PP * (p - 0.5)) as f32));
+        let high = if p >= at { PULSE_PP } else { -PULSE_PP };
+        let po = f64::from(pulse.push((high / 2.0) as f32));
+        let to = f64::from(tri.push(triangle(p) as f32));
+        let mut up = [0.0; 2];
+        self.sine.up(to as f32, &mut up);
+        let sio = f64::from(self.sine.down(&up.map(|x| sine_of(f64::from(x)) as f32)));
+        [so, po, to, sio]
+    }
+}
+
+/// Every voice's sources a sample: each channel's PWM oscillator (±1) and NI's volts.
+#[derive(Clone, Copy, Default)]
+struct Shared {
+    lfo: [f64; 2],
+    noise_v: [f64; 2],
+}
+
+/// The SUB board's sources for every voice: the channels' PWM oscillators and noise.
+struct Instrument {
+    fs: f64,
+    phases: [f64; 2],
+    increments: [f64; 2],
+    noise: [Noise; 2],
+    sigmas_v: [f64; 2],
+}
+
+impl Instrument {
+    fn new(params: &[f32; PARAMS], fs: f64) -> Self {
+        let mut instrument = Self {
+            fs,
+            phases: PWM_PHASE,
+            increments: [0.0; 2],
+            noise: NOISE_SEEDS.map(Noise::new),
+            sigmas_v: [0.0; 2],
+        };
+        instrument.set_params(params);
+        instrument
+    }
+
+    fn set_params(&mut self, params: &[f32; PARAMS]) {
+        for (channel, first) in CHANNEL.into_iter().enumerate() {
+            self.increments[channel] = pwm_hz(f64::from(params[first + PWM_SPEED])) / self.fs;
+            self.sigmas_v[channel] = NOISE_SIGMA_V * f64::from(params[first + NOISE]);
+        }
+    }
+
+    fn tick(&mut self) -> Shared {
+        let mut shared = Shared::default();
+        for channel in 0..2 {
+            let phase = self.phases[channel];
+            shared.lfo[channel] = 2.0 * (2.0 * phase - 1.0).abs() - 1.0;
+            self.phases[channel] = (phase + self.increments[channel]).fract();
+            // shortcut: four uniforms' sum stands for a Gaussian, as Casella's, exact on every
+            // platform; upgrade if a test needs its tails
+            let sum: f64 = (self.noise[channel].by_ref().take(4)).map(f64::from).sum();
+            shared.noise_v[channel] = self.sigmas_v[channel] * 0.75_f64.sqrt() * sum;
+        }
+        shared
+    }
+}
+
+/// A voice's two channels, sounding while its key is held.
+struct Voice {
+    /// The SH's: the last key's voltage, held after the key is up.
+    kv: f64,
+    gate: bool,
+    /// Each channel's spread as a ratio.
+    spread: [f64; 2],
+    cores: [Core; 2],
+}
+
+impl Voice {
+    fn new(index: usize, fs: f64) -> Self {
+        Self {
+            kv: key_v(60),
+            gate: false,
+            spread: SPREAD_CENTS[index].map(|cents| (cents / 1200.0).exp2()),
+            cores: [Core::new(fs), Core::new(fs)],
+        }
+    }
+
+    /// Each channel's VCO frequency.
+    fn hz(&self, c: &Controls) -> [f64; 2] {
+        let detune = [1.0, c.detune];
+        std::array::from_fn(|ch| {
+            HZ_PER_V * c.channels[ch].feet * self.kv * self.spread[ch] * detune[ch]
+        })
+    }
+
+    /// Each channel's waves one sample on.
+    fn waves(&mut self, table: &BlepTable, c: &Controls, s: &Shared) -> [Waves; 2] {
+        let hz = self.hz(c);
+        std::array::from_fn(|ch| {
+            let cc = &c.channels[ch];
+            let increment = (hz[ch] / c.fs).min(MOST_INCREMENT);
+            self.cores[ch].tick(table, increment, width(cc.pw, cc.pwm, s.lfo[ch]))
+        })
+    }
+
+    /// The channels' sum: each its mixer's node, which the filters pass until they come, and its
+    /// sine through the sine's VCA; the key's gate the amplifier until it comes.
+    fn tick(&mut self, table: &BlepTable, c: &Controls, s: &Shared) -> f64 {
+        let waves = self.waves(table, c, s);
+        let mut sum = 0.0;
+        for ((cc, [so, po, _, sio]), noise_v) in c.channels.iter().zip(waves).zip(s.noise_v) {
+            let on = |on: bool, v: f64| if on { v } else { 0.0 };
+            sum += (on(cc.saw, so) + on(cc.square, po) + noise_v) * cc.node_gain + cc.sine * sio;
+        }
+        sum
+    }
+}
+
+/// The KAS: a key takes the next free voice after the last one taken; a voice is free once its
+/// key is up; nothing is stolen, so a ninth key with eight held is not heard; a key struck again
+/// takes the next voice, and a held key's repeat none.
+struct Assigner {
+    keys: [Option<u8>; VOICES],
+    next: usize,
+}
+
+impl Assigner {
+    const fn new() -> Self {
+        Self {
+            keys: [None; VOICES],
+            next: 0,
+        }
+    }
+
+    fn press(&mut self, key: u8) -> Option<usize> {
+        if self.keys.contains(&Some(key)) {
+            return None;
+        }
+        let voice = (0..VOICES)
+            .map(|offset| (self.next + offset) % VOICES)
+            .find(|&voice| self.keys[voice].is_none())?;
+        self.keys[voice] = Some(key);
+        self.next = (voice + 1) % VOICES;
+        Some(voice)
+    }
+
+    fn release(&mut self, key: u8) -> Option<usize> {
+        let voice = self.keys.iter().position(|&held| held == Some(key))?;
+        self.keys[voice] = None;
+        Some(voice)
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Cue {
+    On { voice: usize, key: u8 },
+    Off { voice: usize },
+    Param { index: usize, value: f32 },
+}
+
+/// Four voices rendering the block's cues into their mono bus.
+struct Group {
+    table: BlepTable,
+    params: [f32; PARAMS],
+    controls: Controls,
+    voices: [Voice; GROUP_VOICES],
+    /// The block's gates and parameters at their frames, in order; at most a block's frames.
+    cues: Vec<(usize, Cue)>,
+    /// The SUB board's sources for the block, a frame each.
+    shared: Vec<Shared>,
+    bus: Vec<f32>,
+}
+
+impl Group {
+    fn new(params: [f32; PARAMS], first_voice: usize, fs: f64, max_block: usize) -> Self {
+        Self {
+            table: BlepTable::new(),
+            controls: Controls::new(&params, fs),
+            voices: std::array::from_fn(|i| Voice::new(first_voice + i, fs)),
+            params,
+            cues: Vec::with_capacity(max_block),
+            shared: vec![Shared::default(); max_block],
+            bus: vec![0.0; max_block],
+        }
+    }
+
+    /// A cue past the room makes the block's cues so far take effect at its start, in order.
+    fn cue(&mut self, frame: usize, cue: Cue) {
+        if self.cues.len() == self.cues.capacity() {
+            for i in 0..self.cues.len() {
+                self.apply(self.cues[i].1);
+            }
+            self.cues.clear();
+        }
+        self.cues.push((frame, cue));
+    }
+
+    fn apply(&mut self, cue: Cue) {
+        match cue {
+            Cue::On { voice, key } => {
+                let voice = &mut self.voices[voice];
+                (voice.kv, voice.gate) = (key_v(key), true);
+            }
+            Cue::Off { voice } => self.voices[voice].gate = false,
+            Cue::Param { index, value } => {
+                self.params[index] = value;
+                self.controls = Controls::new(&self.params, self.controls.fs);
+            }
+        }
+    }
+
+    fn run(&mut self, frames: Range<usize>) {
+        for frame in frames {
+            let (table, c, s) = (&self.table, &self.controls, &self.shared[frame]);
+            let sum: f64 = (self.voices.iter_mut())
+                .filter(|voice| voice.gate)
+                .map(|voice| voice.tick(table, c, s))
+                .sum();
+            self.bus[frame] = (sum / FULL_SCALE_V) as f32;
+        }
+    }
+}
+
+impl VoiceGroup for Group {
+    fn render(&mut self, frames: usize) {
+        let mut start = 0;
+        for index in 0..self.cues.len() {
+            let (frame, cue) = self.cues[index];
+            self.run(start..frame);
+            start = frame;
+            self.apply(cue);
+        }
+        self.cues.clear();
+        self.run(start..frames);
+    }
+}
+
+fn group_mut(group: &mut Box<dyn VoiceGroup>) -> &mut Group {
+    (group.as_mut() as &mut dyn Any)
+        .downcast_mut()
+        .expect("Francesca's own groups")
+}
+
+struct Francesca {
+    params: [f32; PARAMS],
+    patterns: Vec<NotePattern>,
+    player: NotePlayer,
+    assigner: Assigner,
+    instrument: Instrument,
+    /// The SUB board's sources for the block, a frame each.
+    shared: Vec<Shared>,
+    /// Two `Group`s, voices 1–4 and 5–8.
+    groups: Vec<Box<dyn VoiceGroup>>,
+}
+
+impl Francesca {
+    fn new(state: &FrancescaState, fs: f64, max_block: usize) -> Self {
+        let groups = (0..VOICES / GROUP_VOICES)
+            .map(|group| {
+                let group = Group::new(state.params, group * GROUP_VOICES, fs, max_block);
+                Box::new(group) as Box<dyn VoiceGroup>
+            })
+            .collect();
+        Self {
+            params: state.params,
+            patterns: state.patterns.clone(),
+            player: NotePlayer::new(),
+            assigner: Assigner::new(),
+            instrument: Instrument::new(&state.params, fs),
+            shared: vec![Shared::default(); max_block],
+            groups,
+        }
+    }
+
+    fn fill_shared(&mut self, frames: Range<usize>) {
+        for s in &mut self.shared[frames] {
+            *s = self.instrument.tick();
+        }
+    }
+
+    /// An event on the voices at `frame`. Velocity is the pattern's and MIDI's, for the touch
+    /// response; cutoff and balance are not heard.
+    fn event(&mut self, frame: usize, kind: EventKind) {
+        let held = self.assigner.keys;
+        let Self {
+            player,
+            patterns,
+            assigner,
+            groups,
+            ..
+        } = self;
+        let mut play = |play: Play| {
+            let taken = match play {
+                Play::On { key, .. } => assigner.press(key).map(|voice| (voice, Some(key))),
+                Play::Off { key } => assigner.release(key).map(|voice| (voice, None)),
+            };
+            if let Some((voice, key)) = taken {
+                let group = group_mut(&mut groups[voice / GROUP_VOICES]);
+                let voice = voice % GROUP_VOICES;
+                group.cue(
+                    frame,
+                    key.map_or(Cue::Off { voice }, |key| Cue::On { voice, key }),
+                );
+            }
+        };
+        match kind {
+            EventKind::Midi(Midi::NoteOn { key, velocity, .. }) => play(Play::On {
+                key,
+                velocity,
+                cutoff: 64,
+                balance: 64,
+            }),
+            EventKind::Midi(Midi::NoteOff { key, .. }) => play(Play::Off { key }),
+            EventKind::Param { index, value } => {
+                let index = usize::from(index);
+                self.params[index] = value;
+                self.instrument.set_params(&self.params);
+                for group in &mut self.groups {
+                    group_mut(group).cue(frame, Cue::Param { index, value });
+                }
+            }
+            EventKind::Step {
+                sixteenth,
+                sequence: false,
+                ..
+            } => {
+                let pattern = &patterns[usize::from(player.playing())];
+                player.step(pattern, sixteenth, &mut play);
+            }
+            EventKind::Pattern { index, since } => player.pattern(index, since, &mut play),
+            EventKind::Chord(chord) => player.chord(chord),
+            EventKind::Play | EventKind::Stop => {
+                player.end_all(&mut |_| {});
+                for key in held.into_iter().flatten() {
+                    play(Play::Off { key });
+                }
+            }
+            EventKind::Midi(_) | EventKind::Step { .. } => {}
+        }
+    }
+}
+
+impl Module for Francesca {
+    fn process(&mut self, block: &mut Block<'_>) {
+        self.begin(block);
+        for group in &mut self.groups {
+            group.render(block.frames());
+        }
+        self.end(block);
+    }
+
+    /// The edit is the state's `(index, pattern)`; it goes back holding the pattern it replaced.
+    fn edit(&mut self, mut edit: Box<dyn Any + Send>) -> Option<Box<dyn Any + Send>> {
+        if let Some((index, pattern)) = edit.downcast_mut::<(u8, NotePattern)>() {
+            std::mem::swap(pattern, &mut self.patterns[usize::from(*index)]);
+        }
+        Some(edit)
+    }
+
+    /// Every key released at the next block's start.
+    fn stop(&mut self) {
+        self.event(0, EventKind::Stop);
+    }
+
+    fn groups(&mut self) -> &mut [Box<dyn VoiceGroup>] {
+        &mut self.groups
+    }
+
+    /// Hands each group the SUB board's sources for the block and its gates and parameters at
+    /// their frames.
+    fn begin(&mut self, block: &mut Block<'_>) {
+        let frames = block.frames();
+        let mut start = 0;
+        for i in 0..block.events().len() {
+            let event = block.events()[i];
+            self.fill_shared(start..event.frame);
+            start = event.frame;
+            self.event(event.frame, event.kind);
+        }
+        self.fill_shared(start..frames);
+        for group in &mut self.groups {
+            group_mut(group).shared[..frames].copy_from_slice(&self.shared[..frames]);
+        }
+    }
+
+    /// The groups' buses summed onto both outputs.
+    fn end(&mut self, block: &mut Block<'_>) {
+        let frames = block.frames();
+        for output in &mut block.outputs {
+            output.fill(0.0);
+        }
+        for group in &self.groups {
+            let group = (group.as_ref() as &dyn Any)
+                .downcast_ref::<Group>()
+                .expect("Francesca's own groups");
+            for output in &mut block.outputs {
+                for (y, x) in output.iter_mut().zip(&group.bus[..frames]) {
+                    *y += x;
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_events::{BLOCK, note, note_off, process};
+    use cleo_dsp::test_util::{RATES, alias_db, period_frequency, thd_n_db};
+    use cleo_engine::{Command, Engine, EngineSetup, NodeId};
+    use std::time::Instant;
+
+    fn state(params: &[(usize, f32)]) -> FrancescaState {
+        let mut state = FrancescaState::default();
+        for &(index, value) in params {
+            state.params[index] = value;
+        }
+        state
+    }
+
+    fn param(index: usize, value: f32) -> EventKind {
+        let index = u16::try_from(index).unwrap();
+        EventKind::Param { index, value }
+    }
+
+    fn cents(hz: f64, reference_hz: f64) -> f64 {
+        1200.0 * (hz / reference_hz).log2()
+    }
+
+    #[test]
+    fn the_key_assigner_takes_the_next_free_voice_and_steals_nothing() {
+        let mut kas = Assigner::new();
+        let taken: Vec<_> = [60, 62, 64, 65, 67, 69, 71, 72, 74]
+            .into_iter()
+            .map(|key| {
+                let voice = kas.press(key);
+                kas.release(key);
+                voice
+            })
+            .collect();
+        let expected: Vec<_> = [0, 1, 2, 3, 4, 5, 6, 7, 0].map(Some).into();
+        assert_eq!(
+            taken, expected,
+            "keys one at a time take the voices in turn"
+        );
+        let mut kas = Assigner::new();
+        let again: Vec<_> = (0..8)
+            .map(|_| {
+                let voice = kas.press(60);
+                kas.release(60);
+                voice
+            })
+            .collect();
+        let expected: Vec<_> = (0..8).map(Some).collect();
+        assert_eq!(
+            again, expected,
+            "one key struck again sounds on each voice in turn"
+        );
+        let mut kas = Assigner::new();
+        let held: Vec<_> = (60..68).map(|key| kas.press(key)).collect();
+        assert_eq!(held, expected, "eight held keys take the eight voices");
+        assert_eq!(kas.press(70), None, "a ninth key with eight held");
+        assert_eq!(kas.press(63), None, "a held key's repeat");
+        kas.release(63);
+        assert_eq!(kas.press(70), Some(3), "the one voice freed");
+        kas.release(60);
+        kas.release(66);
+        assert_eq!(
+            kas.press(71),
+            Some(6),
+            "after the last voice taken, before voice 0"
+        );
+    }
+
+    #[test]
+    fn the_key_voltage_is_four_volts_at_c6_and_an_eighth_at_c1() {
+        assert!((key_v(96) - 4.0).abs() < 1e-12);
+        assert!((key_v(36) - 0.125).abs() < 1e-12);
+    }
+
+    #[test]
+    fn every_feet_meets_the_pitch_adjustment_and_its_fifths_are_just() {
+        let hz = |feet: usize, key: u8| HZ_PER_V * FEET_RATIO[feet] * key_v(key);
+        // p. 43: 2' at the C1 and C6 keys, then the C6 key at 4', 8' and 16'
+        for (feet, key, adjusted_hz) in [
+            (5, 36, 261.6),
+            (5, 96, 8372.0),
+            (3, 96, 4186.0),
+            (1, 96, 2093.0),
+            (0, 96, 1046.4),
+        ] {
+            assert!(
+                cents(hz(feet, key), adjusted_hz).abs() < 1.0,
+                "{feet} {key}"
+            );
+        }
+        assert_eq!(FEET_RATIO[2] / FEET_RATIO[1], 1.5);
+        assert_eq!(FEET_RATIO[4] / FEET_RATIO[3], 1.5);
+        let wider = cents(1.5, 1.0) - 700.0;
+        assert!((wider - 1.955).abs() < 1e-3, "{wider}");
+        assert!(SPREAD_CENTS.as_flattened().iter().all(|c| c.abs() < 1.0));
+    }
+
+    /// One render a rate of key 69 on voice 1: channel I's saw, then channel II's at DETUNE 0,
+    /// then at 1, each half a second.
+    #[test]
+    fn the_key_sounds_at_its_voltage_with_its_spread_and_detune_ch_ii_at_its_ends() {
+        assert!((cents(detune_ratio(0.0), 1.0) + 106.1).abs() < 0.1);
+        assert!((cents(detune_ratio(1.0), 1.0) - 100.0).abs() < 0.1);
+        let saw_2 = CHANNEL[1] + SAW;
+        for fs in RATES {
+            let mut module = Francesca::new(&state(&[(saw_2, 0.0)]), fs, BLOCK);
+            let half = (0.5 * fs) as usize;
+            let events = [
+                (0, note(69, 100)),
+                (half, param(CHANNEL[0] + SAW, 0.0)),
+                (half, param(saw_2, 1.0)),
+                (half, param(DETUNE, 0.0)),
+                (2 * half, param(DETUNE, 1.0)),
+            ];
+            let out = process(&mut module, 3 * half, BLOCK, &events);
+            let spread = SPREAD_CENTS[0];
+            let segment = |i: usize| &out[i * half + half / 4..(i + 1) * half];
+            for (i, expected) in [
+                spread[0],
+                spread[1] + cents(detune_ratio(0.0), 1.0),
+                spread[1] + cents(detune_ratio(1.0), 1.0),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let hz = period_frequency(segment(i), fs).unwrap();
+                let off = cents(hz, 440.0) - expected;
+                assert!(off.abs() < 0.1, "{fs} Hz, segment {i}: {off} cents");
+            }
+        }
+    }
+
+    /// A core's waves for `len` samples at `hz`, PO high for the share `width`.
+    fn core_waves(hz: f64, width: f64, fs: f64, len: usize) -> [Vec<f32>; 4] {
+        let (table, mut core) = (BlepTable::new(), Core::new(fs));
+        let mut waves: [Vec<f32>; 4] = Default::default();
+        for _ in 0..len {
+            for (wave, v) in waves.iter_mut().zip(core.tick(&table, hz / fs, width)) {
+                wave.push(v as f32);
+            }
+        }
+        waves
+    }
+
+    #[test]
+    fn every_wave_aliases_below_60_db() {
+        for fs in RATES {
+            let mut worst = f64::NEG_INFINITY;
+            let keys = [36, 48, 60, 69, 72, 84, 96].map(|key| (key, 1));
+            for (key, feet) in keys.into_iter().chain([(96, 5)]) {
+                let hz = HZ_PER_V * FEET_RATIO[feet] * key_v(key);
+                let waves = core_waves(hz, 0.6, fs, fs as usize);
+                for wave in &waves {
+                    let tail = &wave[wave.len() / 8..];
+                    let mean = tail.iter().map(|&x| f64::from(x)).sum::<f64>() / tail.len() as f64;
+                    let centred: Vec<f32> = tail.iter().map(|&x| x - mean as f32).collect();
+                    worst = worst.max(alias_db(&centred, hz, fs));
+                }
+            }
+            assert!(worst < -60.0, "{fs} Hz: {worst} dB");
+        }
+    }
+
+    #[test]
+    fn the_pulse_is_high_for_its_width_and_pwm_swings_it_55_to_95_percent() {
+        for (pw, share) in [(0.0, 0.5), (0.5, 0.7), (1.0, 0.9), (0.625, 0.75)] {
+            assert!((width(pw, 0.0, 0.0) - share).abs() < 1e-12);
+        }
+        assert!((width(0.625, 1.0, -1.0) - 0.55).abs() < 1e-12);
+        assert!((width(0.625, 1.0, 1.0) - 0.95).abs() < 1e-12);
+        for fs in RATES {
+            for share in [0.5, 0.7, 0.9, 0.75, 0.55, 0.95] {
+                // whole periods of 200 Hz
+                let period = (fs / 200.0) as usize;
+                let [_, pulse, _, _] = core_waves(200.0, share, fs, 21 * period);
+                let tail = &pulse[period..];
+                let high = tail
+                    .iter()
+                    .map(|&x| f64::from(x) / PULSE_PP + 0.5)
+                    .sum::<f64>();
+                let measured = high / tail.len() as f64;
+                assert!(
+                    (measured - share).abs() < 0.005,
+                    "{fs} Hz, {share}: {measured}"
+                );
+            }
+            let [_, pulse, _, _] = core_waves(200.0, 1.05, fs, 1000);
+            assert!(
+                pulse[100..]
+                    .iter()
+                    .all(|x| x.to_bits() == pulse[100].to_bits()),
+                "past 100 %"
+            );
+        }
+    }
+
+    #[test]
+    fn the_sine_distorts_under_1_6_percent() {
+        for fs in RATES {
+            let [_, _, _, sine] = core_waves(220.5, 0.5, fs, fs as usize);
+            let db = thd_n_db(&sine[sine.len() / 8..], 220.5, fs);
+            assert!(db < 20.0 * 0.016_f64.log10(), "{fs} Hz: {db} dB");
+        }
+    }
+
+    #[test]
+    fn switching_the_square_on_lowers_the_saw_by_2_5_db() {
+        let db = 20.0 * (node_gain(2) / node_gain(1)).log10();
+        assert!((db + 2.499).abs() < 0.001, "{db}");
+        assert!(
+            (node_gain(1) - 1.0 / 3.0).abs() < 1e-15,
+            "the saw alone a third of SO"
+        );
+    }
+
+    #[test]
+    fn the_pwm_oscillator_runs_at_its_speeds_and_the_noise_at_its_sigma() {
+        for (p, hz) in [(0.0, 0.7), (0.5, 6.481), (1.0, 60.0)] {
+            assert!((pwm_hz(p) / hz - 1.0).abs() < 1e-3, "{p}");
+        }
+        for fs in RATES {
+            let params = state(&[(CHANNEL[0] + PWM_SPEED, 1.0), (CHANNEL[1] + NOISE, 1.0)]).params;
+            let mut instrument = Instrument::new(&params, fs);
+            let shared: Vec<Shared> = (0..fs as usize).map(|_| instrument.tick()).collect();
+            let lfo: Vec<f32> = shared.iter().map(|s| s.lfo[0] as f32).collect();
+            let hz = period_frequency(&lfo, fs).unwrap();
+            assert!((hz / 60.0 - 1.0).abs() < 1e-3, "{fs} Hz: {hz}");
+            assert!(lfo.iter().all(|x| x.abs() <= 1.0));
+            let sigma = |ch: usize| {
+                let sum: f64 = shared.iter().map(|s| s.noise_v[ch].powi(2)).sum();
+                (sum / shared.len() as f64).sqrt()
+            };
+            assert!(
+                (sigma(1) - NOISE_SIGMA_V).abs() < 0.02,
+                "{fs} Hz: {}",
+                sigma(1)
+            );
+            assert_eq!(sigma(0), 0.0, "NOISE 0");
+        }
+    }
+
+    #[test]
+    fn a_ninth_key_is_not_heard_and_released_voices_end_at_exactly_zero() {
+        let fs = 48000.0;
+        let chord: Vec<(usize, EventKind)> = (60..68).map(|key| (0, note(key, 100))).collect();
+        let ninth = [chord.clone(), vec![(1000, note(70, 100))]].concat();
+        let render = |events: &[(usize, EventKind)]| {
+            process(
+                &mut Francesca::new(&state(&[]), fs, BLOCK),
+                8000,
+                BLOCK,
+                events,
+            )
+        };
+        assert!(render(&chord).iter().any(|&x| x != 0.0));
+        assert_eq!(render(&chord), render(&ninth));
+        let released = [chord, (60..68).map(|key| (4000, note_off(key))).collect()].concat();
+        assert!(render(&released)[4000..].iter().all(|&x| x == 0.0));
+    }
+
+    #[test]
+    fn no_nan_with_every_control_at_its_ends_and_nine_keys() {
+        let all: [fn(usize) -> bool; 4] = [|_| false, |_| true, |i| i % 2 == 1, |i| i % 2 == 0];
+        for fs in RATES {
+            let mut module = Francesca::new(&state(&[]), fs, BLOCK);
+            let len = (0.125 * fs) as usize;
+            for (segment, pick) in all.into_iter().cycle().take(8).enumerate() {
+                let mut events: Vec<(usize, EventKind)> = (0..PARAMS)
+                    .map(|i| {
+                        let desc = &FRANCESCA.params[i];
+                        (0, param(i, if pick(i) { desc.max } else { desc.min }))
+                    })
+                    .collect();
+                if segment == 0 {
+                    let keys = [0, 127, 36, 96, 60, 61, 62, 63, 64];
+                    events.extend(keys.map(|key| (0, note(key, 127))));
+                }
+                let out = process(&mut module, len, BLOCK, &events);
+                let peak = out.iter().fold(0.0_f32, |peak, x| peak.max(x.abs()));
+                assert!(
+                    peak < 15.85,
+                    "{fs} Hz, segment {segment}: {peak} (+24 dBFS)"
+                );
+            }
+        }
+    }
+
+    /// The master of `blocks` blocks of a chord of eight keys and their releases.
+    fn render(workers: usize, blocks: usize) -> Vec<f32> {
+        let (mut engine, mut remote) = Engine::new(EngineSetup {
+            fs: 48000.0,
+            max_block: BLOCK,
+            driver_inputs: 0,
+            driver_outputs: 2,
+            workers,
+            realtime: false,
+        });
+        let state = state(&[(CHANNEL[1] + SQUARE, 1.0), (CHANNEL[0] + NOISE, 0.5)]);
+        let module = Francesca::new(&state, 48000.0, BLOCK);
+        remote.add_node(NodeId(0), &FRANCESCA, Box::new(module));
+        let mut master = Vec::new();
+        for block in 0..blocks {
+            let velocity = match block {
+                1 => 100,
+                50 => 0,
+                _ => u8::MAX,
+            };
+            if velocity != u8::MAX {
+                for key in 60..68 {
+                    let midi = Midi::NoteOn {
+                        channel: 0,
+                        key,
+                        velocity,
+                    };
+                    remote.send(Command::Midi {
+                        node: NodeId(0),
+                        midi,
+                    });
+                }
+            }
+            let mut out = vec![vec![0.0; BLOCK]; 2];
+            let mut slices: Vec<&mut [f32]> = out.iter_mut().map(Vec::as_mut_slice).collect();
+            engine.process(&[], &mut slices, BLOCK, Instant::now());
+            master.extend(out.concat());
+        }
+        master
+    }
+
+    #[test]
+    fn voices_render_alike_on_any_worker_count() {
+        let alone = render(0, 100);
+        assert!(alone.iter().any(|&x| x != 0.0));
+        let pooled = render(3, 100);
+        assert!(
+            alone
+                .iter()
+                .zip(&pooled)
+                .all(|(a, b)| a.to_bits() == b.to_bits()),
+            "3 workers: the same bits as the callback's thread alone"
+        );
+    }
+}
