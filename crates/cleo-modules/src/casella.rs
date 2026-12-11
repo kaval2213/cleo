@@ -7,16 +7,18 @@
 //! VCO 1's square through the FM inputs' normals; the clipped noise, its low-frequency filter,
 //! COLOR and LEVEL; the ring modulator's two-quadrant multipliers with their couplings; the ADSR
 //! with its latch and SUSTAIN's charge sharing, the AR; the VCA's linear and exponential gain on a
-//! differential pair. The parts are the ARP 2600 service manual's (models 2600–2606, September
-//! 1977: boards 1, 2, 2-1, 4, 5 and 5-1, the 3604P keyboard's corrected schematic SMC-003) and
-//! ARP's module drawings (the 4027-1, AP 4027-01E; the 4014; the 4019; the 4020; the 4022).
+//! differential pair; the 4072 low pass behind its five audio sliders, RESONANCE through R161 and
+//! C62, its cutoff an octave a volt. The parts are the ARP 2600 service manual's (models
+//! 2600–2606, September 1977: boards 1, 2, 2-1, 3, 4, 5 and 5-1, section 5.1's 4072 wiring, the
+//! 3604P keyboard's corrected schematic SMC-003) and ARP's module drawings (the 4027-1,
+//! AP 4027-01E; the 4014; the 4019; the 4020; the 4022; the 4072 as Joachim Verghese redrew it).
 
 use crate::circuit::{
     HeldKeys, Oversampled, Ramp, VT_25C, comparator_edges, high_pass, loaded, passes, taper_a,
 };
 use crate::rodomonte::{NOTES, RodomontePattern, STEPS};
 use crate::{PATTERNS, Pattern, State};
-use cleo_dsp::{BlepEdges, BlepTable, Noise, Oversampler, math, time};
+use cleo_dsp::{Arp4072, Arp4072Parts, BlepEdges, BlepTable, Noise, Oversampler, math, time};
 use cleo_module::{
     Block, EventKind, Kind, Midi, Module, ModuleType, ParamDesc, Setup, Steps, Unit,
 };
@@ -172,6 +174,24 @@ pub(crate) static CASELLA: ModuleType = ModuleType {
         position("vca-ar", "casella-vca-ar", 0.0),
         position("vca-adsr", "casella-vca-adsr", 1.0),
         position("vca-initial-gain", "casella-vca-initial-gain", 0.0),
+        position("vcf-ring", "casella-vcf-ring", 0.0),
+        position("vcf-square-1", "casella-vcf-square-1", 0.0),
+        position("vcf-pulse-2", "casella-vcf-pulse-2", 0.0),
+        position("vcf-saw-3", "casella-vcf-saw-3", 1.0),
+        position("vcf-noise", "casella-vcf-noise", 0.0),
+        ParamDesc {
+            unit: Some(Unit::Hz),
+            shown: Some(|p| (POLE_AT_0_HZ * vcf_tune_octaves(f64::from(p), 0.5).exp2()) as f32),
+            ..position("vcf-initial-freq", "casella-initial-freq", 1.0)
+        },
+        ParamDesc {
+            unit: Some(Unit::Cents),
+            shown: Some(|p| (1200.0 * vcf_tune_octaves(0.0, f64::from(p))) as f32),
+            ..position("vcf-fine-tune", "casella-fine-tune", 0.5)
+        },
+        position("vcf-resonance", "casella-resonance", 0.0),
+        position("vcf-adsr", "casella-vcf-adsr", 0.0),
+        position("vcf-sine-2", "casella-vcf-sine-2", 0.0),
     ],
     indicators: &[],
     uses_patterns: true,
@@ -206,7 +226,15 @@ const VCA_RING: usize = 35;
 const VCA_AR: usize = 36;
 const VCA_ADSR: usize = 37;
 const VCA_INITIAL_GAIN: usize = 38;
-const PARAMS: usize = 39;
+/// The VCF's five audio sliders: the ring modulator, VCO 1's square, VCO 2's pulse, VCO 3's saw,
+/// the noise.
+const VCF_MIX: usize = 39;
+const VCF_INITIAL_FREQ: usize = 44;
+const VCF_FINE_TUNE: usize = 45;
+const VCF_RESONANCE: usize = 46;
+const VCF_ADSR: usize = 47;
+const VCF_SINE: usize = 48;
+const PARAMS: usize = 49;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -432,6 +460,62 @@ const R192: f64 = 54.9e3;
 const R197: f64 = 150e3;
 const UNITY_A: f64 = 100e-6;
 
+// The VCF (board 3, the 4072 as section 5.1 wires it): the five audio sliders (100k audio) through
+// R148–R152 onto pin 1's R35; RESONANCE (R160, linear from pin 5) through R161 with C62 across it
+// into pin 2's R36 ("check": C62's 50 pF); pin 3 summing INITIAL FREQ (100k linear from +15 V)
+// through R159, FINE TUNE (100k linear across ±15 V) through R157, the KBD CV through R145 and R153
+// trimmed for 1 V an octave, the ADSR's and VCO 2's sine's sliders (100k linear) through R154,
+// R155. Inside, each stage's pair sits on R3 (R4, …) to the bus and takes its own and the stage
+// before's outputs through R1 (R21, …); Z2B takes `v_4` out at R42 / R41.
+const R_STAGE_LOAD: f64 = 220.0;
+const R_STAGE: f64 = 12.1e3;
+const STAGE_WEIGHT: f64 = 1.0 / (1.0 / R_STAGE_LOAD + 2.0 / R_STAGE) / R_STAGE;
+const FIRST_WEIGHT: f64 = 1.0 / (1.0 / R_STAGE_LOAD + 1.0 / R_STAGE) / R_STAGE;
+/// Q9's and Q10's collectors into Q1's and Q2's bases: their loads' mean.
+const R_Q: f64 = f64::midpoint(
+    R_STAGE_LOAD * R_STAGE / (R_STAGE_LOAD + R_STAGE),
+    R_STAGE_LOAD,
+);
+const VCF_OUTPUT_GAIN: f64 = 100e3 / 13e3;
+const R35: f64 = 220.0;
+const R36: f64 = 2.2e3;
+const R148: f64 = 100e3;
+const VCF_MIX_POT: f64 = 100e3;
+const VCF_INPUTS: usize = 5;
+/// One audio slider at 1's share at pin 1, every branch loading the node.
+const PIN1_SHARE: f64 = 1.0 / R148 / (1.0 / R35 + VCF_INPUTS as f64 / R148);
+/// R163 GAIN trimmed for unity from one audio slider at its top, RESONANCE at 0.
+const TAIL_A: f64 = 2.0 * VT_25C * FIRST_WEIGHT / (R_Q * VCF_OUTPUT_GAIN * PIN1_SHARE);
+const VCF_PARTS: Arp4072Parts = Arp4072Parts {
+    weight: STAGE_WEIGHT,
+    first_weight: FIRST_WEIGHT,
+    tail_a: TAIL_A,
+    r_q: R_Q,
+    output_gain: VCF_OUTPUT_GAIN,
+    swing_v: V_SWING,
+    r28: 1.87e3,
+};
+const R160: f64 = 100e3;
+const R161: f64 = 150e3;
+const C62: f64 = 50e-12;
+const R157: f64 = 3.3e6;
+const R159: f64 = 150e3;
+const R154: f64 = 100e3;
+/// R164: the oscillation at RESONANCE 1 at 10 Hz with INITIAL FREQ 0 and FINE TUNE at its middle,
+/// where it runs at `OSC_RATIO` of the stages' pole (the model's).
+const OSC_RATIO: f64 = 0.9201;
+const POLE_AT_0_HZ: f64 = 10.0 / OSC_RATIO;
+const VCF_OVERSAMPLE_LOG2: u32 = 2;
+const VCF_SEED: u32 = 3;
+
+/// INITIAL FREQ at `initial` and FINE TUNE at `fine` (0.5 its middle), in octaves at pin 3.
+fn vcf_tune_octaves(initial: f64, fine: f64) -> f64 {
+    let wiper_ohms = |p: f64| TUNE_POT * p * (1.0 - p);
+    let amps = V_RAIL * initial / (wiper_ohms(initial) + R159)
+        + V_RAIL * (2.0 * fine - 1.0) / (wiper_ohms(fine) + R157);
+    amps * VCF_PARTS.octaves_per_amp()
+}
+
 /// The parameters' values as the circuit uses them.
 #[derive(PartialEq)]
 struct Controls {
@@ -466,6 +550,12 @@ struct Controls {
     vca_initial_a: f64,
     /// The ADSR's share into the exponential converter.
     vca_exp_share: f64,
+    /// Each VCF audio input's share at pin 1.
+    vcf_shares: [f64; VCF_INPUTS],
+    /// INITIAL FREQ and FINE TUNE in octaves; the ADSR's and VCO 2's sine's octaves a volt.
+    vcf_octaves: f64,
+    vcf_per_v: [f64; 2],
+    resonance: f64,
 }
 
 impl Controls {
@@ -510,7 +600,25 @@ impl Controls {
             vca_amperes_per_ar_v: loaded(at(VCA_AR), VCA_POT, R191) / R191,
             vca_initial_a: V_RAIL * loaded(at(VCA_INITIAL_GAIN), VCA_POT, R197) / R197,
             vca_exp_share: loaded(at(VCA_ADSR), VCA_POT, R192),
+            vcf_shares: {
+                let tapers: [f64; VCF_INPUTS] = std::array::from_fn(|k| taper_a(at(VCF_MIX + k)));
+                let ohms = tapers.map(|t| VCF_MIX_POT * t * (1.0 - t) + R148);
+                let conductance = 1.0 / R35 + ohms.iter().map(|r| 1.0 / r).sum::<f64>();
+                std::array::from_fn(|k| tapers[k] / ohms[k] / conductance)
+            },
+            vcf_octaves: vcf_tune_octaves(at(VCF_INITIAL_FREQ), at(VCF_FINE_TUNE)),
+            vcf_per_v: [VCF_ADSR, VCF_SINE]
+                .map(|i| loaded(at(i), TUNE_POT, R154) / R154 * VCF_PARTS.octaves_per_amp()),
+            resonance: at(VCF_RESONANCE),
         }
+    }
+
+    /// The stages' pole for the KBD CV at `kbd_v`, the ADSR at `adsr_v` and VCO 2's sine at
+    /// `sine_v`.
+    fn vcf_pole_hz(&self, kbd_v: f64, adsr_v: f64, sine_v: f64) -> f64 {
+        let [adsr, sine] = self.vcf_per_v;
+        let octaves = self.vcf_octaves + kbd_v + adsr * adsr_v + sine * sine_v;
+        POLE_AT_0_HZ * math::exp(LN_2 * octaves)
     }
 }
 
@@ -606,6 +714,72 @@ fn vca(plus_v: f64, minus_v: f64, adsr_v: f64, ar_v: f64, c: &Controls) -> f64 {
     let gain = linear_a.max(0.0) / UNITY_A + math::exp(exponential_db / 20.0 * LN_10);
     let v = c.vca_shares[0] * plus_v - c.vca_shares[1] * minus_v;
     gain * VCA_SCALE_V * math::tanh(v / VCA_SCALE_V)
+}
+
+/// The 4072 with RESONANCE's wiper through R161 ∥ C62 into pin 2, at the circuit's rate.
+struct Resonant {
+    chip: Arp4072,
+    /// C62's volts and its current, the trapezoid's history.
+    c62: (f64, f64),
+    /// Half a step over C62.
+    half_step_per_c62: f64,
+}
+
+impl Resonant {
+    fn new(rate: f64) -> Self {
+        Self {
+            chip: Arp4072::new(VCF_PARTS, rate, VCF_SEED),
+            c62: (0.0, 0.0),
+            half_step_per_c62: 1.0 / (2.0 * rate * C62),
+        }
+    }
+
+    /// The output for pin 1 at `pin1_v`, the stages' pole at `pole_hz` and RESONANCE at `p`.
+    /// Within the step pin 2 is affine in `v_4`: C62's trapezoid solved for the wiper's volts.
+    fn tick(&mut self, pin1_v: f64, pole_hz: f64, p: f64) -> f64 {
+        let h = self.half_step_per_c62;
+        let (c62_v, c62_a) = self.c62;
+        let r_s = R36 + R160 * p * (1.0 - p);
+        let d = 1.0 + h * (1.0 / r_s + 1.0 / R161);
+        // C62's volts at the step's end: `rest` plus `per_wiper` times the wiper's
+        let rest = (c62_v + h * c62_a) / d;
+        let per_wiper = h / (r_s * d);
+        let wiper_per_v4 = p * VCF_OUTPUT_GAIN;
+        let out = self.chip.tick(
+            pole_hz,
+            pin1_v,
+            R36 / r_s * (1.0 - per_wiper) * wiper_per_v4,
+            -R36 / r_s * rest,
+        );
+        let wiper_v = wiper_per_v4 * self.chip.stages()[3];
+        let c62_v = rest + per_wiper * wiper_v;
+        self.c62 = (c62_v, (wiper_v - c62_v) / r_s - c62_v / R161);
+        out
+    }
+}
+
+/// The VCF at four times the rate.
+struct Vcf {
+    oversampled: Oversampled<1>,
+    resonant: Resonant,
+}
+
+impl Vcf {
+    fn new(fs: f64) -> Self {
+        let oversampled = Oversampled::times(VCF_OVERSAMPLE_LOG2, fs);
+        let rate = oversampled.rate(fs);
+        Self {
+            oversampled,
+            resonant: Resonant::new(rate),
+        }
+    }
+
+    /// The output for pin 1 at `pin1_v`, the pole and RESONANCE held over the frames.
+    fn tick(&mut self, pin1_v: f64, pole_hz: f64, resonance: f64) -> f64 {
+        let resonant = &mut self.resonant;
+        let y = (self.oversampled).tick([pin1_v], |[x]| resonant.tick(x, pole_hz, resonance));
+        f64::from(y)
+    }
 }
 
 /// The 4022 and A35, COLOR and LEVEL.
@@ -735,6 +909,17 @@ fn sine_tick(oversampler: &mut Oversampler, triangle_v: f64, k: f64) -> f64 {
     f64::from(oversampler.down(&shaped))
 }
 
+/// The voice's sources at one sample, in volts.
+struct Sources {
+    waves: [f64; WAVES],
+    sine2: f64,
+    noise: f64,
+    /// The KBD CV after PORTAMENTO and the bend.
+    kbd: f64,
+    adsr: f64,
+    ar: f64,
+}
+
 #[derive(PartialEq)]
 enum Gate {
     Down,
@@ -771,6 +956,7 @@ struct Casella {
     noise: NoiseSource,
     envelopes: Envelopes,
     ring: RingModulator,
+    vcf: Vcf,
 }
 
 impl Casella {
@@ -797,6 +983,7 @@ impl Casella {
             sine: Oversampler::new(SINE_OVERSAMPLE_LOG2, fs),
             noise: NoiseSource::new(fs),
             ring: RingModulator::new(fs),
+            vcf: Vcf::new(fs),
         }
     }
 
@@ -879,8 +1066,8 @@ impl Casella {
         })
     }
 
-    /// The voice one sample on: the cores' waves, VCO 2's sine, the ADSR and the AR in volts.
-    fn voice(&mut self) -> ([f64; WAVES], f64, f64, f64) {
+    /// The voice's sources one sample on.
+    fn voice(&mut self) -> Sources {
         let (gate, trigger) = self.keyboard();
         let c = &self.controls;
         let (adsr, ar) = self.envelopes.tick(gate, trigger, c);
@@ -903,21 +1090,37 @@ impl Casella {
         ];
         // shortcut: each core stops at half the rate, past which it would only alias; the 4027-1's
         // own limit is not drawn
-        let increments = self
-            .hz(self.cv + self.bend_v, fm_v)
-            .map(|hz| (hz / self.fs).min(0.5));
+        let kbd = self.cv + self.bend_v;
+        let increments = self.hz(kbd, fm_v).map(|hz| (hz / self.fs).min(0.5));
         let pw = [c.pw[0] + c.pwm_per_v * noise, c.pw[1]];
         let waves = self.cores.tick(&self.table, increments, pw);
         let sine2 = sine_tick(&mut self.sine, waves[TRIANGLE2], K_SINE);
-        (waves, sine2, adsr, ar)
+        Sources {
+            waves,
+            sine2,
+            noise,
+            kbd,
+            adsr,
+            ar,
+        }
     }
 
-    /// The VCA's output, VCO 1's saw into its `+` until the VCF joins, the ring modulator into
-    /// its `−`.
+    /// The VCA's output, the VCF into its `+`, the ring modulator into its `−`.
     fn sample(&mut self) -> f32 {
-        let (waves, sine2, adsr, ar) = self.voice();
-        let ring = self.ring.tick(sine2, waves[SAW1], &self.controls);
-        (vca(waves[SAW1], ring, adsr, ar, &self.controls) / FULL_SCALE_V) as f32
+        let s = self.voice();
+        let c = &self.controls;
+        let ring = self.ring.tick(s.sine2, s.waves[SAW1], c);
+        let mixed = [
+            ring,
+            s.waves[SQUARE1],
+            s.waves[PULSE2],
+            s.waves[SAW3],
+            s.noise,
+        ];
+        let pin1_v: f64 = (c.vcf_shares.iter().zip(mixed)).map(|(k, v)| k * v).sum();
+        let pole_hz = c.vcf_pole_hz(s.kbd, s.adsr, s.sine2);
+        let vcf = self.vcf.tick(pin1_v, pole_hz, c.resonance);
+        (vca(vcf, ring, s.adsr, s.ar, c) / FULL_SCALE_V) as f32
     }
 }
 
@@ -1530,6 +1733,235 @@ mod tests {
         );
         press(&mut module, 60);
         assert!((0..4800).all(|_| module.sample() == 0.0));
+    }
+
+    /// An LM3900's swing around the 4072's bus ("check").
+    const V_STAGE: f64 = 5.3;
+
+    #[test]
+    fn the_vcfs_sliders_and_inputs_reach_their_octaves() {
+        let r153 = VCF_PARTS.octaves_per_amp() * 1.0 - 88.7e3;
+        assert!((0.0..25e3).contains(&r153), "R153: {r153}");
+        assert!(
+            (TAIL_A / 251.5e-6 - 1.0).abs() < 0.005,
+            "R163's tail: {TAIL_A}"
+        );
+        assert!((1.0 / PIN1_SHARE - 459.5).abs() < 0.05);
+        for (p, expected) in [(0.0, 10.868), (0.5, 246.0), (1.0, 15711.0)] {
+            let pole = POLE_AT_0_HZ * vcf_tune_octaves(p, 0.5).exp2();
+            assert!(
+                (pole / expected - 1.0).abs() < 0.005,
+                "INITIAL FREQ {p}: {pole}"
+            );
+        }
+        for (p, expected) in [(0.0, -573.0), (1.0, 573.0)] {
+            let got = 1200.0 * vcf_tune_octaves(0.0, p);
+            assert!((got / expected - 1.0).abs() < 0.005, "FINE TUNE {p}: {got}");
+        }
+        let c = module(&[(VCF_ADSR, 1.0), (VCF_SINE, 1.0)], 48000.0).controls;
+        for per_v in c.vcf_per_v {
+            assert!((per_v / 1.050 - 1.0).abs() < 0.005, "{per_v}");
+        }
+        let at = |kbd: f64| c.vcf_pole_hz(kbd, 0.0, 0.0);
+        assert!(
+            (at(1.0) / at(0.0) - 2.0).abs() < 1e-12,
+            "the KBD CV at 1 V an octave"
+        );
+    }
+
+    type Complex = (f64, f64);
+
+    fn times(a: Complex, b: Complex) -> Complex {
+        (a.0 * b.0 - a.1 * b.1, a.0 * b.1 + a.1 * b.0)
+    }
+
+    fn over(a: Complex, b: Complex) -> Complex {
+        let norm = b.0 * b.0 + b.1 * b.1;
+        times(a, (b.0 / norm, -b.1 / norm))
+    }
+
+    /// The small-signal loop at `hz`: the forward path from pin 1 to the output, re the input at a
+    /// slider of 1, and the feedback from the output to pin 2, for the stages' pole at `pole_hz`
+    /// and RESONANCE at `p`.
+    fn small_signal(pole_hz: f64, p: f64, hz: f64) -> (Complex, Complex) {
+        let x = hz / pole_hz;
+        let first = (1.0, x * STAGE_WEIGHT / FIRST_WEIGHT);
+        let stages = times(first, times((1.0, x), times((1.0, x), (1.0, x))));
+        let forward = over((1.0 / PIN1_SHARE, 0.0), stages);
+        let lead = over((R161, 0.0), (1.0, 2.0 * PI * hz * R161 * C62));
+        let feedback = over(
+            (p * R36, 0.0),
+            (R36 + R160 * p * (1.0 - p) + lead.0, lead.1),
+        );
+        (forward, feedback)
+    }
+
+    /// The closed loop's gain at `hz` in dB re the input at a slider of 1.
+    fn response_db(pole_hz: f64, p: f64, hz: f64) -> f64 {
+        let (forward, feedback) = small_signal(pole_hz, p, hz);
+        let loop_gain = times(forward, feedback);
+        let h = over(forward, (1.0 + loop_gain.0, loop_gain.1));
+        db(PIN1_SHARE * h.0.hypot(h.1))
+    }
+
+    /// The amplitude of `hz` in `y`, a whole number of its periods long.
+    fn amplitude(y: &[f32], hz: f64, fs: f64) -> f64 {
+        2.0 * response(y, hz, fs).0 / y.len() as f64
+    }
+
+    #[test]
+    fn the_vcfs_response_follows_the_table_and_the_simulation_follows_it() {
+        let table = [
+            (0.0, [-0.17, -3.85, -11.97, -27.84, -49.07, -72.37]),
+            (0.25, [-7.79, -5.37, -7.92, -27.66, -49.09, -72.37]),
+            (0.5, [-11.63, -9.20, -0.99, -27.52, -49.11, -72.37]),
+            (0.65, [-13.47, -11.33, 11.08, -27.44, -49.12, -72.37]),
+        ];
+        for (p, row) in table {
+            for (ratio, expected) in [0.1, 0.5, 1.0, 2.0, 4.0, 8.0].into_iter().zip(row) {
+                let got = response_db(1000.0, p, 1000.0 * ratio);
+                assert!((got - expected).abs() < 0.1, "{p}, {ratio}: {got:.2} dB");
+            }
+        }
+        // 0.1 V at 500 Hz, 1 kHz and 2 kHz at once, each a whole number of periods in 0.1 s
+        let tones = [500.0, 1000.0, 2000.0];
+        for fs in RATES {
+            let mut vcf = Vcf::new(fs);
+            let len = (0.2 * fs) as usize;
+            let y: Vec<f32> = (0..len)
+                .map(|n| {
+                    let t = n as f64 / fs;
+                    let x: f64 = tones.iter().map(|hz| 0.1 * (2.0 * PI * hz * t).sin()).sum();
+                    vcf.tick(PIN1_SHARE * x, 1000.0, 0.5) as f32
+                })
+                .collect();
+            for hz in tones {
+                let got = db(amplitude(&y[len / 2..], hz, fs) / 0.1);
+                let expected = response_db(1000.0, 0.5, hz);
+                assert!(
+                    (got - expected).abs() < 0.2,
+                    "{fs} Hz, {hz} Hz: {got:.2} dB"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_vcf_starts_to_oscillate_at_its_onsets() {
+        // the loop's phase falls through −180° once: its frequency there, then RESONANCE where its
+        // gain there reaches 1
+        let phase = |pole_hz: f64, p: f64, hz: f64| {
+            let x = hz / pole_hz;
+            let (_, feedback) = small_signal(pole_hz, p, hz);
+            feedback.1.atan2(feedback.0) - (x * STAGE_WEIGHT / FIRST_WEIGHT).atan() - 3.0 * x.atan()
+        };
+        let bisect = |mut low: f64, mut high: f64, below: &dyn Fn(f64) -> bool| {
+            for _ in 0..60 {
+                let middle = f64::midpoint(low, high);
+                (low, high) = if below(middle) {
+                    (middle, high)
+                } else {
+                    (low, middle)
+                };
+            }
+            f64::midpoint(low, high)
+        };
+        for (pole_hz, expected) in [
+            (10.0, 0.687),
+            (100.0, 0.690),
+            (1000.0, 0.712),
+            (10e3, 0.964),
+        ] {
+            let gain_at_180 = |p: f64| {
+                let octaves = bisect(-4.0, 8.0, &|o| phase(pole_hz, p, pole_hz * o.exp2()) > -PI);
+                let (forward, feedback) = small_signal(pole_hz, p, pole_hz * octaves.exp2());
+                let loop_gain = times(forward, feedback);
+                loop_gain.0.hypot(loop_gain.1)
+            };
+            let onset = bisect(0.01, 1.0, &|p| gain_at_180(p) < 1.0);
+            assert!((onset - expected).abs() < 0.005, "{pole_hz} Hz: {onset:.4}");
+        }
+    }
+
+    /// RESONANCE 1 with no input from the 4072's own noise: the pitch over the last half of
+    /// `seconds`, and the stages' largest swing there.
+    fn oscillation(pole_hz: f64, seconds: f64, rate: f64) -> (f64, f64) {
+        let mut resonant = Resonant::new(rate);
+        let len = (seconds * rate) as usize;
+        let mut swing = 0.0f64;
+        let y: Vec<f32> = (0..len)
+            .map(|n| {
+                let y = resonant.tick(0.0, pole_hz, 1.0);
+                if n >= len / 2 {
+                    swing = (resonant.chip.stages().iter()).fold(swing, |s, v| s.max(v.abs()));
+                }
+                y as f32
+            })
+            .collect();
+        (period_frequency(&y[len / 2..], rate).unwrap(), swing)
+    }
+
+    #[test]
+    fn resonance_1_oscillates_at_10_hz_at_r164s_setting_and_below_the_pole_above_it() {
+        // at 10 Hz the rate does not matter
+        let (hz, _) = oscillation(POLE_AT_0_HZ, 12.0, 48000.0);
+        assert!((hz / 10.0 - 1.0).abs() < 0.001, "{hz}");
+        for fs in RATES {
+            for (pole_hz, ratio) in [(100.0, 0.922), (1000.0, 0.945)] {
+                let (hz, swing) = oscillation(pole_hz, 0.5, 4.0 * fs);
+                assert!((hz / pole_hz / ratio - 1.0).abs() < 0.005, "{fs} Hz: {hz}");
+                assert!(swing < V_STAGE, "{fs} Hz, {pole_hz} Hz: {swing} V");
+            }
+        }
+    }
+
+    #[test]
+    fn the_pass_band_is_unity_and_10_v_p_p_leaves_the_limiter_with_its_3rd_at_minus_48_7_db() {
+        for fs in RATES {
+            let run = |volts: f64| {
+                let mut vcf = Vcf::new(fs);
+                let len = (0.2 * fs) as usize;
+                let y: Vec<f32> = (0..len)
+                    .map(|n| {
+                        let x = volts * (2.0 * PI * 100.0 * n as f64 / fs).sin();
+                        vcf.tick(PIN1_SHARE * x, 1e6, 0.0) as f32
+                    })
+                    .collect();
+                y[len / 2..].to_vec()
+            };
+            let unity = db(amplitude(&run(0.1), 100.0, fs) / 0.1);
+            assert!(unity.abs() < 0.05, "{fs} Hz: {unity:.3} dB");
+            let y = run(5.0);
+            let third = db(amplitude(&y, 300.0, fs) / amplitude(&y, 100.0, fs));
+            assert!((third + 48.7).abs() < 0.5, "{fs} Hz: {third:.2} dB");
+        }
+    }
+
+    #[test]
+    fn a_saw_at_midi_84_and_96_through_the_vcf_aliases_at_most_80_db_down() {
+        for fs in RATES {
+            for key in [84, 96] {
+                let f0 = 440.0 * ((f64::from(key) - 69.0) / 12.0).exp2();
+                let skip = 4096;
+                let saw: Vec<f64> = (waves([f0; 3], [0.5; 2], skip + (1 << 14), fs).iter())
+                    .map(|w| w[0])
+                    .collect();
+                for (pole_hz, resonance) in [(1e6, 0.0), (2000.0, 0.5), (4000.0, 0.68)] {
+                    let mut vcf = Vcf::new(fs);
+                    let y: Vec<f64> = (saw.iter())
+                        .map(|&x| vcf.tick(PIN1_SHARE * x, pole_hz, resonance))
+                        .collect();
+                    // the saw's mean taken out: at 96 kHz its window's lobe would reach 20 Hz
+                    let mean = y[skip..].iter().sum::<f64>() / (y.len() - skip) as f64;
+                    let ac: Vec<f32> = y[skip..].iter().map(|v| (v - mean) as f32).collect();
+                    let alias = alias_db(&ac, f0, fs);
+                    assert!(
+                        alias < -80.0,
+                        "{fs} Hz, MIDI {key}, {pole_hz} Hz, {resonance}: {alias:.1} dB"
+                    );
+                }
+            }
+        }
     }
 
     #[test]

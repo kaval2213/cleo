@@ -1,5 +1,6 @@
 //! The DSP blocks Cleo's modules and engine are built from.
 
+mod arp4072;
 mod attack_decay;
 mod blep;
 mod cem3310;
@@ -25,6 +26,7 @@ mod svf;
 pub mod test_util;
 pub mod time;
 
+pub use arp4072::{Arp4072, Arp4072Parts};
 pub use attack_decay::{ATTACK_END, AttackDecay, AttackDecayRates, END_LEVEL};
 pub use blep::{BAND_EDGE, Blep, BlepEdges, BlepTable, LATENCY, Wave};
 pub use cem3310::{CEM3310_PEAK_V, Cem3310, Cem3310Rates};
