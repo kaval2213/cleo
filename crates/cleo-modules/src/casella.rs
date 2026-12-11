@@ -212,10 +212,10 @@ pub(crate) static CASELLA: ModuleType = ModuleType {
         envelope_time("adsr-release", "casella-release", 0.3, |p| {
             (1000.0 * tau_s(R_Q3, p, C_ADSR)) as f32
         }),
-        envelope_time("ar-attack", "casella-attack", 0.0, |p| {
+        envelope_time("ar-attack", "casella-ar-attack", 0.0, |p| {
             (1000.0 * tau_s(R_AR_SOURCE, p, C69)) as f32
         }),
-        envelope_time("ar-release", "casella-release", 0.3, |p| {
+        envelope_time("ar-release", "casella-ar-release", 0.3, |p| {
             (1000.0 * tau_s(R_Q5, p, C69)) as f32
         }),
         position("vca-vcf", "casella-vca-vcf", 1.0),
@@ -266,143 +266,143 @@ pub(crate) static CASELLA: ModuleType = ModuleType {
         patch!(
             "patch-vco-1-kbd",
             "casella-patch-kbd",
-            "casella-normal-kbd-cv"
+            "casella-source-kbd-cv"
         ),
         patch!(
             "patch-vco-1-fm-1",
             "casella-patch-fm-1",
-            "casella-normal-sh"
+            "casella-source-sh"
         ),
         patch!(
             "patch-vco-1-fm-2",
             "casella-patch-fm-2",
-            "casella-normal-adsr"
+            "casella-source-adsr"
         ),
         patch!(
             "patch-vco-1-fm-3",
             "casella-patch-fm-3",
-            "casella-normal-sine-2"
+            "casella-source-sine-2"
         ),
         patch!(
             "patch-vco-2-kbd",
             "casella-patch-kbd",
-            "casella-normal-kbd-cv"
+            "casella-source-kbd-cv"
         ),
         patch!(
             "patch-vco-2-fm-1",
             "casella-patch-fm-1",
-            "casella-normal-sh"
+            "casella-source-sh"
         ),
         patch!(
             "patch-vco-2-fm-2",
             "casella-patch-fm-2",
-            "casella-normal-adsr"
+            "casella-source-adsr"
         ),
         patch!(
             "patch-vco-2-fm-3",
             "casella-patch-fm-3",
-            "casella-normal-square-1"
+            "casella-source-square-1"
         ),
         patch!(
             "patch-vco-2-pwm",
             "casella-patch-pwm",
-            "casella-normal-noise"
+            "casella-source-noise"
         ),
         patch!(
             "patch-vco-3-kbd",
             "casella-patch-kbd",
-            "casella-normal-kbd-cv"
+            "casella-source-kbd-cv"
         ),
         patch!(
             "patch-vco-3-fm-1",
             "casella-patch-fm-1",
-            "casella-normal-noise"
+            "casella-source-noise"
         ),
         patch!(
             "patch-vco-3-fm-2",
             "casella-patch-fm-2",
-            "casella-normal-adsr"
+            "casella-source-adsr"
         ),
         patch!(
             "patch-vco-3-fm-3",
             "casella-patch-fm-3",
-            "casella-normal-sine-2"
+            "casella-source-sine-2"
         ),
         patch!(
             "patch-ring-x",
             "casella-patch-ring-x",
-            "casella-normal-sine-2"
+            "casella-source-sine-2"
         ),
         patch!(
             "patch-ring-y",
             "casella-patch-ring-y",
-            "casella-normal-saw-1"
+            "casella-source-saw-1"
         ),
         patch!(
             "patch-vcf-ring",
             "casella-patch-ring",
-            "casella-normal-ring"
+            "casella-source-ring"
         ),
         patch!(
             "patch-vcf-square-1",
             "casella-patch-square-1",
-            "casella-normal-square-1"
+            "casella-source-square-1"
         ),
         patch!(
             "patch-vcf-pulse-2",
             "casella-patch-pulse-2",
-            "casella-normal-pulse-2"
+            "casella-source-pulse-2"
         ),
         patch!(
             "patch-vcf-saw-3",
             "casella-patch-saw-3",
-            "casella-normal-saw-3"
+            "casella-source-saw-3"
         ),
         patch!(
             "patch-vcf-noise",
             "casella-patch-noise",
-            "casella-normal-noise"
+            "casella-source-noise"
         ),
         patch!(
             "patch-vcf-kbd",
             "casella-patch-kbd",
-            "casella-normal-kbd-cv"
+            "casella-source-kbd-cv"
         ),
         patch!(
             "patch-vcf-adsr",
             "casella-patch-adsr",
-            "casella-normal-adsr"
+            "casella-source-adsr"
         ),
         patch!(
             "patch-vcf-sine-2",
             "casella-patch-sine-2",
-            "casella-normal-sine-2"
+            "casella-source-sine-2"
         ),
-        patch!("patch-vca-vcf", "casella-patch-vcf", "casella-normal-vcf"),
+        patch!("patch-vca-vcf", "casella-patch-vcf", "casella-source-vcf"),
         patch!(
             "patch-vca-ring",
             "casella-patch-ring",
-            "casella-normal-ring"
+            "casella-source-ring"
         ),
-        patch!("patch-vca-ar", "casella-patch-ar", "casella-normal-ar"),
+        patch!("patch-vca-ar", "casella-patch-ar", "casella-source-ar"),
         patch!(
             "patch-vca-adsr",
             "casella-patch-adsr",
-            "casella-normal-adsr"
+            "casella-source-adsr"
         ),
-        patch!("patch-sh-in", "casella-patch-sh-in", "casella-normal-noise"),
+        patch!("patch-sh-in", "casella-patch-sh-in", "casella-source-noise"),
         patch!(
             "patch-sh-clock",
             "casella-patch-sh-clock",
-            "casella-normal-clock"
+            "casella-source-clock"
         ),
         patch!(
             "patch-eg-gate",
             "casella-patch-eg-gate",
-            "casella-normal-clock"
+            "casella-source-clock"
         ),
-        patch!("patch-mixer-vcf", "casella-patch-vcf", "casella-normal-vcf"),
-        patch!("patch-mixer-vca", "casella-patch-vca", "casella-normal-vca"),
+        patch!("patch-mixer-vcf", "casella-patch-vcf", "casella-source-vcf"),
+        patch!("patch-mixer-vca", "casella-patch-vca", "casella-source-vca"),
         patch!("patch-inverter-1-1", "casella-patch-input-1", "patch-none"),
         patch!(
             "patch-inverter-1-2",
@@ -413,7 +413,7 @@ pub(crate) static CASELLA: ModuleType = ModuleType {
         patch!(
             "patch-inverter-1-4",
             "casella-patch-input-4",
-            "casella-normal-kbd-cv"
+            "casella-source-kbd-cv"
         ),
         patch!(
             "patch-inverter-2-1",
@@ -597,6 +597,49 @@ const SOURCES: [Source; 27] = [
 const SWITCH_TERMINALS: [Source; 3] = [Source::SwitchA, Source::SwitchB, Source::SwitchC];
 const WAVES: usize = 8;
 
+/// A terminal of the electronic switch: an input while a source is patched into it, else a
+/// source the selectors may take.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SwitchTerminal {
+    /// The parameter of its own selector.
+    pub selector: usize,
+    /// The selectors' value that takes it as a source.
+    pub step: usize,
+    pub is_input: bool,
+    /// The parameters whose selectors take it, a bit each; none while it is an input.
+    takers: u128,
+}
+
+impl SwitchTerminal {
+    pub fn taken_by(&self, param: usize) -> bool {
+        (self.takers >> param) & 1 == 1
+    }
+
+    pub fn is_taken(&self) -> bool {
+        self.takers != 0
+    }
+}
+
+/// Casella's switch terminals on its parameters: a terminal is an input or a source, never both,
+/// its input winning, so a selector taking an input terminal reads as its normal.
+pub fn switch_terminals(params: &[f32]) -> [SwitchTerminal; 3] {
+    let selectors = &params[PATCH..(PATCH + INPUTS)];
+    std::array::from_fn(|k| {
+        let selector = PATCH + SWITCH_IN[k];
+        let step = SOURCE_STEPS + SWITCH_TERMINALS[k] as usize;
+        let is_input = matches!(Choice::of(params[selector]), Choice::Plug(Some(_)));
+        let takers = (selectors.iter().enumerate())
+            .filter(|&(_, &value)| (!is_input) && (value as usize == step))
+            .fold(0, |bits, (input, _)| bits | (1 << (PATCH + input)));
+        SwitchTerminal {
+            selector,
+            step,
+            is_input,
+            takers,
+        }
+    })
+}
+
 /// Each input's normal, `None` for nothing (the S/H's input through R321 and C86, its clock the
 /// internal trigger, the EG gate the clock's square without C119, VCO KBD CVs broken in LF, the
 /// inverters' −10 V and +10 V dividers, which their nodes take).
@@ -684,12 +727,15 @@ enum Choice {
     Plug(Option<Source>),
 }
 
+/// The selectors' value of `SOURCES`' first.
+const SOURCE_STEPS: usize = 2;
+
 impl Choice {
     fn of(value: f32) -> Self {
         match value as usize {
             0 => Self::Normal,
             1 => Self::Plug(None),
-            n => Self::Plug(SOURCES.get(n - 2).copied()),
+            n => Self::Plug(SOURCES.get(n - SOURCE_STEPS).copied()),
         }
     }
 }
@@ -1296,14 +1342,11 @@ impl Controls {
         let at = |index: usize| f64::from(params[index]);
         let color = at(NOISE_COLOR);
         let mut patch: [Choice; INPUTS] = std::array::from_fn(|i| Choice::of(params[PATCH + i]));
-        // a switch terminal with a source in it is an input, so no source
-        let terminal_inputs = SWITCH_IN.map(|i| matches!(patch[i], Choice::Plug(Some(_))));
-        for choice in &mut patch {
-            if let Choice::Plug(Some(source)) = *choice
-                && let Some(k) = SWITCH_TERMINALS.iter().position(|&t| t == source)
-                && terminal_inputs[k]
-            {
-                *choice = Choice::Normal;
+        for terminal in switch_terminals(params).iter().filter(|t| t.is_input) {
+            for choice in &mut patch {
+                if *choice == Choice::of(terminal.step as f32) {
+                    *choice = Choice::Normal;
+                }
             }
         }
         let gate_from_clock = params[GATE_SELECTOR] >= 0.5;

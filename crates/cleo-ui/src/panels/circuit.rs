@@ -5,10 +5,10 @@
 //! an LED lit by the module's indicator; the tunings the machine does not store are small knobs
 //! in the module's header.
 
-use super::{column, group, indicator, knob, named, param, slider};
+use super::{casella, column, group, indicator, knob, named, param, slider};
 use crate::strings::Strings;
 use crate::widgets::{self, Lit, Param, Size, count};
-use cleo_engine::NodeId;
+use cleo_engine::{Control, NodeId};
 use cleo_model::Model;
 use cleo_module::{ParamDesc, Steps};
 use egui::{Ui, vec2};
@@ -50,13 +50,20 @@ pub(super) fn controls(
             if let Kind::Lamp(name) = kind {
                 lamp(ui, strings, indicator(model, uid, id), name);
             } else {
-                control(ui, model, strings, param(model, uid, id, title), kind);
+                control(ui, model, strings, uid, param(model, uid, id, title), kind);
             }
         }
     });
 }
 
-fn control(ui: &mut Ui, model: &mut Model, strings: &Strings, param: Param<'_>, kind: Kind) {
+fn control(
+    ui: &mut Ui,
+    model: &mut Model,
+    strings: &Strings,
+    uid: NodeId,
+    param: Param<'_>,
+    kind: Kind,
+) {
     match kind {
         Kind::Knob => knob(ui, model, strings, param),
         Kind::Slider => slider(ui, model, strings, param, SLIDER_LENGTH),
@@ -65,12 +72,10 @@ fn control(ui: &mut Ui, model: &mut Model, strings: &Strings, param: Param<'_>, 
             let positions = count(desc).expect("a switch's parameter has steps");
             ui.vertical(|ui| match desc.steps {
                 Steps::Labels(_) if positions > SEGMENTS => {
-                    named(ui, model, strings, param, widgets::selector);
+                    named(ui, model, strings, param, widgets::selector)
                 }
                 Steps::Labels(_) => named(ui, model, strings, param, widgets::switch),
-                _ => {
-                    widgets::switch(ui, model, strings, param);
-                }
+                _ => widgets::switch(ui, model, strings, param),
             });
         }
         Kind::Momentary => {
@@ -94,7 +99,26 @@ fn control(ui: &mut Ui, model: &mut Model, strings: &Strings, param: Param<'_>, 
             );
         }
         Kind::Patch => {
-            ui.vertical(|ui| named(ui, model, strings, param, widgets::patch));
+            let Control::Param(index) = param.control else {
+                unreachable!("a patch input is a module parameter")
+            };
+            let (hidden, taken_by) = if model.song().track(uid).module.module_type().id == "casella"
+            {
+                casella::patch_rules(model, strings, uid, usize::from(index))
+            } else {
+                (Vec::new(), None)
+            };
+            ui.vertical(|ui| {
+                ui.add_enabled_ui(taken_by.is_none(), |ui| {
+                    let patch = |ui: &mut Ui, model: &mut Model, strings: &Strings, param| {
+                        widgets::patch(ui, model, strings, param, &hidden)
+                    };
+                    let shown = named(ui, model, strings, param, patch);
+                    if let Some(text) = taken_by {
+                        shown.on_disabled_hover_text(text);
+                    }
+                });
+            });
         }
         Kind::Lamp(_) => unreachable!("a lamp has no parameter"),
     }
@@ -116,21 +140,20 @@ pub(super) fn off_centre(desc: &ParamDesc, value: f32) -> bool {
     shown(value) != 0.0
 }
 
-/// The module's controls a preset leaves out, each a 24-point knob after its name, in the
-/// header's right-to-left row.
+/// The module's controls a preset leaves out, each a 24-point knob (a switch of segments for two
+/// steps) after its name, in their order in the header's right-to-left row.
 pub(crate) fn module_controls(ui: &mut Ui, model: &mut Model, strings: &Strings, uid: NodeId) {
     let module = &model.song().track(uid).module;
     let params = module.module_type().params;
-    for &id in module.module_controls() {
+    for &id in module.module_controls().iter().rev() {
         let index = (params.iter().position(|desc| desc.id == id))
             .unwrap_or_else(|| panic!("a module control {id}"));
-        widgets::knob(
-            ui,
-            model,
-            strings,
-            Param::module(uid, index, None),
-            Size::Small,
-        );
+        let param = Param::module(uid, index, None);
+        if count(&params[index]) == Some(2) {
+            widgets::switch(ui, model, strings, param);
+        } else {
+            widgets::knob(ui, model, strings, param, Size::Small);
+        }
         ui.label(strings.get(params[index].name));
     }
 }

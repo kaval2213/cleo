@@ -8,6 +8,7 @@ mod atlante;
 mod baiardo;
 mod brigliadoro;
 mod brunello;
+mod casella;
 mod circuit;
 mod clorinda;
 mod erminia;
@@ -119,6 +120,7 @@ pub(crate) fn panel(
             "rinaldo" => &rinaldo::panel,
             "clorinda" => &clorinda::panel,
             "orrilo" => &orrilo::panel,
+            "casella" => &casella::panel,
             _ => return false,
         };
     // Its own scope, so that the editors' ids differ between two modules' panels.
@@ -254,16 +256,16 @@ fn column(
 }
 
 /// A switch or a selector under its name.
-fn named(
+fn named<'a>(
     ui: &mut Ui,
     model: &mut Model,
     strings: &Strings,
-    param: Param<'_>,
-    control: fn(&mut Ui, &mut Model, &Strings, Param<'_>) -> egui::Response,
-) {
+    param: Param<'a>,
+    control: impl FnOnce(&mut Ui, &mut Model, &Strings, Param<'a>) -> egui::Response,
+) -> egui::Response {
     let desc = widgets::desc_of(model.song(), param.strip, param.control);
     ui.label(strings.get(desc.name));
-    control(ui, model, strings, param);
+    control(ui, model, strings, param)
 }
 
 /// The current pattern's octave, the highest on top, each position named by the keys it
@@ -375,9 +377,8 @@ mod tests {
     use std::collections::HashSet;
 
     /// The types whose panel is drawn: not the test modules.
-    // shortcut: Casella's panel is a later step; drop its id here with it.
     fn with_panels() -> impl Iterator<Item = &'static &'static ModuleType> {
-        (MODULE_TYPES.iter()).filter(|t| (!t.id.starts_with("probe")) && (t.id != "casella"))
+        (MODULE_TYPES.iter()).filter(|t| !t.id.starts_with("probe"))
     }
 
     /// Whether the parameter's control is in the rack header: the module controls, but

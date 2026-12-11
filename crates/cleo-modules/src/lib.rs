@@ -64,7 +64,10 @@ pub use atlante_ops::{
 pub use baiardo::{BaiardoKit, BaiardoState};
 pub use brigliadoro::{BrigliadoroKit, BrigliadoroState};
 pub use brunello::BrunelloState;
-pub use casella::CasellaState;
+pub use casella::{
+    CasellaState, SwitchTerminal as CasellaSwitchTerminal,
+    switch_terminals as casella_switch_terminals,
+};
 pub use clorinda::ClorindaState;
 pub use drum_line::Hits;
 pub use erminia::ErminiaState;

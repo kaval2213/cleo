@@ -10,12 +10,19 @@ use cleo_module::{ParamDesc, Steps};
 use egui::{ComboBox, Popup, Response, RichText, Ui};
 
 pub fn selector(ui: &mut Ui, model: &mut Model, strings: &Strings, param: Param<'_>) -> Response {
-    combo(ui, model, strings, param, false)
+    combo(ui, model, strings, param, None)
 }
 
-/// A patch-panel input: position 0 is its normal, any other a patched source.
-pub fn patch(ui: &mut Ui, model: &mut Model, strings: &Strings, param: Param<'_>) -> Response {
-    combo(ui, model, strings, param, true)
+/// A patch-panel input: position 0 is its normal, any other a patched source; its list leaves out
+/// the `hidden` steps and a second "none".
+pub fn patch(
+    ui: &mut Ui,
+    model: &mut Model,
+    strings: &Strings,
+    param: Param<'_>,
+    hidden: &[usize],
+) -> Response {
+    combo(ui, model, strings, param, Some(hidden))
 }
 
 fn combo(
@@ -23,11 +30,12 @@ fn combo(
     model: &mut Model,
     strings: &Strings,
     param: Param<'_>,
-    patch: bool,
+    hidden: Option<&[usize]>,
 ) -> Response {
     let mut rules = Rules::new(ui, model, strings, param);
     let desc = rules.desc;
     let positions = count(desc).expect("a selector's parameter has steps");
+    let patch = hidden.is_some();
     let text = |step: usize| {
         if patch {
             patch_item(strings, desc, step)
@@ -45,6 +53,7 @@ fn combo(
         .selected_text(shown_text)
         .show_ui(ui, |ui| {
             (0..positions)
+                .filter(|&step| hidden.is_none_or(|hidden| listed(desc, hidden, step)))
                 .filter(|&step| ui.selectable_label(step == selected, text(step)).clicked())
                 .last()
         });
@@ -56,6 +65,17 @@ fn combo(
     }
     rules.operate(ui, model, &shown.response, None);
     rules.finish(ui, model, shown.response)
+}
+
+/// Whether a patch-panel input lists the step: not a hidden one, nor "none" past an unnormalled
+/// input's first.
+pub(crate) fn listed(desc: &ParamDesc, hidden: &[usize], step: usize) -> bool {
+    let Steps::Labels(labels) = desc.steps else {
+        panic!("a patch input's parameter has labels");
+    };
+    let second_none =
+        (step > 0) && (labels[0] == keys::PATCH_NONE) && (labels[step] == keys::PATCH_NONE);
+    (!hidden.contains(&step)) && (!second_none)
 }
 
 /// A patch-panel input's item: its label, the normal's marked "(normal)" unless it is "none".

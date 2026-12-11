@@ -32,7 +32,7 @@ pub use pattern_chooser::{Chooser, Layout, pattern_chooser, pattern_name};
 pub use preset_chooser::preset_chooser;
 pub use scope::{Channels, Scope, ScopeSettings, ScopeState, Trigger, View};
 #[cfg(test)]
-pub(crate) use selector::patch_item;
+pub(crate) use selector::{listed, patch_item};
 pub use selector::{patch, selector};
 pub use slider::{WIDTH as SLIDER_WIDTH, bend, slider};
 pub use stepper::{field, stepper};
