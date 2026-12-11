@@ -3317,33 +3317,36 @@ mod tests {
     }
 
     #[test]
-    fn a_user_preset_gives_orrilos_controls_and_routing_back_but_master_tune() {
-        let mut song = Song::new(120);
-        let uid = song.add(ModuleState::new("orrilo").unwrap(), "Orrilo");
-        // the circuit's oversamplers need an audio rate
-        let setup = EngineSetup {
-            fs: 48000.0,
-            ..setup()
-        };
-        let (mut model, _engine) = Model::new(song, setup);
-        let params = model.song().track(uid).module.module_type().params;
-        let set_all = |model: &mut Model, top: bool| {
-            for (index, desc) in params.iter().enumerate() {
-                model.set_param(uid, index, if top { desc.max } else { desc.min });
-            }
-        };
-        set_all(&mut model, true);
-        model.save_user_preset(uid, "Ends");
-        set_all(&mut model, false);
-        model.select_preset(uid, PresetId::User(0));
-        let values = model.song().track(uid).module.params();
-        for (desc, &value) in params.iter().zip(values) {
-            let expected = if desc.id == "master-tune" {
-                desc.min
-            } else {
-                desc.max
+    fn a_user_preset_gives_every_control_and_routing_back_but_the_module_controls() {
+        for module_id in ["orrilo", "casella"] {
+            let mut song = Song::new(120);
+            let uid = song.add(ModuleState::new(module_id).unwrap(), module_id);
+            // the circuit's oversamplers need an audio rate
+            let setup = EngineSetup {
+                fs: 48000.0,
+                ..setup()
             };
-            assert_eq!(value, expected, "{}", desc.id);
+            let (mut model, _engine) = Model::new(song, setup);
+            let module = &model.song().track(uid).module;
+            let (params, module_controls) = (module.module_type().params, module.module_controls());
+            let set_all = |model: &mut Model, top: bool| {
+                for (index, desc) in params.iter().enumerate() {
+                    model.set_param(uid, index, if top { desc.max } else { desc.min });
+                }
+            };
+            set_all(&mut model, true);
+            model.save_user_preset(uid, "Ends");
+            set_all(&mut model, false);
+            model.select_preset(uid, PresetId::User(0));
+            let values = model.song().track(uid).module.params();
+            for (desc, &value) in params.iter().zip(values) {
+                let expected = if module_controls.contains(&desc.id) {
+                    desc.min
+                } else {
+                    desc.max
+                };
+                assert_eq!(value, expected, "{module_id}: {}", desc.id);
+            }
         }
     }
 

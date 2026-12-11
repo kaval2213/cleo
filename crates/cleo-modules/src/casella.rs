@@ -425,6 +425,29 @@ pub(crate) static CASELLA: ModuleType = ModuleType {
         patch!("patch-switch-a", "casella-patch-switch-a", "patch-none"),
         patch!("patch-switch-b", "casella-patch-switch-b", "patch-none"),
         patch!("patch-switch-c", "casella-patch-switch-c", "patch-none"),
+        position("tone-interval", "casella-tone-interval", 0.613),
+        switch(
+            "tone-interval-mode",
+            "casella-tone-interval-mode",
+            &["casella-interval-variable", "casella-interval-fixed"],
+            1.0,
+        ),
+        switch(
+            "tuning-on",
+            "casella-tuning-on",
+            &["casella-tuning-off", "casella-tuning-on-label"],
+            0.0,
+        ),
+        position("tuning", "casella-tuning", 0.0),
+        ParamDesc {
+            steps: Steps::Count(2),
+            unit: None,
+            ..position("manual-start", "casella-manual-start", 0.0)
+        },
+        ParamDesc {
+            min: -1.0,
+            ..position("bend", "casella-bend", 0.0)
+        },
     ],
     indicators: &[],
     uses_patterns: true,
@@ -478,7 +501,13 @@ const INVERTER_SLIDERS: [usize; 3] = [54, 55, 56];
 const LAG_TIME: usize = 57;
 /// The patch panel's inputs' selectors, in the inputs' order.
 const PATCH: usize = 58;
-const PARAMS: usize = PATCH + INPUTS;
+const TONE_INTERVAL: usize = PATCH + INPUTS;
+const TONE_INTERVAL_FIXED: usize = TONE_INTERVAL + 1;
+const TUNING_ON: usize = TONE_INTERVAL + 2;
+const TUNING: usize = TONE_INTERVAL + 3;
+const MANUAL_START: usize = TONE_INTERVAL + 4;
+const BEND: usize = TONE_INTERVAL + 5;
+const PARAMS: usize = BEND + 1;
 
 // The patch panel's inputs.
 const VCO_KBD_IN: [usize; 3] = [0, 4, 9];
@@ -810,6 +839,10 @@ impl State for CasellaState {
         Some(Pattern::Casella(RodomontePattern::default()))
     }
 
+    fn module_controls(&self) -> &'static [&'static str] {
+        &["tuning-on", "tuning"]
+    }
+
     fn set_pattern(&mut self, index: u8, pattern: Pattern) -> Box<dyn Any + Send> {
         let Pattern::Casella(pattern) = pattern else {
             unreachable!("ModuleState::set_pattern checks the type")
@@ -834,8 +867,44 @@ const BEND_V: f64 = 1.0 / 6.0;
 /// A step's note sounds this long unless it links into the next.
 const GATE_SIXTEENTHS: f64 = 0.5;
 
+/// The key's octaves above the low C: its volts at FIXED with TUNING off.
 fn key_cv(key: u8) -> f64 {
     (f64::from(key) - f64::from(KEY_LOW)) / 12.0
+}
+
+// The key chain (SMC-003): Q6 a current source, its emitter held at `V_E` below +15 V by R25 2.2k
+// and R26 5.6k (CR1 cancelling its Vbe), into 48 × 100 Ω whose low end returns through TUNING's 1k
+// rheostat; FIXED trimmed for 4.00 V over the four octaves, VARIABLE R24 1k with the 10k rheostat
+// (both taken linear, "check"); saturated, Q6 puts `V_TOP` across the chain and TUNING.
+const R_CHAIN: f64 = 4.8e3;
+const R25: f64 = 2.2e3;
+const R26: f64 = 5.6e3;
+const V_EMITTER: f64 = (V_RAIL - V_DIODE) * R25 / (R25 + R26);
+/// Q6 saturated 0.1 V from the rail ("check").
+const V_TOP: f64 = V_RAIL - V_EMITTER - 0.1;
+const R24: f64 = 1e3;
+const INTERVAL_POT: f64 = 10e3;
+const TUNING_POT: f64 = 1e3;
+const CHAIN_OCTAVES: f64 = 4.0;
+
+/// Q6's current and TUNING's resistance: `interval` None at FIXED, `tuning` None switched off.
+fn chain_current(interval: Option<f64>, tuning: Option<f64>) -> (f64, f64) {
+    let emitter_ohms = interval.map_or(V_EMITTER * R_CHAIN / CHAIN_OCTAVES, |p| {
+        R24 + INTERVAL_POT * (1.0 - p)
+    });
+    let tuning_ohms = tuning.map_or(0.0, |p| TUNING_POT * p);
+    let amperes = (V_EMITTER / emitter_ohms).min(V_TOP / (R_CHAIN + tuning_ohms));
+    (amperes, tuning_ohms)
+}
+
+/// The bus volts of a key `octaves` above the low C: Q6's current through TUNING and the chain
+/// below the key; exactly the octaves at FIXED with TUNING off.
+fn key_chain(octaves: f64, interval: Option<f64>, tuning: Option<f64>) -> f64 {
+    if (interval.is_none()) && (tuning.is_none()) {
+        return octaves;
+    }
+    let (amperes, tuning_ohms) = chain_current(interval, tuning);
+    amperes * (tuning_ohms + R_CHAIN * octaves / CHAIN_OCTAVES)
 }
 
 // PORTAMENTO: 500k audio onto C6 ("check": taper and capacitor).
@@ -1128,9 +1197,40 @@ fn vcf_tune_octaves(initial: f64, fine: f64) -> f64 {
     amps * VCF_PARTS.octaves_per_amp()
 }
 
+/// MANUAL START: up, pressed with its press not yet on the EG lines, or held.
+#[derive(Clone, Copy, PartialEq)]
+enum Manual {
+    Up,
+    Pressed,
+    Held,
+}
+
+impl Manual {
+    fn set(&mut self, on: bool) {
+        *self = match (on, *self) {
+            (false, _) => Self::Up,
+            (true, Self::Up) => Self::Pressed,
+            (true, held) => held,
+        };
+    }
+
+    /// Both EG lines after S8, its `(gate, trigger)`, with the button's gate and press added,
+    /// one sample on.
+    fn after(&mut self, (gate, trigger): (bool, bool)) -> (bool, bool) {
+        let pressed = *self == Self::Pressed;
+        if pressed {
+            *self = Self::Held;
+        }
+        (gate || (*self == Self::Held), trigger || pressed)
+    }
+}
+
 /// The parameters' values as the circuit uses them.
 #[derive(PartialEq)]
 struct Controls {
+    /// TONE INTERVAL's position while VARIABLE and TUNING's while on, `key_chain`'s arguments.
+    interval: Option<f64>,
+    tuning: Option<f64>,
     glide_factor: f64,
     portamento_on: bool,
     /// Each VCO's INITIAL FREQ and FINE TUNE in octaves.
@@ -1208,6 +1308,8 @@ impl Controls {
         }
         let gate_from_clock = params[GATE_SELECTOR] >= 0.5;
         Self {
+            interval: (params[TONE_INTERVAL_FIXED] < 0.5).then(|| at(TONE_INTERVAL)),
+            tuning: (params[TUNING_ON] >= 0.5).then(|| at(TUNING)),
             glide_factor: time::one_pole_factor(portamento_tau_s(params[PORTAMENTO]), fs),
             portamento_on: params[PORTAMENTO_ON] >= 0.5,
             octaves: INITIAL
@@ -1277,6 +1379,11 @@ impl Controls {
             order: node_order(&patch, gate_from_clock),
             patch,
         }
+    }
+
+    /// The bus volts of `key`.
+    fn key_v(&self, key: u8) -> f64 {
+        key_chain(key_cv(key), self.interval, self.tuning)
     }
 
     /// The volts `input` takes from `values`, 0 V for none.
@@ -1822,6 +1929,7 @@ struct Casella {
     pedal: bool,
     /// The pitch bend's volts.
     bend_v: f64,
+    manual: Manual,
     /// C6's volts.
     cv: f64,
     cores: Cores,
@@ -1853,6 +1961,7 @@ fn mixer(sources_v: [f64; 2], c: &Controls) -> f64 {
 impl Casella {
     fn new(state: &CasellaState, fs: f64) -> Self {
         let controls = Controls::new(&state.params, fs);
+        let start_v = controls.key_v(START_KEY);
         Self {
             fs,
             table: BlepTable::new(),
@@ -1868,8 +1977,13 @@ impl Casella {
             trigger: false,
             keys: HeldKeys::default(),
             pedal: false,
-            bend_v: 0.0,
-            cv: key_cv(START_KEY),
+            bend_v: BEND_V * f64::from(state.params[BEND]),
+            cv: start_v,
+            manual: if state.params[MANUAL_START] >= 0.5 {
+                Manual::Held
+            } else {
+                Manual::Up
+            },
             cores: Cores::REST,
             sine: Oversampler::new(SINE_OVERSAMPLE_LOG2, fs),
             noise: NoiseSource::new(fs),
@@ -1886,6 +2000,11 @@ impl Casella {
     }
 
     fn set_param(&mut self, index: usize, value: f32) {
+        match index {
+            BEND => self.bend_v = BEND_V * f64::from(value),
+            MANUAL_START => self.manual.set(value >= 0.5),
+            _ => {}
+        }
         self.params[index] = value;
         self.controls = Controls::new(&self.params, self.fs);
     }
@@ -1974,7 +2093,7 @@ impl Casella {
         } else {
             1.0
         };
-        self.cv += (key_cv(self.key) - self.cv) * glide;
+        self.cv += (c.key_v(self.key) - self.cv) * glide;
         v[KbdCv as usize] = self.cv + self.bend_v;
         v[KbdGate as usize] = if key_gate { KBD_GATE_V } else { 0.0 };
         v[KbdTrig as usize] = if self.trigger_left > 0 {
@@ -2010,15 +2129,18 @@ impl Casella {
                     }
                 }
                 Node::Envelopes => {
-                    // S8: the envelopes' gate and trigger lines from the keyboard or from its jack
-                    let (gate, trigger) = match (c.gate_from_clock, c.patch[EG_GATE_IN]) {
-                        (false, _) => (key_gate, key_trigger),
-                        (true, Choice::Normal) => (clock_high, clock_rises),
-                        (true, Choice::Plug(_)) => {
-                            let jack_v = c.read(EG_GATE_IN, v);
-                            (jack_v > V_TRIGGER, eg_edge.tick(jack_v, c.trigger_pole))
-                        }
-                    };
+                    // S8: the envelopes' gate and trigger lines from the keyboard or from its jack,
+                    // then MANUAL START
+                    let (gate, trigger) =
+                        self.manual
+                            .after(match (c.gate_from_clock, c.patch[EG_GATE_IN]) {
+                                (false, _) => (key_gate, key_trigger),
+                                (true, Choice::Normal) => (clock_high, clock_rises),
+                                (true, Choice::Plug(_)) => {
+                                    let jack_v = c.read(EG_GATE_IN, v);
+                                    (jack_v > V_TRIGGER, eg_edge.tick(jack_v, c.trigger_pole))
+                                }
+                            });
                     (v[Adsr as usize], v[Ar as usize]) = self.envelopes.tick(gate, trigger, c);
                 }
                 Node::SampleHold => {
@@ -2300,12 +2422,103 @@ mod tests {
                 "{fs} Hz: toward the last key"
             );
         }
-        let mut synth = module(&[], 48000.0);
+        // the Bend slider and MIDI's pitch bend set one state, the last wins
+        let mut synth = module(&[(BEND, -1.0)], 48000.0);
+        assert_eq!(synth.bend_v, -BEND_V);
         synth.midi(Midi::PitchBend {
             channel: 0,
             value: 16383,
         });
         assert!((synth.bend_v - BEND_V).abs() < 1e-3);
+        synth.set_param(BEND, 0.5);
+        assert_eq!(synth.bend_v, 0.5 * BEND_V);
+    }
+
+    #[test]
+    fn the_key_chain_gives_1_v_an_octave_at_fixed_and_tone_interval_and_tuning_their_spans() {
+        let synth = module(&[], 48000.0);
+        for key in 0..=127 {
+            assert!(
+                (synth.controls.key_v(key) - key_cv(key)).abs() < 1e-12,
+                "key {key}"
+            );
+        }
+        let span = |p: f64| key_chain(4.0, Some(p), None) - key_chain(0.0, Some(p), None);
+        for (p, volts) in [
+            (0.0, 1.772),
+            (0.25, 2.294),
+            (0.5, 3.249),
+            (0.75, 5.570),
+            (1.0, 10.84),
+        ] {
+            assert!((span(p) - volts).abs() < 0.005 * volts, "{p}: {}", span(p));
+        }
+        assert!((span(0.613) - 4.0).abs() < 0.005, "{}", span(0.613));
+        for k in 0..100 {
+            let (p, next) = (f64::from(k) / 100.0, f64::from(k + 1) / 100.0);
+            if next <= 0.92 {
+                assert!(span(next) > span(p), "rising at {p}");
+            } else if p >= 0.93 {
+                assert!((span(p) - V_TOP).abs() < 1e-12, "capped at {p}");
+            }
+        }
+        for (p, volts) in [(0.5, 0.417), (1.0, 0.833)] {
+            let lift = key_chain(0.0, None, Some(p));
+            assert!((lift - volts).abs() < 0.005 * volts, "TUNING {p}: {lift}");
+        }
+        let tuned = module(&[(TUNING_ON, 1.0), (TUNING, 1.0)], 48000.0);
+        let lift = tuned.controls.key_v(60) - key_cv(60);
+        assert!((lift - 0.833).abs() < 0.005, "every key lifted: {lift}");
+    }
+
+    #[test]
+    fn manual_start_gates_both_envelopes_while_held_and_triggers_the_adsr_at_its_press() {
+        // S8 down with the EG GATE jack "none", and S8 up with no key: only the button gates
+        let s8_down = [(GATE_SELECTOR, 1.0), plug(EG_GATE_IN, None)];
+        for fs in RATES {
+            for params in [&s8_down[..], &[]] {
+                let mut module = module(
+                    &[
+                        &[(ADSR_DECAY, 0.1), (ADSR_SUSTAIN, 0.0), (AR_RELEASE, 0.1)],
+                        params,
+                    ]
+                    .concat(),
+                    fs,
+                );
+                let quarter = (0.25 * fs) as usize;
+                let mut peaks = 0;
+                let mut last = 0.0;
+                for n in 0..(2 * quarter) {
+                    if n == quarter / 2 {
+                        module.set_param(MANUAL_START, 1.0);
+                    }
+                    if n == quarter {
+                        // a repeated on while held is no new press
+                        module.set_param(MANUAL_START, 1.0);
+                    }
+                    module.sample();
+                    let [adsr, ar] = [Source::Adsr, Source::Ar].map(|s| module.values[s as usize]);
+                    if n < quarter / 2 {
+                        assert_eq!((adsr, ar), (0.0, 0.0), "{fs} Hz: nothing before the press");
+                    }
+                    peaks += usize::from((adsr >= ADSR_PEAK_V) && (last < ADSR_PEAK_V));
+                    last = adsr;
+                }
+                assert_eq!(peaks, 1, "{fs} Hz, {params:?}: one trigger, at the press");
+                assert!(
+                    module.values[Source::Ar as usize] > 0.99 * AR_PEAK_V,
+                    "{fs} Hz: the AR gated while held"
+                );
+                module.set_param(MANUAL_START, 0.0);
+                for _ in 0..quarter {
+                    module.sample();
+                }
+                assert!(
+                    module.values[Source::Ar as usize] < 0.01 * AR_PEAK_V,
+                    "{fs} Hz: released"
+                );
+            }
+        }
     }
 
     /// The cores' waves and the sine with every FM slider at 0, the cores at `hz`.
@@ -3005,10 +3218,14 @@ mod tests {
 
     #[test]
     fn every_knob_is_continuous() {
-        let knobs = (0..PARAMS).filter(|&i| matches!(CASELLA.params[i].steps, Steps::Continuous));
+        // TONE INTERVAL and TUNING act with their switches VARIABLE and on; Bend is no control
+        let knobs = (0..PARAMS)
+            .filter(|&i| (i != BEND) && matches!(CASELLA.params[i].steps, Steps::Continuous));
+        let switched = [(TONE_INTERVAL_FIXED, 0.0), (TUNING_ON, 1.0)];
         for index in knobs {
             for p in [0.1, 0.5, 0.9] {
-                let at = |p: f32| module(&[(index, p)], 48000.0).controls;
+                let at =
+                    |p: f32| module(&[&switched[..], &[(index, p)]].concat(), 48000.0).controls;
                 assert!(at(p) != at(p + 1e-4), "{} at {p}", CASELLA.params[index].id);
             }
         }
