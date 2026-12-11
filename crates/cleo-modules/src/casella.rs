@@ -8,10 +8,13 @@
 //! COLOR and LEVEL; the ring modulator's two-quadrant multipliers with their couplings; the ADSR
 //! with its latch and SUSTAIN's charge sharing, the AR; the VCA's linear and exponential gain on a
 //! differential pair; the 4072 low pass behind its five audio sliders, RESONANCE through R161 and
-//! C62, its cutoff an octave a volt. The parts are the ARP 2600 service manual's (models
+//! C62, its cutoff an octave a volt; the 4015's sample and hold on the noise through LEVEL, clocked
+//! by the internal clock's ramp; S8 gating the envelopes from the keyboard or the clock; the mixer
+//! of the VCF and the VCA. The parts are the ARP 2600 service manual's (models
 //! 2600–2606, September 1977: boards 1, 2, 2-1, 3, 4, 5 and 5-1, section 5.1's 4072 wiring, the
 //! 3604P keyboard's corrected schematic SMC-003) and ARP's module drawings (the 4027-1,
-//! AP 4027-01E; the 4014; the 4019; the 4020; the 4022; the 4072 as Joachim Verghese redrew it).
+//! AP 4027-01E; the 4014; the 4019; the 4020; the 4022; the 4072 as Joachim Verghese redrew it;
+//! the 4015 as Tonus drew it, B-4015 rev. D).
 
 use crate::circuit::{
     HeldKeys, Oversampled, Ramp, VT_25C, comparator_edges, high_pass, loaded, passes, taper_a,
@@ -192,6 +195,20 @@ pub(crate) static CASELLA: ModuleType = ModuleType {
         position("vcf-resonance", "casella-resonance", 0.0),
         position("vcf-adsr", "casella-vcf-adsr", 0.0),
         position("vcf-sine-2", "casella-vcf-sine-2", 0.0),
+        position("sh-level", "casella-sh-level", 1.0),
+        ParamDesc {
+            unit: Some(Unit::Hz),
+            shown: Some(|p| clock_hz(f64::from(p)) as f32),
+            ..position("clock-rate", "casella-clock-rate", 0.5)
+        },
+        switch(
+            "gate-selector",
+            "casella-gate-selector",
+            &["casella-gate-keyboard", "casella-gate-eg-gate"],
+            0.0,
+        ),
+        position("mixer-vcf", "casella-mixer-vcf", 0.0),
+        position("mixer-vca", "casella-mixer-vca", 1.0),
     ],
     indicators: &[],
     uses_patterns: true,
@@ -234,7 +251,13 @@ const VCF_FINE_TUNE: usize = 45;
 const VCF_RESONANCE: usize = 46;
 const VCF_ADSR: usize = 47;
 const VCF_SINE: usize = 48;
-const PARAMS: usize = 49;
+const SH_LEVEL: usize = 49;
+const CLOCK_RATE: usize = 50;
+/// S8: the envelopes' gate and trigger from the keyboard (0) or the clock (1).
+const GATE_SELECTOR: usize = 51;
+const MIXER_VCF: usize = 52;
+const MIXER_VCA: usize = 53;
+const PARAMS: usize = 54;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -508,6 +531,62 @@ const POLE_AT_0_HZ: f64 = 10.0 / OSC_RATIO;
 const VCF_OVERSAMPLE_LOG2: u32 = 2;
 const VCF_SEED: u32 = 3;
 
+// The S/H (the 4015): the noise through R325 and R321 onto C86, LEVEL (100k linear) into R1 + R2
+// at pin 1, which pin 5 repeats.
+const R_NOISE_SH: f64 = 1e3 + 22e3;
+const C86: f64 = 0.002e-6;
+const SH_POT: f64 = 100e3;
+const R_4015: f64 = 61.9e3 + 30.1e3;
+
+/// LEVEL at `p`: pin 1's share of A36's volts at DC, and C86's time constant.
+fn sh_input(p: f64) -> (f64, f64) {
+    let r_down = SH_POT * p;
+    let r_low = r_down * R_4015 / (r_down + R_4015);
+    let r_load = SH_POT - r_down + r_low;
+    let share = r_low / (R_NOISE_SH + r_load);
+    (share, C86 * R_NOISE_SH * r_load / (R_NOISE_SH + r_load))
+}
+
+// The internal clock: CLOCK RATE (100k linear from +15 V) through CR51 and R378 into Q44's
+// emitter, R379 from +15 V beside it; Q44 charges C115 until Q45, a UJT, empties it.
+const CLOCK_POT: f64 = 100e3;
+const R378: f64 = 33e3;
+const R379: f64 = 12e6;
+const C115: f64 = 1.5e-6;
+/// The owner's "approximately .2Hz to 100Hz".
+const CLOCK_RANGE_HZ: [f64; 2] = [0.2, 100.0];
+
+fn clock_amperes(p: f64) -> f64 {
+    let wiper_ohms = CLOCK_POT * p * (1.0 - p);
+    (V_RAIL * p - 2.0 * V_DIODE).max(0.0) / (R378 + wiper_ohms) + (V_RAIL - V_DIODE) / R379
+}
+
+/// C115's ramp between the UJT's valley and peak, which are not drawn: fitted so that the
+/// slider's ends straddle the owner's range geometrically ("check").
+fn clock_ramp_v() -> f64 {
+    let [low, high] = CLOCK_RANGE_HZ;
+    (clock_amperes(0.0) * clock_amperes(1.0) / (low * high)).sqrt() / C115
+}
+
+fn clock_hz(p: f64) -> f64 {
+    clock_amperes(p) / (C115 * clock_ramp_v())
+}
+
+// The mixer (A25): the VCF through R45 and the VCA through R199, each through its 100k audio
+// slider and R202 (R203) into the virtual ground, R258 back.
+const R_MIX_SOURCE: f64 = 1e3;
+const MIX_POT: f64 = 100e3;
+const R_MIX: f64 = 100e3;
+const R258: f64 = 47e3;
+
+/// A mixer slider at `p`: the output's volts a volt of its source, inverted.
+fn mixer_gain(p: f64) -> f64 {
+    let share = taper_a(p);
+    let divider = MIX_POT / (R_MIX_SOURCE + MIX_POT);
+    let wiper_ohms = (R_MIX_SOURCE + MIX_POT * (1.0 - share)) * share * divider;
+    -R258 * share * divider / (wiper_ohms + R_MIX)
+}
+
 /// INITIAL FREQ at `initial` and FINE TUNE at `fine` (0.5 its middle), in octaves at pin 3.
 fn vcf_tune_octaves(initial: f64, fine: f64) -> f64 {
     let wiper_ohms = |p: f64| TUNE_POT * p * (1.0 - p);
@@ -556,6 +635,13 @@ struct Controls {
     vcf_octaves: f64,
     vcf_per_v: [f64; 2],
     resonance: f64,
+    /// LEVEL's share at pin 1 and C86's factor a sample.
+    sh_share: f64,
+    sh_factor: f64,
+    clock_increment: f64,
+    gate_from_clock: bool,
+    /// The VCF's and the VCA's gains into the output.
+    mixer_gains: [f64; 2],
 }
 
 impl Controls {
@@ -610,6 +696,11 @@ impl Controls {
             vcf_per_v: [VCF_ADSR, VCF_SINE]
                 .map(|i| loaded(at(i), TUNE_POT, R154) / R154 * VCF_PARTS.octaves_per_amp()),
             resonance: at(VCF_RESONANCE),
+            sh_share: sh_input(at(SH_LEVEL)).0,
+            sh_factor: time::one_pole_factor(sh_input(at(SH_LEVEL)).1, fs),
+            clock_increment: clock_hz(at(CLOCK_RATE)) / fs,
+            gate_from_clock: params[GATE_SELECTOR] >= 0.5,
+            mixer_gains: [MIXER_VCF, MIXER_VCA].map(|i| mixer_gain(at(i))),
         }
     }
 
@@ -779,6 +870,58 @@ impl Vcf {
         let resonant = &mut self.resonant;
         let y = (self.oversampled).tick([pin1_v], |[x]| resonant.tick(x, pole_hz, resonance));
         f64::from(y)
+    }
+}
+
+/// A42's square, high for C115's ramp's first half (R385 trimmed for 50 %), and C118's trigger at
+/// each rise; free running from the module's start.
+struct Clock {
+    phase: f64,
+    high: bool,
+}
+
+impl Clock {
+    const START: Self = Self {
+        phase: 0.0,
+        high: false,
+    };
+
+    /// The square's state and its trigger at this sample, then one sample on.
+    fn tick(&mut self, increment: f64) -> (bool, bool) {
+        let high = self.phase < 0.5;
+        let rises = high && !self.high;
+        self.high = high;
+        self.phase = (self.phase + increment).fract();
+        (high, rises)
+    }
+}
+
+/// C86 at the S/H's input and the 4015's C8.
+struct SampleHold {
+    c86: f32,
+    held: f32,
+}
+
+impl SampleHold {
+    const START: Self = Self {
+        c86: 0.0,
+        held: 0.0,
+    };
+
+    /// Pin 1's volts for A36 at `noise_v`, one sample on.
+    fn input(&mut self, noise_v: f64, c: &Controls) -> f64 {
+        let c86 = f64::from(self.c86);
+        self.c86 = (c86 + (noise_v - c86) * c.sh_factor) as f32;
+        f64::from(self.c86) * c.sh_share
+    }
+
+    /// Pin 5's volts: pin 1's at `pin1_v` taken at a trigger and held exactly (Q4's and Q7's
+    /// leakage left out).
+    fn hold(&mut self, pin1_v: f64, trigger: bool) -> f64 {
+        if trigger {
+            self.held = pin1_v.clamp(-V_SWING, V_SWING) as f32;
+        }
+        f64::from(self.held)
     }
 }
 
@@ -957,6 +1100,16 @@ struct Casella {
     envelopes: Envelopes,
     ring: RingModulator,
     vcf: Vcf,
+    clock: Clock,
+    sample_hold: SampleHold,
+}
+
+/// A25's output for the VCF's and the VCA's volts.
+fn mixer(sources_v: [f64; 2], c: &Controls) -> f64 {
+    let sum: f64 = (c.mixer_gains.iter().zip(sources_v))
+        .map(|(k, v)| k * v)
+        .sum();
+    sum.clamp(-V_SWING, V_SWING)
 }
 
 impl Casella {
@@ -984,6 +1137,8 @@ impl Casella {
             noise: NoiseSource::new(fs),
             ring: RingModulator::new(fs),
             vcf: Vcf::new(fs),
+            clock: Clock::START,
+            sample_hold: SampleHold::START,
         }
     }
 
@@ -1068,8 +1223,15 @@ impl Casella {
 
     /// The voice's sources one sample on.
     fn voice(&mut self) -> Sources {
-        let (gate, trigger) = self.keyboard();
+        let keyboard = self.keyboard();
         let c = &self.controls;
+        let (clock_high, clock_rises) = self.clock.tick(c.clock_increment);
+        // S8: the envelopes' gate and trigger lines from the keyboard or both from the clock
+        let (gate, trigger) = if c.gate_from_clock {
+            (clock_high, clock_rises)
+        } else {
+            keyboard
+        };
         let (adsr, ar) = self.envelopes.tick(gate, trigger, c);
         // with no key the bus floats and C6 holds the last key's volts, which `key` keeps
         let glide = if c.portamento_on || self.pedal {
@@ -1080,14 +1242,11 @@ impl Casella {
         self.cv += (key_cv(self.key) - self.cv) * glide;
         let white_v = self.noise.white();
         let noise = self.noise.tick(white_v, c);
+        let pin1_v = self.sample_hold.input(noise, c);
+        let sh = self.sample_hold.hold(pin1_v, clock_rises);
         // the cross modulation: each modulator's wave from the sample before
         let (sine2, square1) = self.cores.naive_modulators();
-        // the S/H's normals stand at 0 V until it joins
-        let fm_v = [
-            [0.0, adsr, sine2],
-            [0.0, adsr, square1],
-            [noise, adsr, sine2],
-        ];
+        let fm_v = [[sh, adsr, sine2], [sh, adsr, square1], [noise, adsr, sine2]];
         // shortcut: each core stops at half the rate, past which it would only alias; the 4027-1's
         // own limit is not drawn
         let kbd = self.cv + self.bend_v;
@@ -1105,7 +1264,8 @@ impl Casella {
         }
     }
 
-    /// The VCA's output, the VCF into its `+`, the ring modulator into its `−`.
+    /// The mixer's output of the VCF and the VCA, the VCF into the VCA's `+`, the ring modulator
+    /// into its `−`.
     fn sample(&mut self) -> f32 {
         let s = self.voice();
         let c = &self.controls;
@@ -1120,7 +1280,8 @@ impl Casella {
         let pin1_v: f64 = (c.vcf_shares.iter().zip(mixed)).map(|(k, v)| k * v).sum();
         let pole_hz = c.vcf_pole_hz(s.kbd, s.adsr, s.sine2);
         let vcf = self.vcf.tick(pin1_v, pole_hz, c.resonance);
-        (vca(vcf, ring, s.adsr, s.ar, c) / FULL_SCALE_V) as f32
+        let vca = vca(vcf, ring, s.adsr, s.ar, c);
+        (mixer([vcf, vca], c) / FULL_SCALE_V) as f32
     }
 }
 
@@ -1961,6 +2122,98 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn the_clock_runs_at_its_rates_with_a_square_of_50_percent() {
+        for (p, expected) in [
+            (0.0, 0.239),
+            (0.25, 10.06),
+            (0.5, 21.89),
+            (0.75, 38.95),
+            (1.0, 83.60),
+        ] {
+            let hz = clock_hz(p);
+            assert!((hz / expected - 1.0).abs() < 0.005, "CLOCK RATE {p}: {hz}");
+        }
+        assert!((clock_ramp_v() - 3.34).abs() < 0.005, "{}", clock_ramp_v());
+        assert!((PULSE_V - 10.27).abs() < 0.005, "{PULSE_V}");
+        for fs in RATES {
+            let mut clock = Clock::START;
+            let len = (10.0 * fs) as usize;
+            let ticks: Vec<(bool, bool)> =
+                (0..len).map(|_| clock.tick(clock_hz(0.5) / fs)).collect();
+            let rises: Vec<usize> = (0..len).filter(|&n| ticks[n].1).collect();
+            let periods = (rises.len() - 1) as f64;
+            let hz = periods / ((rises[rises.len() - 1] - rises[0]) as f64 / fs);
+            assert!((hz / clock_hz(0.5) - 1.0).abs() < 0.001, "{fs} Hz: {hz}");
+            let high = ticks.iter().filter(|t| t.0).count() as f64 / len as f64;
+            assert!((high - 0.5).abs() < 0.001, "{fs} Hz: {high}");
+        }
+    }
+
+    #[test]
+    fn the_sample_and_hold_takes_its_input_at_each_rise_and_holds_it_exactly() {
+        let fs = 48000.0;
+        let mut clock = Clock::START;
+        let mut sh = SampleHold::START;
+        let before = 100;
+        let (mut edges, mut taken) = (0, 0.0);
+        for n in 0..(2.0 * fs) as usize {
+            let x = 2.0 * n as f64 / fs - 10.0;
+            let rises = (n >= before) && clock.tick(clock_hz(0.5) / fs).1;
+            if rises {
+                edges += 1;
+                taken = f64::from(x as f32);
+            }
+            assert_eq!(sh.hold(x, rises), taken, "sample {n}");
+        }
+        assert_eq!(edges, 44, "two seconds at 21.9 Hz");
+        for (p, expected) in [(1.0, 0.676), (0.5, 0.307)] {
+            let share = sh_input(p).0;
+            assert!((share / expected - 1.0).abs() < 0.005, "LEVEL {p}: {share}");
+        }
+    }
+
+    #[test]
+    fn s8_down_peaks_the_adsr_once_a_clock_period() {
+        for fs in RATES {
+            let mut module = module(
+                &[
+                    (ADSR_DECAY, 0.3),
+                    (ADSR_SUSTAIN, 0.3),
+                    (ADSR_RELEASE, 0.2),
+                    (GATE_SELECTOR, 1.0),
+                ],
+                fs,
+            );
+            let mut clock = Clock::START;
+            let (mut peaks, mut rises, mut last) = (0, 0, 0.0);
+            for _ in 0..(2.0 * fs) as usize {
+                rises += usize::from(clock.tick(module.controls.clock_increment).1);
+                let adsr = module.voice().adsr;
+                peaks += usize::from((adsr >= ADSR_PEAK_V) && (last < ADSR_PEAK_V));
+                last = adsr;
+            }
+            assert_eq!(peaks, rises, "{fs} Hz");
+        }
+    }
+
+    #[test]
+    fn the_mixer_inverts_at_minus_0_4608_and_its_sliders_follow_their_taper() {
+        for (p, expected) in [(1.0, -0.4608), (0.75, -0.1504), (0.5, -0.0619)] {
+            let gain = mixer_gain(p);
+            assert!((gain - expected).abs() < 1e-4, "{p}: {gain}");
+        }
+        // the defaults: only the VCA's slider, at 1
+        let c = module(&[], 48000.0).controls;
+        for vca_v in [-5.0, 0.1, 3.0, 20.0] {
+            let expected = (mixer_gain(1.0) * vca_v).clamp(-V_SWING, V_SWING);
+            assert!(
+                (mixer([7.0, vca_v], &c) - expected).abs() < 1e-12,
+                "{vca_v}"
+            );
         }
     }
 
