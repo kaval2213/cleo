@@ -5,11 +5,15 @@
 //! VCO 1's saw and square, VCO 2's saw, pulse with PULSE WIDTH and PWM, triangle and the sine a
 //! square-law pair rounds from it, VCO 3's saw and pulse; the cross modulation of VCO 2's sine and
 //! VCO 1's square through the FM inputs' normals; the clipped noise, its low-frequency filter,
-//! COLOR and LEVEL. The parts are the ARP 2600 service manual's (models 2600–2606, September
-//! 1977: boards 2, 2-1, 5 and 5-1, the 3604P keyboard's corrected schematic SMC-003) and ARP's
-//! module drawings (the 4027-1, AP 4027-01E; the 4022).
+//! COLOR and LEVEL; the ring modulator's two-quadrant multipliers with their couplings; the ADSR
+//! with its latch and SUSTAIN's charge sharing, the AR; the VCA's linear and exponential gain on a
+//! differential pair. The parts are the ARP 2600 service manual's (models 2600–2606, September
+//! 1977: boards 1, 2, 2-1, 4, 5 and 5-1, the 3604P keyboard's corrected schematic SMC-003) and
+//! ARP's module drawings (the 4027-1, AP 4027-01E; the 4014; the 4019; the 4020; the 4022).
 
-use crate::circuit::{HeldKeys, Ramp, comparator_edges, passes, taper_a};
+use crate::circuit::{
+    HeldKeys, Oversampled, Ramp, VT_25C, comparator_edges, high_pass, loaded, passes, taper_a,
+};
 use crate::rodomonte::{NOTES, RodomontePattern, STEPS};
 use crate::{PATTERNS, Pattern, State};
 use cleo_dsp::{BlepEdges, BlepTable, Noise, Oversampler, math, time};
@@ -18,7 +22,7 @@ use cleo_module::{
 };
 use serde::{Deserialize, Serialize};
 use std::any::Any;
-use std::f64::consts::{LN_2, PI};
+use std::f64::consts::{LN_2, LN_10, PI};
 
 /// A panel position 0–1.
 const fn position(id: &'static str, name: &'static str, default: f32) -> ParamDesc {
@@ -87,6 +91,20 @@ const fn pulse_width(id: &'static str) -> ParamDesc {
     }
 }
 
+/// An envelope slider shown as its time in seconds by `seconds`.
+const fn envelope_time(
+    id: &'static str,
+    name: &'static str,
+    default: f32,
+    seconds: fn(f32) -> f32,
+) -> ParamDesc {
+    ParamDesc {
+        unit: Some(Unit::Ms),
+        shown: Some(seconds),
+        ..position(id, name, default)
+    }
+}
+
 pub(crate) static CASELLA: ModuleType = ModuleType {
     id: "casella",
     kind: Kind::Instrument,
@@ -125,6 +143,35 @@ pub(crate) static CASELLA: ModuleType = ModuleType {
         pulse_width("vco-3-pulse-width"),
         position("noise-color", "casella-noise-color", 1.0),
         position("noise-level", "casella-noise-level", 1.0),
+        position("ring-x", "casella-ring-x", 1.0),
+        position("ring-y", "casella-ring-y", 1.0),
+        switch(
+            "ring-coupling",
+            "casella-ring-coupling",
+            &["casella-ring-audio", "casella-ring-dc"],
+            0.0,
+        ),
+        envelope_time("adsr-attack", "casella-attack", 0.0, |p| {
+            (1000.0 * attack_span() * tau_s(R12, p, C_ADSR)) as f32
+        }),
+        envelope_time("adsr-decay", "casella-decay", 0.5, |p| {
+            (1000.0 * tau_s(R_Q4, p, C_ADSR)) as f32
+        }),
+        position("adsr-sustain", "casella-sustain", 0.6),
+        envelope_time("adsr-release", "casella-release", 0.3, |p| {
+            (1000.0 * tau_s(R_Q3, p, C_ADSR)) as f32
+        }),
+        envelope_time("ar-attack", "casella-attack", 0.0, |p| {
+            (1000.0 * tau_s(R_AR_SOURCE, p, C69)) as f32
+        }),
+        envelope_time("ar-release", "casella-release", 0.3, |p| {
+            (1000.0 * tau_s(R_Q5, p, C69)) as f32
+        }),
+        position("vca-vcf", "casella-vca-vcf", 1.0),
+        position("vca-ring", "casella-vca-ring", 0.0),
+        position("vca-ar", "casella-vca-ar", 0.0),
+        position("vca-adsr", "casella-vca-adsr", 1.0),
+        position("vca-initial-gain", "casella-vca-initial-gain", 0.0),
     ],
     indicators: &[],
     uses_patterns: true,
@@ -145,7 +192,21 @@ const VCO2_PWM: usize = 15;
 const VCO3_PW: usize = 22;
 const NOISE_COLOR: usize = 23;
 const NOISE_LEVEL: usize = 24;
-const PARAMS: usize = 25;
+const RING_X: usize = 25;
+const RING_Y: usize = 26;
+const RING_COUPLING: usize = 27;
+const ADSR_ATTACK: usize = 28;
+const ADSR_DECAY: usize = 29;
+const ADSR_SUSTAIN: usize = 30;
+const ADSR_RELEASE: usize = 31;
+const AR_ATTACK: usize = 32;
+const AR_RELEASE: usize = 33;
+const VCA_VCF: usize = 34;
+const VCA_RING: usize = 35;
+const VCA_AR: usize = 36;
+const VCA_ADSR: usize = 37;
+const VCA_INITIAL_GAIN: usize = 38;
+const PARAMS: usize = 39;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -306,6 +367,71 @@ const LF_HIGH_PASS_HZ: f64 = 1.0 / (2.0 * PI * 270e3 * 0.02e-6);
 const LF_LOW_PASS_HZ: f64 = 1.0 / (2.0 * PI * 5.6e6 * 2000e-12);
 const LF_GAIN: f64 = -5.6e6 / 270e3;
 
+// The ring modulator (board 1, the 4014): X through R29 (100k linear) and R30 onto R3 at the
+// pairs' bases, Y through R31 (100k linear) and R32 into A1's virtual ground behind R13; out
+// `x y / 5` (R35 trimmed). AUDIO couples each through two 10 µF back to back.
+const RING_POT: f64 = 100e3;
+const R30: f64 = 47e3;
+const R32: f64 = 18e3;
+const RING_BASE_OHMS: f64 = 220.0;
+const RING_COUPLING_F: f64 = 5e-6;
+/// The pairs' tanh in X's volts: `2 V_T` at the bases, R30 onto R3 dividing.
+const RING_X_SCALE_V: f64 = 2.0 * VT_25C * (R30 + RING_BASE_OHMS) / RING_BASE_OHMS;
+const RING_OVERSAMPLE_LOG2: u32 = 1;
+
+// The ADSR (the 4020): Q6 saturated through CR6, R12 and ATTACK charges C1 + C2, A1 at
+// 1 + R8 / R7 gives the output and Q5 drops the latch at 10 V; Q4 and DECAY share the charge with
+// C68, which SUSTAIN holds from +10 V through Q6's emitter, R183 and R184; Q3 and RELEASE discharge
+// it ("check": Q4's and Q3's on resistances).
+const C_ADSR: f64 = 2e-6;
+const ADSR_GAIN: f64 = 2.0;
+const ADSR_PEAK_V: f64 = 10.0;
+const V_ATTACK: f64 = V_RAIL - 0.2 - V_DIODE;
+const R12: f64 = 1e3;
+const R_Q4: f64 = 300.0;
+const R_Q3: f64 = 100.0;
+/// ATTACK, DECAY, RELEASE and the AR's two: 1M audio.
+const ENVELOPE_POT: f64 = 1e6;
+/// SUSTAIN's source ("check": R181's arrow unlabelled).
+const V_REF: f64 = 10.0;
+const R183: f64 = 9.1e3;
+const R184: f64 = 10e3;
+const C68: f64 = 10e-6;
+// The AR (board 4): the gate through R172 and R173 with CR25, ATTACK onto C69, A20 toward 10 V;
+// Q5 and RELEASE discharge it.
+const C69: f64 = 1e-6;
+const R_AR_SOURCE: f64 = 6.8e3 * 3.9e3 / (6.8e3 + 3.9e3);
+const R_Q5: f64 = 300.0;
+const AR_PEAK_V: f64 = 10.0;
+
+/// An envelope's time constant through `fixed_ohms` and its slider at `p` onto `farads`.
+fn tau_s(fixed_ohms: f64, p: f32, farads: f64) -> f64 {
+    (fixed_ohms + ENVELOPE_POT * taper_a(f64::from(p))) * farads
+}
+
+/// The ADSR's attack from 0 to the peak in time constants.
+fn attack_span() -> f64 {
+    (V_ATTACK / (V_ATTACK - ADSR_PEAK_V / ADSR_GAIN)).ln()
+}
+
+/// C68's rest for SUSTAIN at `p`: its wiper less Q6's base-emitter drop, through R183 onto R184.
+fn sustain_v(p: f64) -> f64 {
+    (V_REF * p - V_DIODE).max(0.0) * R184 / (R183 + R184)
+}
+
+// The VCA (the 4019 and board 4): the audio inputs through R185, R186 (100k audio), R189, R190,
+// R20 (R16) onto R21 (R17) at the pair's bases; the linear current from the AR through R187
+// (100k linear) and R191 and from INITIAL GAIN (100k linear from +15 V) through R197, unity at
+// 100 µA (R196 trimmed); the ADSR through R188 (100k linear) and R192 into the exponential
+// converter, 10 dB a volt, 0 dB at 10 V.
+const VCA_POT: f64 = 100e3;
+const VCA_INPUT_OHMS: f64 = 100e3 + 1e3 + 220.0;
+const VCA_SCALE_V: f64 = 2.0 * VT_25C * VCA_INPUT_OHMS / 220.0;
+const R191: f64 = 100e3;
+const R192: f64 = 54.9e3;
+const R197: f64 = 150e3;
+const UNITY_A: f64 = 100e-6;
+
 /// The parameters' values as the circuit uses them.
 #[derive(PartialEq)]
 struct Controls {
@@ -322,6 +448,24 @@ struct Controls {
     color: f64,
     /// LEVEL with COLOR's wiper loading it.
     noise_gain: f64,
+    /// X's and Y's shares through their sliders, and their couplings' poles.
+    ring_shares: [f64; 2],
+    ring_poles: [f64; 2],
+    ring_dc: bool,
+    /// The ADSR's factors a sample: the attack, the decay's charge sharing, the release, C68
+    /// toward SUSTAIN.
+    adsr_factors: [f64; 4],
+    /// C68's rest.
+    sustain_v: f64,
+    /// The AR's attack and release factors a sample.
+    ar_factors: [f64; 2],
+    /// The audio inputs' shares, `+` and `−`.
+    vca_shares: [f64; 2],
+    /// The linear current's amperes a volt of the AR and from INITIAL GAIN.
+    vca_amperes_per_ar_v: f64,
+    vca_initial_a: f64,
+    /// The ADSR's share into the exponential converter.
+    vca_exp_share: f64,
 }
 
 impl Controls {
@@ -339,8 +483,129 @@ impl Controls {
             pwm_per_v: pwm_share_per_v(at(VCO2_PWM)),
             color,
             noise_gain: taper_a(at(NOISE_LEVEL)) / (1.0 + color * (1.0 - color)),
+            ring_shares: [(RING_X, R30), (RING_Y, R32)]
+                .map(|(i, r)| loaded(at(i), RING_POT, r + RING_BASE_OHMS)),
+            ring_poles: [(RING_X, R30), (RING_Y, R32)].map(|(i, r)| {
+                let wiper_ohms = RING_POT * at(i) * (1.0 - at(i));
+                let tau = RING_COUPLING_F * (r + RING_BASE_OHMS + wiper_ohms);
+                time::decay_multiplier(tau, fs)
+            }),
+            ring_dc: params[RING_COUPLING] >= 0.5,
+            adsr_factors: [
+                tau_s(R12, params[ADSR_ATTACK], C_ADSR),
+                // C1 + C2 and C68 in series through Q4 and DECAY
+                tau_s(R_Q4, params[ADSR_DECAY], C_ADSR) * C68 / (C_ADSR + C68),
+                tau_s(R_Q3, params[ADSR_RELEASE], C_ADSR),
+                R183 * R184 / (R183 + R184) * C68,
+            ]
+            .map(|tau| time::one_pole_factor(tau, fs)),
+            sustain_v: sustain_v(at(ADSR_SUSTAIN)),
+            ar_factors: [
+                tau_s(R_AR_SOURCE, params[AR_ATTACK], C69),
+                tau_s(R_Q5, params[AR_RELEASE], C69),
+            ]
+            .map(|tau| time::one_pole_factor(tau, fs)),
+            vca_shares: [VCA_VCF, VCA_RING]
+                .map(|i| loaded(taper_a(at(i)), VCA_POT, VCA_INPUT_OHMS)),
+            vca_amperes_per_ar_v: loaded(at(VCA_AR), VCA_POT, R191) / R191,
+            vca_initial_a: V_RAIL * loaded(at(VCA_INITIAL_GAIN), VCA_POT, R197) / R197,
+            vca_exp_share: loaded(at(VCA_ADSR), VCA_POT, R192),
         }
     }
+}
+
+/// The ADSR's and the AR's capacitors.
+struct Envelopes {
+    /// C1 + C2's volts, half the ADSR's output.
+    c12: f64,
+    c68: f64,
+    /// Q8 and Q6 latched: the attack.
+    latch: bool,
+    c69: f64,
+}
+
+impl Envelopes {
+    fn new(c: &Controls) -> Self {
+        Self {
+            c12: 0.0,
+            c68: c.sustain_v,
+            latch: false,
+            c69: 0.0,
+        }
+    }
+
+    /// The ADSR's and the AR's volts one sample on. A trigger with the gate high restarts the
+    /// attack from where it stands; a gate without one goes toward SUSTAIN at DECAY's rate.
+    fn tick(&mut self, gate: bool, trigger: bool, c: &Controls) -> (f64, f64) {
+        let [attack, decay, release, sustain] = c.adsr_factors;
+        if gate {
+            self.latch |= trigger;
+            if self.latch {
+                self.c12 += (V_ATTACK - self.c12) * attack;
+                if ADSR_GAIN * self.c12 >= ADSR_PEAK_V {
+                    self.c12 = ADSR_PEAK_V / ADSR_GAIN;
+                    self.latch = false;
+                }
+            } else {
+                // the charge moved between C1 + C2 and C68
+                let charge = (self.c12 - self.c68) * decay * C_ADSR * C68 / (C_ADSR + C68);
+                self.c12 -= charge / C_ADSR;
+                self.c68 += charge / C68;
+            }
+        } else {
+            self.latch = false;
+            self.c12 -= self.c12 * release;
+        }
+        self.c68 += (c.sustain_v - self.c68) * sustain;
+        let [ar_attack, ar_release] = c.ar_factors;
+        self.c69 += if gate {
+            (AR_PEAK_V - self.c69) * ar_attack
+        } else {
+            -self.c69 * ar_release
+        };
+        (ADSR_GAIN * self.c12, self.c69)
+    }
+}
+
+/// The 4014's couplings and its product at twice the rate.
+struct RingModulator {
+    couplings: [(f64, f64); 2],
+    product: Oversampled<2>,
+}
+
+impl RingModulator {
+    fn new(fs: f64) -> Self {
+        Self {
+            couplings: [(0.0, 0.0); 2],
+            product: Oversampled::times(RING_OVERSAMPLE_LOG2, fs),
+        }
+    }
+
+    /// The output in volts for X at `x_v` and Y at `y_v`.
+    fn tick(&mut self, x_v: f64, y_v: f64, c: &Controls) -> f64 {
+        let mut inputs = [x_v, y_v];
+        for ((v, share), (state, pole)) in
+            (inputs.iter_mut().zip(c.ring_shares)).zip(self.couplings.iter_mut().zip(c.ring_poles))
+        {
+            // the couplings charge in DC too, so AUDIO takes over from where they stand
+            let coupled = high_pass(state, pole, *v * share);
+            *v = if c.ring_dc { *v * share } else { coupled };
+        }
+        let product = self.product.tick(inputs, |[x, y]| {
+            RING_X_SCALE_V * math::tanh(x / RING_X_SCALE_V) * y / 5.0
+        });
+        f64::from(product)
+    }
+}
+
+/// The VCA's output for its audio inputs at `plus_v` and `minus_v`, the ADSR at `adsr_v` and the
+/// AR at `ar_v`.
+fn vca(plus_v: f64, minus_v: f64, adsr_v: f64, ar_v: f64, c: &Controls) -> f64 {
+    let linear_a = c.vca_amperes_per_ar_v * ar_v + c.vca_initial_a;
+    let exponential_db = 10.0 * (c.vca_exp_share * adsr_v - 10.0);
+    let gain = linear_a.max(0.0) / UNITY_A + math::exp(exponential_db / 20.0 * LN_10);
+    let v = c.vca_shares[0] * plus_v - c.vca_shares[1] * minus_v;
+    gain * VCA_SCALE_V * math::tanh(v / VCA_SCALE_V)
 }
 
 /// The 4022 and A35, COLOR and LEVEL.
@@ -374,7 +639,7 @@ impl NoiseSource {
 
     /// A36's output for the 4022 at `white_v`.
     fn tick(&mut self, white_v: f64, c: &Controls) -> f64 {
-        let high = crate::circuit::high_pass(&mut self.high_pass, self.high_pass_pole, white_v);
+        let high = high_pass(&mut self.high_pass, self.high_pass_pole, white_v);
         self.low_pass += (high - self.low_pass) * self.low_pass_factor;
         (c.color * white_v + (1.0 - c.color) * LF_GAIN * self.low_pass) * c.noise_gain
     }
@@ -504,10 +769,13 @@ struct Casella {
     cores: Cores,
     sine: Oversampler,
     noise: NoiseSource,
+    envelopes: Envelopes,
+    ring: RingModulator,
 }
 
 impl Casella {
     fn new(state: &CasellaState, fs: f64) -> Self {
+        let controls = Controls::new(&state.params, fs);
         Self {
             fs,
             table: BlepTable::new(),
@@ -515,7 +783,8 @@ impl Casella {
             playing: 0,
             chord: 0,
             params: state.params,
-            controls: Controls::new(&state.params, fs),
+            envelopes: Envelopes::new(&controls),
+            controls,
             tempo_bpm: 120.0,
             key: START_KEY,
             gate: Gate::Down,
@@ -527,6 +796,7 @@ impl Casella {
             cores: Cores::REST,
             sine: Oversampler::new(SINE_OVERSAMPLE_LOG2, fs),
             noise: NoiseSource::new(fs),
+            ring: RingModulator::new(fs),
         }
     }
 
@@ -609,11 +879,11 @@ impl Casella {
         })
     }
 
-    /// The voice one sample on: the cores' waves and VCO 2's sine in volts, the gate and the
-    /// trigger.
-    fn voice(&mut self) -> ([f64; WAVES], f64, bool, bool) {
+    /// The voice one sample on: the cores' waves, VCO 2's sine, the ADSR and the AR in volts.
+    fn voice(&mut self) -> ([f64; WAVES], f64, f64, f64) {
         let (gate, trigger) = self.keyboard();
         let c = &self.controls;
+        let (adsr, ar) = self.envelopes.tick(gate, trigger, c);
         // with no key the bus floats and C6 holds the last key's volts, which `key` keeps
         let glide = if c.portamento_on || self.pedal {
             c.glide_factor
@@ -625,8 +895,12 @@ impl Casella {
         let noise = self.noise.tick(white_v, c);
         // the cross modulation: each modulator's wave from the sample before
         let (sine2, square1) = self.cores.naive_modulators();
-        // the S/H's and the ADSR's normals stand at 0 V until those blocks join
-        let fm_v = [[0.0, 0.0, sine2], [0.0, 0.0, square1], [noise, 0.0, sine2]];
+        // the S/H's normals stand at 0 V until it joins
+        let fm_v = [
+            [0.0, adsr, sine2],
+            [0.0, adsr, square1],
+            [noise, adsr, sine2],
+        ];
         // shortcut: each core stops at half the rate, past which it would only alias; the 4027-1's
         // own limit is not drawn
         let increments = self
@@ -635,12 +909,15 @@ impl Casella {
         let pw = [c.pw[0] + c.pwm_per_v * noise, c.pw[1]];
         let waves = self.cores.tick(&self.table, increments, pw);
         let sine2 = sine_tick(&mut self.sine, waves[TRIANGLE2], K_SINE);
-        (waves, sine2, gate, trigger)
+        (waves, sine2, adsr, ar)
     }
 
+    /// The VCA's output, VCO 1's saw into its `+` until the VCF joins, the ring modulator into
+    /// its `−`.
     fn sample(&mut self) -> f32 {
-        // VCO 1's saw until the VCA joins
-        (self.voice().0[SAW1] / FULL_SCALE_V) as f32
+        let (waves, sine2, adsr, ar) = self.voice();
+        let ring = self.ring.tick(sine2, waves[SAW1], &self.controls);
+        (vca(waves[SAW1], ring, adsr, ar, &self.controls) / FULL_SCALE_V) as f32
     }
 }
 
@@ -1023,6 +1300,236 @@ mod tests {
         let n = 4.0 * fs;
         let rms = ((0..n as usize).map(|_| noise.white().powi(2)).sum::<f64>() / n).sqrt();
         assert!((rms / 4.79 - 1.0).abs() < 0.02, "{rms} V rms");
+    }
+
+    /// The ring modulator's output for X and Y a sample.
+    fn ring(params: &[(usize, f32)], x: impl Fn(f64) -> f64, y: &[f64], fs: f64) -> Vec<f32> {
+        let c = module(params, fs).controls;
+        let mut ring = RingModulator::new(fs);
+        (y.iter().enumerate())
+            .map(|(i, &y)| ring.tick(x(i as f64 / fs), y, &c) as f32)
+            .collect()
+    }
+
+    fn sine(volts: f64, hz: f64) -> impl Fn(f64) -> f64 {
+        move |t| volts * (2.0 * PI * hz * t).sin()
+    }
+
+    #[test]
+    fn the_ring_modulator_multiplies_x_by_y_over_5() {
+        let fs = 48000.0;
+        let dc = [(RING_COUPLING, 1.0)];
+        for (x_v, expected_db) in [(1.0, 0.0), (5.0, -0.57), (10.0, -2.0)] {
+            let y = ring(&dc, |_| x_v, &vec![10.0; 4096], fs);
+            let got = db(f64::from(y[4095]) / (x_v * 10.0 / 5.0));
+            assert!((got - expected_db).abs() < 0.05, "X {x_v} V: {got:.3} dB");
+        }
+        // a 5 V sine at 100 Hz times the saw at 440 Hz, over the last of four seconds
+        let saw: Vec<f64> = (waves([440.0; 3], [0.5; 2], 4 * 48000, fs).iter())
+            .map(|w| w[0])
+            .collect();
+        let level = |y: &[f32], hz: f64| response(&y[3 * 48000..], hz, fs).0;
+        let audio = ring(&[], sine(5.0, 100.0), &saw, fs);
+        let sideband = level(&audio, 340.0);
+        assert!(db(level(&audio, 540.0) / sideband).abs() < 0.1);
+        for hz in [780.0, 980.0] {
+            let got = db(level(&audio, hz) / sideband);
+            assert!((got + 6.02).abs() < 0.1, "{hz} Hz: {got:.2} dB");
+        }
+        for hz in [100.0, 440.0] {
+            let got = db(level(&audio, hz) / sideband);
+            assert!(got < -120.0, "AUDIO passes {hz} Hz: {got:.1} dB");
+        }
+        let alone = ring(&[], |_| 0.0, &saw, fs).into_iter().chain(ring(
+            &[],
+            sine(5.0, 100.0),
+            &vec![0.0; 4800],
+            fs,
+        ));
+        assert!(alone.into_iter().all(|v| v == 0.0), "one input alone");
+        // DC passes the saw's mean, 5 V, as the sine
+        let with_saw = level(&ring(&dc, sine(5.0, 100.0), &saw, fs), 100.0);
+        let with_mean = level(
+            &ring(&dc, sine(5.0, 100.0), &vec![5.0; saw.len()], fs),
+            100.0,
+        );
+        assert!(db(with_saw / with_mean).abs() < 0.01);
+    }
+
+    #[test]
+    fn the_ring_modulator_aliases_at_most_80_db_down() {
+        for fs in RATES {
+            for key in [84, 96] {
+                let f0 = 440.0 * ((f64::from(key) - 69.0) / 12.0).exp2();
+                let len = 4096 + (fs as usize / 2).next_power_of_two();
+                let saw: Vec<f64> = waves([f0; 3], [0.5; 2], len, fs)
+                    .iter()
+                    .map(|w| w[0])
+                    .collect();
+                let y = ring(&[(RING_COUPLING, 1.0)], sine(5.0, 1.5 * f0), &saw, fs);
+                let alias = alias_db(&y[4096..], f0 / 2.0, fs);
+                assert!(alias < -80.0, "{fs} Hz, MIDI {key}: {alias:.1} dB");
+            }
+        }
+    }
+
+    /// The envelopes' volts a sample under `gate` and `trigger` for `seconds`.
+    fn envelopes(
+        params: &[(usize, f32)],
+        fs: f64,
+        seconds: f64,
+        gate: impl Fn(f64) -> bool,
+        trigger: impl Fn(usize) -> bool,
+    ) -> Vec<(f64, f64)> {
+        let c = module(params, fs).controls;
+        let mut envelopes = Envelopes::new(&c);
+        (0..(seconds * fs) as usize)
+            .map(|i| envelopes.tick(gate(i as f64 / fs), trigger(i), &c))
+            .collect()
+    }
+
+    /// Samples from 0 to the first at which `reached` holds, that one counted.
+    fn ticks_until(levels: impl Iterator<Item = f64>, reached: impl Fn(f64) -> bool) -> usize {
+        1 + levels.take_while(|&v| !reached(v)).count()
+    }
+
+    #[test]
+    fn the_adsr_peaks_at_10_v_settles_at_sustain_repeats_on_a_trigger_and_releases() {
+        let table = [
+            (0.0, 0.87e-3, 0.60e-3, 0.20e-3),
+            (0.5, 131e-3, 301e-3, 300e-3),
+            (1.0, 0.869, 2.00, 2.00),
+        ];
+        for (p, attack, decay, release) in table {
+            for (got, expected) in [
+                (attack_span() * tau_s(R12, p, C_ADSR), attack),
+                (tau_s(R_Q4, p, C_ADSR), decay),
+                (tau_s(R_Q3, p, C_ADSR), release),
+            ] {
+                assert!((got / expected - 1.0).abs() < 0.01, "{p}: {got}");
+            }
+        }
+        assert!((ADSR_GAIN * sustain_v(1.0) - 9.84).abs() < 0.005);
+        let params = [
+            (ADSR_ATTACK, 0.5),
+            (ADSR_DECAY, 0.25),
+            (ADSR_SUSTAIN, 0.5),
+            (ADSR_RELEASE, 0.5),
+        ];
+        let sustain = ADSR_GAIN * sustain_v(0.5);
+        let tau_a = tau_s(R12, 0.5, C_ADSR);
+        let within = |ticks: usize, seconds: f64, fs: f64| {
+            (ticks as f64 / fs - seconds).abs() < 0.01 * seconds + 2.0 / fs
+        };
+        for fs in RATES {
+            let at = |s: f64| (s * fs) as usize;
+            let y: Vec<f64> = envelopes(
+                &params,
+                fs,
+                2.0,
+                |t| t < 1.2,
+                |i| (i == 0) || (i == at(0.8)),
+            )
+            .into_iter()
+            .map(|(adsr, _)| adsr)
+            .collect();
+            let peak = |v: f64| v >= ADSR_PEAK_V;
+            assert_eq!(
+                y.iter().fold(0.0f64, |a, &b| a.max(b)),
+                ADSR_PEAK_V,
+                "{fs} Hz"
+            );
+            let attack = ticks_until(y.iter().copied(), peak);
+            assert!(
+                within(attack, attack_span() * tau_a, fs),
+                "{fs} Hz: {attack}"
+            );
+            let before = y[at(0.8) - 1];
+            assert!((before - sustain).abs() < 0.02, "{fs} Hz: {before} V");
+            // the second trigger's attack from where the output stands
+            let again = ticks_until(y[at(0.8)..].iter().copied(), peak);
+            let span = (V_ATTACK - before / ADSR_GAIN) / (V_ATTACK - ADSR_PEAK_V / ADSR_GAIN);
+            assert!(within(again, tau_a * span.ln(), fs), "{fs} Hz: {again}");
+            let tau_r = tau_s(R_Q3, 0.5, C_ADSR);
+            let released = y[at(1.2) - 1 + time::samples(tau_r, fs) as usize] / y[at(1.2) - 1];
+            assert!(
+                (released * 1.0f64.exp() - 1.0).abs() < 0.01,
+                "{fs} Hz: {released}"
+            );
+            // a gate without a trigger goes to SUSTAIN
+            let alone = envelopes(&params, fs, 1.2, |_| true, |_| false);
+            let settled = alone.last().unwrap().0;
+            assert!((settled - sustain).abs() < 0.02, "{fs} Hz: {settled} V");
+        }
+    }
+
+    #[test]
+    fn the_ar_follows_the_gate_on_its_time_constants() {
+        for (p, attack, release) in [
+            (0.0, 2.48e-3, 0.30e-3),
+            (0.5, 152e-3, 150e-3),
+            (1.0, 1.0, 1.0),
+        ] {
+            let got = [tau_s(R_AR_SOURCE, p, C69), tau_s(R_Q5, p, C69)];
+            assert!((got[0] / attack - 1.0).abs() < 0.01, "{p}: {got:?}");
+            assert!((got[1] / release - 1.0).abs() < 0.01, "{p}: {got:?}");
+        }
+        let params = [(AR_ATTACK, 0.5), (AR_RELEASE, 0.5)];
+        let [tau_a, tau_r] = [tau_s(R_AR_SOURCE, 0.5, C69), tau_s(R_Q5, 0.5, C69)];
+        for fs in RATES {
+            let y: Vec<f64> = envelopes(&params, fs, 2.0, |t| t < 1.0, |_| false)
+                .into_iter()
+                .map(|(_, ar)| ar)
+                .collect();
+            let rise = y[time::samples(tau_a, fs) as usize - 1] / AR_PEAK_V;
+            assert!(
+                (rise / (1.0 - (-1.0f64).exp()) - 1.0).abs() < 0.01,
+                "{fs} Hz: {rise}"
+            );
+            let gate_off = fs as usize;
+            let fall = y[gate_off - 1 + time::samples(tau_r, fs) as usize] / y[gate_off - 1];
+            assert!((fall * 1.0f64.exp() - 1.0).abs() < 0.01, "{fs} Hz: {fall}");
+        }
+    }
+
+    #[test]
+    fn the_vca_is_unity_at_initial_gain_1_and_the_ars_10_v_and_10_db_a_volt_exponential() {
+        let controls = |params: &[(usize, f32)]| module(params, 48000.0).controls;
+        let small = 1e-3;
+        let gain = |c: &Controls, adsr_v: f64, ar_v: f64| vca(small, 0.0, adsr_v, ar_v, c) / small;
+        let initial = controls(&[(VCA_ADSR, 0.0), (VCA_INITIAL_GAIN, 1.0)]);
+        assert!((gain(&initial, 0.0, 0.0) - 1.0).abs() < 1e-3);
+        let ar = controls(&[(VCA_ADSR, 0.0), (VCA_AR, 1.0)]);
+        assert!((gain(&ar, 0.0, AR_PEAK_V) - 1.0).abs() < 1e-3);
+        let exponential = controls(&[]);
+        assert!((gain(&exponential, 10.0, 0.0) - 1.0).abs() < 1e-6);
+        let at_5_v = db(gain(&exponential, 5.0, 0.0));
+        assert!((at_5_v + 50.0).abs() < 0.05, "{at_5_v}");
+        // a 10 V p-p sine at unity
+        let fs = 48000.0;
+        let y: Vec<f32> = (0..48000)
+            .map(|i| {
+                vca(
+                    sine(5.0, 220.0)(f64::from(i) / fs),
+                    0.0,
+                    10.0,
+                    0.0,
+                    &exponential,
+                ) as f32
+            })
+            .collect();
+        let third = db(response(&y, 660.0, fs).0 / response(&y, 220.0, fs).0);
+        assert!((third + 48.8).abs() < 0.5, "{third:.2} dB");
+    }
+
+    #[test]
+    fn the_output_is_silent_with_the_vcas_audio_sliders_at_0() {
+        let mut module = module(
+            &[(VCA_VCF, 0.0), (VCA_RING, 0.0), (VCA_INITIAL_GAIN, 1.0)],
+            48000.0,
+        );
+        press(&mut module, 60);
+        assert!((0..4800).all(|_| module.sample() == 0.0));
     }
 
     #[test]
