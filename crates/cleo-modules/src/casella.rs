@@ -137,6 +137,12 @@ macro_rules! patch_labels {
             "casella-source-kbd-cv",
             "casella-source-kbd-gate",
             "casella-source-kbd-trig",
+            "casella-source-inverter-1",
+            "casella-source-inverter-2",
+            "casella-source-lag",
+            "casella-source-switch-a",
+            "casella-source-switch-b",
+            "casella-source-switch-c",
             "casella-source-mixer-vcf",
             "casella-source-mixer-vca",
         ]
@@ -249,6 +255,14 @@ pub(crate) static CASELLA: ModuleType = ModuleType {
         ),
         position("mixer-vcf", "casella-mixer-vcf", 0.0),
         position("mixer-vca", "casella-mixer-vca", 1.0),
+        position("inverter-1-input-2", "casella-inverter-input-2", 0.0),
+        position("inverter-1-input-4", "casella-inverter-input-4", 0.0),
+        position("inverter-2-input-1", "casella-inverter-input-1", 0.0),
+        ParamDesc {
+            unit: Some(Unit::Ms),
+            shown: Some(|p| (1000.0 * lag_tau_s(f64::from(p))) as f32),
+            ..position("lag-time", "casella-lag-time", 0.0)
+        },
         patch!(
             "patch-vco-1-kbd",
             "casella-patch-kbd",
@@ -389,6 +403,28 @@ pub(crate) static CASELLA: ModuleType = ModuleType {
         ),
         patch!("patch-mixer-vcf", "casella-patch-vcf", "casella-normal-vcf"),
         patch!("patch-mixer-vca", "casella-patch-vca", "casella-normal-vca"),
+        patch!("patch-inverter-1-1", "casella-patch-input-1", "patch-none"),
+        patch!(
+            "patch-inverter-1-2",
+            "casella-patch-input-2",
+            "casella-normal-minus-10-v"
+        ),
+        patch!("patch-inverter-1-3", "casella-patch-input-3", "patch-none"),
+        patch!(
+            "patch-inverter-1-4",
+            "casella-patch-input-4",
+            "casella-normal-kbd-cv"
+        ),
+        patch!(
+            "patch-inverter-2-1",
+            "casella-patch-input-1",
+            "casella-normal-plus-10-v"
+        ),
+        patch!("patch-inverter-2-2", "casella-patch-input-2", "patch-none"),
+        patch!("patch-lag-in", "casella-patch-lag-in", "patch-none"),
+        patch!("patch-switch-a", "casella-patch-switch-a", "patch-none"),
+        patch!("patch-switch-b", "casella-patch-switch-b", "patch-none"),
+        patch!("patch-switch-c", "casella-patch-switch-c", "patch-none"),
     ],
     indicators: &[],
     uses_patterns: true,
@@ -437,8 +473,11 @@ const CLOCK_RATE: usize = 50;
 const GATE_SELECTOR: usize = 51;
 const MIXER_VCF: usize = 52;
 const MIXER_VCA: usize = 53;
-/// The patch panel's inputs' selectors, in `INPUT`'s order.
-const PATCH: usize = 54;
+/// INVERTER 1's attenuated inputs' sliders (inputs 2 and 4), INVERTER 2's (input 1).
+const INVERTER_SLIDERS: [usize; 3] = [54, 55, 56];
+const LAG_TIME: usize = 57;
+/// The patch panel's inputs' selectors, in the inputs' order.
+const PATCH: usize = 58;
 const PARAMS: usize = PATCH + INPUTS;
 
 // The patch panel's inputs.
@@ -456,7 +495,14 @@ const SH_IN: usize = 27;
 const SH_CLOCK_IN: usize = 28;
 const EG_GATE_IN: usize = 29;
 const MIXER_IN: [usize; 2] = [30, 31];
-const INPUTS: usize = 32;
+/// INVERTER 1's inputs 1–4 (direct, −10 V, direct, the KBD CV), INVERTER 2's 1 and 2 (+10 V,
+/// direct).
+const INVERTER_1_IN: [usize; 4] = [32, 33, 34, 35];
+const INVERTER_2_IN: [usize; 2] = [36, 37];
+const LAG_IN: usize = 38;
+/// The electronic switch's terminals A, B, C, each an input or a source.
+const SWITCH_IN: [usize; 3] = [39, 40, 41];
+const INPUTS: usize = 42;
 
 /// What a patch cord takes; the cores' waves first.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -480,11 +526,17 @@ enum Source {
     KbdCv,
     KbdGate,
     KbdTrig,
+    Inverter1,
+    Inverter2,
+    Lag,
+    SwitchA,
+    SwitchB,
+    SwitchC,
     MixerVcf,
     MixerVca,
 }
 
-const SOURCES: [Source; 21] = [
+const SOURCES: [Source; 27] = [
     Source::Saw1,
     Source::Square1,
     Source::Saw2,
@@ -504,50 +556,68 @@ const SOURCES: [Source; 21] = [
     Source::KbdCv,
     Source::KbdGate,
     Source::KbdTrig,
+    Source::Inverter1,
+    Source::Inverter2,
+    Source::Lag,
+    Source::SwitchA,
+    Source::SwitchB,
+    Source::SwitchC,
     Source::MixerVcf,
     Source::MixerVca,
 ];
+const SWITCH_TERMINALS: [Source; 3] = [Source::SwitchA, Source::SwitchB, Source::SwitchC];
 const WAVES: usize = 8;
 
-/// Each input's normal (the S/H's input through R321 and C86, its clock the internal trigger, the
-/// EG gate the clock's square without C119, VCO KBD CVs broken in LF).
-const NORMALS: [Source; INPUTS] = {
+/// Each input's normal, `None` for nothing (the S/H's input through R321 and C86, its clock the
+/// internal trigger, the EG gate the clock's square without C119, VCO KBD CVs broken in LF, the
+/// inverters' −10 V and +10 V dividers, which their nodes take).
+const NORMALS: [Option<Source>; INPUTS] = {
     use Source::{
         Adsr, Ar, Clock, KbdCv, Noise, Ring, SampleHold, Saw1, Saw3, Sine2, Square1, Vca, Vcf,
     };
     [
-        KbdCv,
-        SampleHold,
-        Adsr,
-        Sine2, //
-        KbdCv,
-        SampleHold,
-        Adsr,
-        Square1,
-        Noise, //
-        KbdCv,
-        Noise,
-        Adsr,
-        Sine2, //
-        Sine2,
-        Saw1, //
-        Ring,
-        Square1,
-        Source::Pulse2,
-        Saw3,
-        Noise,
-        KbdCv,
-        Adsr,
-        Sine2, //
-        Vcf,
-        Ring,
-        Ar,
-        Adsr, //
-        Noise,
-        Clock,
-        Clock, //
-        Vcf,
-        Vca,
+        Some(KbdCv),
+        Some(SampleHold),
+        Some(Adsr),
+        Some(Sine2), //
+        Some(KbdCv),
+        Some(SampleHold),
+        Some(Adsr),
+        Some(Square1),
+        Some(Noise), //
+        Some(KbdCv),
+        Some(Noise),
+        Some(Adsr),
+        Some(Sine2), //
+        Some(Sine2),
+        Some(Saw1), //
+        Some(Ring),
+        Some(Square1),
+        Some(Source::Pulse2),
+        Some(Saw3),
+        Some(Noise),
+        Some(KbdCv),
+        Some(Adsr),
+        Some(Sine2), //
+        Some(Vcf),
+        Some(Ring),
+        Some(Ar),
+        Some(Adsr), //
+        Some(Noise),
+        Some(Clock),
+        Some(Clock), //
+        Some(Vcf),
+        Some(Vca), //
+        None,
+        None,
+        None,
+        Some(KbdCv),
+        None,
+        None, //
+        None, //
+        None,
+        None,
+        None,
     ]
 };
 
@@ -563,6 +633,10 @@ impl Source {
             Self::Vca => Some(Node::Vca),
             Self::Adsr | Self::Ar => Some(Node::Envelopes),
             Self::SampleHold => Some(Node::SampleHold),
+            Self::Inverter1 => Some(Node::Inverter1),
+            Self::Inverter2 => Some(Node::Inverter2),
+            Self::Lag => Some(Node::Lag),
+            Self::SwitchA | Self::SwitchB | Self::SwitchC => Some(Node::Switch),
             Self::MixerVcf => Some(Node::MixerVcf),
             Self::MixerVca => Some(Node::MixerVca),
             Self::Noise | Self::Clock | Self::KbdCv | Self::KbdGate | Self::KbdTrig => None,
@@ -602,11 +676,15 @@ enum Node {
     Ring,
     Vcf,
     Vca,
+    Inverter1,
+    Inverter2,
+    Lag,
+    Switch,
     MixerVcf,
     MixerVca,
 }
 
-const NODES: [Node; 10] = [
+const NODES: [Node; 14] = [
     Node::Vco1,
     Node::Vco2,
     Node::Vco3,
@@ -615,6 +693,10 @@ const NODES: [Node; 10] = [
     Node::Ring,
     Node::Vcf,
     Node::Vca,
+    Node::Inverter1,
+    Node::Inverter2,
+    Node::Lag,
+    Node::Switch,
     Node::MixerVcf,
     Node::MixerVca,
 ];
@@ -630,6 +712,10 @@ impl Node {
             Self::Ring => &RING_IN,
             Self::Vcf => &[15, 16, 17, 18, 19, 20, 21, 22],
             Self::Vca => &VCA_IN,
+            Self::Inverter1 => &INVERTER_1_IN,
+            Self::Inverter2 => &INVERTER_2_IN,
+            Self::Lag => &[LAG_IN],
+            Self::Switch => &SWITCH_IN,
             Self::MixerVcf => &[MIXER_IN[0]],
             Self::MixerVca => &[MIXER_IN[1]],
         }
@@ -639,7 +725,7 @@ impl Node {
 /// The source `input` takes, `None` for nothing.
 fn source(patch: &[Choice; INPUTS], input: usize) -> Option<Source> {
     match patch[input] {
-        Choice::Normal => Some(NORMALS[input]),
+        Choice::Normal => NORMALS[input],
         Choice::Plug(source) => source,
     }
 }
@@ -1095,6 +1181,12 @@ struct Controls {
     mixer_gains: [f64; 2],
     /// The VCF's and the VCA's sliders' wipers a volt.
     mixer_wipers: [f64; 2],
+    /// The inverters' attenuated inputs' shares (INVERTER 1's 2 and 4, INVERTER 2's 1), and the
+    /// volts their −10 V and +10 V normals give.
+    inverter_shares: [f64; 3],
+    inverter_normals_v: [f64; 2],
+    lag_factor: f64,
+    switch_decay: f64,
     patch: [Choice; INPUTS],
     order: [Node; NODES.len()],
 }
@@ -1103,7 +1195,17 @@ impl Controls {
     fn new(params: &[f32; PARAMS], fs: f64) -> Self {
         let at = |index: usize| f64::from(params[index]);
         let color = at(NOISE_COLOR);
-        let patch: [Choice; INPUTS] = std::array::from_fn(|i| Choice::of(params[PATCH + i]));
+        let mut patch: [Choice; INPUTS] = std::array::from_fn(|i| Choice::of(params[PATCH + i]));
+        // a switch terminal with a source in it is an input, so no source
+        let terminal_inputs = SWITCH_IN.map(|i| matches!(patch[i], Choice::Plug(Some(_))));
+        for choice in &mut patch {
+            if let Choice::Plug(Some(source)) = *choice
+                && let Some(k) = SWITCH_TERMINALS.iter().position(|&t| t == source)
+                && terminal_inputs[k]
+            {
+                *choice = Choice::Normal;
+            }
+        }
         let gate_from_clock = params[GATE_SELECTOR] >= 0.5;
         Self {
             glide_factor: time::one_pole_factor(portamento_tau_s(params[PORTAMENTO]), fs),
@@ -1167,6 +1269,11 @@ impl Controls {
             ),
             mixer_wipers: [MIXER_VCF, MIXER_VCA]
                 .map(|i| taper_a(at(i)) * MIX_POT / (R_MIX_SOURCE + MIX_POT)),
+            inverter_shares: INVERTER_SLIDERS.map(|i| loaded(at(i), INVERTER_POT, R_INVERTER)),
+            inverter_normals_v: [(-TEN_V, INVERTER_SLIDERS[0]), (TEN_V, INVERTER_SLIDERS[2])]
+                .map(|(v, i)| divider_wiper_v(v, TEN_OHMS, at(i))),
+            lag_factor: time::one_pole_factor(lag_tau_s(at(LAG_TIME)), fs),
+            switch_decay: time::decay_multiplier(SWITCH_GATE_TAU_S, fs),
             order: node_order(&patch, gate_from_clock),
             patch,
         }
@@ -1372,6 +1479,131 @@ impl Vcf {
         let resonant = &mut self.resonant;
         let y = (self.oversampled).tick([pin1_v], |[x]| resonant.tick(x, pole_hz, resonance));
         f64::from(y)
+    }
+}
+
+// The voltage processors (A37, A38, A39) and the electronic switch (Q36–Q41).
+/// R305–R308, R310, R311 into A37's and A38's virtual grounds, R331 and R337 back; R303, R304,
+/// R309 100k linear.
+const R_INVERTER: f64 = 100e3;
+const INVERTER_POT: f64 = 100e3;
+/// R319 (R317) 5.36k from −15 V (+15 V) onto R320 (R318) 15k.
+const TEN_V: f64 = V_RAIL * 15e3 / (5.36e3 + 15e3);
+const TEN_OHMS: f64 = 5.36e3 * 15e3 / (5.36e3 + 15e3);
+/// Every output of the panel; only the lag's time keeps it.
+const R_SOURCE: f64 = 1e3;
+const R316: f64 = 100e3;
+const R312: f64 = 1e6;
+const C85: f64 = 0.1e-6;
+const LAG_DC: f64 = R316 / (R_SOURCE + R316);
+/// R357 (R363) onto C111 (C112) at Q40's (Q41's) gate.
+const SWITCH_GATE_TAU_S: f64 = 22e6 * 100e-12;
+/// The LS4392's pinch-off (the 2N4392's −2 to −5 V, "check") and its channel at Vgs 0; R372–R374.
+const V_PINCH: f64 = -3.0;
+const R_ON: f64 = 60.0;
+const R_SWITCH_LOAD: f64 = 22e3;
+
+/// An inverter's output for its inputs' sum into the virtual ground.
+fn inverter(sum_v: f64) -> f64 {
+    (-sum_v).clamp(-V_SWING, V_SWING)
+}
+
+/// An attenuated input's volts into its 100k for a divider normal of `v` from `ohms`, its slider
+/// at `p`.
+fn divider_wiper_v(v: f64, ohms: f64, p: f64) -> f64 {
+    let below = INVERTER_POT * p;
+    let thevenin_v = v * below / (ohms + INVERTER_POT);
+    let thevenin_ohms = (ohms + INVERTER_POT - below) * below / (ohms + INVERTER_POT);
+    thevenin_v * R_INVERTER / (thevenin_ohms + R_INVERTER)
+}
+
+/// LAG TIME's RC: a 1k source loaded by R316, R312 as a rheostat, C85.
+fn lag_tau_s(p: f64) -> f64 {
+    (R_SOURCE * R316 / (R_SOURCE + R316) + R312 * taper_a(p)) * C85
+}
+
+/// What reaches the far side's 22k of a driven terminal at `v` through a JFET whose gate stands at
+/// `gate_v`: the channel's conductance linear from the pinch-off to `1 / R_ON` at Vgs 0, where the
+/// gate diode clamps.
+fn fet(gate_v: f64, v: f64) -> f64 {
+    let siemens = ((gate_v - v - V_PINCH) / -V_PINCH).clamp(0.0, 1.0) / R_ON;
+    v * siemens / (siemens + 1.0 / R_SWITCH_LOAD)
+}
+
+/// The flip-flop Q37/Q38, A joined first ("check"), and the gate nodes of Q40 (A to C) and Q41 (C
+/// to B): Q36 (Q39) holds its gate at −15 V while the other side is joined, and lets it rise
+/// toward +15 V once its own side is.
+struct Switch {
+    b_joined: bool,
+    gates_v: [f32; 2],
+}
+
+impl Switch {
+    const START: Self = Self {
+        b_joined: false,
+        gates_v: [-V_RAIL as f32; 2],
+    };
+
+    /// The gates' volts at this sample, toggled by the clock's trigger.
+    fn tick(&mut self, toggle: bool, decay: f64) -> [f64; 2] {
+        if toggle {
+            self.b_joined = !self.b_joined;
+            self.gates_v = [-V_RAIL as f32; 2];
+        } else {
+            let gate = &mut self.gates_v[usize::from(self.b_joined)];
+            *gate = (V_RAIL + (f64::from(*gate) - V_RAIL) * decay) as f32;
+        }
+        self.gates_v.map(f64::from)
+    }
+}
+
+/// The voltage processors and the electronic switch.
+struct Processors {
+    /// C85's volts.
+    lag_v: f64,
+    switch: Switch,
+}
+
+impl Processors {
+    const START: Self = Self {
+        lag_v: 0.0,
+        switch: Switch::START,
+    };
+
+    /// Node `node`'s sources into `v`; the switch toggles at the clock's trigger.
+    fn tick(&mut self, node: Node, clock_rises: bool, c: &Controls, v: &mut [f64; SOURCES.len()]) {
+        match node {
+            Node::Inverter1 => {
+                let [a, ten, b, kbd] = INVERTER_1_IN.map(|input| c.read(input, v));
+                let ten = match c.patch[INVERTER_1_IN[1]] {
+                    Choice::Normal => c.inverter_normals_v[0],
+                    Choice::Plug(_) => ten * c.inverter_shares[0],
+                };
+                v[Source::Inverter1 as usize] = inverter(a + b + ten + kbd * c.inverter_shares[1]);
+            }
+            Node::Inverter2 => {
+                let [ten, a] = INVERTER_2_IN.map(|input| c.read(input, v));
+                let ten = match c.patch[INVERTER_2_IN[0]] {
+                    Choice::Normal => c.inverter_normals_v[1],
+                    Choice::Plug(_) => ten * c.inverter_shares[2],
+                };
+                v[Source::Inverter2 as usize] = inverter(a + ten);
+            }
+            Node::Lag => {
+                self.lag_v += (LAG_DC * c.read(LAG_IN, v) - self.lag_v) * c.lag_factor;
+                v[Source::Lag as usize] = self.lag_v;
+            }
+            Node::Switch => {
+                // bidirectional: a terminal without a source reads 0 V and gives what reaches
+                // its 22k
+                let [a, b, common] = SWITCH_IN.map(|input| c.read(input, v));
+                let [gate_a, gate_b] = self.switch.tick(clock_rises, c.switch_decay);
+                v[Source::SwitchA as usize] = fet(gate_a, common);
+                v[Source::SwitchB as usize] = fet(gate_b, common);
+                v[Source::SwitchC as usize] = fet(gate_a, a) + fet(gate_b, b);
+            }
+            _ => unreachable!("not a processor: {node:?}"),
+        }
     }
 }
 
@@ -1602,6 +1834,7 @@ struct Casella {
     sample_hold: SampleHold,
     /// The S/H's EXT CLOCK and the EG gate.
     edges: [Edge; 2],
+    processors: Processors,
     /// The keyboard trigger's samples left high, and its width.
     trigger_left: u32,
     trigger_samples: u32,
@@ -1645,6 +1878,7 @@ impl Casella {
             clock: Clock::START,
             sample_hold: SampleHold::START,
             edges: Default::default(),
+            processors: Processors::START,
             trigger_left: 0,
             trigger_samples: ((KBD_TRIGGER_S * fs).round() as u32).max(1),
             values: [0.0; SOURCES.len()],
@@ -1813,6 +2047,9 @@ impl Casella {
                 Node::Vca => {
                     let [plus, minus, ar, adsr] = VCA_IN.map(|input| c.read(input, v));
                     v[Vca as usize] = vca(plus, minus, adsr, ar, c);
+                }
+                Node::Inverter1 | Node::Inverter2 | Node::Lag | Node::Switch => {
+                    self.processors.tick(node, clock_rises, c, v);
                 }
                 Node::MixerVcf => v[MixerVcf as usize] = c.read(MIXER_IN[0], v) * c.mixer_wipers[0],
                 Node::MixerVca => v[MixerVca as usize] = c.read(MIXER_IN[1], v) * c.mixer_wipers[1],
@@ -2834,6 +3071,8 @@ mod tests {
         let fm1 = INITIAL[0] + FM;
         let initial = (VCA_INITIAL_GAIN, 0.3);
         let vcf_out = (MIXER_VCF, 0.5);
+        let inverted_adsr = plug(VCF_CONTROL_IN[0], Some(Source::Inverter1));
+        let (vcf_adsr, vcf_initial) = ((VCF_ADSR, 0.5), (VCF_INITIAL_FREQ, 0.3));
         for (name, plugged, slider) in [
             (
                 "VCO 1's S/H",
@@ -2854,6 +3093,17 @@ mod tests {
                 "the mixer's VCA",
                 vec![vcf_out, plug(MIXER_IN[1], None)],
                 vec![vcf_out, (MIXER_VCA, 0.0)],
+            ),
+            (
+                "INVERTER 1's -10 V",
+                vec![
+                    inverted_adsr,
+                    vcf_adsr,
+                    vcf_initial,
+                    (INVERTER_SLIDERS[0], 0.7),
+                    plug(INVERTER_1_IN[1], None),
+                ],
+                vec![inverted_adsr, vcf_adsr, vcf_initial],
             ),
         ] {
             assert_eq!(held(&plugged, 0.2).0, held(&slider, 0.2).0, "{name}");
@@ -2905,6 +3155,136 @@ mod tests {
         let vca_into_vco1 = VCO_FM_IN[0][0];
         assert_eq!(late(&[wave(vca_into_vco1, Source::Vca)]), [vca_into_vco1]);
         assert_eq!(late(&[wave(MIXER_IN[1], Source::MixerVca)]), [MIXER_IN[1]]);
+        assert_eq!(
+            late(&[wave(LAG_IN, Source::Lag)]),
+            [LAG_IN],
+            "through the lag"
+        );
+        assert_eq!(
+            late(&[
+                wave(LAG_IN, Source::Inverter1),
+                wave(SWITCH_IN[2], Source::Lag),
+                wave(VCF_AUDIO_IN, Source::SwitchA),
+                wave(VCF_CONTROL_IN[0], Source::Lag),
+            ]),
+            [],
+            "a chain through the processors and the switch"
+        );
+    }
+
+    #[test]
+    fn the_inverters_take_direct_inputs_at_minus_1_and_attenuated_ones_from_0_to_minus_1() {
+        assert_eq!(inverter(1.0 + 2.0), -3.0);
+        assert_eq!(inverter(20.0), -V_SWING);
+        for (p, expected) in [(1.0, -1.0), (0.75, -0.632), (0.5, -0.400), (0.0, 0.0)] {
+            let gain = inverter(loaded(p, INVERTER_POT, R_INVERTER));
+            assert!((gain - expected).abs() < 0.0005, "{p}: {gain}");
+        }
+        assert_eq!(inverter(loaded(1.0, INVERTER_POT, R_INVERTER)), -1.0);
+        let mut module = module(
+            &[
+                (INVERTER_SLIDERS[0], 1.0),
+                (INVERTER_SLIDERS[2], 1.0),
+                (INVERTER_SLIDERS[1], 1.0),
+                plug(INVERTER_1_IN[1], None),
+            ],
+            48000.0,
+        );
+        module.sample();
+        let v = module.values;
+        // INVERTER 1 with its -10 V broken: -CV
+        assert_eq!(v[Source::Inverter1 as usize], -v[Source::KbdCv as usize]);
+        assert!(
+            (v[Source::Inverter2 as usize] + 10.24).abs() < 0.01,
+            "{}",
+            v[Source::Inverter2 as usize]
+        );
+        let c = Controls::new(&module.params, 48000.0);
+        let plus_10 = inverter(c.inverter_normals_v[0]);
+        assert!((plus_10 - 10.24).abs() < 0.01, "{plus_10}");
+    }
+
+    #[test]
+    fn the_lag_keeps_its_time_constant() {
+        for (p, expected_ms) in [
+            (0.0, 0.099),
+            (0.25, 4.54),
+            (0.5, 15.1),
+            (0.75, 40.2),
+            (1.0, 100.1),
+        ] {
+            let ms = 1000.0 * lag_tau_s(p);
+            assert!(
+                (ms / expected_ms - 1.0).abs() < 0.005,
+                "LAG TIME {p}: {ms} ms"
+            );
+        }
+        assert!((LAG_DC - 0.990).abs() < 0.0005, "{LAG_DC}");
+        for fs in RATES {
+            for p in [0.5, 1.0] {
+                let mut module = module(
+                    &[(LAG_TIME, p as f32), plug(LAG_IN, Some(Source::KbdGate))],
+                    fs,
+                );
+                press(&mut module, 48);
+                let target = LAG_DC * KBD_GATE_V * (1.0 - (-1.0_f64).exp());
+                let mut n = 1_u32;
+                while {
+                    module.sample();
+                    module.values[Source::Lag as usize] < target
+                } {
+                    n += 1;
+                }
+                let tau = f64::from(n) / fs;
+                assert!(
+                    (tau / lag_tau_s(p) - 1.0).abs() < 0.01,
+                    "{fs} Hz, LAG TIME {p}: {tau} s"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_switch_toggles_at_each_clock_trigger_and_joins_a_side_after_its_gate_rises() {
+        let v = 5.0;
+        let share = R_SWITCH_LOAD / (R_SWITCH_LOAD + R_ON);
+        assert!((share - 0.99728).abs() < 5e-6, "{share}");
+        let dead_s = SWITCH_GATE_TAU_S * (2.0 * V_RAIL / (V_RAIL - v - V_PINCH)).ln();
+        let full_s = SWITCH_GATE_TAU_S * (2.0 * V_RAIL / (V_RAIL - v)).ln();
+        for fs in RATES {
+            let (mut clock, mut switch) = (Clock::START, Switch::START);
+            let decay = time::decay_multiplier(SWITCH_GATE_TAU_S, fs);
+            let (mut toggles, mut since) = (0, 0);
+            for n in 0..(2.0 * fs) as usize {
+                let rises = clock.tick(clock_hz(0.5) / fs).1;
+                if rises {
+                    toggles += 1;
+                    since = n;
+                }
+                let gates = switch.tick(rises, decay);
+                let joined = usize::from(toggles % 2 == 1);
+                assert_eq!(fet(gates[1 - joined], v), 0.0, "{fs} Hz, sample {n}: open");
+                let on = fet(gates[joined], v);
+                let after_s = (n - since) as f64 / fs;
+                if after_s < dead_s - 1.0 / fs {
+                    assert_eq!(on, 0.0, "{fs} Hz, sample {n}: before the pinch-off");
+                }
+                if after_s > full_s + 1.0 / fs {
+                    assert!((on - v * share).abs() < 1e-12, "{fs} Hz, sample {n}: {on}");
+                }
+            }
+            assert_eq!(toggles, 44, "{fs} Hz: two seconds at 21.9 Hz");
+        }
+    }
+
+    #[test]
+    fn a_switch_terminal_with_a_source_in_it_is_refused_as_a_source() {
+        let into_a = plug(SWITCH_IN[0], Some(Source::Saw1));
+        let a_out = plug(VCF_AUDIO_IN + 1, Some(Source::SwitchA));
+        let c = module(&[into_a, a_out], 48000.0).controls;
+        assert_eq!(c.patch[VCF_AUDIO_IN + 1], Choice::Normal);
+        assert_eq!(c.patch[SWITCH_IN[0]], Choice::Plug(Some(Source::Saw1)));
+        assert_eq!(held(&[into_a, a_out], 0.2).0, held(&[into_a], 0.2).0);
     }
 
     #[test]
