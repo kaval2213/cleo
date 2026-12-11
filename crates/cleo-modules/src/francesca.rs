@@ -4,9 +4,11 @@
 //! pulse under the channel's PWM oscillator, its triangle and the triangle's sine; each channel's
 //! white noise for every voice; the mixer's node through the IG00156 high pass into its low pass
 //! under the filter envelope, BRILLIANCE, RESONANCE and KEYBOARD CONTROL BRILLIANCE, the sine
-//! beside them. The voices render in two groups of four. The cited parts are the service
-//! manual's (the M board p. 41, its chips p. 42, R51 and R52 p. 39, KBC1 p. 15, the pitch
-//! adjustment p. 43, the SUB board p. 29) and the owner's manual's.
+//! beside them; both into the amplifier under its envelope, LEVEL and KEYBOARD CONTROL LEVEL;
+//! SUSTAIN lengthening the releases; MIX blending the channels. The voices render in two groups
+//! of four. The cited parts are the service manual's (the M board p. 41, its chips p. 42 and
+//! p. 52, R51 and R52 p. 39, KBC1 and KBC2 p. 15, the pitch adjustment p. 43, the SUB board p. 29)
+//! and the owner's manual's.
 
 use crate::circuit::{Ramp, comparator_edges, passes};
 use crate::note_block::{NotePattern, NotePlayer, Play};
@@ -99,6 +101,28 @@ macro_rules! params {
             position("resonance", "francesca-resonance", 0.5),
             position("brilliance-low", "francesca-brilliance-low", 0.5),
             position("brilliance-high", "francesca-brilliance-high", 0.5),
+            $(
+                position(concat!("vcf-level-", $channel), "francesca-vcf-level", 1.0),
+                envelope_time!(concat!("vca-attack-", $channel), "francesca-attack", ATTACK_S),
+                envelope_time!(concat!("vca-decay-", $channel), "francesca-decay", DECAY_S),
+                position(concat!("vca-sustain-", $channel), "francesca-vca-sustain", 1.0),
+                ParamDesc {
+                    default: 0.23,
+                    ..envelope_time!(concat!("vca-release-", $channel), "francesca-release", DECAY_S)
+                },
+                position(concat!("level-", $channel), "francesca-level", 1.0),
+            )*
+            position("level-low", "francesca-level-low", 0.5),
+            position("level-high", "francesca-level-high", 0.5),
+            envelope_time!("sustain", "francesca-sustain", DECAY_S),
+            ParamDesc {
+                max: 1.0,
+                steps: Steps::Labels(&["francesca-sustain-1", "francesca-sustain-2"]),
+                unit: None,
+                ..position("sustain-mode", "francesca-sustain-mode", 0.0)
+            },
+            button("sustain-assigner", "francesca-sustain-assigner", 0.0),
+            position("mix", "francesca-mix", 0.0),
         ]
     };
 }
@@ -154,7 +178,26 @@ const BRILLIANCE: usize = DETUNE + 1 + 2 * FILTER_PARAMS;
 const RESONANCE: usize = BRILLIANCE + 1;
 const BRILLIANCE_LOW: usize = BRILLIANCE + 2;
 const BRILLIANCE_HIGH: usize = BRILLIANCE + 3;
-const PARAMS: usize = BRILLIANCE + 4;
+// A channel's amplifier parameters, from its first (`AMPLIFIERS`).
+const VCF_LEVEL: usize = 0;
+const VCA_ATTACK: usize = 1;
+const VCA_DECAY: usize = 2;
+const VCA_SUSTAIN: usize = 3;
+const VCA_RELEASE: usize = 4;
+const LEVEL: usize = 5;
+const AMPLIFIER_PARAMS: usize = 6;
+/// Channel I's and channel II's first amplifier parameter.
+const AMPLIFIERS: [usize; 2] = [BRILLIANCE + 4, BRILLIANCE + 4 + AMPLIFIER_PARAMS];
+/// KEYBOARD CONTROL LEVEL's LOW, then HIGH.
+const LEVEL_LOW: usize = BRILLIANCE + 4 + 2 * AMPLIFIER_PARAMS;
+const LEVEL_HIGH: usize = LEVEL_LOW + 1;
+const SUSTAIN: usize = LEVEL_LOW + 2;
+/// SUSTAIN I or II.
+const SUSTAIN_MODE: usize = LEVEL_LOW + 3;
+/// The SUSTAIN FOOT SWITCH ASSIGNER.
+const SUSTAIN_ASSIGNER: usize = LEVEL_LOW + 4;
+const MIX: usize = LEVEL_LOW + 5;
+const PARAMS: usize = LEVEL_LOW + 6;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -249,7 +292,7 @@ const PULSE_PP: f64 = 3.5;
 const TRI_PP: f64 = 3.2;
 const SINE_PP: f64 = 3.0;
 const K_SINE: f64 = 1.40;
-/// The sine's shaper and the filters at twice the rate.
+/// The sine's shaper, the filters and the amplifiers at twice the rate.
 const OVERSAMPLE_LOG2: u32 = 1;
 const OVERSAMPLE: usize = 1 << OVERSAMPLE_LOG2;
 /// PW's 50 % to 90 %, PWM 10 swinging ±20 % (the owner's: PW at 75 % with PWM 10 sweeps PW's
@@ -301,6 +344,20 @@ const FILTER_STEPS: f64 = 7.302_123_060_083_72;
 const ATTACK_S: f64 = 1e-3;
 const DECAY_S: f64 = 10e-3;
 
+// The IG00159 with IC2: OUT rests at 0 V, the attack toward +10 V, the decay toward S (0 to
+// 10 V), on the IG00152's law and times.
+const AMP_V: f64 = 10.0;
+/// A stated time over `τ`: a full step to within `DONE_V`, `ln(sinh 10 / sinh 0.05)`.
+const AMP_STEPS: f64 = 12.302_168_458_982_937;
+/// A released voice stops once both amplifier envelopes are below it.
+const FREE_V: f64 = 1e-3;
+
+// IC5's LC (R51, R52): LEVEL through 560k, KEYBOARD CONTROL LEVEL (TI, TA) through 270k, in
+// LEVEL's volts, 0 to 10 V ("check").
+const LEVEL_V: f64 = 10.0;
+const R_LEVEL: f64 = 560e3;
+const R_KB: f64 = 270e3;
+
 fn pwm_hz(p: f64) -> f64 {
     SPEED_LOW_HZ * (SPEED_HIGH_HZ / SPEED_LOW_HZ).powf(p)
 }
@@ -329,6 +386,12 @@ fn vf_v(chip: usize, slider: f64, brilliance_v: f64, envelope_v: f64, kc_v: f64)
 /// VQ: RES (1 the most) and RESONANCE (0 the most) through 220k each, their mean.
 fn q(res: f64, resonance: f64) -> f64 {
     ig00156_q(SLIDER_V * ((1.0 - res) + resonance) / 2.0)
+}
+
+/// IC5's gain: LEVEL (0 to 1) and KEYBOARD CONTROL LEVEL's volts, nothing below 0 (the OTA's
+/// bias does not reverse).
+fn level_gain(level: f64, kb_v: f64) -> f64 {
+    (level + R_LEVEL / R_KB * kb_v / LEVEL_V).max(0.0)
 }
 
 fn detune_ratio(p: f64) -> f64 {
@@ -373,26 +436,41 @@ struct ChannelControls {
     sliders: [f64; 2],
     q: [f64; 2],
     envelope: Segments,
+    vcf_level: f64,
+    level: f64,
+    amplifier: Segments,
 }
 
 struct Controls {
     fs: f64,
+    /// The sustain control on the release pins.
+    sustaining: bool,
     channels: [ChannelControls; 2],
     /// Channel II's ratio.
     detune: f64,
     brilliance_v: f64,
     /// KEYBOARD CONTROL BRILLIANCE's LOW and HIGH.
     brilliance_keys: [f64; 2],
+    /// KEYBOARD CONTROL LEVEL's LOW and HIGH.
+    level_keys: [f64; 2],
 }
 
 impl Controls {
-    fn new(params: &[f32; PARAMS], fs: f64) -> Self {
+    fn new(params: &[f32; PARAMS], fs: f64, sustaining: bool) -> Self {
         let resonance = f64::from(params[RESONANCE]);
+        let sustain_s = slider_seconds(f64::from(params[SUSTAIN]), DECAY_S);
+        // the attack's, the decay's and the release's rate from their sliders; with the sustain
+        // control on, a release pin takes the longer of R's and SUSTAIN's times
+        let rates = |steps: f64, [a, d, r]: [f64; 3]| {
+            let r_s = slider_seconds(r, DECAY_S);
+            let r_s = if sustaining { r_s.max(sustain_s) } else { r_s };
+            [slider_seconds(a, ATTACK_S), slider_seconds(d, DECAY_S), r_s].map(|t| steps / (fs * t))
+        };
         let channels = [0, 1].map(|ch| {
             let p = |index: usize| f64::from(params[CHANNEL[ch] + index]);
             let filter = |index: usize| f64::from(params[FILTERS[ch] + index]);
+            let amplifier = |index: usize| f64::from(params[AMPLIFIERS[ch] + index]);
             let on = |index: usize| p(index) >= 0.5;
-            let rate = |t: f64| FILTER_STEPS / (fs * t);
             ChannelControls {
                 feet: FEET_RATIO[(p(FEET).round() as usize).min(FEET_RATIO.len() - 1)],
                 pw: p(PW),
@@ -407,21 +485,33 @@ impl Controls {
                     rest_v: -ENVELOPE_V * filter(IL),
                     peak_v: ENVELOPE_V * filter(AL),
                     sustain_v: 0.0,
-                    rates: [
-                        rate(slider_seconds(filter(VCF_ATTACK), ATTACK_S)),
-                        rate(slider_seconds(filter(VCF_DECAY), DECAY_S)),
-                        rate(slider_seconds(filter(VCF_RELEASE), DECAY_S)),
-                    ],
+                    rates: rates(
+                        FILTER_STEPS,
+                        [VCF_ATTACK, VCF_DECAY, VCF_RELEASE].map(filter),
+                    ),
+                },
+                vcf_level: amplifier(VCF_LEVEL),
+                level: amplifier(LEVEL),
+                amplifier: Segments {
+                    rest_v: 0.0,
+                    peak_v: AMP_V,
+                    sustain_v: AMP_V * amplifier(VCA_SUSTAIN),
+                    rates: rates(
+                        AMP_STEPS,
+                        [VCA_ATTACK, VCA_DECAY, VCA_RELEASE].map(amplifier),
+                    ),
                 },
             }
         });
         let p = |index: usize| f64::from(params[index]);
         Self {
             fs,
+            sustaining,
             channels,
             detune: detune_ratio(p(DETUNE)),
             brilliance_v: BRILLIANCE_V * (1.0 - 2.0 * p(BRILLIANCE)),
             brilliance_keys: [p(BRILLIANCE_LOW), p(BRILLIANCE_HIGH)],
+            level_keys: [p(LEVEL_LOW), p(LEVEL_HIGH)],
         }
     }
 }
@@ -463,8 +553,8 @@ impl Envelope {
     }
 }
 
-/// The waves of a core, in volts: SO, PO, TO, SIO.
-type Waves = [f64; 4];
+/// The waves of a core, in volts: SO, PO, TO.
+type Waves = [f64; 3];
 
 /// A channel's IG00153 core, a falling ramp read as SO's rising phase, and its IG00158's waves
 /// band limited by their edges' residuals.
@@ -484,11 +574,16 @@ impl Core {
         }
     }
 
-    /// The waves one sample on, `cleo_dsp`'s `LATENCY` late (SIO the oversampler's later), PO
-    /// high for the share `width`, vanishing past 100 %.
+    /// The waves one sample on, `cleo_dsp`'s `LATENCY` late, PO high for the share `width`,
+    /// vanishing past 100 %; and SIO at the high rate, the oversampler's up later.
     // shortcut: a moved width changes the naive pulse without a residual, as Casella's; add one
     // if a take clicks
-    fn tick(&mut self, table: &BlepTable, increment: f64, width: f64) -> Waves {
+    fn tick(
+        &mut self,
+        table: &BlepTable,
+        increment: f64,
+        width: f64,
+    ) -> (Waves, [f64; OVERSAMPLE]) {
         let phase = self.phase;
         let [saw, pulse, tri] = &mut self.edges;
         let add = |edges: &mut BlepEdges, t: f64, jump: f64, slope: f64| {
@@ -511,18 +606,18 @@ impl Core {
         let high = if p >= at { PULSE_PP } else { -PULSE_PP };
         let po = f64::from(pulse.push((high / 2.0) as f32));
         let to = f64::from(tri.push(triangle(p) as f32));
-        let mut up = [0.0; 2];
+        let mut up = [0.0; OVERSAMPLE];
         self.sine.up(to as f32, &mut up);
-        let sio = f64::from(self.sine.down(&up.map(|x| sine_of(f64::from(x)) as f32)));
-        [so, po, to, sio]
+        ([so, po, to], up.map(|x| sine_of(f64::from(x))))
     }
 }
 
-/// Every voice's sources a sample: each channel's PWM oscillator (±1) and NI's volts.
+/// Every voice's sources a sample: each channel's PWM oscillator (±1) and NI's volts; and MIX.
 #[derive(Clone, Copy, Default)]
 struct Shared {
     lfo: [f64; 2],
     noise_v: [f64; 2],
+    mix: f64,
 }
 
 /// The SUB board's sources for every voice: the channels' PWM oscillators and noise.
@@ -532,6 +627,7 @@ struct Instrument {
     increments: [f64; 2],
     noise: [Noise; 2],
     sigmas_v: [f64; 2],
+    mix: f64,
 }
 
 impl Instrument {
@@ -542,6 +638,7 @@ impl Instrument {
             increments: [0.0; 2],
             noise: NOISE_SEEDS.map(Noise::new),
             sigmas_v: [0.0; 2],
+            mix: 0.0,
         };
         instrument.set_params(params);
         instrument
@@ -552,10 +649,14 @@ impl Instrument {
             self.increments[channel] = pwm_hz(f64::from(params[first + PWM_SPEED])) / self.fs;
             self.sigmas_v[channel] = NOISE_SIGMA_V * f64::from(params[first + NOISE]);
         }
+        self.mix = f64::from(params[MIX]);
     }
 
     fn tick(&mut self) -> Shared {
-        let mut shared = Shared::default();
+        let mut shared = Shared {
+            mix: self.mix,
+            ..Shared::default()
+        };
         for channel in 0..2 {
             let phase = self.phases[channel];
             shared.lfo[channel] = 2.0 * (2.0 * phase - 1.0).abs() - 1.0;
@@ -569,8 +670,8 @@ impl Instrument {
     }
 }
 
-/// A voice's two channels: their sources sounding while its key is held, their filter envelopes
-/// always.
+/// A voice's two channels: their sources sounding while its key is held or an amplifier envelope
+/// is at `FREE_V` or above, their envelopes always.
 struct Voice {
     /// The SH's: the last key's voltage, held after the key is up.
     kv: f64,
@@ -581,6 +682,7 @@ struct Voice {
     spread: [f64; 2],
     cores: [Core; 2],
     envelopes: [Envelope; 2],
+    amplifiers: [Envelope; 2],
 }
 
 impl Voice {
@@ -592,6 +694,7 @@ impl Voice {
             spread: SPREAD_CENTS[index].map(|cents| (cents / 1200.0).exp2()),
             cores: [Core::new(fs), Core::new(fs)],
             envelopes: [Envelope::default(); 2],
+            amplifiers: [Envelope::default(); 2],
         }
     }
 
@@ -604,7 +707,12 @@ impl Voice {
     }
 
     /// Each channel's waves one sample on.
-    fn waves(&mut self, table: &BlepTable, c: &Controls, s: &Shared) -> [Waves; 2] {
+    fn waves(
+        &mut self,
+        table: &BlepTable,
+        c: &Controls,
+        s: &Shared,
+    ) -> [(Waves, [f64; OVERSAMPLE]); 2] {
         let hz = self.hz(c);
         std::array::from_fn(|ch| {
             let cc = &c.channels[ch];
@@ -613,16 +721,34 @@ impl Voice {
         })
     }
 
-    /// Each channel's mixer node, and both channels' sines through the sine's VCA, summed.
-    fn sources(&mut self, table: &BlepTable, c: &Controls, s: &Shared) -> ([f64; 2], f64) {
+    /// Each channel's mixer node, and its sine through the sine's VCA at the high rate.
+    fn sources(
+        &mut self,
+        table: &BlepTable,
+        c: &Controls,
+        s: &Shared,
+    ) -> ([f64; 2], [[f64; OVERSAMPLE]; 2]) {
         let waves = self.waves(table, c, s);
-        let (mut nodes, mut sines) = ([0.0; 2], 0.0);
-        for (ch, (cc, [so, po, _, sio])) in c.channels.iter().zip(waves).enumerate() {
+        let (mut nodes, mut sines) = ([0.0; 2], [[0.0; OVERSAMPLE]; 2]);
+        for (ch, (cc, ([so, po, _], sio))) in c.channels.iter().zip(waves).enumerate() {
             let on = |on: bool, v: f64| if on { v } else { 0.0 };
             nodes[ch] = (on(cc.saw, so) + on(cc.square, po) + s.noise_v[ch]) * cc.node_gain;
-            sines += cc.sine * sio;
+            sines[ch] = sio.map(|x| cc.sine * x);
         }
         (nodes, sines)
+    }
+
+    /// Each channel's amplifier gain, IC6 under its envelope one sample on times IC5's; none on a
+    /// free voice.
+    fn amplifiers(&mut self, c: &Controls) -> Option<[f64; 2]> {
+        let envelopes_v =
+            [0, 1].map(|ch| self.amplifiers[ch].tick(self.gate, &c.channels[ch].amplifier));
+        if (!self.gate) && envelopes_v.iter().all(|&v| v < FREE_V) {
+            return None;
+        }
+        let [low, high] = c.level_keys;
+        let kb = kc_v(self.key, low, high);
+        Some([0, 1].map(|ch| envelopes_v[ch] / AMP_V * level_gain(c.channels[ch].level, kb)))
     }
 
     /// Each channel's high pass and low pass cutoff, its filter envelope one sample on.
@@ -680,12 +806,14 @@ enum Cue {
     On { voice: usize, key: u8 },
     Off { voice: usize },
     Param { index: usize, value: f32 },
+    Sustain(bool),
 }
 
 /// A group's channels, voice `v`'s channel `ch` the lane `2 v + ch`.
 const LANES: usize = 2 * GROUP_VOICES;
 
-/// Four voices rendering the block's cues into their mono bus.
+/// Four voices rendering the block's cues into their bus: both channels blended by MIX, at the
+/// high rate.
 struct Group {
     table: BlepTable,
     params: [f32; PARAMS],
@@ -695,8 +823,8 @@ struct Group {
     cues: Vec<(usize, Cue)>,
     /// The SUB board's sources for the block, a frame each.
     shared: Vec<Shared>,
-    bus: Vec<f32>,
-    /// Each lane's mixer node up to the filters' rate and down again.
+    bus: Vec<[f32; OVERSAMPLE]>,
+    /// Each lane's mixer node up to the filters' rate.
     oversamplers: [Oversampler; LANES],
     /// IC10 and IC11 of every lane.
     high_passes: Ig00156<LANES>,
@@ -707,12 +835,12 @@ impl Group {
     fn new(params: [f32; PARAMS], first_voice: usize, fs: f64, max_block: usize) -> Self {
         Self {
             table: BlepTable::new(),
-            controls: Controls::new(&params, fs),
+            controls: Controls::new(&params, fs, false),
             voices: std::array::from_fn(|i| Voice::new(first_voice + i, fs)),
             params,
             cues: Vec::with_capacity(max_block),
             shared: vec![Shared::default(); max_block],
-            bus: vec![0.0; max_block],
+            bus: vec![[0.0; OVERSAMPLE]; max_block],
             oversamplers: std::array::from_fn(|_| Oversampler::new(OVERSAMPLE_LOG2, fs)),
             high_passes: Ig00156::new(OVERSAMPLE as f64 * fs),
             low_passes: Ig00156::new(OVERSAMPLE as f64 * fs),
@@ -739,59 +867,61 @@ impl Group {
             Cue::Off { voice } => self.voices[voice].gate = false,
             Cue::Param { index, value } => {
                 self.params[index] = value;
-                self.controls = Controls::new(&self.params, self.controls.fs);
+                let c = &self.controls;
+                self.controls = Controls::new(&self.params, c.fs, c.sustaining);
+            }
+            Cue::Sustain(on) => {
+                self.controls = Controls::new(&self.params, self.controls.fs, on);
             }
         }
     }
 
-    /// Each frame: the voices' nodes (0 V on a voice whose key is up) through every lane's high
-    /// pass and low pass at once; the voices whose key is held summed with their sines, the key's
-    /// gate the amplifier until it comes.
+    /// Each frame: the voices' nodes (0 V on a free voice) through every lane's high pass and low
+    /// pass at once, with the sines into the amplifiers, each channel's sum weighed by MIX.
     fn run(&mut self, frames: Range<usize>) {
         let c = &self.controls;
         let q: [[f64; LANES]; 2] =
             std::array::from_fn(|chip| std::array::from_fn(|lane| c.channels[lane % 2].q[chip]));
         for frame in frames {
             let s = &self.shared[frame];
+            let mix = [1.0 - s.mix, s.mix];
             let mut up = [[0.0; LANES]; OVERSAMPLE];
+            let mut sines = [[0.0; LANES]; OVERSAMPLE];
             let mut hz = [[0.0; LANES]; 2];
-            let mut sum = 0.0;
+            let mut gains = [0.0; LANES];
             for (v, voice) in self.voices.iter_mut().enumerate() {
                 let cutoffs = voice.cutoffs(c);
-                let nodes = if voice.gate {
-                    let (nodes, sines) = voice.sources(&self.table, c, s);
-                    sum += sines;
-                    nodes
-                } else {
-                    [0.0; 2]
+                let amplifiers = voice.amplifiers(c);
+                let (nodes, sio) = match amplifiers {
+                    Some(_) => voice.sources(&self.table, c, s),
+                    None => ([0.0; 2], [[0.0; OVERSAMPLE]; 2]),
                 };
                 for ch in 0..2 {
                     let lane = 2 * v + ch;
                     let mut high = [0.0; OVERSAMPLE];
                     self.oversamplers[lane].up(nodes[ch] as f32, &mut high);
-                    for (up, x) in up.iter_mut().zip(high) {
-                        up[lane] = f64::from(x);
+                    for k in 0..OVERSAMPLE {
+                        up[k][lane] = f64::from(high[k]);
+                        sines[k][lane] = sio[ch][k];
                     }
                     for chip in 0..2 {
                         hz[chip][lane] = cutoffs[ch][chip];
                     }
+                    // a free voice's gain 0 makes its output exactly 0.0
+                    gains[lane] = mix[ch] * amplifiers.map_or(0.0, |gains| gains[ch]);
                 }
             }
-            let mut filtered = [[0.0; OVERSAMPLE]; LANES];
             for (k, x) in up.into_iter().enumerate() {
                 let hp = self.high_passes.tick(x, hz[0], q[0]).hp;
                 let lp = self.low_passes.tick(hp, hz[1], q[1]).lp;
-                for (filtered, lp) in filtered.iter_mut().zip(lp) {
-                    filtered[k] = lp as f32;
-                }
+                let sum: f64 = (0..LANES)
+                    .map(|lane| {
+                        let vcf_level = c.channels[lane % 2].vcf_level;
+                        gains[lane] * (vcf_level * lp[lane] + sines[k][lane])
+                    })
+                    .sum();
+                self.bus[frame][k] = (sum / FULL_SCALE_V) as f32;
             }
-            for (lane, filtered) in filtered.iter().enumerate() {
-                let y = self.oversamplers[lane].down(filtered);
-                if self.voices[lane / 2].gate {
-                    sum += f64::from(y);
-                }
-            }
-            self.bus[frame] = (sum / FULL_SCALE_V) as f32;
         }
     }
 }
@@ -816,6 +946,12 @@ fn group_mut(group: &mut Box<dyn VoiceGroup>) -> &mut Group {
         .expect("Francesca's own groups")
 }
 
+fn group(group: &dyn VoiceGroup) -> &Group {
+    (group as &dyn Any)
+        .downcast_ref()
+        .expect("Francesca's own groups")
+}
+
 struct Francesca {
     params: [f32; PARAMS],
     patterns: Vec<NotePattern>,
@@ -826,6 +962,12 @@ struct Francesca {
     shared: Vec<Shared>,
     /// Two `Group`s, voices 1–4 and 5–8.
     groups: Vec<Box<dyn VoiceGroup>>,
+    /// CC 64.
+    pedal: bool,
+    /// The sustain control as the groups have it.
+    sustaining: bool,
+    /// The groups' sum down to the rate.
+    decimator: Oversampler,
 }
 
 impl Francesca {
@@ -844,7 +986,19 @@ impl Francesca {
             instrument: Instrument::new(&state.params, fs),
             shared: vec![Shared::default(); max_block],
             groups,
+            pedal: false,
+            sustaining: false,
+            decimator: Oversampler::new(OVERSAMPLE_LOG2, fs),
         }
+    }
+
+    /// Whether the sustain control holds its bus on the release pins: with its assigner off
+    /// always, on while CC 64 is down; in SUSTAIN II only while no key is held.
+    fn sustain_on(&self) -> bool {
+        let assigner = self.params[SUSTAIN_ASSIGNER] >= 0.5;
+        let mode_ii = self.params[SUSTAIN_MODE] >= 0.5;
+        let key_held = self.assigner.keys.iter().any(Option::is_some);
+        ((!assigner) || self.pedal) && (!(mode_ii && key_held))
     }
 
     fn fill_shared(&mut self, frames: Range<usize>) {
@@ -853,8 +1007,8 @@ impl Francesca {
         }
     }
 
-    /// An event on the voices at `frame`. Velocity is the pattern's and MIDI's, for the touch
-    /// response; cutoff and balance are not heard.
+    /// An event on the voices at `frame`, then the sustain control's change. Velocity is the
+    /// pattern's and MIDI's, for the touch response; cutoff and balance are not heard.
     fn event(&mut self, frame: usize, kind: EventKind) {
         let held = self.assigner.keys;
         let Self {
@@ -886,6 +1040,11 @@ impl Francesca {
                 balance: 64,
             }),
             EventKind::Midi(Midi::NoteOff { key, .. }) => play(Play::Off { key }),
+            EventKind::Midi(Midi::Control {
+                controller: 64,
+                value,
+                ..
+            }) => self.pedal = value >= 64,
             EventKind::Param { index, value } => {
                 let index = usize::from(index);
                 self.params[index] = value;
@@ -911,6 +1070,13 @@ impl Francesca {
                 }
             }
             EventKind::Midi(_) | EventKind::Step { .. } => {}
+        }
+        let on = self.sustain_on();
+        if on != self.sustaining {
+            self.sustaining = on;
+            for group in &mut self.groups {
+                group_mut(group).cue(frame, Cue::Sustain(on));
+            }
         }
     }
 }
@@ -958,20 +1124,18 @@ impl Module for Francesca {
         }
     }
 
-    /// The groups' buses summed onto both outputs.
+    /// The groups' buses summed and decimated onto both outputs.
     fn end(&mut self, block: &mut Block<'_>) {
-        let frames = block.frames();
-        for output in &mut block.outputs {
-            output.fill(0.0);
-        }
-        for group in &self.groups {
-            let group = (group.as_ref() as &dyn Any)
-                .downcast_ref::<Group>()
-                .expect("Francesca's own groups");
-            for output in &mut block.outputs {
-                for (y, x) in output.iter_mut().zip(&group.bus[..frames]) {
-                    *y += x;
+        for frame in 0..block.frames() {
+            let mut high = [0.0; OVERSAMPLE];
+            for g in &self.groups {
+                for (high, x) in high.iter_mut().zip(group(g.as_ref()).bus[frame]) {
+                    *high += x;
                 }
+            }
+            let y = self.decimator.down(&high);
+            for output in &mut block.outputs {
+                output[frame] = y;
             }
         }
     }
@@ -1076,20 +1240,18 @@ mod tests {
         assert!(SPREAD_CENTS.as_flattened().iter().all(|c| c.abs() < 1.0));
     }
 
-    /// One render a rate of key 69 on voice 1: channel I's saw, then channel II's at DETUNE 0,
-    /// then at 1, each half a second.
+    /// One render a rate of key 69 on voice 1, both channels' saws: MIX 0, then 1 at DETUNE 0,
+    /// then at 1, each half a second. Either channel joining the other would beat.
     #[test]
-    fn the_key_sounds_at_its_voltage_with_its_spread_and_detune_ch_ii_at_its_ends() {
+    fn each_channel_sounds_alone_at_mix_s_ends_with_its_spread_and_detune_ch_ii() {
         assert!((cents(detune_ratio(0.0), 1.0) + 106.1).abs() < 0.1);
         assert!((cents(detune_ratio(1.0), 1.0) - 100.0).abs() < 0.1);
-        let saw_2 = CHANNEL[1] + SAW;
         for fs in RATES {
-            let mut module = Francesca::new(&state(&[(saw_2, 0.0)]), fs, BLOCK);
+            let mut module = Francesca::new(&state(&[]), fs, BLOCK);
             let half = (0.5 * fs) as usize;
             let events = [
                 (0, note(69, 100)),
-                (half, param(CHANNEL[0] + SAW, 0.0)),
-                (half, param(saw_2, 1.0)),
+                (half, param(MIX, 1.0)),
                 (half, param(DETUNE, 0.0)),
                 (2 * half, param(DETUNE, 1.0)),
             ];
@@ -1111,13 +1273,20 @@ mod tests {
         }
     }
 
-    /// A core's waves for `len` samples at `hz`, PO high for the share `width`.
+    /// A core's waves for `len` samples at `hz`, PO high for the share `width`: SO, PO, TO and
+    /// SIO decimated.
     fn core_waves(hz: f64, width: f64, fs: f64, len: usize) -> [Vec<f32>; 4] {
         let (table, mut core) = (BlepTable::new(), Core::new(fs));
+        let mut decimator = Oversampler::new(OVERSAMPLE_LOG2, fs);
         let mut waves: [Vec<f32>; 4] = Default::default();
         for _ in 0..len {
-            for (wave, v) in waves.iter_mut().zip(core.tick(&table, hz / fs, width)) {
-                wave.push(v as f32);
+            let (three, sio) = core.tick(&table, hz / fs, width);
+            let sio = decimator.down(&sio.map(|x| x as f32));
+            for (wave, v) in waves
+                .iter_mut()
+                .zip(three.map(|x| x as f32).into_iter().chain([sio]))
+            {
+                wave.push(v);
             }
         }
         waves
@@ -1244,6 +1413,21 @@ mod tests {
         assert!((envelope[0] - 1.95).abs() < 1e-12 && (envelope[1] - 4.149).abs() < 1e-3);
     }
 
+    /// The samples `envelope` takes from where it stands to pass `threshold` under `gate`,
+    /// between samples linearly.
+    fn crossing(envelope: &mut Envelope, gate: bool, segments: &Segments, threshold: f64) -> f64 {
+        let rising = envelope.v < threshold;
+        let mut last = envelope.v;
+        for n in 1.. {
+            let v = envelope.tick(gate, segments);
+            if (v > threshold) == rising {
+                return f64::from(n) - 1.0 + (threshold - last) / (v - last);
+            }
+            last = v;
+        }
+        unreachable!()
+    }
+
     #[test]
     fn the_filter_envelopes_attack_takes_its_time_and_il_and_al_at_0_give_none() {
         let steps = (ENVELOPE_V.sinh() / DONE_V.sinh()).ln();
@@ -1252,24 +1436,19 @@ mod tests {
         for fs in RATES {
             for p in [0.0, 0.5, 1.0] {
                 let params = state(&[(al, 1.0), (FILTERS[0] + VCF_ATTACK, p)]).params;
-                let segments = Controls::new(&params, fs).channels[0].envelope;
-                let mut envelope = Envelope::default();
-                let threshold = ENVELOPE_V - DONE_V;
-                let (mut last, mut n) = (0.0, 0);
-                let crossed = loop {
-                    let v = envelope.tick(true, &segments);
-                    n += 1;
-                    if v > threshold {
-                        break f64::from(n) - 1.0 + (threshold - last) / (v - last);
-                    }
-                    last = v;
-                };
+                let segments = Controls::new(&params, fs, false).channels[0].envelope;
+                let crossed = crossing(
+                    &mut Envelope::default(),
+                    true,
+                    &segments,
+                    ENVELOPE_V - DONE_V,
+                );
                 let expected = slider_seconds(f64::from(p), ATTACK_S);
                 let off = crossed / fs / expected - 1.0;
                 assert!(off.abs() < 0.02, "{fs} Hz, A {p}: {off}");
             }
             let params = state(&[(FILTERS[0] + VCF_RELEASE, 0.9)]).params;
-            let segments = Controls::new(&params, fs).channels[0].envelope;
+            let segments = Controls::new(&params, fs, false).channels[0].envelope;
             let mut envelope = Envelope::default();
             let gates = (0..(0.1 * fs) as usize).map(|n| (n / 1000) % 2 == 1);
             assert!(
@@ -1278,6 +1457,118 @@ mod tests {
                     .all(|v| v == 0.0)
             );
         }
+    }
+
+    #[test]
+    fn the_amplifier_envelope_takes_its_times_and_holds_s() {
+        let steps = (AMP_V.sinh() / DONE_V.sinh()).ln();
+        assert!((AMP_STEPS - steps).abs() < 1e-12);
+        let amplifier = |params: &[(usize, f32)], fs: f64, sustaining: bool| {
+            let params = state(params).params;
+            Controls::new(&params, fs, sustaining).channels[0].amplifier
+        };
+        let [attack, decay, sustain, release] =
+            [VCA_ATTACK, VCA_DECAY, VCA_SUSTAIN, VCA_RELEASE].map(|i| AMPLIFIERS[0] + i);
+        let top = AMP_V - DONE_V;
+        for fs in RATES {
+            for p in [0.0, 0.5, 1.0] {
+                let segments = amplifier(&[(attack, p)], fs, false);
+                let crossed = crossing(&mut Envelope::default(), true, &segments, top);
+                let expected = slider_seconds(f64::from(p), ATTACK_S) * fs;
+                assert!(
+                    (crossed - expected).abs() < 0.02 * expected + 1.0,
+                    "{fs} Hz, A {p}: {crossed} samples"
+                );
+            }
+            let segments = amplifier(&[(decay, 0.5), (sustain, 0.0)], fs, false);
+            let mut envelope = Envelope::default();
+            crossing(&mut envelope, true, &segments, top);
+            let crossed = crossing(&mut envelope, true, &segments, DONE_V) / fs;
+            let off = crossed / slider_seconds(0.5, DECAY_S) - 1.0;
+            assert!(off.abs() < 0.02, "{fs} Hz, D 0.5: {off}");
+            let segments = amplifier(&[(sustain, 0.6)], fs, false);
+            let mut envelope = Envelope::default();
+            for _ in 0..(0.1 * fs) as usize {
+                envelope.tick(true, &segments);
+            }
+            assert!(
+                (envelope.v - 6.0).abs() < 1e-3,
+                "{fs} Hz: S 0.6 holds {}",
+                envelope.v
+            );
+            // SUSTAIN 0.8 over R 0, from S 10
+            let sustained = &[(SUSTAIN, 0.8), (release, 0.0)];
+            let mut envelope = Envelope::default();
+            crossing(&mut envelope, true, &amplifier(sustained, fs, true), top);
+            let crossed = crossing(
+                &mut envelope,
+                false,
+                &amplifier(sustained, fs, true),
+                DONE_V,
+            );
+            let off = crossed / fs / slider_seconds(0.8, DECAY_S) - 1.0;
+            assert!(off.abs() < 0.02, "{fs} Hz, SUSTAIN 0.8: {off}");
+        }
+    }
+
+    #[test]
+    fn sustain_is_on_by_its_mode_its_assigner_and_cc_64() {
+        let mut module = Francesca::new(&state(&[]), 48000.0, BLOCK);
+        // (assigner, pedal, SUSTAIN II, a key held)
+        for (case, on) in [
+            ((false, false, false, false), true),
+            ((false, false, false, true), true),
+            ((false, false, true, false), true),
+            ((false, false, true, true), false),
+            ((true, false, false, false), false),
+            ((true, true, false, false), true),
+            ((true, true, true, true), false),
+        ] {
+            let (assigner, pedal, mode_ii, key_held) = case;
+            module.params[SUSTAIN_ASSIGNER] = f32::from(u8::from(assigner));
+            module.params[SUSTAIN_MODE] = f32::from(u8::from(mode_ii));
+            module.pedal = pedal;
+            module.assigner.keys[3] = key_held.then_some(60);
+            assert_eq!(module.sustain_on(), on, "{case:?}");
+        }
+    }
+
+    /// SUSTAIN II with SUSTAIN 0.8 over R 0: the released key sustains until a new key ends it.
+    #[test]
+    fn a_new_key_ends_sustain_ii_within_15_ms() {
+        let params = [
+            (SUSTAIN, 0.8),
+            (SUSTAIN_MODE, 1.0),
+            (AMPLIFIERS[0] + VCA_RELEASE, 0.0),
+        ];
+        for fs in RATES {
+            let mut module = Francesca::new(&state(&params), fs, BLOCK);
+            let ms = |t: f64| (t * fs / 1000.0) as usize;
+            let first =
+                |module: &mut Francesca| group_mut(&mut module.groups[0]).voices[0].amplifiers[0].v;
+            let events = [(0, note(60, 100)), (ms(50.0), note_off(60))];
+            process(&mut module, ms(100.0), BLOCK, &events);
+            assert!(first(&mut module) > 9.0, "{fs} Hz: 50 ms after the key");
+            process(&mut module, ms(15.0), BLOCK, &[(0, note(62, 100))]);
+            assert!(
+                first(&mut module) < DONE_V,
+                "{fs} Hz: 15 ms after a new key"
+            );
+        }
+    }
+
+    #[test]
+    fn level_and_keyboard_control_level_set_ic5s_gain() {
+        let gain = |level: f64, low: f64, key: u8| level_gain(level, kc_v(key, low, 0.5));
+        assert_eq!(gain(1.0, 0.5, 36), 1.0);
+        assert_eq!(gain(0.5, 0.5, 36), 0.5);
+        assert!(
+            (gain(1.0, 0.0, 36) - 2.04).abs() < 0.005,
+            "{}",
+            gain(1.0, 0.0, 36)
+        );
+        assert_eq!(gain(1.0, 1.0, 36), 0.0, "LOW up silences its end key");
+        assert_eq!(gain(1.0, 0.0, 66), 1.0, "the middle key");
     }
 
     #[test]
@@ -1304,6 +1595,7 @@ mod tests {
         }
     }
 
+    /// R 0.23 (49 ms) to 1 mV takes about 66 ms at 48 kHz.
     #[test]
     fn a_ninth_key_is_not_heard_and_released_voices_end_at_exactly_zero() {
         let fs = 48000.0;
@@ -1319,8 +1611,18 @@ mod tests {
         };
         assert!(render(&chord).iter().any(|&x| x != 0.0));
         assert_eq!(render(&chord), render(&ninth));
+        let mut module = Francesca::new(&state(&[]), fs, BLOCK);
         let released = [chord, (60..68).map(|key| (4000, note_off(key))).collect()].concat();
-        assert!(render(&released)[4000..].iter().all(|&x| x == 0.0));
+        let out = process(&mut module, 8000, BLOCK, &released);
+        assert!(out[5000..5100].iter().any(|&x| x != 0.0), "the release");
+        // the voices' sum before the decimator, whose ring outlasts them
+        assert!(
+            (module.groups.iter()).all(|g| group(g.as_ref()).bus[..BLOCK]
+                .as_flattened()
+                .iter()
+                .all(|&x| x == 0.0)),
+            "the last block"
+        );
     }
 
     #[test]
