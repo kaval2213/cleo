@@ -10,7 +10,9 @@
 //! differential pair; the 4072 low pass behind its five audio sliders, RESONANCE through R161 and
 //! C62, its cutoff an octave a volt; the 4015's sample and hold on the noise through LEVEL, clocked
 //! by the internal clock's ramp; S8 gating the envelopes from the keyboard or the clock; the mixer
-//! of the VCF and the VCA. The parts are the ARP 2600 service manual's (models
+//! of the VCF and the VCA; the patch panel, each input its normal, none or a source, a VCO's wave
+//! into a VCO's KBD CV or FM input joining the cores' loop, any other loop a sample late, the S/H's
+//! EXT CLOCK and the EG gate through C119's differentiator. The parts are the ARP 2600 service manual's (models
 //! 2600–2606, September 1977: boards 1, 2, 2-1, 3, 4, 5 and 5-1, section 5.1's 4072 wiring, the
 //! 3604P keyboard's corrected schematic SMC-003) and ARP's module drawings (the 4027-1,
 //! AP 4027-01E; the 4014; the 4019; the 4020; the 4022; the 4072 as Joachim Verghese redrew it;
@@ -108,6 +110,44 @@ const fn envelope_time(
         shown: Some(seconds),
         ..position(id, name, default)
     }
+}
+
+/// A patch-panel input's choices: its normal, none, then the sources in `SOURCES`' order.
+macro_rules! patch_labels {
+    ($normal:literal) => {
+        &[
+            $normal,
+            "patch-none",
+            "casella-source-saw-1",
+            "casella-source-square-1",
+            "casella-source-saw-2",
+            "casella-source-triangle-2",
+            "casella-source-sine-2",
+            "casella-source-pulse-2",
+            "casella-source-saw-3",
+            "casella-source-pulse-3",
+            "casella-source-noise",
+            "casella-source-ring",
+            "casella-source-vcf",
+            "casella-source-vca",
+            "casella-source-adsr",
+            "casella-source-ar",
+            "casella-source-sh",
+            "casella-source-clock",
+            "casella-source-kbd-cv",
+            "casella-source-kbd-gate",
+            "casella-source-kbd-trig",
+            "casella-source-mixer-vcf",
+            "casella-source-mixer-vca",
+        ]
+    };
+}
+
+/// A patch-panel input's selector.
+macro_rules! patch {
+    ($id:literal, $name:literal, $normal:literal) => {
+        switch($id, $name, patch_labels!($normal), 0.0)
+    };
 }
 
 pub(crate) static CASELLA: ModuleType = ModuleType {
@@ -209,6 +249,146 @@ pub(crate) static CASELLA: ModuleType = ModuleType {
         ),
         position("mixer-vcf", "casella-mixer-vcf", 0.0),
         position("mixer-vca", "casella-mixer-vca", 1.0),
+        patch!(
+            "patch-vco-1-kbd",
+            "casella-patch-kbd",
+            "casella-normal-kbd-cv"
+        ),
+        patch!(
+            "patch-vco-1-fm-1",
+            "casella-patch-fm-1",
+            "casella-normal-sh"
+        ),
+        patch!(
+            "patch-vco-1-fm-2",
+            "casella-patch-fm-2",
+            "casella-normal-adsr"
+        ),
+        patch!(
+            "patch-vco-1-fm-3",
+            "casella-patch-fm-3",
+            "casella-normal-sine-2"
+        ),
+        patch!(
+            "patch-vco-2-kbd",
+            "casella-patch-kbd",
+            "casella-normal-kbd-cv"
+        ),
+        patch!(
+            "patch-vco-2-fm-1",
+            "casella-patch-fm-1",
+            "casella-normal-sh"
+        ),
+        patch!(
+            "patch-vco-2-fm-2",
+            "casella-patch-fm-2",
+            "casella-normal-adsr"
+        ),
+        patch!(
+            "patch-vco-2-fm-3",
+            "casella-patch-fm-3",
+            "casella-normal-square-1"
+        ),
+        patch!(
+            "patch-vco-2-pwm",
+            "casella-patch-pwm",
+            "casella-normal-noise"
+        ),
+        patch!(
+            "patch-vco-3-kbd",
+            "casella-patch-kbd",
+            "casella-normal-kbd-cv"
+        ),
+        patch!(
+            "patch-vco-3-fm-1",
+            "casella-patch-fm-1",
+            "casella-normal-noise"
+        ),
+        patch!(
+            "patch-vco-3-fm-2",
+            "casella-patch-fm-2",
+            "casella-normal-adsr"
+        ),
+        patch!(
+            "patch-vco-3-fm-3",
+            "casella-patch-fm-3",
+            "casella-normal-sine-2"
+        ),
+        patch!(
+            "patch-ring-x",
+            "casella-patch-ring-x",
+            "casella-normal-sine-2"
+        ),
+        patch!(
+            "patch-ring-y",
+            "casella-patch-ring-y",
+            "casella-normal-saw-1"
+        ),
+        patch!(
+            "patch-vcf-ring",
+            "casella-patch-ring",
+            "casella-normal-ring"
+        ),
+        patch!(
+            "patch-vcf-square-1",
+            "casella-patch-square-1",
+            "casella-normal-square-1"
+        ),
+        patch!(
+            "patch-vcf-pulse-2",
+            "casella-patch-pulse-2",
+            "casella-normal-pulse-2"
+        ),
+        patch!(
+            "patch-vcf-saw-3",
+            "casella-patch-saw-3",
+            "casella-normal-saw-3"
+        ),
+        patch!(
+            "patch-vcf-noise",
+            "casella-patch-noise",
+            "casella-normal-noise"
+        ),
+        patch!(
+            "patch-vcf-kbd",
+            "casella-patch-kbd",
+            "casella-normal-kbd-cv"
+        ),
+        patch!(
+            "patch-vcf-adsr",
+            "casella-patch-adsr",
+            "casella-normal-adsr"
+        ),
+        patch!(
+            "patch-vcf-sine-2",
+            "casella-patch-sine-2",
+            "casella-normal-sine-2"
+        ),
+        patch!("patch-vca-vcf", "casella-patch-vcf", "casella-normal-vcf"),
+        patch!(
+            "patch-vca-ring",
+            "casella-patch-ring",
+            "casella-normal-ring"
+        ),
+        patch!("patch-vca-ar", "casella-patch-ar", "casella-normal-ar"),
+        patch!(
+            "patch-vca-adsr",
+            "casella-patch-adsr",
+            "casella-normal-adsr"
+        ),
+        patch!("patch-sh-in", "casella-patch-sh-in", "casella-normal-noise"),
+        patch!(
+            "patch-sh-clock",
+            "casella-patch-sh-clock",
+            "casella-normal-clock"
+        ),
+        patch!(
+            "patch-eg-gate",
+            "casella-patch-eg-gate",
+            "casella-normal-clock"
+        ),
+        patch!("patch-mixer-vcf", "casella-patch-vcf", "casella-normal-vcf"),
+        patch!("patch-mixer-vca", "casella-patch-vca", "casella-normal-vca"),
     ],
     indicators: &[],
     uses_patterns: true,
@@ -257,7 +437,249 @@ const CLOCK_RATE: usize = 50;
 const GATE_SELECTOR: usize = 51;
 const MIXER_VCF: usize = 52;
 const MIXER_VCA: usize = 53;
-const PARAMS: usize = 54;
+/// The patch panel's inputs' selectors, in `INPUT`'s order.
+const PATCH: usize = 54;
+const PARAMS: usize = PATCH + INPUTS;
+
+// The patch panel's inputs.
+const VCO_KBD_IN: [usize; 3] = [0, 4, 9];
+const VCO_FM_IN: [[usize; 3]; 3] = [[1, 2, 3], [5, 6, 7], [10, 11, 12]];
+const PWM_IN: usize = 8;
+const RING_IN: [usize; 2] = [13, 14];
+/// The VCF's five audio inputs, then its KBD CV and its two control inputs.
+const VCF_AUDIO_IN: usize = 15;
+const VCF_KBD_IN: usize = 20;
+const VCF_CONTROL_IN: [usize; 2] = [21, 22];
+/// The VCA's audio inputs `+` and `−`, its linear and its exponential input.
+const VCA_IN: [usize; 4] = [23, 24, 25, 26];
+const SH_IN: usize = 27;
+const SH_CLOCK_IN: usize = 28;
+const EG_GATE_IN: usize = 29;
+const MIXER_IN: [usize; 2] = [30, 31];
+const INPUTS: usize = 32;
+
+/// What a patch cord takes; the cores' waves first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Source {
+    Saw1,
+    Square1,
+    Saw2,
+    Triangle2,
+    Sine2,
+    Pulse2,
+    Saw3,
+    Pulse3,
+    Noise,
+    Ring,
+    Vcf,
+    Vca,
+    Adsr,
+    Ar,
+    SampleHold,
+    Clock,
+    KbdCv,
+    KbdGate,
+    KbdTrig,
+    MixerVcf,
+    MixerVca,
+}
+
+const SOURCES: [Source; 21] = [
+    Source::Saw1,
+    Source::Square1,
+    Source::Saw2,
+    Source::Triangle2,
+    Source::Sine2,
+    Source::Pulse2,
+    Source::Saw3,
+    Source::Pulse3,
+    Source::Noise,
+    Source::Ring,
+    Source::Vcf,
+    Source::Vca,
+    Source::Adsr,
+    Source::Ar,
+    Source::SampleHold,
+    Source::Clock,
+    Source::KbdCv,
+    Source::KbdGate,
+    Source::KbdTrig,
+    Source::MixerVcf,
+    Source::MixerVca,
+];
+const WAVES: usize = 8;
+
+/// Each input's normal (the S/H's input through R321 and C86, its clock the internal trigger, the
+/// EG gate the clock's square without C119, VCO KBD CVs broken in LF).
+const NORMALS: [Source; INPUTS] = {
+    use Source::{
+        Adsr, Ar, Clock, KbdCv, Noise, Ring, SampleHold, Saw1, Saw3, Sine2, Square1, Vca, Vcf,
+    };
+    [
+        KbdCv,
+        SampleHold,
+        Adsr,
+        Sine2, //
+        KbdCv,
+        SampleHold,
+        Adsr,
+        Square1,
+        Noise, //
+        KbdCv,
+        Noise,
+        Adsr,
+        Sine2, //
+        Sine2,
+        Saw1, //
+        Ring,
+        Square1,
+        Source::Pulse2,
+        Saw3,
+        Noise,
+        KbdCv,
+        Adsr,
+        Sine2, //
+        Vcf,
+        Ring,
+        Ar,
+        Adsr, //
+        Noise,
+        Clock,
+        Clock, //
+        Vcf,
+        Vca,
+    ]
+};
+
+impl Source {
+    /// The node that computes the source, `None` for one computed before every node.
+    const fn node(self) -> Option<Node> {
+        match self {
+            Self::Saw1 | Self::Square1 => Some(Node::Vco1),
+            Self::Saw2 | Self::Triangle2 | Self::Sine2 | Self::Pulse2 => Some(Node::Vco2),
+            Self::Saw3 | Self::Pulse3 => Some(Node::Vco3),
+            Self::Ring => Some(Node::Ring),
+            Self::Vcf => Some(Node::Vcf),
+            Self::Vca => Some(Node::Vca),
+            Self::Adsr | Self::Ar => Some(Node::Envelopes),
+            Self::SampleHold => Some(Node::SampleHold),
+            Self::MixerVcf => Some(Node::MixerVcf),
+            Self::MixerVca => Some(Node::MixerVca),
+            Self::Noise | Self::Clock | Self::KbdCv | Self::KbdGate | Self::KbdTrig => None,
+        }
+    }
+
+    const fn is_wave(self) -> bool {
+        (self as usize) < WAVES
+    }
+}
+
+/// An input's selector: its normal, or a cord from a source or none.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Choice {
+    Normal,
+    Plug(Option<Source>),
+}
+
+impl Choice {
+    fn of(value: f32) -> Self {
+        match value as usize {
+            0 => Self::Normal,
+            1 => Self::Plug(None),
+            n => Self::Plug(SOURCES.get(n - 2).copied()),
+        }
+    }
+}
+
+/// The sources computed from inputs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Node {
+    Vco1,
+    Vco2,
+    Vco3,
+    Envelopes,
+    SampleHold,
+    Ring,
+    Vcf,
+    Vca,
+    MixerVcf,
+    MixerVca,
+}
+
+const NODES: [Node; 10] = [
+    Node::Vco1,
+    Node::Vco2,
+    Node::Vco3,
+    Node::Envelopes,
+    Node::SampleHold,
+    Node::Ring,
+    Node::Vcf,
+    Node::Vca,
+    Node::MixerVcf,
+    Node::MixerVca,
+];
+
+impl Node {
+    const fn inputs(self) -> &'static [usize] {
+        match self {
+            Self::Vco1 => &[0, 1, 2, 3],
+            Self::Vco2 => &[4, 5, 6, 7, 8],
+            Self::Vco3 => &[9, 10, 11, 12],
+            Self::Envelopes => &[EG_GATE_IN],
+            Self::SampleHold => &[SH_IN, SH_CLOCK_IN],
+            Self::Ring => &RING_IN,
+            Self::Vcf => &[15, 16, 17, 18, 19, 20, 21, 22],
+            Self::Vca => &VCA_IN,
+            Self::MixerVcf => &[MIXER_IN[0]],
+            Self::MixerVca => &[MIXER_IN[1]],
+        }
+    }
+}
+
+/// The source `input` takes, `None` for nothing.
+fn source(patch: &[Choice; INPUTS], input: usize) -> Option<Source> {
+    match patch[input] {
+        Choice::Normal => Some(NORMALS[input]),
+        Choice::Plug(source) => source,
+    }
+}
+
+/// A VCO's KBD CV and FM inputs read a wave from where the cores stood the sample before.
+fn reads_naive(input: usize) -> bool {
+    VCO_KBD_IN.contains(&input) || VCO_FM_IN.as_flattened().contains(&input)
+}
+
+/// The node whose output `input` reads in the sample, if any.
+fn feeding(patch: &[Choice; INPUTS], input: usize, gate_from_clock: bool) -> Option<Node> {
+    let source = source(patch, input)?;
+    let naive = source.is_wave() && reads_naive(input);
+    let unused = (input == EG_GATE_IN) && !gate_from_clock;
+    if naive || unused { None } else { source.node() }
+}
+
+/// The nodes in an order that runs each after the nodes it reads; where a feedback patch closes a
+/// loop, the first node waiting only on cords runs before them, those inputs reading the last
+/// sample.
+fn node_order(patch: &[Choice; INPUTS], gate_from_clock: bool) -> [Node; NODES.len()] {
+    let mut order: Vec<Node> = Vec::with_capacity(NODES.len());
+    while order.len() < NODES.len() {
+        let waits = |node: Node, order: &[Node], normal_only: bool| {
+            (node.inputs().iter())
+                .filter(|&&input| (!normal_only) || (patch[input] == Choice::Normal))
+                .filter(|&&input| {
+                    feeding(patch, input, gate_from_clock)
+                        .is_some_and(|from| !order.contains(&from))
+                })
+                .count()
+        };
+        let left = NODES.into_iter().filter(|node| !order.contains(node));
+        let next = (left.clone().find(|&node| waits(node, &order, false) == 0))
+            .or_else(|| left.min_by_key(|&node| waits(node, &order, true)))
+            .expect("a node is left");
+        order.push(next);
+    }
+    order.try_into().expect("every node once")
+}
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -572,6 +994,31 @@ fn clock_hz(p: f64) -> f64 {
     clock_amperes(p) / (C115 * clock_ramp_v())
 }
 
+// The trigger and gate inputs: C119 into R392 (the S/H's EXT CLOCK; the 4020's C4 and R20 taken
+// alike for the EG gate), a trigger where the step crosses V_TRIGGER upward.
+const TRIGGER_TAU_S: f64 = 47e3 * 0.001e-6;
+const V_TRIGGER: f64 = 2.0 * V_DIODE;
+/// The keyboard's gate and trigger as sources, the trigger's width (not drawn, "check").
+const KBD_GATE_V: f64 = 10.0;
+const KBD_TRIGGER_S: f64 = 1e-3;
+
+/// C119's differentiator and its comparator.
+#[derive(Default)]
+struct Edge {
+    high_pass: (f64, f64),
+    above: bool,
+}
+
+impl Edge {
+    /// Whether the input at `v` triggers at this sample.
+    fn tick(&mut self, v: f64, pole: f64) -> bool {
+        let above = high_pass(&mut self.high_pass, pole, v) > V_TRIGGER;
+        let rises = above && !self.above;
+        self.above = above;
+        rises
+    }
+}
+
 // The mixer (A25): the VCF through R45 and the VCA through R199, each through its 100k audio
 // slider and R202 (R203) into the virtual ground, R258 back.
 const R_MIX_SOURCE: f64 = 1e3;
@@ -638,16 +1085,26 @@ struct Controls {
     /// LEVEL's share at pin 1 and C86's factor a sample.
     sh_share: f64,
     sh_factor: f64,
+    /// LEVEL's share at pin 1 for a cord, which replaces R321 and C86.
+    sh_patched_share: f64,
     clock_increment: f64,
     gate_from_clock: bool,
-    /// The VCF's and the VCA's gains into the output.
+    /// C119's pole into R392.
+    trigger_pole: f64,
+    /// The VCF's and the VCA's gains into the output, 0 with their slider-output jack in use.
     mixer_gains: [f64; 2],
+    /// The VCF's and the VCA's sliders' wipers a volt.
+    mixer_wipers: [f64; 2],
+    patch: [Choice; INPUTS],
+    order: [Node; NODES.len()],
 }
 
 impl Controls {
     fn new(params: &[f32; PARAMS], fs: f64) -> Self {
         let at = |index: usize| f64::from(params[index]);
         let color = at(NOISE_COLOR);
+        let patch: [Choice; INPUTS] = std::array::from_fn(|i| Choice::of(params[PATCH + i]));
+        let gate_from_clock = params[GATE_SELECTOR] >= 0.5;
         Self {
             glide_factor: time::one_pole_factor(portamento_tau_s(params[PORTAMENTO]), fs),
             portamento_on: params[PORTAMENTO_ON] >= 0.5,
@@ -698,10 +1155,55 @@ impl Controls {
             resonance: at(VCF_RESONANCE),
             sh_share: sh_input(at(SH_LEVEL)).0,
             sh_factor: time::one_pole_factor(sh_input(at(SH_LEVEL)).1, fs),
+            sh_patched_share: loaded(at(SH_LEVEL), SH_POT, R_4015),
             clock_increment: clock_hz(at(CLOCK_RATE)) / fs,
-            gate_from_clock: params[GATE_SELECTOR] >= 0.5,
-            mixer_gains: [MIXER_VCF, MIXER_VCA].map(|i| mixer_gain(at(i))),
+            gate_from_clock,
+            trigger_pole: time::decay_multiplier(TRIGGER_TAU_S, fs),
+            mixer_gains: [(MIXER_VCF, Source::MixerVcf), (MIXER_VCA, Source::MixerVca)].map(
+                |(i, jack)| {
+                    let in_use = patch.contains(&Choice::Plug(Some(jack)));
+                    if in_use { 0.0 } else { mixer_gain(at(i)) }
+                },
+            ),
+            mixer_wipers: [MIXER_VCF, MIXER_VCA]
+                .map(|i| taper_a(at(i)) * MIX_POT / (R_MIX_SOURCE + MIX_POT)),
+            order: node_order(&patch, gate_from_clock),
+            patch,
         }
+    }
+
+    /// The volts `input` takes from `values`, 0 V for none.
+    fn read(&self, input: usize, values: &[f64; SOURCES.len()]) -> f64 {
+        source(&self.patch, input).map_or(0.0, |s| values[s as usize])
+    }
+
+    /// A VCO's KBD CV or FM input: a wave from `naive`, the KBD CV's normal broken in LF.
+    fn vco_read(
+        &self,
+        vco: usize,
+        input: usize,
+        values: &[f64; SOURCES.len()],
+        naive: &[f64; WAVES],
+    ) -> f64 {
+        match source(&self.patch, input) {
+            _ if (self.patch[input] == Choice::Normal)
+                && (input == VCO_KBD_IN[vco])
+                && self.lf[vco] =>
+            {
+                0.0
+            }
+            Some(wave) if wave.is_wave() => naive[wave as usize],
+            _ => self.read(input, values),
+        }
+    }
+
+    /// VCO `vco`'s core's frequency for its KBD CV at `kbd_v`, its FM inputs at `fm_v`.
+    fn hz(&self, vco: usize, kbd_v: f64, fm_v: [f64; 3]) -> f64 {
+        let fm: f64 = (self.fm_per_v[vco].iter().zip(fm_v))
+            .map(|(k, v)| k * v)
+            .sum();
+        let ratio = if self.lf[vco] { LF_RATIO } else { 1.0 };
+        F_ZERO * math::exp(LN_2 * (self.octaves[vco] + kbd_v + fm)) * ratio
     }
 
     /// The stages' pole for the KBD CV at `kbd_v`, the ADSR at `adsr_v` and VCO 2's sine at
@@ -962,85 +1464,92 @@ impl NoiseSource {
     }
 }
 
-// The cores' waves, in their order.
-const SAW1: usize = 0;
-const SQUARE1: usize = 1;
-const SAW2: usize = 2;
-const TRIANGLE2: usize = 3;
-const PULSE2: usize = 4;
-const SAW3: usize = 5;
-const PULSE3: usize = 6;
-const WAVES: usize = 7;
-
-/// The three rising cores and their waves, band limited by their edges' residuals.
+/// The three rising cores and their waves, band limited by their edges' residuals; the waves
+/// indexed as `Source`, the sine's slot unused.
 struct Cores {
     phases: [f64; 3],
+    /// VCO 2's and VCO 3's pulses' last shares.
+    pw: [f64; 2],
     edges: [BlepEdges; WAVES],
 }
 
 impl Cores {
     const REST: Self = Self {
         phases: [0.0; 3],
+        pw: [SQUARE_SHARE; 2],
         edges: [const { BlepEdges::new() }; WAVES],
     };
 
-    /// VCO 2's sine and VCO 1's square from where the cores stand, unlimited: the cross
-    /// modulation's modulators.
-    fn naive_modulators(&self) -> (f64, f64) {
-        let [one, two, _] = self.phases;
-        let square = if one < SQUARE_SHARE { PULSE_V } else { 0.0 };
-        (sine_of(triangle(two), K_SINE), square)
+    /// The waves from where the cores stand, unlimited, VCO 2's sine included: the per-sample
+    /// loop's modulators.
+    fn naive(&self) -> [f64; WAVES] {
+        let [one, two, three] = self.phases;
+        let [pw2, pw3] = self.pw;
+        let high = |phase: f64, at: f64| if phase < at { PULSE_V } else { 0.0 };
+        [
+            SAW_V * one,
+            high(one, SQUARE_SHARE),
+            SAW_V * two,
+            triangle(two),
+            sine_of(triangle(two), K_SINE),
+            high(two, pw2),
+            SAW_V * three,
+            high(three, pw3),
+        ]
     }
 
-    /// The waves in volts one sample on, `cleo_dsp`'s `LATENCY` late: `increments` the cores',
-    /// `[pw2, pw3]` the pulses' shares.
+    /// VCO `vco`'s waves in volts one sample on into `values`, `cleo_dsp`'s `LATENCY` late:
+    /// `increment` its core's, `pw` its pulse's share (VCO 1's square has its own).
     // shortcut: a moved threshold (PULSE WIDTH, PWM) changes the naive pulse without a residual;
     // add one if a take clicks.
     fn tick(
         &mut self,
         table: &BlepTable,
-        increments: [f64; 3],
-        [pw2, pw3]: [f64; 2],
-    ) -> [f64; WAVES] {
-        let phases = self.phases;
-        let [pw2, pw3] = [pw2, pw3].map(|share| share.clamp(0.0, 1.0));
+        vco: usize,
+        increment: f64,
+        pw: f64,
+        values: &mut [f64; SOURCES.len()],
+    ) {
+        use Source::{Pulse2, Pulse3, Saw1, Saw2, Saw3, Square1, Triangle2};
+        let phase = self.phases[vco];
         let e = &mut self.edges;
         let add = |edges: &mut BlepEdges, t: f64, jump: f64, slope: f64| {
             edges.add(table, 1.0 - t, jump as f32, slope as f32);
         };
-        let pulse = |edges: &mut BlepEdges, vco: usize, at: f64| {
-            for (t, rises) in comparator_edges(Ramp::Rising, phases[vco], increments[vco], at) {
-                add(edges, t, if rises { PULSE_V } else { -PULSE_V }, 0.0);
-            }
+        let saw = [Saw1, Saw2, Saw3][vco] as usize;
+        passes(phase, increment, 0.0, |t| add(&mut e[saw], t, -SAW_V, 0.0));
+        let (pulse, share) = match vco {
+            0 => (Square1, SQUARE_SHARE),
+            1 => (Pulse2, pw.clamp(0.0, 1.0)),
+            _ => (Pulse3, pw.clamp(0.0, 1.0)),
         };
-        for (vco, wave) in [SAW1, SAW2, SAW3].into_iter().enumerate() {
-            passes(phases[vco], increments[vco], 0.0, |t| {
-                add(&mut e[wave], t, -SAW_V, 0.0);
-            });
+        for (t, rises) in comparator_edges(Ramp::Rising, phase, increment, share) {
+            add(
+                &mut e[pulse as usize],
+                t,
+                if rises { PULSE_V } else { -PULSE_V },
+                0.0,
+            );
         }
-        pulse(&mut e[SQUARE1], 0, SQUARE_SHARE);
-        pulse(&mut e[PULSE2], 1, pw2);
-        pulse(&mut e[PULSE3], 2, pw3);
-        let corner = 8.0 * TRI_V * increments[1];
-        passes(phases[1], increments[1], 0.5, |t| {
-            add(&mut e[TRIANGLE2], t, 0.0, corner);
-        });
-        passes(phases[1], increments[1], 0.0, |t| {
-            add(&mut e[TRIANGLE2], t, 0.0, -corner);
-        });
-        let p: [f64; 3] = std::array::from_fn(|vco| (phases[vco] + increments[vco]).fract());
-        self.phases = p;
-        let high = |phase: f64, at: f64| if phase < at { PULSE_V } else { 0.0 };
-        let naive = [
-            SAW_V * p[0],
-            high(p[0], SQUARE_SHARE),
-            SAW_V * p[1],
-            triangle(p[1]),
-            high(p[1], pw2),
-            SAW_V * p[2],
-            high(p[2], pw3),
-        ];
-        std::array::from_fn(|wave| f64::from(e[wave].push(naive[wave] as f32)))
+        if vco == 1 {
+            let corner = 8.0 * TRI_V * increment;
+            let triangle2 = &mut e[Triangle2 as usize];
+            passes(phase, increment, 0.5, |t| add(triangle2, t, 0.0, corner));
+            passes(phase, increment, 0.0, |t| add(triangle2, t, 0.0, -corner));
+        }
+        if vco > 0 {
+            self.pw[vco - 1] = share;
+        }
+        let p = (phase + increment).fract();
+        self.phases[vco] = p;
+        let mut push = |wave: Source, naive: f64| {
+            values[wave as usize] = f64::from(e[wave as usize].push(naive as f32));
+        };
+        push([Saw1, Saw2, Saw3][vco], SAW_V * p);
+        push(pulse, if p < share { PULSE_V } else { 0.0 });
+        if vco == 1 {
+            push(Triangle2, triangle(p));
+        }
     }
 }
 
@@ -1050,17 +1559,6 @@ fn sine_tick(oversampler: &mut Oversampler, triangle_v: f64, k: f64) -> f64 {
     oversampler.up(triangle_v as f32, &mut high);
     let shaped = high.map(|x| sine_of(f64::from(x), k) as f32);
     f64::from(oversampler.down(&shaped))
-}
-
-/// The voice's sources at one sample, in volts.
-struct Sources {
-    waves: [f64; WAVES],
-    sine2: f64,
-    noise: f64,
-    /// The KBD CV after PORTAMENTO and the bend.
-    kbd: f64,
-    adsr: f64,
-    ar: f64,
 }
 
 #[derive(PartialEq)]
@@ -1102,6 +1600,13 @@ struct Casella {
     vcf: Vcf,
     clock: Clock,
     sample_hold: SampleHold,
+    /// The S/H's EXT CLOCK and the EG gate.
+    edges: [Edge; 2],
+    /// The keyboard trigger's samples left high, and its width.
+    trigger_left: u32,
+    trigger_samples: u32,
+    /// Every source's volts, this sample's for the nodes already run, the last for the others.
+    values: [f64; SOURCES.len()],
 }
 
 /// A25's output for the VCF's and the VCA's volts.
@@ -1139,6 +1644,10 @@ impl Casella {
             vcf: Vcf::new(fs),
             clock: Clock::START,
             sample_hold: SampleHold::START,
+            edges: Default::default(),
+            trigger_left: 0,
+            trigger_samples: ((KBD_TRIGGER_S * fs).round() as u32).max(1),
+            values: [0.0; SOURCES.len()],
         }
     }
 
@@ -1208,31 +1717,23 @@ impl Casella {
         (self.gate != Gate::Down, std::mem::take(&mut self.trigger))
     }
 
-    /// Each core's frequency for the KBD CV `kbd_v`, its FM inputs at `fm_v`.
-    fn hz(&self, kbd_v: f64, fm_v: [[f64; 3]; 3]) -> [f64; 3] {
-        let c = &self.controls;
-        std::array::from_fn(|vco| {
-            let fm: f64 = (c.fm_per_v[vco].iter().zip(fm_v[vco]))
-                .map(|(k, v)| k * v)
-                .sum();
-            let kbd = if c.lf[vco] { 0.0 } else { kbd_v };
-            let ratio = if c.lf[vco] { LF_RATIO } else { 1.0 };
-            F_ZERO * math::exp(LN_2 * (c.octaves[vco] + kbd + fm)) * ratio
-        })
-    }
-
-    /// The voice's sources one sample on.
-    fn voice(&mut self) -> Sources {
-        let keyboard = self.keyboard();
-        let c = &self.controls;
-        let (clock_high, clock_rises) = self.clock.tick(c.clock_increment);
-        // S8: the envelopes' gate and trigger lines from the keyboard or both from the clock
-        let (gate, trigger) = if c.gate_from_clock {
-            (clock_high, clock_rises)
-        } else {
-            keyboard
+    /// The output one sample on: the sources computed before every node, then the nodes in the
+    /// patch's order, then the mixer of its two inputs.
+    fn sample(&mut self) -> f32 {
+        use Source::{
+            Adsr, Ar, Clock, KbdCv, KbdGate, KbdTrig, MixerVca, MixerVcf, Noise, Ring, SampleHold,
+            Sine2, Triangle2, Vca, Vcf,
         };
-        let (adsr, ar) = self.envelopes.tick(gate, trigger, c);
+        let (key_gate, key_trigger) = self.keyboard();
+        if key_trigger {
+            self.trigger_left = self.trigger_samples;
+        }
+        let Self {
+            controls: c,
+            values: v,
+            ..
+        } = self;
+        let (clock_high, clock_rises) = self.clock.tick(c.clock_increment);
         // with no key the bus floats and C6 holds the last key's volts, which `key` keeps
         let glide = if c.portamento_on || self.pedal {
             c.glide_factor
@@ -1240,48 +1741,84 @@ impl Casella {
             1.0
         };
         self.cv += (key_cv(self.key) - self.cv) * glide;
+        v[KbdCv as usize] = self.cv + self.bend_v;
+        v[KbdGate as usize] = if key_gate { KBD_GATE_V } else { 0.0 };
+        v[KbdTrig as usize] = if self.trigger_left > 0 {
+            KBD_GATE_V
+        } else {
+            0.0
+        };
+        self.trigger_left = self.trigger_left.saturating_sub(1);
+        v[Clock as usize] = if clock_high { PULSE_V } else { 0.0 };
         let white_v = self.noise.white();
         let noise = self.noise.tick(white_v, c);
-        let pin1_v = self.sample_hold.input(noise, c);
-        let sh = self.sample_hold.hold(pin1_v, clock_rises);
-        // the cross modulation: each modulator's wave from the sample before
-        let (sine2, square1) = self.cores.naive_modulators();
-        let fm_v = [[sh, adsr, sine2], [sh, adsr, square1], [noise, adsr, sine2]];
-        // shortcut: each core stops at half the rate, past which it would only alias; the 4027-1's
-        // own limit is not drawn
-        let kbd = self.cv + self.bend_v;
-        let increments = self.hz(kbd, fm_v).map(|hz| (hz / self.fs).min(0.5));
-        let pw = [c.pw[0] + c.pwm_per_v * noise, c.pw[1]];
-        let waves = self.cores.tick(&self.table, increments, pw);
-        let sine2 = sine_tick(&mut self.sine, waves[TRIANGLE2], K_SINE);
-        Sources {
-            waves,
-            sine2,
-            noise,
-            kbd,
-            adsr,
-            ar,
+        v[Noise as usize] = noise;
+        let naive = self.cores.naive();
+        let [sh_edge, eg_edge] = &mut self.edges;
+        for node in c.order {
+            match node {
+                Node::Vco1 | Node::Vco2 | Node::Vco3 => {
+                    let vco = node as usize;
+                    let kbd_v = c.vco_read(vco, VCO_KBD_IN[vco], v, &naive);
+                    let fm_v = VCO_FM_IN[vco].map(|input| c.vco_read(vco, input, v, &naive));
+                    // shortcut: each core stops at half the rate, past which it would only alias;
+                    // the 4027-1's own limit is not drawn
+                    let increment = (c.hz(vco, kbd_v, fm_v) / self.fs).min(0.5);
+                    let pw = match vco {
+                        0 => SQUARE_SHARE,
+                        1 => c.pw[0] + c.pwm_per_v * c.read(PWM_IN, v),
+                        _ => c.pw[1],
+                    };
+                    self.cores.tick(&self.table, vco, increment, pw, v);
+                    if vco == 1 {
+                        v[Sine2 as usize] =
+                            sine_tick(&mut self.sine, v[Triangle2 as usize], K_SINE);
+                    }
+                }
+                Node::Envelopes => {
+                    // S8: the envelopes' gate and trigger lines from the keyboard or from its jack
+                    let (gate, trigger) = match (c.gate_from_clock, c.patch[EG_GATE_IN]) {
+                        (false, _) => (key_gate, key_trigger),
+                        (true, Choice::Normal) => (clock_high, clock_rises),
+                        (true, Choice::Plug(_)) => {
+                            let jack_v = c.read(EG_GATE_IN, v);
+                            (jack_v > V_TRIGGER, eg_edge.tick(jack_v, c.trigger_pole))
+                        }
+                    };
+                    (v[Adsr as usize], v[Ar as usize]) = self.envelopes.tick(gate, trigger, c);
+                }
+                Node::SampleHold => {
+                    let pin1_v = match c.patch[SH_IN] {
+                        Choice::Normal => self.sample_hold.input(noise, c),
+                        Choice::Plug(_) => c.read(SH_IN, v) * c.sh_patched_share,
+                    };
+                    let trigger = match c.patch[SH_CLOCK_IN] {
+                        Choice::Normal => clock_rises,
+                        Choice::Plug(_) => sh_edge.tick(c.read(SH_CLOCK_IN, v), c.trigger_pole),
+                    };
+                    v[SampleHold as usize] = self.sample_hold.hold(pin1_v, trigger);
+                }
+                Node::Ring => {
+                    let [x, y] = RING_IN.map(|input| c.read(input, v));
+                    v[Ring as usize] = self.ring.tick(x, y, c);
+                }
+                Node::Vcf => {
+                    let pin1_v: f64 = (c.vcf_shares.iter().enumerate())
+                        .map(|(k, share)| share * c.read(VCF_AUDIO_IN + k, v))
+                        .sum();
+                    let [adsr, sine] = VCF_CONTROL_IN.map(|input| c.read(input, v));
+                    let pole_hz = c.vcf_pole_hz(c.read(VCF_KBD_IN, v), adsr, sine);
+                    v[Vcf as usize] = self.vcf.tick(pin1_v, pole_hz, c.resonance);
+                }
+                Node::Vca => {
+                    let [plus, minus, ar, adsr] = VCA_IN.map(|input| c.read(input, v));
+                    v[Vca as usize] = vca(plus, minus, adsr, ar, c);
+                }
+                Node::MixerVcf => v[MixerVcf as usize] = c.read(MIXER_IN[0], v) * c.mixer_wipers[0],
+                Node::MixerVca => v[MixerVca as usize] = c.read(MIXER_IN[1], v) * c.mixer_wipers[1],
+            }
         }
-    }
-
-    /// The mixer's output of the VCF and the VCA, the VCF into the VCA's `+`, the ring modulator
-    /// into its `−`.
-    fn sample(&mut self) -> f32 {
-        let s = self.voice();
-        let c = &self.controls;
-        let ring = self.ring.tick(s.sine2, s.waves[SAW1], c);
-        let mixed = [
-            ring,
-            s.waves[SQUARE1],
-            s.waves[PULSE2],
-            s.waves[SAW3],
-            s.noise,
-        ];
-        let pin1_v: f64 = (c.vcf_shares.iter().zip(mixed)).map(|(k, v)| k * v).sum();
-        let pole_hz = c.vcf_pole_hz(s.kbd, s.adsr, s.sine2);
-        let vcf = self.vcf.tick(pin1_v, pole_hz, c.resonance);
-        let vca = vca(vcf, ring, s.adsr, s.ar, c);
-        (mixer([vcf, vca], c) / FULL_SCALE_V) as f32
+        (mixer(MIXER_IN.map(|input| c.read(input, v)), c) / FULL_SCALE_V) as f32
     }
 }
 
@@ -1469,17 +2006,16 @@ mod tests {
         );
         // the module's sum: an octave a volt on the KBD CV; LF a 333rd and no keyboard
         let mut module = module(&[(INITIAL[1] + RANGE, 1.0)], 48000.0);
-        let fm = [[0.0; 3], [0.0; 3], [1.0, 0.0, 0.0]];
-        let at = |module: &Casella, kbd: f64| module.hz(kbd, [[0.0; 3]; 3]);
-        assert!(cents(at(&module, 1.0)[0], 2.0 * at(&module, 0.0)[0]).abs() < 1e-9);
-        assert_eq!(
-            at(&module, 1.0)[1],
-            at(&module, 0.0)[1],
-            "LF breaks the KBD CV"
-        );
-        assert!(cents(333.0 * at(&module, 0.0)[1], low_c).abs() < 1e-6);
+        let c = &module.controls;
+        let at = |vco: usize, kbd: f64| c.hz(vco, kbd, [0.0; 3]);
+        assert!(cents(at(0, 1.0), 2.0 * at(0, 0.0)).abs() < 1e-9);
+        let mut values = [0.0; SOURCES.len()];
+        values[Source::KbdCv as usize] = 1.0;
+        let kbd = |vco: usize| c.vco_read(vco, VCO_KBD_IN[vco], &values, &[0.0; WAVES]);
+        assert_eq!((kbd(0), kbd(1)), (1.0, 0.0), "LF breaks the KBD CV");
+        assert!(cents(333.0 * at(1, 0.0), low_c).abs() < 1e-6);
         module.set_param(INITIAL[2] + FM, 1.0);
-        let up = module.hz(0.0, fm)[2] / at(&module, 0.0)[2];
+        let up = module.controls.hz(2, 0.0, [1.0, 0.0, 0.0]) / module.controls.hz(2, 0.0, [0.0; 3]);
         assert!((up.log2() / 0.970 - 1.0).abs() < 0.005, "FM 1 at 1 V: {up}");
     }
 
@@ -1487,7 +2023,7 @@ mod tests {
     fn glide(module: &mut Casella, seconds: f64) -> Vec<f64> {
         (0..(seconds * module.fs) as usize)
             .map(|_| {
-                module.voice();
+                module.sample();
                 module.cv
             })
             .collect()
@@ -1541,9 +2077,21 @@ mod tests {
         let mut sine = Oversampler::new(SINE_OVERSAMPLE_LOG2, fs);
         (0..len)
             .map(|_| {
-                let w = cores.tick(&table, hz.map(|f| f / fs), pw);
-                let s = sine_tick(&mut sine, w[TRIANGLE2], K_SINE);
-                [w[SAW1], w[SQUARE1], w[PULSE2], w[TRIANGLE2], s, w[PULSE3]]
+                use Source::{Pulse2, Pulse3, Saw1, Square1, Triangle2};
+                let mut w = [0.0; SOURCES.len()];
+                for (vco, pw) in [(0, 0.0), (1, pw[0]), (2, pw[1])] {
+                    cores.tick(&table, vco, hz[vco] / fs, pw, &mut w);
+                }
+                let s = sine_tick(&mut sine, w[Triangle2 as usize], K_SINE);
+                let at = |wave: Source| w[wave as usize];
+                [
+                    at(Saw1),
+                    at(Square1),
+                    at(Pulse2),
+                    at(Triangle2),
+                    s,
+                    at(Pulse3),
+                ]
             })
             .collect()
     }
@@ -2192,7 +2740,8 @@ mod tests {
             let (mut peaks, mut rises, mut last) = (0, 0, 0.0);
             for _ in 0..(2.0 * fs) as usize {
                 rises += usize::from(clock.tick(module.controls.clock_increment).1);
-                let adsr = module.voice().adsr;
+                module.sample();
+                let adsr = module.values[Source::Adsr as usize];
                 peaks += usize::from((adsr >= ADSR_PEAK_V) && (last < ADSR_PEAK_V));
                 last = adsr;
             }
@@ -2260,6 +2809,198 @@ mod tests {
                     peak.is_finite() && (peak < 15.85),
                     "{fs} Hz, segment {segment}: {peak}"
                 );
+            }
+        }
+    }
+
+    /// The selector value that patches `source` (`None`: none) into `input`.
+    fn plug(input: usize, source: Option<Source>) -> (usize, f32) {
+        let value = source.map_or(1, |s| SOURCES.iter().position(|&x| x == s).unwrap() + 2);
+        (PATCH + input, value as f32)
+    }
+
+    /// The output for a key held `seconds` at 48 kHz, and the module after.
+    fn held(params: &[(usize, f32)], seconds: f64) -> (Vec<f32>, Casella) {
+        let mut module = module(params, 48000.0);
+        press(&mut module, 48);
+        let y = (0..(seconds * 48000.0) as usize)
+            .map(|_| module.sample())
+            .collect();
+        (y, module)
+    }
+
+    #[test]
+    fn none_on_an_input_renders_as_its_slider_at_0() {
+        let fm1 = INITIAL[0] + FM;
+        let initial = (VCA_INITIAL_GAIN, 0.3);
+        let vcf_out = (MIXER_VCF, 0.5);
+        for (name, plugged, slider) in [
+            (
+                "VCO 1's S/H",
+                vec![(fm1, 0.6), plug(VCO_FM_IN[0][0], None)],
+                vec![(fm1, 0.0)],
+            ),
+            (
+                "the VCF's saw 3",
+                vec![plug(VCF_AUDIO_IN + 3, None)],
+                vec![(VCF_MIX + 3, 0.0)],
+            ),
+            (
+                "the VCA's ADSR",
+                vec![initial, plug(VCA_IN[3], None)],
+                vec![initial, (VCA_ADSR, 0.0)],
+            ),
+            (
+                "the mixer's VCA",
+                vec![vcf_out, plug(MIXER_IN[1], None)],
+                vec![vcf_out, (MIXER_VCA, 0.0)],
+            ),
+        ] {
+            assert_eq!(held(&plugged, 0.2).0, held(&slider, 0.2).0, "{name}");
+        }
+    }
+
+    #[test]
+    fn a_mixer_jack_in_use_takes_its_slider_out_and_gives_its_wipers_volts() {
+        let vcf_out = (MIXER_VCF, 0.5);
+        let (y, module) = held(
+            &[vcf_out, plug(VCO_FM_IN[0][0], Some(Source::MixerVca))],
+            0.2,
+        );
+        assert_eq!(y, held(&[vcf_out, (MIXER_VCA, 0.0)], 0.2).0);
+        let v = module.values;
+        let wiper = v[Source::MixerVca as usize] / v[Source::Vca as usize];
+        assert!(
+            (wiper - MIX_POT / (R_MIX_SOURCE + MIX_POT)).abs() < 1e-12,
+            "{wiper}"
+        );
+    }
+
+    /// The inputs the module's node order reads from the sample before.
+    fn late(params: &[(usize, f32)]) -> Vec<usize> {
+        let c = module(params, 48000.0).controls;
+        let at = |node: Node| c.order.iter().position(|&n| n == node);
+        (c.order.iter().enumerate())
+            .flat_map(|(k, node)| node.inputs().iter().map(move |&input| (k, input)))
+            .filter(|&(k, input)| {
+                feeding(&c.patch, input, c.gate_from_clock).is_some_and(|from| at(from) >= Some(k))
+            })
+            .map(|(_, input)| input)
+            .collect()
+    }
+
+    #[test]
+    fn a_feedback_patch_reads_its_cord_a_sample_late_and_waves_into_vcos_join_their_loop() {
+        let wave = |input: usize, source: Source| plug(input, Some(source));
+        assert_eq!(late(&[]), [], "the normals");
+        assert_eq!(late(&[(GATE_SELECTOR, 1.0)]), [], "S8 down");
+        assert_eq!(
+            late(&[
+                wave(VCO_KBD_IN[0], Source::Pulse3),
+                wave(VCO_FM_IN[2][0], Source::Saw1),
+            ]),
+            [],
+            "the waves in the cores' loop"
+        );
+        let vca_into_vco1 = VCO_FM_IN[0][0];
+        assert_eq!(late(&[wave(vca_into_vco1, Source::Vca)]), [vca_into_vco1]);
+        assert_eq!(late(&[wave(MIXER_IN[1], Source::MixerVca)]), [MIXER_IN[1]]);
+    }
+
+    #[test]
+    fn ext_clock_samples_at_each_key_trigger_and_never_on_a_slow_sine() {
+        for fs in RATES {
+            let mut module = module(&[plug(SH_CLOCK_IN, Some(Source::KbdTrig))], fs);
+            let quarter = (fs / 4.0) as usize;
+            let (mut changes, mut high, mut last) = (0, 0_u32, 0.0_f64);
+            for n in 0..(4 * quarter) {
+                if n % quarter == 100 {
+                    press(&mut module, 48);
+                }
+                if n % quarter == quarter / 2 {
+                    release(&mut module, 48);
+                }
+                module.sample();
+                let held = module.values[Source::SampleHold as usize];
+                changes += usize::from(held.to_bits() != last.to_bits());
+                last = held;
+                high += u32::from(module.values[Source::KbdTrig as usize] == KBD_GATE_V);
+            }
+            assert_eq!(changes, 4, "{fs} Hz: one sample a key");
+            assert_eq!(high, 4 * module.trigger_samples, "{fs} Hz: 1 ms a key");
+            // VCO 2's sine in LF at 25 Hz
+            let lf_sine = [
+                (INITIAL[1], 1.0),
+                (INITIAL[1] + RANGE, 1.0),
+                plug(SH_CLOCK_IN, Some(Source::Sine2)),
+            ];
+            let mut slow = self::module(&lf_sine, fs);
+            for _ in 0..(fs as usize) {
+                slow.sample();
+                assert_eq!(slow.values[Source::SampleHold as usize], 0.0, "{fs} Hz");
+            }
+        }
+    }
+
+    #[test]
+    fn the_eg_gate_jack_triggers_the_adsr_at_each_rise_of_vco_3s_lf_pulse() {
+        for fs in RATES {
+            let mut module = module(
+                &[
+                    (GATE_SELECTOR, 1.0),
+                    (INITIAL[2], 1.0),
+                    (INITIAL[2] + RANGE, 1.0),
+                    (ADSR_DECAY, 0.1),
+                    (ADSR_SUSTAIN, 0.0),
+                    plug(EG_GATE_IN, Some(Source::Pulse3)),
+                ],
+                fs,
+            );
+            let (mut peaks, mut rises, mut last) = (0, 0, (0.0, 0.0));
+            for _ in 0..(fs as usize) {
+                module.sample();
+                let v = module.values;
+                let now = (v[Source::Adsr as usize], v[Source::Pulse3 as usize]);
+                peaks += usize::from((now.0 >= ADSR_PEAK_V) && (last.0 < ADSR_PEAK_V));
+                rises += usize::from((now.1 > 5.0) && (last.1 <= 5.0));
+                last = now;
+            }
+            assert!(
+                (rises > 20) && (peaks.abs_diff(rises) <= 1),
+                "{fs} Hz: {peaks} peaks, {rises} rises"
+            );
+        }
+    }
+
+    #[test]
+    fn every_input_stepping_through_every_source_stays_finite_and_under_24_dbfs() {
+        // one render a rate: every 50 ms each input takes its next choice, the inputs staggered,
+        // every slider and knob at 0.7 and S8 switching
+        let choices = CASELLA.params[PATCH].max as usize + 1;
+        let param = |index: usize, value: f32| {
+            let index = u16::try_from(index).unwrap();
+            (0, EventKind::Param { index, value })
+        };
+        for fs in RATES {
+            let mut module = module(&[], fs);
+            let len = (0.05 * fs) as usize;
+            let mut events: Vec<(usize, EventKind)> = (0..PATCH)
+                .filter(|&i| matches!(CASELLA.params[i].steps, Steps::Continuous))
+                .map(|i| param(i, 0.7))
+                .collect();
+            events.push((0, note(48, 100)));
+            for segment in 0..choices {
+                events.push(param(GATE_SELECTOR, (segment % 2) as f32));
+                for input in 0..INPUTS {
+                    events.push(param(PATCH + input, ((segment + input) % choices) as f32));
+                }
+                let y = process(&mut module, len, BLOCK, &events);
+                let peak = y.iter().fold(0.0f32, |a, &b| a.max(b.abs()));
+                assert!(
+                    peak.is_finite() && (peak < 15.85),
+                    "{fs} Hz, segment {segment}: {peak}"
+                );
+                events.clear();
             }
         }
     }
