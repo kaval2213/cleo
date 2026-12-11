@@ -11,7 +11,7 @@
 //! summer. The parts are the Keio service manual's: the circuit diagrams KLM-127
 //! and KLM-128, the parts list and the adjustment procedure.
 
-use crate::circuit::{HeldKeys, Oversampled, VT_25C, taper_a};
+use crate::circuit::{HeldKeys, Oversampled, Ramp, VT_25C, comparator_edges, passes, taper_a};
 use crate::rodomonte::{NOTES, RodomontePattern, STEPS};
 use crate::{PATTERNS, Pattern, State};
 use cleo_dsp::{BlepEdges, BlepTable, Korg35, Korg35Control, Korg35Parts, Noise, math, time};
@@ -975,45 +975,6 @@ fn level_amps(source_ohms: f64, p: f64) -> f64 {
     v / (ohms + R75)
 }
 
-/// Each time within the sample (0 to 1 after its start) at which a phase starting at `phase` and
-/// advancing `increment` passes `at` or a whole number of periods on.
-fn passes(phase: f64, increment: f64, at: f64, mut edge: impl FnMut(f64)) {
-    let mut cycle = (phase - at).floor() + 1.0;
-    loop {
-        let t = (at + cycle - phase) / increment;
-        if t > 1.0 {
-            return;
-        }
-        edge(t);
-        cycle += 1.0;
-    }
-}
-
-/// A comparator high from the phase `high_from` to the period's end: the times within the sample
-/// and the directions of its edges, in order, for a phase starting at `phase`.
-fn comparator_edges(
-    phase: f64,
-    increment: f64,
-    high_from: f64,
-) -> impl Iterator<Item = (f64, bool)> {
-    // the periods counted apart, so rounding never gives an edge twice
-    let mut up = (phase - high_from).floor() + 1.0;
-    let mut down = phase.floor() + 1.0;
-    std::iter::from_fn(move || {
-        let rises = high_from + up < down;
-        let next = if rises { high_from + up } else { down };
-        let t = (next - phase) / increment;
-        (t <= 1.0).then(|| {
-            if rises {
-                up += 1.0;
-            } else {
-                down += 1.0;
-            }
-            (t, rises)
-        })
-    })
-}
-
 /// The two cores and each one's selected wave, band limited by its edges' residuals.
 struct Vcos {
     phases: [f64; 2],
@@ -1056,7 +1017,7 @@ impl Vcos {
             }
             SAW1 => passes(p1, d1, 0.0, |t| add(one, t, 2.0 * SAW_PEAK_V, 0.0)),
             PULSE => {
-                for edge in comparator_edges(p1, d1, pw_from) {
+                for edge in comparator_edges(Ramp::Falling, p1, d1, pw_from) {
                     pulse(one, edge, PULSE_V[0]);
                 }
             }
@@ -1073,8 +1034,8 @@ impl Vcos {
                 // each edge of either comparator flips the exclusive-or, taken in time order so
                 // that two at once cancel
                 let mut high = (p1 >= pw_from) != (p2 >= 0.5);
-                let mut first = comparator_edges(p1, d1, pw_from).peekable();
-                let mut second = comparator_edges(p2, d2, 0.5).peekable();
+                let mut first = comparator_edges(Ramp::Falling, p1, d1, pw_from).peekable();
+                let mut second = comparator_edges(Ramp::Falling, p2, d2, 0.5).peekable();
                 while let Some((t, _)) = match (first.peek(), second.peek()) {
                     (Some(a), Some(b)) if a.0 > b.0 => second.next(),
                     (Some(_), _) => first.next(),
@@ -1086,7 +1047,7 @@ impl Vcos {
                 }
             }
             _ => {
-                for edge in comparator_edges(p2, d2, from2) {
+                for edge in comparator_edges(Ramp::Falling, p2, d2, from2) {
                     pulse(two, edge, PULSE_V[1]);
                 }
             }

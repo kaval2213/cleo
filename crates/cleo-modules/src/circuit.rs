@@ -554,6 +554,55 @@ impl Ir3r01 {
     }
 }
 
+/// A ramp core's direction: an ideal ramp over its period, its phase 0 to 1, with an instant
+/// reset.
+#[derive(Clone, Copy)]
+pub(crate) enum Ramp {
+    Rising,
+    Falling,
+}
+
+/// Each time within the sample (0 to 1 after its start) at which a phase starting at `phase` and
+/// advancing `increment` passes `at` or a whole number of periods on.
+pub(crate) fn passes(phase: f64, increment: f64, at: f64, mut edge: impl FnMut(f64)) {
+    let mut cycle = (phase - at).floor() + 1.0;
+    loop {
+        let t = (at + cycle - phase) / increment;
+        if t > 1.0 {
+            return;
+        }
+        edge(t);
+        cycle += 1.0;
+    }
+}
+
+/// A comparator high while the ramp is below its value at the phase `at` (0 to 1): a falling
+/// ramp's from `at` to the period's end, a rising ramp's from the reset to `at`. The times within
+/// the sample and the directions of its edges, in order, for a phase starting at `phase`.
+pub(crate) fn comparator_edges(
+    ramp: Ramp,
+    phase: f64,
+    increment: f64,
+    at: f64,
+) -> impl Iterator<Item = (f64, bool)> {
+    // the periods counted apart, so rounding never gives an edge twice
+    let mut up = (phase - at).floor() + 1.0;
+    let mut down = phase.floor() + 1.0;
+    std::iter::from_fn(move || {
+        let at_crossing = at + up < down;
+        let next = if at_crossing { at + up } else { down };
+        let t = (next - phase) / increment;
+        (t <= 1.0).then(|| {
+            if at_crossing {
+                up += 1.0;
+            } else {
+                down += 1.0;
+            }
+            (t, at_crossing == matches!(ramp, Ramp::Falling))
+        })
+    })
+}
+
 /// A monophonic keyboard's held keys. The lowest or the highest sounds; with single trigger only a
 /// key struck with none held triggers, a retriggering keyboard also triggers at every change of
 /// the sounding key.
