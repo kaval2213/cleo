@@ -2,20 +2,23 @@
 //! key assigner's rotation of eight voices, nothing stolen; the key voltage linear in frequency,
 //! held after the key; each channel a linear VCO under its FEET lever with its rising saw, its
 //! pulse under the channel's PWM oscillator, its triangle and the triangle's sine; each channel's
-//! white noise for every voice; the mixer's node and the sine beside it. The voices render in two
-//! groups of four. The cited parts are the service manual's (the M board p. 41, its chips p. 42,
-//! the pitch adjustment p. 43, the SUB board p. 29) and the owner's manual's.
+//! white noise for every voice; the mixer's node through the IG00156 high pass into its low pass
+//! under the filter envelope, BRILLIANCE, RESONANCE and KEYBOARD CONTROL BRILLIANCE, the sine
+//! beside them. The voices render in two groups of four. The cited parts are the service
+//! manual's (the M board p. 41, its chips p. 42, R51 and R52 p. 39, KBC1 p. 15, the pitch
+//! adjustment p. 43, the SUB board p. 29) and the owner's manual's.
 
 use crate::circuit::{Ramp, comparator_edges, passes};
 use crate::note_block::{NotePattern, NotePlayer, Play};
 use crate::{PATTERNS, Pattern, State};
-use cleo_dsp::math::tanh;
-use cleo_dsp::{BlepEdges, BlepTable, Noise, Oversampler};
+use cleo_dsp::math::{exp, tanh};
+use cleo_dsp::{BlepEdges, BlepTable, Ig00156, Noise, Oversampler, ig00156_hz, ig00156_q};
 use cleo_module::{
     Block, EventKind, Kind, Midi, Module, ModuleType, ParamDesc, Setup, Steps, Unit, VoiceGroup,
 };
 use serde::{Deserialize, Serialize};
 use std::any::Any;
+use std::f64::consts::LN_10;
 use std::ops::Range;
 
 /// A panel position 0–1.
@@ -40,6 +43,17 @@ const fn button(id: &'static str, name: &'static str, default: f32) -> ParamDesc
         unit: None,
         ..position(id, name, default)
     }
+}
+
+/// An envelope's time slider, `bottom` seconds at 0, shown in ms.
+macro_rules! envelope_time {
+    ($id:expr, $name:literal, $bottom:expr) => {
+        ParamDesc {
+            unit: Some(Unit::Ms),
+            shown: Some(|p| (1000.0 * slider_seconds(f64::from(p), $bottom)) as f32),
+            ..position($id, $name, 0.0)
+        }
+    };
 }
 
 /// Each channel's parameters in the order of the indices below, then the global ones.
@@ -70,6 +84,21 @@ macro_rules! params {
                 shown: Some(|p| (1200.0 * detune_ratio(f64::from(p)).log2()) as f32),
                 ..position("detune", "francesca-detune", 0.5)
             },
+            $(
+                position(concat!("hpf-", $channel), "francesca-hpf", 0.0),
+                position(concat!("hpf-res-", $channel), "francesca-res", 0.0),
+                position(concat!("lpf-", $channel), "francesca-lpf", 1.0),
+                position(concat!("lpf-res-", $channel), "francesca-res", 0.0),
+                position(concat!("il-", $channel), "francesca-il", 0.0),
+                position(concat!("al-", $channel), "francesca-al", 0.0),
+                envelope_time!(concat!("vcf-attack-", $channel), "francesca-attack", ATTACK_S),
+                envelope_time!(concat!("vcf-decay-", $channel), "francesca-decay", DECAY_S),
+                envelope_time!(concat!("vcf-release-", $channel), "francesca-release", DECAY_S),
+            )*
+            position("brilliance", "francesca-brilliance", 0.5),
+            position("resonance", "francesca-resonance", 0.5),
+            position("brilliance-low", "francesca-brilliance-low", 0.5),
+            position("brilliance-high", "francesca-brilliance-high", 0.5),
         ]
     };
 }
@@ -108,7 +137,24 @@ const CHANNEL_PARAMS: usize = 8;
 /// Channel I's and channel II's first parameter.
 const CHANNEL: [usize; 2] = [0, CHANNEL_PARAMS];
 const DETUNE: usize = 2 * CHANNEL_PARAMS;
-const PARAMS: usize = DETUNE + 1;
+// A channel's filter parameters, from its first (`FILTERS`).
+const HPF: usize = 0;
+const HPF_RES: usize = 1;
+const LPF: usize = 2;
+const LPF_RES: usize = 3;
+const IL: usize = 4;
+const AL: usize = 5;
+const VCF_ATTACK: usize = 6;
+const VCF_DECAY: usize = 7;
+const VCF_RELEASE: usize = 8;
+const FILTER_PARAMS: usize = 9;
+/// Channel I's and channel II's first filter parameter.
+const FILTERS: [usize; 2] = [DETUNE + 1, DETUNE + 1 + FILTER_PARAMS];
+const BRILLIANCE: usize = DETUNE + 1 + 2 * FILTER_PARAMS;
+const RESONANCE: usize = BRILLIANCE + 1;
+const BRILLIANCE_LOW: usize = BRILLIANCE + 2;
+const BRILLIANCE_HIGH: usize = BRILLIANCE + 3;
+const PARAMS: usize = BRILLIANCE + 4;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -203,7 +249,9 @@ const PULSE_PP: f64 = 3.5;
 const TRI_PP: f64 = 3.2;
 const SINE_PP: f64 = 3.0;
 const K_SINE: f64 = 1.40;
-const SINE_OVERSAMPLE_LOG2: u32 = 1;
+/// The sine's shaper and the filters at twice the rate.
+const OVERSAMPLE_LOG2: u32 = 1;
+const OVERSAMPLE: usize = 1 << OVERSAMPLE_LOG2;
 /// PW's 50 % to 90 %, PWM 10 swinging ±20 % (the owner's: PW at 75 % with PWM 10 sweeps PW's
 /// whole range).
 const PW_LOW: f64 = 0.5;
@@ -223,8 +271,64 @@ const NOISE_SEEDS: [u32; 2] = [2463534242, 88675123];
 /// The voices' sum at full scale.
 const FULL_SCALE_V: f64 = 5.0;
 
+// The filters: R51's (R52's) resistors into FH, the high pass's Vf, and FL, the low pass's, from
+// the HPF and LPF sliders, BRILLIANCE, KC (TF, AB, IB and SUB alike) and the filter envelope; R6
+// and R7 make both nodes' scales a slider's volts.
+const R_SLIDER: f64 = 39e3;
+const R_BRILLIANCE: [f64; 2] = [680e3, 220e3];
+const R_KC: [f64; 2] = [120e3, 39e3];
+const R_ENVELOPE: [f64; 2] = [100e3, 47e3];
+/// HPF, LPF, RES, RESONANCE: 0 to 10 V ("check").
+const SLIDER_V: f64 = 10.0;
+/// BRILLIANCE from +15 V (down, brighter) to −15 V ("check").
+const BRILLIANCE_V: f64 = 15.0;
+/// KEYBOARD CONTROL BRILLIANCE at the keyboard's ends ("check"), nothing at its middle key.
+const KC_V: f64 = 5.0;
+const KC_MIDDLE: f64 = 66.0;
+const KC_SPAN: f64 = 30.0;
+
+// The IG00152 with IC1: OUT rests at IL (0 to −5 V), the attack toward AL (0 to +5 V), the decay
+// toward 0 V; IC1 slews it at `dv/dt = (1 V / τ) tanh((target − v) / 1 V)`.
+const ENVELOPE_V: f64 = 5.0;
+/// IC1's tanh scale ("check").
+const SLEW_V: f64 = 1.0;
+/// The attack ends this close to its target ("check").
+const DONE_V: f64 = 0.05;
+/// A stated time over `τ`: a full step to within `DONE_V`, `ln(sinh 5 / sinh 0.05)`.
+const FILTER_STEPS: f64 = 7.302_123_060_083_72;
+/// A's, then D's and R's time at the slider's bottom, a thousand times it at the top,
+/// exponential between ("check").
+const ATTACK_S: f64 = 1e-3;
+const DECAY_S: f64 = 10e-3;
+
 fn pwm_hz(p: f64) -> f64 {
     SPEED_LOW_HZ * (SPEED_HIGH_HZ / SPEED_LOW_HZ).powf(p)
+}
+
+fn slider_seconds(p: f64, bottom_s: f64) -> f64 {
+    bottom_s * exp(p * 3.0 * LN_10)
+}
+
+/// KEYBOARD CONTROL BRILLIANCE's volts at a key, LOW and HIGH its levers (0 down, brighter; 0.5
+/// nothing): each acts linearly from the middle key to its end.
+fn kc_v(key: u8, low: f64, high: f64) -> f64 {
+    let n = f64::from(key);
+    let below = ((KC_MIDDLE - n) / KC_SPAN).max(0.0);
+    let above = ((n - KC_MIDDLE) / KC_SPAN).max(0.0);
+    KC_V * ((1.0 - 2.0 * low) * below + (1.0 - 2.0 * high) * above)
+}
+
+/// A filter's Vf in a slider's volts: `chip` 0 the high pass, 1 the low pass.
+fn vf_v(chip: usize, slider: f64, brilliance_v: f64, envelope_v: f64, kc_v: f64) -> f64 {
+    SLIDER_V * slider
+        + brilliance_v * R_SLIDER / R_BRILLIANCE[chip]
+        + envelope_v * R_SLIDER / R_ENVELOPE[chip]
+        + kc_v * R_SLIDER / R_KC[chip]
+}
+
+/// VQ: RES (1 the most) and RESONANCE (0 the most) through 220k each, their mean.
+fn q(res: f64, resonance: f64) -> f64 {
+    ig00156_q(SLIDER_V * ((1.0 - res) + resonance) / 2.0)
 }
 
 fn detune_ratio(p: f64) -> f64 {
@@ -265,6 +369,10 @@ struct ChannelControls {
     square: bool,
     node_gain: f64,
     sine: f64,
+    /// The high pass's and the low pass's slider and Q.
+    sliders: [f64; 2],
+    q: [f64; 2],
+    envelope: Segments,
 }
 
 struct Controls {
@@ -272,13 +380,19 @@ struct Controls {
     channels: [ChannelControls; 2],
     /// Channel II's ratio.
     detune: f64,
+    brilliance_v: f64,
+    /// KEYBOARD CONTROL BRILLIANCE's LOW and HIGH.
+    brilliance_keys: [f64; 2],
 }
 
 impl Controls {
     fn new(params: &[f32; PARAMS], fs: f64) -> Self {
-        let channels = CHANNEL.map(|first| {
-            let p = |index: usize| f64::from(params[first + index]);
+        let resonance = f64::from(params[RESONANCE]);
+        let channels = [0, 1].map(|ch| {
+            let p = |index: usize| f64::from(params[CHANNEL[ch] + index]);
+            let filter = |index: usize| f64::from(params[FILTERS[ch] + index]);
             let on = |index: usize| p(index) >= 0.5;
+            let rate = |t: f64| FILTER_STEPS / (fs * t);
             ChannelControls {
                 feet: FEET_RATIO[(p(FEET).round() as usize).min(FEET_RATIO.len() - 1)],
                 pw: p(PW),
@@ -287,13 +401,65 @@ impl Controls {
                 square: on(SQUARE),
                 node_gain: node_gain(usize::from(on(SAW)) + usize::from(on(SQUARE))),
                 sine: p(SINE),
+                sliders: [filter(HPF), filter(LPF)],
+                q: [q(filter(HPF_RES), resonance), q(filter(LPF_RES), resonance)],
+                envelope: Segments {
+                    rest_v: -ENVELOPE_V * filter(IL),
+                    peak_v: ENVELOPE_V * filter(AL),
+                    sustain_v: 0.0,
+                    rates: [
+                        rate(slider_seconds(filter(VCF_ATTACK), ATTACK_S)),
+                        rate(slider_seconds(filter(VCF_DECAY), DECAY_S)),
+                        rate(slider_seconds(filter(VCF_RELEASE), DECAY_S)),
+                    ],
+                },
             }
         });
+        let p = |index: usize| f64::from(params[index]);
         Self {
             fs,
             channels,
-            detune: detune_ratio(f64::from(params[DETUNE])),
+            detune: detune_ratio(p(DETUNE)),
+            brilliance_v: BRILLIANCE_V * (1.0 - 2.0 * p(BRILLIANCE)),
+            brilliance_keys: [p(BRILLIANCE_LOW), p(BRILLIANCE_HIGH)],
         }
+    }
+}
+
+/// An envelope's levels and its segments' rates (a stated time's share a sample): attack,
+/// decay, release.
+#[derive(Clone, Copy)]
+struct Segments {
+    rest_v: f64,
+    peak_v: f64,
+    sustain_v: f64,
+    rates: [f64; 3],
+}
+
+/// An IG00152 or IG00159 with the IG00151 slewing OUT: at rest, a gate's rise starts the attack
+/// from where OUT stands; within `DONE_V` of the peak the decay; the gate's fall the release.
+#[derive(Clone, Copy, Default)]
+struct Envelope {
+    v: f64,
+    attacking: bool,
+    held: bool,
+}
+
+impl Envelope {
+    /// The volts one sample on: each sample solves the slew with `tanh(e) / e` held at its start.
+    fn tick(&mut self, gate: bool, s: &Segments) -> f64 {
+        self.attacking |= gate && !self.held;
+        self.held = gate;
+        self.attacking &= gate && (self.v < s.peak_v - DONE_V);
+        let (target, rate) = match (self.attacking, gate) {
+            (true, _) => (s.peak_v, s.rates[0]),
+            (false, true) => (s.sustain_v, s.rates[1]),
+            (false, false) => (s.rest_v, s.rates[2]),
+        };
+        let e = (target - self.v) / SLEW_V;
+        let shape = if e.abs() > 1e-9 { tanh(e) / e } else { 1.0 };
+        self.v += (target - self.v) * (1.0 - exp(-rate * shape));
+        self.v
     }
 }
 
@@ -314,7 +480,7 @@ impl Core {
         Self {
             phase: 0.0,
             edges: [const { BlepEdges::new() }; 3],
-            sine: Oversampler::new(SINE_OVERSAMPLE_LOG2, fs),
+            sine: Oversampler::new(OVERSAMPLE_LOG2, fs),
         }
     }
 
@@ -403,23 +569,29 @@ impl Instrument {
     }
 }
 
-/// A voice's two channels, sounding while its key is held.
+/// A voice's two channels: their sources sounding while its key is held, their filter envelopes
+/// always.
 struct Voice {
     /// The SH's: the last key's voltage, held after the key is up.
     kv: f64,
+    /// The last key, for KEYBOARD CONTROL.
+    key: u8,
     gate: bool,
     /// Each channel's spread as a ratio.
     spread: [f64; 2],
     cores: [Core; 2],
+    envelopes: [Envelope; 2],
 }
 
 impl Voice {
     fn new(index: usize, fs: f64) -> Self {
         Self {
             kv: key_v(60),
+            key: 60,
             gate: false,
             spread: SPREAD_CENTS[index].map(|cents| (cents / 1200.0).exp2()),
             cores: [Core::new(fs), Core::new(fs)],
+            envelopes: [Envelope::default(); 2],
         }
     }
 
@@ -441,16 +613,30 @@ impl Voice {
         })
     }
 
-    /// The channels' sum: each its mixer's node, which the filters pass until they come, and its
-    /// sine through the sine's VCA; the key's gate the amplifier until it comes.
-    fn tick(&mut self, table: &BlepTable, c: &Controls, s: &Shared) -> f64 {
+    /// Each channel's mixer node, and both channels' sines through the sine's VCA, summed.
+    fn sources(&mut self, table: &BlepTable, c: &Controls, s: &Shared) -> ([f64; 2], f64) {
         let waves = self.waves(table, c, s);
-        let mut sum = 0.0;
-        for ((cc, [so, po, _, sio]), noise_v) in c.channels.iter().zip(waves).zip(s.noise_v) {
+        let (mut nodes, mut sines) = ([0.0; 2], 0.0);
+        for (ch, (cc, [so, po, _, sio])) in c.channels.iter().zip(waves).enumerate() {
             let on = |on: bool, v: f64| if on { v } else { 0.0 };
-            sum += (on(cc.saw, so) + on(cc.square, po) + noise_v) * cc.node_gain + cc.sine * sio;
+            nodes[ch] = (on(cc.saw, so) + on(cc.square, po) + s.noise_v[ch]) * cc.node_gain;
+            sines += cc.sine * sio;
         }
-        sum
+        (nodes, sines)
+    }
+
+    /// Each channel's high pass and low pass cutoff, its filter envelope one sample on.
+    fn cutoffs(&mut self, c: &Controls) -> [[f64; 2]; 2] {
+        let [low, high] = c.brilliance_keys;
+        let kc = kc_v(self.key, low, high);
+        std::array::from_fn(|ch| {
+            let cc = &c.channels[ch];
+            let envelope_v = self.envelopes[ch].tick(self.gate, &cc.envelope);
+            std::array::from_fn(|chip| {
+                let vf = vf_v(chip, cc.sliders[chip], c.brilliance_v, envelope_v, kc);
+                ig00156_hz(self.kv, vf)
+            })
+        })
     }
 }
 
@@ -496,6 +682,9 @@ enum Cue {
     Param { index: usize, value: f32 },
 }
 
+/// A group's channels, voice `v`'s channel `ch` the lane `2 v + ch`.
+const LANES: usize = 2 * GROUP_VOICES;
+
 /// Four voices rendering the block's cues into their mono bus.
 struct Group {
     table: BlepTable,
@@ -507,6 +696,11 @@ struct Group {
     /// The SUB board's sources for the block, a frame each.
     shared: Vec<Shared>,
     bus: Vec<f32>,
+    /// Each lane's mixer node up to the filters' rate and down again.
+    oversamplers: [Oversampler; LANES],
+    /// IC10 and IC11 of every lane.
+    high_passes: Ig00156<LANES>,
+    low_passes: Ig00156<LANES>,
 }
 
 impl Group {
@@ -519,6 +713,9 @@ impl Group {
             cues: Vec::with_capacity(max_block),
             shared: vec![Shared::default(); max_block],
             bus: vec![0.0; max_block],
+            oversamplers: std::array::from_fn(|_| Oversampler::new(OVERSAMPLE_LOG2, fs)),
+            high_passes: Ig00156::new(OVERSAMPLE as f64 * fs),
+            low_passes: Ig00156::new(OVERSAMPLE as f64 * fs),
         }
     }
 
@@ -537,7 +734,7 @@ impl Group {
         match cue {
             Cue::On { voice, key } => {
                 let voice = &mut self.voices[voice];
-                (voice.kv, voice.gate) = (key_v(key), true);
+                (voice.kv, voice.key, voice.gate) = (key_v(key), key, true);
             }
             Cue::Off { voice } => self.voices[voice].gate = false,
             Cue::Param { index, value } => {
@@ -547,13 +744,53 @@ impl Group {
         }
     }
 
+    /// Each frame: the voices' nodes (0 V on a voice whose key is up) through every lane's high
+    /// pass and low pass at once; the voices whose key is held summed with their sines, the key's
+    /// gate the amplifier until it comes.
     fn run(&mut self, frames: Range<usize>) {
+        let c = &self.controls;
+        let q: [[f64; LANES]; 2] =
+            std::array::from_fn(|chip| std::array::from_fn(|lane| c.channels[lane % 2].q[chip]));
         for frame in frames {
-            let (table, c, s) = (&self.table, &self.controls, &self.shared[frame]);
-            let sum: f64 = (self.voices.iter_mut())
-                .filter(|voice| voice.gate)
-                .map(|voice| voice.tick(table, c, s))
-                .sum();
+            let s = &self.shared[frame];
+            let mut up = [[0.0; LANES]; OVERSAMPLE];
+            let mut hz = [[0.0; LANES]; 2];
+            let mut sum = 0.0;
+            for (v, voice) in self.voices.iter_mut().enumerate() {
+                let cutoffs = voice.cutoffs(c);
+                let nodes = if voice.gate {
+                    let (nodes, sines) = voice.sources(&self.table, c, s);
+                    sum += sines;
+                    nodes
+                } else {
+                    [0.0; 2]
+                };
+                for ch in 0..2 {
+                    let lane = 2 * v + ch;
+                    let mut high = [0.0; OVERSAMPLE];
+                    self.oversamplers[lane].up(nodes[ch] as f32, &mut high);
+                    for (up, x) in up.iter_mut().zip(high) {
+                        up[lane] = f64::from(x);
+                    }
+                    for chip in 0..2 {
+                        hz[chip][lane] = cutoffs[ch][chip];
+                    }
+                }
+            }
+            let mut filtered = [[0.0; OVERSAMPLE]; LANES];
+            for (k, x) in up.into_iter().enumerate() {
+                let hp = self.high_passes.tick(x, hz[0], q[0]).hp;
+                let lp = self.low_passes.tick(hp, hz[1], q[1]).lp;
+                for (filtered, lp) in filtered.iter_mut().zip(lp) {
+                    filtered[k] = lp as f32;
+                }
+            }
+            for (lane, filtered) in filtered.iter().enumerate() {
+                let y = self.oversamplers[lane].down(filtered);
+                if self.voices[lane / 2].gate {
+                    sum += f64::from(y);
+                }
+            }
             self.bus[frame] = (sum / FULL_SCALE_V) as f32;
         }
     }
@@ -980,6 +1217,90 @@ mod tests {
                 sigma(1)
             );
             assert_eq!(sigma(0), 0.0, "NOISE 0");
+        }
+    }
+
+    #[test]
+    fn the_sliders_brilliance_resonance_and_keyboard_control_set_the_filters() {
+        let c2 = key_v(48);
+        for chip in 0..2 {
+            for (slider, hz) in [(0.0, 31.25), (0.5, 1000.0), (1.0, 32000.0)] {
+                let at = ig00156_hz(c2, vf_v(chip, slider, 0.0, 0.0, 0.0));
+                assert!((at / hz - 1.0).abs() < 1e-9, "{chip}, {slider}: {at} Hz");
+            }
+        }
+        let brighter = [0, 1].map(|chip| vf_v(chip, 0.0, BRILLIANCE_V, 0.0, 0.0));
+        assert!((brighter[0] - 0.86).abs() < 0.005, "{brighter:?}");
+        assert!((brighter[1] - 2.66).abs() < 0.005, "{brighter:?}");
+        for (res, expected) in [(0.0, 0.889), (0.5, 1.581), (1.0, 2.812)] {
+            let at = q(res, 0.5);
+            assert!((at - expected).abs() < 1e-3, "{res}: {at}");
+        }
+        assert!((q(1.0, 0.0) - 5.0).abs() < 1e-12);
+        assert!((kc_v(36, 0.0, 0.5) - KC_V).abs() < 1e-12);
+        assert!((kc_v(96, 0.5, 1.0) + KC_V).abs() < 1e-12);
+        assert_eq!(kc_v(66, 0.0, 0.0), 0.0);
+        let envelope = [0, 1].map(|chip| vf_v(chip, 0.0, 0.0, ENVELOPE_V, 0.0));
+        assert!((envelope[0] - 1.95).abs() < 1e-12 && (envelope[1] - 4.149).abs() < 1e-3);
+    }
+
+    #[test]
+    fn the_filter_envelopes_attack_takes_its_time_and_il_and_al_at_0_give_none() {
+        let steps = (ENVELOPE_V.sinh() / DONE_V.sinh()).ln();
+        assert!((FILTER_STEPS - steps).abs() < 1e-12);
+        let al = FILTERS[0] + AL;
+        for fs in RATES {
+            for p in [0.0, 0.5, 1.0] {
+                let params = state(&[(al, 1.0), (FILTERS[0] + VCF_ATTACK, p)]).params;
+                let segments = Controls::new(&params, fs).channels[0].envelope;
+                let mut envelope = Envelope::default();
+                let threshold = ENVELOPE_V - DONE_V;
+                let (mut last, mut n) = (0.0, 0);
+                let crossed = loop {
+                    let v = envelope.tick(true, &segments);
+                    n += 1;
+                    if v > threshold {
+                        break f64::from(n) - 1.0 + (threshold - last) / (v - last);
+                    }
+                    last = v;
+                };
+                let expected = slider_seconds(f64::from(p), ATTACK_S);
+                let off = crossed / fs / expected - 1.0;
+                assert!(off.abs() < 0.02, "{fs} Hz, A {p}: {off}");
+            }
+            let params = state(&[(FILTERS[0] + VCF_RELEASE, 0.9)]).params;
+            let segments = Controls::new(&params, fs).channels[0].envelope;
+            let mut envelope = Envelope::default();
+            let gates = (0..(0.1 * fs) as usize).map(|n| (n / 1000) % 2 == 1);
+            assert!(
+                gates
+                    .map(|gate| envelope.tick(gate, &segments))
+                    .all(|v| v == 0.0)
+            );
+        }
+    }
+
+    #[test]
+    fn the_saw_alone_into_q_5_aliases_below_60_db() {
+        for fs in RATES {
+            for key in [60, 96] {
+                let hz = HZ_PER_V * key_v(key);
+                let [saw, ..] = core_waves(hz, 0.5, fs, fs as usize);
+                let mut oversampler = Oversampler::new(OVERSAMPLE_LOG2, fs);
+                let mut chip = Ig00156::<1>::new(OVERSAMPLE as f64 * fs);
+                let out: Vec<f32> = saw
+                    .iter()
+                    .map(|&x| {
+                        let mut up = [0.0; OVERSAMPLE];
+                        oversampler.up(x * node_gain(1) as f32, &mut up);
+                        let low =
+                            up.map(|x| chip.tick([f64::from(x)], [2.5 * hz], [5.0]).lp[0] as f32);
+                        oversampler.down(&low)
+                    })
+                    .collect();
+                let db = alias_db(&out[out.len() / 8..], hz, fs);
+                assert!(db < -60.0, "{fs} Hz, MIDI {key}: {db} dB");
+            }
         }
     }
 
