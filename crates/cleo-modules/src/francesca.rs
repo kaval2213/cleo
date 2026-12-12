@@ -96,9 +96,9 @@ macro_rules! params {
             },
             $(
                 position(concat!("hpf-", $channel), "francesca-hpf", 0.0),
-                position(concat!("hpf-res-", $channel), "francesca-res", 0.0),
+                position(concat!("hpf-res-", $channel), "francesca-hpf-res", 0.0),
                 position(concat!("lpf-", $channel), "francesca-lpf", 1.0),
-                position(concat!("lpf-res-", $channel), "francesca-res", 0.0),
+                position(concat!("lpf-res-", $channel), "francesca-lpf-res", 0.0),
                 position(concat!("il-", $channel), "francesca-il", 0.0),
                 position(concat!("al-", $channel), "francesca-al", 0.0),
                 envelope_time!(concat!("vcf-attack-", $channel), "francesca-attack", ATTACK_S),

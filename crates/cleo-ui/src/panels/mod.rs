@@ -14,6 +14,7 @@ mod clorinda;
 mod erminia;
 mod ferrau;
 mod fortuna;
+mod francesca;
 mod gradasso;
 mod marfisa;
 mod margutte;
@@ -44,7 +45,7 @@ use cleo_model::Model;
 use cleo_modules::Pattern;
 use egui::{
     Align, Frame, Label, Layout, Role, ScrollArea, Sense, Shape, Stroke, TextStyle, TextWrapMode,
-    Ui, UiBuilder, pos2, vec2,
+    Ui, UiBuilder, pos2, style::ScrollStyle, vec2,
 };
 use std::collections::{HashMap, HashSet};
 
@@ -121,10 +122,13 @@ pub(crate) fn panel(
             "clorinda" => &clorinda::panel,
             "orrilo" => &orrilo::panel,
             "casella" => &casella::panel,
+            "francesca" => &francesca::panel,
             _ => return false,
         };
     // Its own scope, so that the editors' ids differ between two modules' panels.
     ui.push_id(("panel", uid), |ui| {
+        // A floating bar would cover the last row: a folded panel's Unfold button.
+        ui.spacing_mut().scroll = ScrollStyle::solid();
         ScrollArea::horizontal().show(ui, |ui| {
             // Past the view's width nothing is left to wrap into: text keeps its own width.
             ui.style_mut().wrap_mode = Some(TextWrapMode::Extend);
@@ -377,9 +381,8 @@ mod tests {
     use std::collections::HashSet;
 
     /// The types whose panel is drawn: not the test modules.
-    // shortcut: Francesca's panel is a later step; drop its id here with it.
     fn with_panels() -> impl Iterator<Item = &'static &'static ModuleType> {
-        (MODULE_TYPES.iter()).filter(|t| (!t.id.starts_with("probe")) && (t.id != "francesca"))
+        (MODULE_TYPES.iter()).filter(|t| !t.id.starts_with("probe"))
     }
 
     /// Whether the parameter's control is in the rack header: the module controls, but
