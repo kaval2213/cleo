@@ -1899,3 +1899,5 @@ francesca-orchestra = ORCHESTRA EFFECT
 francesca-orchestra-off = OFF
 francesca-chorus = CHORUS
 francesca-tremolo = TREMOLO
+francesca-pitch-coarse = PITCH COARSE
+francesca-pitch-fine = PITCH FINE

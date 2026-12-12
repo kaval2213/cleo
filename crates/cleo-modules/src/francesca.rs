@@ -206,6 +206,16 @@ macro_rules! params {
             },
             position("oe-speed", "francesca-speed", 0.5),
             position("oe-depth", "francesca-depth", 0.5),
+            ParamDesc {
+                unit: Some(Unit::Cents),
+                shown: Some(|p| (1200.0 * pitch_ratio(f64::from(p), 0.5).log2()) as f32),
+                ..position("pitch-coarse", "francesca-pitch-coarse", 0.5)
+            },
+            ParamDesc {
+                unit: Some(Unit::Cents),
+                shown: Some(|p| (1200.0 * pitch_ratio(0.5, f64::from(p)).log2()) as f32),
+                ..position("pitch-fine", "francesca-pitch-fine", 0.5)
+            },
         ]
     };
 }
@@ -327,7 +337,10 @@ const FOOT_SELECTOR: usize = PITCH_BEND + 18;
 const OE_MODE: usize = PITCH_BEND + 19;
 const OE_SPEED: usize = PITCH_BEND + 20;
 const OE_DEPTH: usize = PITCH_BEND + 21;
-const PARAMS: usize = PITCH_BEND + 22;
+/// PITCH's COARSE and FINE knobs, module controls.
+const COARSE: usize = PITCH_BEND + 22;
+const FINE: usize = PITCH_BEND + 23;
+const PARAMS: usize = PITCH_BEND + 24;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -368,6 +381,10 @@ impl State for FrancescaState {
         Some(Pattern::Francesca(
             self.patterns[usize::from(index)].clone(),
         ))
+    }
+
+    fn module_controls(&self) -> &'static [&'static str] {
+        &["pitch-coarse", "pitch-fine"]
     }
 
     fn factory_pattern(&self, _index: u8) -> Option<Pattern> {
@@ -572,6 +589,19 @@ fn octave_glide_s(p: f64) -> f64 {
     PG_SHORT_S * exp(p * 2.0 * LN_10)
 }
 
+/// TU's ratio on PITCH: COARSE linear in TU each half to −500 and +700 cents, FINE ±30 cents
+/// linear (the specifications).
+fn pitch_ratio(coarse: f64, fine: f64) -> f64 {
+    let x = 2.0 * coarse - 1.0;
+    let coarse_span = if x < 0.0 {
+        1.0 - (-5.0_f64 / 12.0).exp2()
+    } else {
+        (7.0_f64 / 12.0).exp2() - 1.0
+    };
+    let fine_span = (30.0_f64 / 1200.0).exp2() - 1.0;
+    1.0 + coarse_span * x + fine_span * (2.0 * fine - 1.0)
+}
+
 /// TU's ratio on the ribbon: twice at +1, half at −1, linear in volts each half.
 fn ribbon_ratio(bend: f64) -> f64 {
     if bend < 0.0 {
@@ -688,7 +718,7 @@ fn sine_of(triangle_v: f64) -> f64 {
 }
 
 /// A channel's panel.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 struct ChannelControls {
     feet: f64,
     pw: f64,
@@ -717,6 +747,7 @@ struct Foot {
     pedal: bool,
 }
 
+#[derive(PartialEq)]
 struct Controls {
     fs: f64,
     foot: Foot,
@@ -737,8 +768,8 @@ struct Controls {
     sub_depths: [f64; 3],
     /// c's decay a sample.
     pulse_decay: f64,
-    /// TU's ratio on the ribbon.
-    ribbon: f64,
+    /// TU's ratio on PITCH and the ribbon.
+    tu: f64,
     /// The register's most half steps a sample while P/G is on.
     glide: Option<f64>,
     glissando: bool,
@@ -821,7 +852,7 @@ impl Controls {
             touch_vcf: lever_v(p(TOUCH_VCF)) / SLIDER_V,
             sub_depths: SUB_DEPTHS.map(|index| 1.0 - p(index)),
             pulse_decay: exp(-1.0 / (PULSE_S * fs)),
-            ribbon: ribbon_ratio(p(RIBBON)),
+            tu: pitch_ratio(p(COARSE), p(FINE)) * ribbon_ratio(p(RIBBON)),
             glide: ((p(PG) > 0.0) && enabled(PG_ASSIGNER))
                 .then(|| 12.0 / (octave_glide_s(p(PG)) * fs)),
             glissando: on(PG_MODE),
@@ -832,7 +863,7 @@ impl Controls {
 
 /// An envelope's levels and its segments' rates (a stated time's share a sample): attack,
 /// decay, release.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 struct Segments {
     rest_v: f64,
     peak_v: f64,
@@ -1301,7 +1332,7 @@ impl Voice {
             (true, false) => (*register - 1e-9).ceil(),
         };
         if self.gate || c.sh_follows {
-            self.kv = c.ribbon * key_v(semitones);
+            self.kv = c.tu * key_v(semitones);
         }
     }
 
@@ -2580,7 +2611,7 @@ mod tests {
             assert!(((low / low_0).log2() - octaves).abs() < 1e-12);
         }
         // MIDI pitch bend and the slider set one state, the last wins
-        let ribbon = |module: &Francesca| group(module.groups[0].as_ref()).controls.ribbon;
+        let ribbon = |module: &Francesca| group(module.groups[0].as_ref()).controls.tu;
         let mut module = Francesca::new(&state(&[(RIBBON, -1.0)]), fs, BLOCK);
         let bend = EventKind::Midi(Midi::PitchBend {
             channel: 0,
@@ -3087,6 +3118,86 @@ mod tests {
                 assert!(
                     peak < 15.85,
                     "{fs} Hz, segment {segment}: {peak} (+24 dBFS)"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn pitch_centred_puts_a4_at_440_hz_and_its_ends_at_the_specifications() {
+        let cents = |settings: &[(usize, f32)]| {
+            let module = Francesca::new(&state(settings), 48000.0, BLOCK);
+            1200.0 * group(module.groups[0].as_ref()).controls.tu.log2()
+        };
+        let a4 = HZ_PER_V * key_v(69.0) * 2.0_f64.powf(cents(&[]) / 1200.0);
+        assert!((1200.0 * (a4 / 440.0).log2()).abs() < 0.01, "{a4} Hz");
+        for (settings, expected) in [
+            ([(COARSE, 0.0)], -500.0),
+            ([(COARSE, 1.0)], 700.0),
+            ([(FINE, 0.0)], -30.5),
+            ([(FINE, 1.0)], 30.0),
+        ] {
+            let cents = cents(&settings);
+            assert!((cents - expected).abs() < 0.1, "{settings:?}: {cents}");
+        }
+    }
+
+    #[test]
+    fn the_times_and_speeds_are_the_panels_at_0_half_and_1() {
+        let attack: fn(f64) -> f64 = |p| slider_seconds(p, ATTACK_S);
+        let laws = [
+            ("A, s", attack, [1e-3, 31.62e-3, 1.0]),
+            (
+                "D, R, SUSTAIN, s",
+                |p| slider_seconds(p, DECAY_S),
+                [0.01, 0.3162, 10.0],
+            ),
+            ("P/G, s an octave", octave_glide_s, [0.02, 0.2, 2.0]),
+            ("RM SPEED, Hz", |p| rm_hz(lever_v(p)), [100.0, 8.367, 0.7]),
+            (
+                "RM ATTACK, s",
+                |p| slider_seconds(1.0 - p, ATTACK_S),
+                [1.0, 31.62e-3, 1e-3],
+            ),
+        ];
+        for (name, law, points) in laws {
+            for (p, expected) in [0.0, 0.5, 1.0].into_iter().zip(points) {
+                let got = law(p);
+                assert!((got / expected - 1.0).abs() < 1e-3, "{name} at {p}: {got}");
+            }
+        }
+    }
+
+    #[test]
+    fn every_knob_is_continuous() {
+        let at = |index: usize, p: f32| {
+            let params = state(&[(index, p)]).params;
+            let i = Instrument::new(&params, 48000.0);
+            let instrument = (
+                (i.increments, i.sigmas_v, i.mix, i.function, i.sub_speed_v),
+                (
+                    i.sp_gain,
+                    i.e0_segments.rates,
+                    i.rm_speed_v,
+                    i.rm_depth,
+                    i.modulation,
+                ),
+                (i.oe_increment, i.oe_peak_v, i.oe_target),
+            );
+            // sustaining, so SUSTAIN reaches the release pins
+            let foot = Foot {
+                sustaining: true,
+                pedal: false,
+            };
+            (Controls::new(&params, 48000.0, foot), instrument)
+        };
+        let knobs = (0..PARAMS).filter(|&i| matches!(FRANCESCA.params[i].steps, Steps::Continuous));
+        for index in knobs {
+            for p in [0.1, 0.5, 0.9] {
+                assert!(
+                    at(index, p) != at(index, p + 1e-4),
+                    "{} at {p}",
+                    FRANCESCA.params[index].id
                 );
             }
         }

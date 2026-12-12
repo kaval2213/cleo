@@ -3318,7 +3318,7 @@ mod tests {
 
     #[test]
     fn a_user_preset_gives_every_control_and_routing_back_but_the_module_controls() {
-        for module_id in ["orrilo", "casella"] {
+        for module_id in ["orrilo", "casella", "francesca"] {
             let mut song = Song::new(120);
             let uid = song.add(ModuleState::new(module_id).unwrap(), module_id);
             // the circuit's oversamplers need an audio rate
