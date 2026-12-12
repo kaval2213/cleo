@@ -6,8 +6,9 @@
 //! under the filter envelope, BRILLIANCE, RESONANCE and KEYBOARD CONTROL BRILLIANCE, the sine
 //! beside them; both into the amplifier under its envelope, LEVEL and KEYBOARD CONTROL LEVEL;
 //! SUSTAIN lengthening the releases; MIX blending the channels; the touch response, velocity and
-//! pressure moving each voice's brilliance, level and pitch. The voices render in two groups of
-//! four. The cited parts are the service manual's (the M board p. 41, its chips p. 42 and p. 52,
+//! pressure moving each voice's brilliance, level and pitch; the ribbon on every voice's key
+//! voltage; portamento and glissando gliding each voice from its last key. The voices render in
+//! two groups of four. The cited parts are the service manual's (the M board p. 41, its chips p. 42 and p. 52,
 //! R51 and R52 p. 39, KBC1 and KBC2 p. 15, the pitch adjustment p. 43, the SUB board p. 29, TWS
 //! p. 17, TRG1–TRG5 pp. 19–25) and the owner's manual's.
 
@@ -148,6 +149,22 @@ macro_rules! params {
             position("sub-vco", "francesca-vco", 1.0),
             position("sub-vcf", "francesca-vcf", 1.0),
             position("sub-vca", "francesca-vca", 1.0),
+            ParamDesc {
+                min: -1.0,
+                ..position("ribbon", "francesca-ribbon", 0.0)
+            },
+            ParamDesc {
+                unit: Some(Unit::Ms),
+                shown: Some(|p| (1000.0 * octave_glide_s(f64::from(p))) as f32),
+                ..position("pg", "francesca-pg", 0.0)
+            },
+            ParamDesc {
+                max: 1.0,
+                steps: Steps::Labels(&["francesca-portamento", "francesca-glissando"]),
+                unit: None,
+                ..position("pg-mode", "francesca-pg-mode", 0.0)
+            },
+            button("pg-assigner", "francesca-pg-assigner", 0.0),
         ]
     };
 }
@@ -250,7 +267,14 @@ const SUB_FUNCTION: usize = PITCH_BEND + 4;
 const SUB_SPEED: usize = PITCH_BEND + 5;
 /// The sub oscillator's VCO, VCF and VCA levers.
 const SUB_DEPTHS: [usize; 3] = [PITCH_BEND + 6, PITCH_BEND + 7, PITCH_BEND + 8];
-const PARAMS: usize = PITCH_BEND + 9;
+/// The ribbon, MIDI pitch bend's state: −1 to 1.
+const RIBBON: usize = PITCH_BEND + 9;
+/// P/G: 0 SHORT, off; 1 LONG.
+const PG: usize = PITCH_BEND + 10;
+/// P/G SELECTOR: PORTAMENTO, GLISSANDO.
+const PG_MODE: usize = PITCH_BEND + 11;
+const PG_ASSIGNER: usize = PITCH_BEND + 12;
+const PARAMS: usize = PITCH_BEND + 13;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -439,6 +463,23 @@ const SUB_NOISE_SEED: u32 = 521288629;
 const R_VI: f64 = 100e3;
 const R_AM: f64 = 180e3;
 
+/// P/G's octave at SHORT, its LONG 100 times it (the owner's "about 2 seconds per octave").
+const PG_SHORT_S: f64 = 0.02;
+
+/// An octave's glide at the P/G slider's `p`.
+fn octave_glide_s(p: f64) -> f64 {
+    PG_SHORT_S * exp(p * 2.0 * LN_10)
+}
+
+/// TU's ratio on the ribbon: twice at +1, half at −1, linear in volts each half.
+fn ribbon_ratio(bend: f64) -> f64 {
+    if bend < 0.0 {
+        1.0 + bend / 2.0
+    } else {
+        1.0 + bend
+    }
+}
+
 fn pwm_hz(p: f64) -> f64 {
     SPEED_LOW_HZ * (SPEED_HIGH_HZ / SPEED_LOW_HZ).powf(p)
 }
@@ -496,9 +537,9 @@ fn detune_ratio(p: f64) -> f64 {
     1.0 + DETUNE_SPAN * (2.0 * p - 1.0)
 }
 
-/// The YM26700's key voltage of a MIDI key; keys past the 61 continue the rule.
-fn key_v(key: u8) -> f64 {
-    TU_V * ((f64::from(key) - KEY_TOP) / 12.0).exp2()
+/// The YM26700's key voltage of a register in MIDI half steps; keys past the 61 continue the rule.
+fn key_v(semitones: f64) -> f64 {
+    TU_V * ((semitones - KEY_TOP) / 12.0).exp2()
 }
 
 /// PO's high share at the PWM oscillator's `lfo` (±1).
@@ -541,10 +582,18 @@ struct ChannelControls {
     touch: [f64; TOUCH_PARAMS],
 }
 
-struct Controls {
-    fs: f64,
+/// The foot switch's lines as the groups have them.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Foot {
     /// The sustain control on the release pins.
     sustaining: bool,
+    /// CC 64.
+    pedal: bool,
+}
+
+struct Controls {
+    fs: f64,
+    foot: Foot,
     channels: [ChannelControls; 2],
     /// Channel II's ratio.
     detune: f64,
@@ -562,17 +611,28 @@ struct Controls {
     sub_depths: [f64; 3],
     /// c's decay a sample.
     pulse_decay: f64,
+    /// TU's ratio on the ribbon.
+    ribbon: f64,
+    /// The register's most half steps a sample while P/G is on.
+    glide: Option<f64>,
+    glissando: bool,
+    /// A released voice's SH samples: SUSTAIN II with its control enabled.
+    sh_follows: bool,
 }
 
 impl Controls {
-    fn new(params: &[f32; PARAMS], fs: f64, sustaining: bool) -> Self {
+    fn new(params: &[f32; PARAMS], fs: f64, foot: Foot) -> Self {
         let resonance = f64::from(params[RESONANCE]);
         let sustain_s = slider_seconds(f64::from(params[SUSTAIN]), DECAY_S);
         // the attack's, the decay's and the release's rate from their sliders; with the sustain
         // control on, a release pin takes the longer of R's and SUSTAIN's times
         let rates = |steps: f64, [a, d, r]: [f64; 3]| {
             let r_s = slider_seconds(r, DECAY_S);
-            let r_s = if sustaining { r_s.max(sustain_s) } else { r_s };
+            let r_s = if foot.sustaining {
+                r_s.max(sustain_s)
+            } else {
+                r_s
+            };
             [slider_seconds(a, ATTACK_S), slider_seconds(d, DECAY_S), r_s].map(|t| steps / (fs * t))
         };
         let channels = [0, 1].map(|ch| {
@@ -620,9 +680,11 @@ impl Controls {
             }
         });
         let p = |index: usize| f64::from(params[index]);
+        let on = |index: usize| p(index) >= 0.5;
+        let enabled = |assigner: usize| (!on(assigner)) || foot.pedal;
         Self {
             fs,
-            sustaining,
+            foot,
             channels,
             detune: detune_ratio(p(DETUNE)),
             brilliance_v: BRILLIANCE_V * (1.0 - 2.0 * p(BRILLIANCE)),
@@ -633,6 +695,11 @@ impl Controls {
             touch_vcf: lever_v(p(TOUCH_VCF)) / SLIDER_V,
             sub_depths: SUB_DEPTHS.map(|index| 1.0 - p(index)),
             pulse_decay: exp(-1.0 / (PULSE_S * fs)),
+            ribbon: ribbon_ratio(p(RIBBON)),
+            glide: ((p(PG) > 0.0) && enabled(PG_ASSIGNER))
+                .then(|| 12.0 / (octave_glide_s(p(PG)) * fs)),
+            glissando: on(PG_MODE),
+            sh_follows: on(SUSTAIN_MODE) && enabled(SUSTAIN_ASSIGNER),
         }
     }
 }
@@ -852,8 +919,10 @@ impl Instrument {
 /// A voice's two channels: their sources sounding while its key is held or an amplifier envelope
 /// is at `FREE_V` or above, their envelopes always.
 struct Voice {
-    /// The SH's: the last key's voltage, held after the key is up.
+    /// The SH's: KV while the key is down, held after it.
     kv: f64,
+    /// The KAS's register in half steps, from the voice's first key.
+    register: Option<f64>,
     /// The last key, for KEYBOARD CONTROL.
     key: u8,
     gate: bool,
@@ -871,7 +940,8 @@ struct Voice {
 impl Voice {
     fn new(index: usize, fs: f64) -> Self {
         Self {
-            kv: key_v(60),
+            kv: key_v(60.0),
+            register: None,
             key: 60,
             gate: false,
             initial_v: 0.0,
@@ -885,9 +955,31 @@ impl Voice {
 
     /// A key at `velocity` on this voice: the KAS's trigger opening TWS's window for b.
     fn press(&mut self, key: u8, velocity: u8) {
-        (self.kv, self.key, self.gate) = (key_v(key), key, true);
+        (self.key, self.gate) = (key, true);
+        self.register.get_or_insert(f64::from(key));
         self.initial_v = TOUCH_V * f64::from(velocity) / 127.0;
         self.pulse_v = self.initial_v;
+    }
+
+    /// The register one sample on toward the key, portamento itself or glissando's half step
+    /// rounded toward where it came from; then the SH sampling KV, the register on TU'.
+    fn follow(&mut self, c: &Controls) {
+        let Some(register) = &mut self.register else {
+            return;
+        };
+        let key = f64::from(self.key);
+        *register = c
+            .glide
+            .map_or(key, |step| *register + (key - *register).clamp(-step, step));
+        // the register lands on whole half steps only within its sums' rounding
+        let semitones = match (c.glissando, key >= *register) {
+            (false, _) => *register,
+            (true, true) => (*register + 1e-9).floor(),
+            (true, false) => (*register - 1e-9).ceil(),
+        };
+        if self.gate || c.sh_follows {
+            self.kv = c.ribbon * key_v(semitones);
+        }
     }
 
     /// Each channel's VCO frequency: DETUNE CH II on the VIB pin, and the V line's TP, TV and
@@ -1026,7 +1118,7 @@ enum Cue {
     On { voice: usize, key: u8, velocity: u8 },
     Off { voice: usize },
     Param { index: usize, value: f32 },
-    Sustain(bool),
+    Foot(Foot),
 }
 
 /// A group's channels, voice `v`'s channel `ch` the lane `2 v + ch`.
@@ -1056,7 +1148,7 @@ impl Group {
     fn new(params: &[f32; PARAMS], first_voice: usize, fs: f64, max_block: usize) -> Self {
         Self {
             table: BlepTable::new(),
-            controls: Controls::new(params, fs, false),
+            controls: Controls::new(params, fs, Foot::default()),
             first_voice,
             voices: std::array::from_fn(|i| Voice::new(first_voice + i, fs)),
             params: *params,
@@ -1091,10 +1183,10 @@ impl Group {
             Cue::Param { index, value } => {
                 self.params[index] = value;
                 let c = &self.controls;
-                self.controls = Controls::new(&self.params, c.fs, c.sustaining);
+                self.controls = Controls::new(&self.params, c.fs, c.foot);
             }
-            Cue::Sustain(on) => {
-                self.controls = Controls::new(&self.params, self.controls.fs, on);
+            Cue::Foot(foot) => {
+                self.controls = Controls::new(&self.params, self.controls.fs, foot);
             }
         }
     }
@@ -1114,6 +1206,7 @@ impl Group {
             let mut gains = [0.0; LANES];
             for (v, voice) in self.voices.iter_mut().enumerate() {
                 let after_v = s.after_v[self.first_voice + v];
+                voice.follow(c);
                 let cutoffs = voice.cutoffs(c, after_v, s.sub_v);
                 let amplifiers = voice.amplifiers(c, after_v, s.sub_v);
                 let (nodes, sio) = match amplifiers {
@@ -1191,8 +1284,8 @@ struct Francesca {
     channel_pressure: f64,
     /// CC 64.
     pedal: bool,
-    /// The sustain control as the groups have it.
-    sustaining: bool,
+    /// The foot switch's lines as the groups have them.
+    foot: Foot,
     /// The groups' sum down to the rate.
     decimator: Oversampler,
 }
@@ -1216,7 +1309,7 @@ impl Francesca {
             key_pressures: [0.0; VOICES],
             channel_pressure: 0.0,
             pedal: false,
-            sustaining: false,
+            foot: Foot::default(),
             decimator: Oversampler::new(OVERSAMPLE_LOG2, fs),
         }
     }
@@ -1291,14 +1384,11 @@ impl Francesca {
             EventKind::Midi(Midi::ChannelPressure { pressure, .. }) => {
                 self.channel_pressure = f64::from(pressure) / 127.0;
             }
-            EventKind::Param { index, value } => {
-                let index = usize::from(index);
-                self.params[index] = value;
-                self.instrument.set_params(&self.params);
-                for group in &mut self.groups {
-                    group_mut(group).cue(frame, Cue::Param { index, value });
-                }
+            EventKind::Midi(Midi::PitchBend { value, .. }) => {
+                let bend = ((f32::from(value) - 8192.0) / 8192.0).clamp(-1.0, 1.0);
+                self.set_param(frame, RIBBON, bend);
             }
+            EventKind::Param { index, value } => self.set_param(frame, usize::from(index), value),
             EventKind::Step {
                 sixteenth,
                 sequence: false,
@@ -1321,12 +1411,23 @@ impl Francesca {
             let pressure = self.key_pressures[voice].max(self.channel_pressure);
             self.instrument.pressed_v[voice] = key.map_or(0.0, |_| TOUCH_V * pressure);
         }
-        let on = self.sustain_on();
-        if on != self.sustaining {
-            self.sustaining = on;
+        let foot = Foot {
+            sustaining: self.sustain_on(),
+            pedal: self.pedal,
+        };
+        if foot != self.foot {
+            self.foot = foot;
             for group in &mut self.groups {
-                group_mut(group).cue(frame, Cue::Sustain(on));
+                group_mut(group).cue(frame, Cue::Foot(foot));
             }
+        }
+    }
+
+    fn set_param(&mut self, frame: usize, index: usize, value: f32) {
+        self.params[index] = value;
+        self.instrument.set_params(&self.params);
+        for group in &mut self.groups {
+            group_mut(group).cue(frame, Cue::Param { index, value });
         }
     }
 }
@@ -1463,13 +1564,13 @@ mod tests {
 
     #[test]
     fn the_key_voltage_is_four_volts_at_c6_and_an_eighth_at_c1() {
-        assert!((key_v(96) - 4.0).abs() < 1e-12);
-        assert!((key_v(36) - 0.125).abs() < 1e-12);
+        assert!((key_v(96.0) - 4.0).abs() < 1e-12);
+        assert!((key_v(36.0) - 0.125).abs() < 1e-12);
     }
 
     #[test]
     fn every_feet_meets_the_pitch_adjustment_and_its_fifths_are_just() {
-        let hz = |feet: usize, key: u8| HZ_PER_V * FEET_RATIO[feet] * key_v(key);
+        let hz = |feet: usize, key: u8| HZ_PER_V * FEET_RATIO[feet] * key_v(f64::from(key));
         // p. 43: 2' at the C1 and C6 keys, then the C6 key at 4', 8' and 16'
         for (feet, key, adjusted_hz) in [
             (5, 36, 261.6),
@@ -1548,7 +1649,7 @@ mod tests {
             let mut worst = f64::NEG_INFINITY;
             let keys = [36, 48, 60, 69, 72, 84, 96].map(|key| (key, 1));
             for (key, feet) in keys.into_iter().chain([(96, 5)]) {
-                let hz = HZ_PER_V * FEET_RATIO[feet] * key_v(key);
+                let hz = HZ_PER_V * FEET_RATIO[feet] * key_v(f64::from(key));
                 let waves = core_waves(hz, 0.6, fs, fs as usize);
                 for wave in &waves {
                     let tail = &wave[wave.len() / 8..];
@@ -1641,7 +1742,7 @@ mod tests {
 
     #[test]
     fn the_sliders_brilliance_resonance_and_keyboard_control_set_the_filters() {
-        let c2 = key_v(48);
+        let c2 = key_v(48.0);
         for chip in 0..2 {
             for (slider, hz) in [(0.0, 31.25), (0.5, 1000.0), (1.0, 32000.0)] {
                 let at = ig00156_hz(c2, vf_v(chip, slider, 0.0, 0.0, 0.0));
@@ -1686,7 +1787,7 @@ mod tests {
         for fs in RATES {
             for p in [0.0, 0.5, 1.0] {
                 let params = state(&[(al, 1.0), (FILTERS[0] + VCF_ATTACK, p)]).params;
-                let segments = Controls::new(&params, fs, false).channels[0].envelope;
+                let segments = Controls::new(&params, fs, Foot::default()).channels[0].envelope;
                 let crossed = crossing(
                     &mut Envelope::default(),
                     true,
@@ -1698,7 +1799,7 @@ mod tests {
                 assert!(off.abs() < 0.02, "{fs} Hz, A {p}: {off}");
             }
             let params = state(&[(FILTERS[0] + VCF_RELEASE, 0.9)]).params;
-            let segments = Controls::new(&params, fs, false).channels[0].envelope;
+            let segments = Controls::new(&params, fs, Foot::default()).channels[0].envelope;
             let mut envelope = Envelope::default();
             let gates = (0..(0.1 * fs) as usize).map(|n| (n / 1000) % 2 == 1);
             assert!(
@@ -1715,7 +1816,16 @@ mod tests {
         assert!((AMP_STEPS - steps).abs() < 1e-12);
         let amplifier = |params: &[(usize, f32)], fs: f64, sustaining: bool| {
             let params = state(params).params;
-            Controls::new(&params, fs, sustaining).channels[0].amplifier
+            Controls::new(
+                &params,
+                fs,
+                Foot {
+                    sustaining,
+                    pedal: false,
+                },
+            )
+            .channels[0]
+                .amplifier
         };
         let [attack, decay, sustain, release] =
             [VCA_ATTACK, VCA_DECAY, VCA_SUSTAIN, VCA_RELEASE].map(|i| AMPLIFIERS[0] + i);
@@ -1882,16 +1992,17 @@ mod tests {
         let shared = Shared::default();
         for fs in RATES {
             let params = state(&[(PITCH_BEND, 0.0), (DETUNE, 0.8)]).params;
-            let c = Controls::new(&params, fs, false);
+            let c = Controls::new(&params, fs, Foot::default());
             let pressed = |velocity: u8| {
                 let mut voice = Voice::new(0, fs);
                 voice.press(69, velocity);
+                voice.follow(&c);
                 voice
             };
             let untouched = pressed(0);
             let reference = untouched.hz(&c, 0.0, 0.0);
             let detuned =
-                HZ_PER_V * key_v(69) * untouched.spread[1] * detune_ratio(f64::from(0.8_f32));
+                HZ_PER_V * key_v(69.0) * untouched.spread[1] * detune_ratio(f64::from(0.8_f32));
             assert_eq!(
                 reference[1], detuned,
                 "DETUNE CH II unchanged with no touch"
@@ -1930,10 +2041,11 @@ mod tests {
         ] {
             let touched = [(TOUCHES[0] + brilliance, 1.0), (TOUCHES[0] + level, 1.0)];
             let [touched, plain] = [[&base[..], &touched].concat(), base.to_vec()]
-                .map(|params| Controls::new(&state(&params).params, fs, false));
+                .map(|params| Controls::new(&state(&params).params, fs, Foot::default()));
             let pressed = || {
                 let mut voice = Voice::new(0, fs);
                 voice.press(66, velocity);
+                voice.follow(&plain);
                 voice
             };
             let (mut voice, mut reference) = (pressed(), pressed());
@@ -2026,10 +2138,11 @@ mod tests {
     fn the_depths_and_the_touch_levers_move_the_pitch_the_cutoffs_and_ic5() {
         let fs = 48000.0;
         let down = SUB_DEPTHS.map(|index| (index, 0.0));
-        let c = Controls::new(&state(&down).params, fs, false);
+        let c = Controls::new(&state(&down).params, fs, Foot::default());
         let pressed = || {
             let mut voice = Voice::new(0, fs);
             voice.press(66, 0);
+            voice.follow(&c);
             voice
         };
         let voice = pressed();
@@ -2054,9 +2167,9 @@ mod tests {
         // full pressure through a lever down is TOUCH_V · LEVER_V / 10 V of the sub's share
         let share = TOUCH_V * LEVER_V / SLIDER_V / SLIDER_V;
         let touched = [(TOUCH_VCO, 0.0), (TOUCH_VCF, 0.0)];
-        let touched = Controls::new(&state(&touched).params, fs, false);
+        let touched = Controls::new(&state(&touched).params, fs, Foot::default());
         let lever = [SUB_DEPTHS[0], SUB_DEPTHS[1]].map(|index| (index, (1.0 - share) as f32));
-        let lever = Controls::new(&state(&lever).params, fs, false);
+        let lever = Controls::new(&state(&lever).params, fs, Foot::default());
         let tv = voice.hz(&touched, TOUCH_V, peak)[0] / voice.hz(&touched, TOUCH_V, 0.0)[0];
         let vi = voice.hz(&lever, 0.0, peak * R_VI / R_TV)[0] / voice.hz(&lever, 0.0, 0.0)[0];
         assert!((tv / vi - 1.0).abs() < 1e-6, "TV {tv}, VI {vi}");
@@ -2069,7 +2182,7 @@ mod tests {
     fn the_saw_alone_into_q_5_aliases_below_60_db() {
         for fs in RATES {
             for key in [60, 96] {
-                let hz = HZ_PER_V * key_v(key);
+                let hz = HZ_PER_V * key_v(f64::from(key));
                 let [saw, ..] = core_waves(hz, 0.5, fs, fs as usize);
                 let mut oversampler = Oversampler::new(OVERSAMPLE_LOG2, fs);
                 let mut chip = Ig00156::<1>::new(OVERSAMPLE as f64 * fs);
@@ -2086,6 +2199,147 @@ mod tests {
                 let db = alias_db(&out[out.len() / 8..], hz, fs);
                 assert!(db < -60.0, "{fs} Hz, MIDI {key}: {db} dB");
             }
+        }
+    }
+
+    fn controls(params: &[(usize, f32)], fs: f64, pedal: bool) -> Controls {
+        let foot = Foot {
+            sustaining: false,
+            pedal,
+        };
+        Controls::new(&state(params).params, fs, foot)
+    }
+
+    /// A voice that played `from` and now plays `to`.
+    fn retuned(c: &Controls, from: u8, to: u8) -> Voice {
+        let mut voice = Voice::new(0, c.fs);
+        voice.press(from, 0);
+        voice.follow(c);
+        assert_eq!(voice.kv, key_v(f64::from(from)), "the first key at its key");
+        voice.press(to, 0);
+        voice
+    }
+
+    #[test]
+    fn the_ribbon_bends_pitch_and_cutoffs_an_octave_at_either_end_and_midi_sets_it() {
+        let fs = 48000.0;
+        let centred = controls(&[], fs, false);
+        for bend in [1.0, -1.0] {
+            let c = controls(&[(RIBBON, bend)], fs, false);
+            let [mut bent, mut reference] = [&c, &centred].map(|c| {
+                let mut voice = Voice::new(0, fs);
+                voice.press(69, 0);
+                voice.follow(c);
+                voice
+            });
+            let octaves = (bent.kv / reference.kv).log2();
+            assert_eq!(octaves, f64::from(bend));
+            let [[high, low], _] = bent.cutoffs(&c, 0.0, 0.0);
+            let [[high_0, low_0], _] = reference.cutoffs(&centred, 0.0, 0.0);
+            assert!(((high / high_0).log2() - octaves).abs() < 1e-12);
+            assert!(((low / low_0).log2() - octaves).abs() < 1e-12);
+        }
+        // MIDI pitch bend and the slider set one state, the last wins
+        let ribbon = |module: &Francesca| group(module.groups[0].as_ref()).controls.ribbon;
+        let mut module = Francesca::new(&state(&[(RIBBON, -1.0)]), fs, BLOCK);
+        let bend = EventKind::Midi(Midi::PitchBend {
+            channel: 0,
+            value: 16383,
+        });
+        process(&mut module, BLOCK, BLOCK, &[(0, bend)]);
+        assert!((ribbon(&module) - 2.0).abs() < 1e-3, "{}", ribbon(&module));
+        process(&mut module, BLOCK, BLOCK, &[(0, param(RIBBON, -0.5))]);
+        assert_eq!(ribbon(&module), 0.75);
+    }
+
+    /// C3 to C4 at P/G LONG.
+    #[test]
+    fn an_octave_glides_in_2_s_at_long_and_glissando_takes_twelve_half_steps() {
+        for fs in RATES {
+            let second = fs as usize;
+            for mode in [0.0, 1.0] {
+                let c = controls(&[(PG, 1.0), (PG_MODE, mode)], fs, false);
+                let mut voice = retuned(&c, 48, 60);
+                let kvs: Vec<f64> = (0..3 * second)
+                    .map(|_| {
+                        voice.follow(&c);
+                        voice.kv
+                    })
+                    .collect();
+                let semitones = |kv: f64| 48.0 + 12.0 * (kv / key_v(48.0)).log2();
+                if mode == 0.0 {
+                    let arrived = 1 + kvs
+                        .iter()
+                        .position(|&kv| kv.to_bits() == key_v(60.0).to_bits())
+                        .unwrap();
+                    assert!(
+                        (arrived as f64 - 2.0 * fs).abs() <= 1.0,
+                        "{fs} Hz: {arrived} samples"
+                    );
+                    let half = semitones(kvs[second - 1]);
+                    assert!((half - 54.0).abs() < 1e-6, "{fs} Hz: {half}");
+                } else {
+                    let steps: Vec<f64> = (kvs.windows(2))
+                        .filter(|pair| pair[0].to_bits() != pair[1].to_bits())
+                        .map(|pair| semitones(pair[1]) - semitones(pair[0]))
+                        .collect();
+                    assert_eq!(steps.len(), 12, "{fs} Hz");
+                    assert!(steps.iter().all(|step| (step - 1.0).abs() < 1e-9));
+                }
+            }
+        }
+    }
+
+    /// P/G with its assigner on glides only while CC 64 is down.
+    #[test]
+    fn cc_64_up_ends_a_glide_within_a_sample() {
+        let fs = 48000.0;
+        let params = [(PG, 1.0), (PG_ASSIGNER, 1.0)];
+        let (down, up) = (controls(&params, fs, true), controls(&params, fs, false));
+        assert!(up.glide.is_none());
+        let mut voice = retuned(&down, 48, 60);
+        for _ in 0..(0.5 * fs) as usize {
+            voice.follow(&down);
+        }
+        assert!(voice.kv < key_v(52.0), "half a second into the glide");
+        voice.follow(&up);
+        assert_eq!(voice.kv, key_v(60.0));
+        let glides = |module: &Francesca| group(module.groups[0].as_ref()).controls.glide;
+        let mut module = Francesca::new(&state(&params), fs, BLOCK);
+        let cc_64 = |value| {
+            let control = Midi::Control {
+                channel: 0,
+                controller: 64,
+                value,
+            };
+            [(0, EventKind::Midi(control))]
+        };
+        process(&mut module, BLOCK, BLOCK, &cc_64(127));
+        assert!(glides(&module).is_some());
+        process(&mut module, BLOCK, BLOCK, &cc_64(0));
+        assert!(glides(&module).is_none());
+    }
+
+    /// The ribbon moved after the key is up.
+    #[test]
+    fn the_sh_holds_a_released_voice_in_sustain_i_and_follows_the_ribbon_in_ii() {
+        let fs = 48000.0;
+        // (SUSTAIN II, its assigner, CC 64), the SH following
+        for (case, follows) in [
+            ((0.0, 0.0, false), false),
+            ((1.0, 0.0, false), true),
+            ((1.0, 1.0, false), false),
+            ((1.0, 1.0, true), true),
+        ] {
+            let (mode, assigner, pedal) = case;
+            let panel = [(SUSTAIN_MODE, mode), (SUSTAIN_ASSIGNER, assigner)];
+            let mut voice = Voice::new(0, fs);
+            voice.press(60, 0);
+            voice.follow(&controls(&panel, fs, pedal));
+            voice.gate = false;
+            voice.follow(&controls(&[panel[0], panel[1], (RIBBON, 1.0)], fs, pedal));
+            let ratio = if follows { 2.0 } else { 1.0 };
+            assert_eq!(voice.kv, ratio * key_v(60.0), "{case:?}");
         }
     }
 
