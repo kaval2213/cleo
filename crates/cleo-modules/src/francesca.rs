@@ -7,10 +7,11 @@
 //! beside them; both into the amplifier under its envelope, LEVEL and KEYBOARD CONTROL LEVEL;
 //! SUSTAIN lengthening the releases; MIX blending the channels; the touch response, velocity and
 //! pressure moving each voice's brilliance, level and pitch; the ribbon on every voice's key
-//! voltage; portamento and glissando gliding each voice from its last key. The voices render in
+//! voltage; portamento and glissando gliding each voice from its last key; the ring modulator's
+//! sine carrier under its envelope, the wah and the pedal's volume. The voices render in
 //! two groups of four. The cited parts are the service manual's (the M board p. 41, its chips p. 42 and p. 52,
 //! R51 and R52 p. 39, KBC1 and KBC2 p. 15, the pitch adjustment p. 43, the SUB board p. 29, TWS
-//! p. 17, TRG1–TRG5 pp. 19–25) and the owner's manual's.
+//! p. 17, TRG1–TRG5 pp. 19–25, PRA p. 53) and the owner's manual's.
 
 use crate::circuit::{Ramp, comparator_edges, passes};
 use crate::note_block::{NotePattern, NotePlayer, Play};
@@ -165,6 +166,29 @@ macro_rules! params {
                 ..position("pg-mode", "francesca-pg-mode", 0.0)
             },
             button("pg-assigner", "francesca-pg-assigner", 0.0),
+            ParamDesc {
+                unit: Some(Unit::Hz),
+                shown: Some(|p| rm_hz(lever_v(f64::from(p))) as f32),
+                ..position("rm-speed", "francesca-speed", 0.5)
+            },
+            position("rm-depth", "francesca-depth", 1.0),
+            ParamDesc {
+                unit: Some(Unit::Ms),
+                shown: Some(|p| (1000.0 * slider_seconds(1.0 - f64::from(p), ATTACK_S)) as f32),
+                ..position("rm-attack", "francesca-attack-time", 1.0)
+            },
+            ParamDesc {
+                unit: Some(Unit::Ms),
+                shown: Some(|p| (1000.0 * slider_seconds(1.0 - f64::from(p), DECAY_S)) as f32),
+                ..position("rm-decay", "francesca-decay-time", 1.0)
+            },
+            position("rm-modulation", "francesca-modulation", 1.0),
+            ParamDesc {
+                max: 1.0,
+                steps: Steps::Labels(&["francesca-exp", "francesca-exp-wah"]),
+                unit: None,
+                ..position("foot-selector", "francesca-foot-selector", 0.0)
+            },
         ]
     };
 }
@@ -274,7 +298,15 @@ const PG: usize = PITCH_BEND + 10;
 /// P/G SELECTOR: PORTAMENTO, GLISSANDO.
 const PG_MODE: usize = PITCH_BEND + 11;
 const PG_ASSIGNER: usize = PITCH_BEND + 12;
-const PARAMS: usize = PITCH_BEND + 13;
+// The ring modulator's SPEED, DEPTH, ATTACK TIME, DECAY TIME and MODULATION levers, 0 down, 1 up.
+const RM_SPEED: usize = PITCH_BEND + 13;
+const RM_DEPTH: usize = PITCH_BEND + 14;
+const RM_ATTACK: usize = PITCH_BEND + 15;
+const RM_DECAY: usize = PITCH_BEND + 16;
+const RM_MODULATION: usize = PITCH_BEND + 17;
+/// FOOT PEDAL SELECTOR: EXP, EXP & WAH.
+const FOOT_SELECTOR: usize = PITCH_BEND + 18;
+const PARAMS: usize = PITCH_BEND + 19;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -466,6 +498,29 @@ const R_AM: f64 = 180e3;
 /// P/G's octave at SHORT, its LONG 100 times it (the owner's "about 2 seconds per octave").
 const PG_SHORT_S: f64 = 0.02;
 
+// PRA's carrier (IC9, an IG00150): VC1, the SPEED lever, through 100k and VC2, DEPTH's share of
+// E0, through 180k; 0.7 Hz up to 100 Hz down, exponential, going on above ("check").
+const RM_LOW_HZ: f64 = 0.7;
+const RM_HIGH_HZ: f64 = 100.0;
+const R_RM_SPEED: f64 = 100e3;
+const R_RM_DEPTH: f64 = 180e3;
+/// E0's release pin, 2DT: +15 V through 6.8k over 3.3k.
+const RM_RELEASE_V: f64 = 15.0 * 3.3e3 / (6.8e3 + 3.3e3);
+
+// The EXP-WAH circuit: IC2 1/2's all-pass on 10k onto 33 nF; IC1 2/2's on R1 onto 8.2 nF, R1
+// VR1 at 0 and 10k across the photocell, dark, then lit at 500 Ω ("check"); node B's
+// conductances, WI through 10k, IC2 1/2 through 470, IC1 1/2's 10k input; IC2 2/2's gain, VR2
+// (B100K) at its centre over 10k ("check").
+const WAH_TAU: f64 = 10e3 * 33e-9;
+const WAH_C: f64 = 8.2e-9;
+const WAH_R: [f64; 2] = [10e3, 10e3 * 500.0 / (10e3 + 500.0)];
+const WAH_NODE: f64 = 1.0 / 10e3 + 1.0 / 470.0 + 1.0 / 10e3;
+const WAH_ALPHA: f64 = 1.0 / 10e3 / WAH_NODE;
+const WAH_BETA: f64 = 1.0 / 470.0 / WAH_NODE;
+const WAH_GAIN: f64 = 50e3 / 10e3;
+/// The photocells' lag, which also smooths CC 11's steps ("check").
+const PEDAL_S: f64 = 0.02;
+
 /// An octave's glide at the P/G slider's `p`.
 fn octave_glide_s(p: f64) -> f64 {
     PG_SHORT_S * exp(p * 2.0 * LN_10)
@@ -492,6 +547,18 @@ fn lever_v(p: f64) -> f64 {
 /// The sub oscillator's rate from VI's volts, the SPEED lever's and SP.
 fn sub_hz(v: f64) -> f64 {
     SPEED_LOW_HZ * exp((SPEED_HIGH_HZ / SPEED_LOW_HZ).ln() * v / LEVER_V)
+}
+
+/// The ring modulator's carrier rate from VI's volts, SPEED's and DEPTH's share of E0.
+fn rm_hz(v: f64) -> f64 {
+    RM_LOW_HZ * exp((RM_HIGH_HZ / RM_LOW_HZ).ln() * v / LEVER_V)
+}
+
+/// The wah's peak, where the two all-passes turn 180 degrees, `1 / (2π √(R1 C τ))`, exponential
+/// in the light between R1's ends ("check" the photocell's law).
+fn wah_hz(light: f64) -> f64 {
+    let [dark, lit] = WAH_R.map(|r| 1.0 / (2.0 * PI * (r * WAH_C * WAH_TAU).sqrt()));
+    dark * exp((lit / dark).ln() * light)
 }
 
 /// The sum of four uniforms, the Gaussian's stand-in, its σ `1 / √0.75`.
@@ -801,7 +868,8 @@ impl Core {
 }
 
 /// Every voice's sources a sample: each channel's PWM oscillator (±1) and NI's volts; MIX; each
-/// voice's after touch a; the sub oscillator's SUO.
+/// voice's after touch a; the sub oscillator's SUO; and for `end`, MODULATION's wiper as O1's
+/// gain and the pedal's light.
 #[derive(Clone, Copy, Default)]
 struct Shared {
     lfo: [f64; 2],
@@ -809,10 +877,13 @@ struct Shared {
     mix: f64,
     after_v: [f64; VOICES],
     sub_v: f64,
+    ring: f64,
+    light: f64,
 }
 
 /// The SUB board's sources for every voice: the channels' PWM oscillators and noise, the sub
-/// oscillator; and TWS's after touch of each voice, whose largest is SP.
+/// oscillator; TWS's after touch of each voice, whose largest is SP; PRA's carrier with its
+/// envelope E0 and the pedal's light.
 struct Instrument {
     fs: f64,
     phases: [f64; 2],
@@ -836,6 +907,19 @@ struct Instrument {
     no3_v: f64,
     no3_pole: f64,
     no3_gain: f64,
+    /// The KAS's TR: any key down.
+    key_down: bool,
+    e0: Envelope,
+    e0_segments: Segments,
+    rm_phase: f64,
+    /// The SPEED lever's volts, DEPTH's share of E0, MODULATION's of RMO.
+    rm_speed_v: f64,
+    rm_depth: f64,
+    modulation: f64,
+    /// CC 11, 0–1, and the light following it.
+    pedal: f64,
+    light: f64,
+    light_lag: f64,
 }
 
 impl Instrument {
@@ -860,6 +944,21 @@ impl Instrument {
             no3_v: 0.0,
             no3_pole: 1.0 - no3_k,
             no3_gain: SUB_NOISE_SIGMA_V * ((1.0 + no3_k) / (1.0 - no3_k)).sqrt() * 0.75_f64.sqrt(),
+            key_down: false,
+            e0: Envelope::default(),
+            e0_segments: Segments {
+                rest_v: 0.0,
+                peak_v: AMP_V,
+                sustain_v: 0.0,
+                rates: [0.0; 3],
+            },
+            rm_phase: 0.0,
+            rm_speed_v: 0.0,
+            rm_depth: 0.0,
+            modulation: 0.0,
+            pedal: 1.0,
+            light: 1.0,
+            light_lag: 1.0 - exp(-1.0 / (PEDAL_S * fs)),
         };
         instrument.set_params(params);
         instrument
@@ -874,6 +973,17 @@ impl Instrument {
         self.function = (params[SUB_FUNCTION].round() as usize).min(FUNCTION_LABELS.len() - 1);
         self.sub_speed_v = lever_v(f64::from(params[SUB_SPEED]));
         self.sp_gain = lever_v(f64::from(params[TOUCH_SPEED])) / SLIDER_V;
+        let p = |index: usize| f64::from(params[index]);
+        // the levers down long, as the amplifier envelope's sliders up
+        self.e0_segments.rates = [
+            slider_seconds(1.0 - p(RM_ATTACK), ATTACK_S),
+            slider_seconds(1.0 - p(RM_DECAY), DECAY_S),
+            slider_seconds(1.0 - RM_RELEASE_V / AMP_V, DECAY_S),
+        ]
+        .map(|t| AMP_STEPS / (self.fs * t));
+        self.rm_speed_v = lever_v(p(RM_SPEED));
+        self.rm_depth = 1.0 - p(RM_DEPTH);
+        self.modulation = 1.0 - p(RM_MODULATION);
     }
 
     /// VI's volts: the SPEED lever's and SP, the largest a through TRG5's SPEED VCA.
@@ -912,7 +1022,51 @@ impl Instrument {
             3 => SUB_SQUARE_PP / PULSE_PP * po,
             _ => self.no3_gain * self.no3_v,
         };
+        let e0 = self.e0.tick(self.key_down, &self.e0_segments);
+        let rm_v = self.rm_speed_v + self.rm_depth * e0 * R_RM_SPEED / R_RM_DEPTH;
+        self.rm_phase = (self.rm_phase + rm_hz(rm_v) / self.fs).fract();
+        let carrier = (2.0 * PI * self.rm_phase).sin();
+        shared.ring = 1.0 - self.modulation + self.modulation * carrier;
+        self.light += (self.pedal - self.light) * self.light_lag;
+        shared.light = self.light;
         shared
+    }
+}
+
+/// The EXP-WAH circuit: IC1 1/2 inverting node B (WI and IC2 1/2's output), IC1 2/2's and IC2
+/// 1/2's first-order all-passes (`2 LP − x`) as TPT integrators (Zavalishin 2012) with the loop
+/// solved each sample, IC2 2/2 inverting by `WAH_GAIN`; IC1 2/2's pole set each sample so the
+/// digital peak sits at `wah_hz`.
+struct Wah {
+    fs: f64,
+    /// IC2 1/2's integrator gain.
+    g2: f64,
+    /// The integrators' states.
+    s: [f64; 2],
+}
+
+impl Wah {
+    fn new(fs: f64) -> Self {
+        Self {
+            fs,
+            g2: (1.0 / (2.0 * fs * WAH_TAU)).tan(),
+            s: [0.0; 2],
+        }
+    }
+
+    fn tick(&mut self, x: f64, light: f64) -> f64 {
+        let g1 = (PI * wah_hz(light) / self.fs).tan().powi(2) / self.g2;
+        let [g1, g2] = [g1, self.g2].map(|g| g / (1.0 + g));
+        let [a1, a2] = [g1, g2].map(|g| 2.0 * g - 1.0);
+        let [s1, s2] = self.s;
+        let b1 = 2.0 * (1.0 - g1) * s1;
+        let b2 = 2.0 * (1.0 - g2) * s2;
+        let v1 = -(WAH_ALPHA * x + WAH_BETA * (a2 * b1 + b2)) / (1.0 + WAH_BETA * a1 * a2);
+        let lp1 = g1 * (v1 - s1) + s1;
+        let v3 = 2.0 * lp1 - v1;
+        let lp2 = g2 * (v3 - s2) + s2;
+        self.s = [2.0 * lp1 - s1, 2.0 * lp2 - s2];
+        -WAH_GAIN * (2.0 * lp2 - v3)
     }
 }
 
@@ -1288,6 +1442,7 @@ struct Francesca {
     foot: Foot,
     /// The groups' sum down to the rate.
     decimator: Oversampler,
+    wah: Wah,
 }
 
 impl Francesca {
@@ -1311,6 +1466,7 @@ impl Francesca {
             pedal: false,
             foot: Foot::default(),
             decimator: Oversampler::new(OVERSAMPLE_LOG2, fs),
+            wah: Wah::new(fs),
         }
     }
 
@@ -1375,6 +1531,11 @@ impl Francesca {
                 value,
                 ..
             }) => self.pedal = value >= 64,
+            EventKind::Midi(Midi::Control {
+                controller: 11,
+                value,
+                ..
+            }) => self.instrument.pedal = f64::from(value) / 127.0,
             EventKind::Midi(Midi::KeyPressure { key, pressure, .. }) => {
                 let voice = self.assigner.keys.iter().position(|&k| k == Some(key));
                 if let Some(voice) = voice {
@@ -1407,6 +1568,7 @@ impl Francesca {
             }
             EventKind::Midi(_) | EventKind::Step { .. } => {}
         }
+        self.instrument.key_down = self.assigner.keys.iter().any(Option::is_some);
         for (voice, key) in self.assigner.keys.iter().enumerate() {
             let pressure = self.key_pressures[voice].max(self.channel_pressure);
             self.instrument.pressed_v[voice] = key.map_or(0.0, |_| TOUCH_V * pressure);
@@ -1475,8 +1637,10 @@ impl Module for Francesca {
         }
     }
 
-    /// The groups' buses summed and decimated onto both outputs.
+    /// The groups' buses summed and decimated, MODULATION's wiper, SW8's choice of it or the wah,
+    /// then the pedal's volume, the square of its light, onto both outputs.
     fn end(&mut self, block: &mut Block<'_>) {
+        let wah_on = self.params[FOOT_SELECTOR] >= 0.5;
         for frame in 0..block.frames() {
             let mut high = [0.0; OVERSAMPLE];
             for g in &self.groups {
@@ -1484,7 +1648,11 @@ impl Module for Francesca {
                     *high += x;
                 }
             }
-            let y = self.decimator.down(&high);
+            let s = &self.shared[frame];
+            let wi = f64::from(self.decimator.down(&high)) * s.ring;
+            let wah = self.wah.tick(wi, s.light);
+            let wo = if wah_on { wah } else { wi };
+            let y = (wo * s.light * s.light) as f32;
             for output in &mut block.outputs {
                 output[frame] = y;
             }
@@ -1496,7 +1664,7 @@ impl Module for Francesca {
 mod tests {
     use super::*;
     use crate::test_events::{BLOCK, note, note_off, process};
-    use cleo_dsp::test_util::{RATES, alias_db, period_frequency, thd_n_db};
+    use cleo_dsp::test_util::{RATES, alias_db, period_frequency, response, thd_n_db};
     use cleo_engine::{Command, Engine, EngineSetup, NodeId};
     use std::time::Instant;
 
@@ -2370,6 +2538,173 @@ mod tests {
                 .iter()
                 .all(|&x| x == 0.0)),
             "the last block"
+        );
+    }
+
+    fn expression(value: u8) -> EventKind {
+        EventKind::Midi(Midi::Control {
+            channel: 0,
+            controller: 11,
+            value,
+        })
+    }
+
+    #[test]
+    fn the_carrier_runs_0_7_to_100_hz_over_speed_and_depth_takes_it_13_5_times_up() {
+        assert!((rm_hz(lever_v(1.0)) - 0.7).abs() < 1e-9);
+        assert!((rm_hz(lever_v(0.0)) - 100.0).abs() < 1e-9);
+        let up = rm_hz(lever_v(0.5) + AMP_V * R_RM_SPEED / R_RM_DEPTH) / rm_hz(lever_v(0.5));
+        assert!((up / 13.5 - 1.0).abs() < 0.01, "{up}");
+        let release_s = slider_seconds(1.0 - RM_RELEASE_V / AMP_V, DECAY_S);
+        assert!((release_s - 0.339).abs() < 1e-3, "{release_s}");
+    }
+
+    /// 500 Hz into the modulator with SPEED and MODULATION down, 2 s a rate under a Hann window.
+    #[test]
+    fn modulation_down_gives_the_sum_and_difference_and_cancels_the_input_up_passes_it() {
+        for fs in RATES {
+            let mut instrument = Instrument::new(&state(&[]).params, fs);
+            assert!(
+                (0..1000).all(|_| instrument.tick().ring.to_bits() == 1.0_f64.to_bits()),
+                "{fs} Hz: MODULATION up, O1 alone"
+            );
+            let params = state(&[(RM_SPEED, 0.0), (RM_MODULATION, 0.0)]).params;
+            let mut instrument = Instrument::new(&params, fs);
+            let len = (2.0 * fs) as usize;
+            let y: Vec<f32> = (0..len)
+                .map(|n| {
+                    let t = n as f64 / fs;
+                    let hann = 0.5 - 0.5 * (2.0 * PI * n as f64 / len as f64).cos();
+                    (hann * (2.0 * PI * 500.0 * t).sin() * instrument.tick().ring) as f32
+                })
+                .collect();
+            let [below, input, above] = [400.0, 500.0, 600.0].map(|hz| response(&y, hz, fs).0);
+            let db = |x: f64| 20.0 * (x / below.max(above)).log10();
+            assert!(db(below.min(above)) > -0.1, "{fs} Hz: {below} {above}");
+            assert!(db(input) < -100.0, "{fs} Hz: 500 Hz at {} dB", db(input));
+        }
+    }
+
+    /// E0's attack as stated at each rate; then the KAS's TR at 48 kHz: a key, a second while it
+    /// is held, both up, a key again.
+    #[test]
+    fn e0_attacks_in_its_time_once_while_any_key_is_held_and_again_after_all_are_up() {
+        let settings = [(RM_ATTACK, 0.5), (RM_DECAY, 0.5)];
+        let params = state(&settings).params;
+        for fs in RATES {
+            let instrument = Instrument::new(&params, fs);
+            let threshold = AMP_V - DONE_V;
+            let crossed = crossing(
+                &mut Envelope::default(),
+                true,
+                &instrument.e0_segments,
+                threshold,
+            );
+            let off = crossed / fs / slider_seconds(0.5, ATTACK_S) - 1.0;
+            assert!(off.abs() < 0.02, "{fs} Hz: {off}");
+        }
+        let fs = 48000.0;
+        let mut module = Francesca::new(&state(&settings), fs, BLOCK);
+        let at = |seconds: f64| (seconds * fs) as usize;
+        let events = [
+            (at(0.1), note(60, 100)),
+            (at(0.5), note(64, 100)),
+            (at(1.0), note_off(64)),
+            (at(2.0), note_off(60)),
+            (at(3.0), note(62, 100)),
+        ];
+        let mut attacks = 0;
+        let mut last = 0.0;
+        for n in 0..at(3.5) {
+            for &(_, kind) in events.iter().filter(|&&(frame, _)| frame == n) {
+                module.event(0, kind);
+            }
+            module.instrument.tick();
+            let v = module.instrument.e0.v;
+            attacks += usize::from((last <= AMP_V - DONE_V) && (v > AMP_V - DONE_V));
+            last = v;
+        }
+        assert_eq!(attacks, 2);
+    }
+
+    /// The impulse response's magnitude on a grid of 0.05 % steps within 2 % of `wah_hz`.
+    #[test]
+    fn the_wahs_peak_sits_at_its_frequency_with_its_gain() {
+        let gain = WAH_GAIN * WAH_ALPHA / (1.0 - WAH_BETA);
+        assert!((20.0 * gain.log10() - 8.0).abs() < 0.1, "{gain}");
+        for fs in RATES {
+            for light in [0.0, 0.5, 1.0] {
+                let mut wah = Wah::new(fs);
+                let h: Vec<f32> = (0..(0.1 * fs) as usize)
+                    .map(|n| wah.tick(if n == 0 { 1.0 } else { 0.0 }, light) as f32)
+                    .collect();
+                let f0 = wah_hz(light);
+                let (peak_hz, peak) = (-40..=40)
+                    .map(|k| {
+                        let hz = f0 * (1.0 + 5e-4 * f64::from(k));
+                        (hz, response(&h, hz, fs).0)
+                    })
+                    .fold((0.0, 0.0), |best, x| if x.1 > best.1 { x } else { best });
+                assert!(
+                    (peak_hz / f0 - 1.0).abs() < 0.01,
+                    "{fs} Hz, {light}: {peak_hz}"
+                );
+                assert!((peak / gain - 1.0).abs() < 0.01, "{fs} Hz, {light}: {peak}");
+            }
+        }
+        assert!((wah_hz(0.0) - 968.0).abs() < 1.0 && (wah_hz(1.0) - 4434.0).abs() < 1.0);
+    }
+
+    #[test]
+    fn the_pedals_light_lags_20_ms_and_cc_11_at_0_is_silence() {
+        for fs in RATES {
+            let mut instrument = Instrument::new(&state(&[]).params, fs);
+            instrument.pedal = 0.0;
+            let n = (1..fs as u32)
+                .find(|_| instrument.tick().light < (-1.0_f64).exp())
+                .expect("within a second");
+            assert!(
+                (f64::from(n) - PEDAL_S * fs).abs() <= 1.0,
+                "{fs} Hz: 63 % in {n} samples"
+            );
+        }
+        let fs = 48000.0;
+        let mut module = Francesca::new(&state(&[]), fs, BLOCK);
+        let len = fs as usize;
+        let out = process(
+            &mut module,
+            len,
+            BLOCK,
+            &[(0, expression(0)), (0, note(60, 100))],
+        );
+        assert!(out[len / 2..].iter().all(|x| x.abs() < 1e-15));
+    }
+
+    /// A key at 48 kHz with the ring modulator's other levers moved, MODULATION up, EXP and CC 11
+    /// at 127, against the defaults.
+    #[test]
+    fn modulation_up_exp_and_cc_11_at_127_pass_wi_bit_for_bit() {
+        let fs = 48000.0;
+        let len = (0.25 * fs) as usize;
+        let events = [(0, note(60, 100)), (len / 2, note_off(60))];
+        let mut module = Francesca::new(&state(&[]), fs, BLOCK);
+        let plain = process(&mut module, len, BLOCK, &events);
+        let moved = state(&[
+            (RM_SPEED, 0.0),
+            (RM_DEPTH, 0.0),
+            (RM_ATTACK, 0.3),
+            (RM_DECAY, 0.3),
+        ]);
+        let mut module = Francesca::new(&moved, fs, BLOCK);
+        let mut events = events.to_vec();
+        events.insert(0, (0, expression(127)));
+        let passed = process(&mut module, len, BLOCK, &events);
+        assert!(plain.iter().any(|&x| x != 0.0));
+        assert!(
+            plain
+                .iter()
+                .zip(&passed)
+                .all(|(a, b)| a.to_bits() == b.to_bits())
         );
     }
 
