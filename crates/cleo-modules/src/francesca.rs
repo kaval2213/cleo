@@ -21,7 +21,7 @@ use cleo_module::{
 };
 use serde::{Deserialize, Serialize};
 use std::any::Any;
-use std::f64::consts::LN_10;
+use std::f64::consts::{LN_10, PI};
 use std::ops::Range;
 
 /// A panel position 0–1.
@@ -131,6 +131,23 @@ macro_rules! params {
                 position(concat!("after-level-", $channel), "francesca-after-level", 0.0),
             )*
             position("touch-pitch-bend", "francesca-pitch-bend", 1.0),
+            position("touch-speed", "francesca-speed", 1.0),
+            position("touch-vco", "francesca-vco", 1.0),
+            position("touch-vcf", "francesca-vcf", 1.0),
+            ParamDesc {
+                max: (FUNCTION_LABELS.len() - 1) as f32,
+                steps: Steps::Labels(FUNCTION_LABELS),
+                unit: None,
+                ..position("sub-function", "francesca-function", 0.0)
+            },
+            ParamDesc {
+                unit: Some(Unit::Hz),
+                shown: Some(|p| sub_hz(lever_v(f64::from(p))) as f32),
+                ..position("sub-speed", "francesca-speed", 0.5)
+            },
+            position("sub-vco", "francesca-vco", 1.0),
+            position("sub-vcf", "francesca-vcf", 1.0),
+            position("sub-vca", "francesca-vca", 1.0),
         ]
     };
 }
@@ -142,6 +159,15 @@ const FEET_LABELS: &[&str] = &[
     "francesca-feet-4",
     "francesca-feet-2-2-3",
     "francesca-feet-2",
+];
+
+/// FUNCTION's SIO, SO, NSO, PO and NO3, in `Function`'s order.
+const FUNCTION_LABELS: &[&str] = &[
+    "francesca-function-sine",
+    "francesca-function-saw-down",
+    "francesca-function-saw-up",
+    "francesca-function-square",
+    "francesca-function-noise",
 ];
 
 pub(crate) static FRANCESCA: ModuleType = ModuleType {
@@ -215,7 +241,16 @@ const TOUCH_PARAMS: usize = 4;
 const TOUCHES: [usize; 2] = [MIX + 1, MIX + 1 + TOUCH_PARAMS];
 /// The touch response's PITCH BEND lever: 0 down, the most; 1 up, nothing.
 const PITCH_BEND: usize = MIX + 1 + 2 * TOUCH_PARAMS;
-const PARAMS: usize = PITCH_BEND + 1;
+// The touch response's SPEED, VCO and VCF levers, then the sub oscillator's FUNCTION, SPEED and
+// its VCO, VCF and VCA levers; every lever 0 down, the most; 1 up, nothing.
+const TOUCH_SPEED: usize = PITCH_BEND + 1;
+const TOUCH_VCO: usize = PITCH_BEND + 2;
+const TOUCH_VCF: usize = PITCH_BEND + 3;
+const SUB_FUNCTION: usize = PITCH_BEND + 4;
+const SUB_SPEED: usize = PITCH_BEND + 5;
+/// The sub oscillator's VCO, VCF and VCA levers.
+const SUB_DEPTHS: [usize; 3] = [PITCH_BEND + 6, PITCH_BEND + 7, PITCH_BEND + 8];
+const PARAMS: usize = PITCH_BEND + 9;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -387,10 +422,42 @@ const PULSE_S: f64 = 0.1;
 const LEVER_V: f64 = 10.6;
 /// The VIB pin's ratio a volt of TP (TV alike) through 56k, at DETUNE CH II's scale: its ±15 V
 /// through 1M giving `DETUNE_SPAN`; 7.08 %.
-const PITCH_PER_V: f64 = DETUNE_SPAN * 1e6 / (56e3 * 15.0);
+const PITCH_PER_V: f64 = DETUNE_SPAN * 1e6 / (R_TV * 15.0);
+const R_TV: f64 = 56e3;
+
+// The SUB board's sub oscillator (IC5, an IG00150): VC3, the SPEED lever, and VC4, SP, through
+// 120k each, on the PWM oscillators' law over the lever's volts; FUNCTION's wave into IC13 is SUO.
+const SUB_SINE_PP: f64 = 3.2;
+const SUB_SAW_PP: f64 = 3.5;
+/// PO: IC6 comparing SIO with 0 V, swinging ±13 V, through 15k onto 1.8k.
+const SUB_SQUARE_PP: f64 = 2.0 * 13.0 * 1.8e3 / 16.8e3;
+/// NO3: IC1 2/2 through 22k onto 0.1 µF and 3.3k; σ 1.0 V ("check").
+const SUB_NOISE_HZ: f64 = 1.0 / (2.0 * PI * (22e3 * 3.3e3 / 25.3e3) * 0.1e-6);
+const SUB_NOISE_SIGMA_V: f64 = 1.0;
+const SUB_NOISE_SEED: u32 = 521288629;
+/// The depths: VI into the V lines through 100k, AM into LC through 180k.
+const R_VI: f64 = 100e3;
+const R_AM: f64 = 180e3;
 
 fn pwm_hz(p: f64) -> f64 {
     SPEED_LOW_HZ * (SPEED_HIGH_HZ / SPEED_LOW_HZ).powf(p)
+}
+
+/// A panel 2 lever's volts.
+fn lever_v(p: f64) -> f64 {
+    LEVER_V * (1.0 - p)
+}
+
+/// The sub oscillator's rate from VI's volts, the SPEED lever's and SP.
+fn sub_hz(v: f64) -> f64 {
+    SPEED_LOW_HZ * exp((SPEED_HIGH_HZ / SPEED_LOW_HZ).ln() * v / LEVER_V)
+}
+
+/// The sum of four uniforms, the Gaussian's stand-in, its σ `1 / √0.75`.
+// shortcut: four uniforms' sum stands for a Gaussian, as Casella's, exact on every platform;
+// upgrade if a test needs its tails
+fn four_uniforms(noise: &mut Noise) -> f64 {
+    noise.by_ref().take(4).map(f64::from).sum()
 }
 
 fn slider_seconds(p: f64, bottom_s: f64) -> f64 {
@@ -419,10 +486,10 @@ fn q(res: f64, resonance: f64) -> f64 {
     ig00156_q(SLIDER_V * ((1.0 - res) + resonance) / 2.0)
 }
 
-/// IC5's gain: LEVEL (0 to 1) and KEYBOARD CONTROL LEVEL's volts, nothing below 0 (the OTA's
-/// bias does not reverse).
-fn level_gain(level: f64, kb_v: f64) -> f64 {
-    (level + R_LEVEL / R_KB * kb_v / LEVEL_V).max(0.0)
+/// IC5's gain: LEVEL (0 to 1), KEYBOARD CONTROL LEVEL's volts and the sub oscillator's AM,
+/// nothing below 0 (the OTA's bias does not reverse).
+fn level_gain(level: f64, kb_v: f64, am_v: f64) -> f64 {
+    (level + R_LEVEL / R_KB * kb_v / LEVEL_V + R_LEVEL / R_AM * am_v / LEVEL_V).max(0.0)
 }
 
 fn detune_ratio(p: f64) -> f64 {
@@ -488,6 +555,11 @@ struct Controls {
     level_keys: [f64; 2],
     /// TRG4's gain of c into TP.
     pitch_bend: f64,
+    /// TRG3's gains of a into TRG5's TV and IC17's TF.
+    touch_vco: f64,
+    touch_vcf: f64,
+    /// The sub oscillator's VCO, VCF and VCA levers' shares of SUO.
+    sub_depths: [f64; 3],
     /// c's decay a sample.
     pulse_decay: f64,
 }
@@ -556,7 +628,10 @@ impl Controls {
             brilliance_v: BRILLIANCE_V * (1.0 - 2.0 * p(BRILLIANCE)),
             brilliance_keys: [p(BRILLIANCE_LOW), p(BRILLIANCE_HIGH)],
             level_keys: [p(LEVEL_LOW), p(LEVEL_HIGH)],
-            pitch_bend: LEVER_V * (1.0 - p(PITCH_BEND)) / SLIDER_V,
+            pitch_bend: lever_v(p(PITCH_BEND)) / SLIDER_V,
+            touch_vco: lever_v(p(TOUCH_VCO)) / SLIDER_V,
+            touch_vcf: lever_v(p(TOUCH_VCF)) / SLIDER_V,
+            sub_depths: SUB_DEPTHS.map(|index| 1.0 - p(index)),
             pulse_decay: exp(-1.0 / (PULSE_S * fs)),
         }
     }
@@ -659,17 +734,18 @@ impl Core {
 }
 
 /// Every voice's sources a sample: each channel's PWM oscillator (±1) and NI's volts; MIX; each
-/// voice's after touch a.
+/// voice's after touch a; the sub oscillator's SUO.
 #[derive(Clone, Copy, Default)]
 struct Shared {
     lfo: [f64; 2],
     noise_v: [f64; 2],
     mix: f64,
     after_v: [f64; VOICES],
+    sub_v: f64,
 }
 
-/// The SUB board's sources for every voice: the channels' PWM oscillators and noise; and TWS's
-/// after touch of each voice, here since step 11's SP takes the largest.
+/// The SUB board's sources for every voice: the channels' PWM oscillators and noise, the sub
+/// oscillator; and TWS's after touch of each voice, whose largest is SP.
 struct Instrument {
     fs: f64,
     phases: [f64; 2],
@@ -681,10 +757,23 @@ struct Instrument {
     pressed_v: [f64; VOICES],
     after_v: [f64; VOICES],
     after_lag: f64,
+    table: BlepTable,
+    sub: Core,
+    function: usize,
+    /// The SPEED lever's volts.
+    sub_speed_v: f64,
+    /// TRG5's gain of the largest a into SP.
+    sp_gain: f64,
+    no3: Noise,
+    /// NO3's pole's state, its share a sample and the gain to its σ.
+    no3_v: f64,
+    no3_pole: f64,
+    no3_gain: f64,
 }
 
 impl Instrument {
     fn new(params: &[f32; PARAMS], fs: f64) -> Self {
+        let no3_k = exp(-2.0 * PI * SUB_NOISE_HZ / fs);
         let mut instrument = Self {
             fs,
             phases: PWM_PHASE,
@@ -695,6 +784,15 @@ impl Instrument {
             pressed_v: [0.0; VOICES],
             after_v: [0.0; VOICES],
             after_lag: 1.0 - exp(-1.0 / (AFTER_S * fs)),
+            table: BlepTable::new(),
+            sub: Core::new(fs),
+            function: 0,
+            sub_speed_v: 0.0,
+            sp_gain: 0.0,
+            no3: Noise::new(SUB_NOISE_SEED),
+            no3_v: 0.0,
+            no3_pole: 1.0 - no3_k,
+            no3_gain: SUB_NOISE_SIGMA_V * ((1.0 + no3_k) / (1.0 - no3_k)).sqrt() * 0.75_f64.sqrt(),
         };
         instrument.set_params(params);
         instrument
@@ -706,6 +804,18 @@ impl Instrument {
             self.sigmas_v[channel] = NOISE_SIGMA_V * f64::from(params[first + NOISE]);
         }
         self.mix = f64::from(params[MIX]);
+        self.function = (params[SUB_FUNCTION].round() as usize).min(FUNCTION_LABELS.len() - 1);
+        self.sub_speed_v = lever_v(f64::from(params[SUB_SPEED]));
+        self.sp_gain = lever_v(f64::from(params[TOUCH_SPEED])) / SLIDER_V;
+    }
+
+    /// VI's volts: the SPEED lever's and SP, the largest a through TRG5's SPEED VCA.
+    fn sub_v(&self) -> f64 {
+        let largest = self
+            .after_v
+            .iter()
+            .fold(0.0_f64, |largest, &a| largest.max(a));
+        self.sub_speed_v + largest * self.sp_gain
     }
 
     fn tick(&mut self) -> Shared {
@@ -717,15 +827,24 @@ impl Instrument {
             let phase = self.phases[channel];
             shared.lfo[channel] = 2.0 * (2.0 * phase - 1.0).abs() - 1.0;
             self.phases[channel] = (phase + self.increments[channel]).fract();
-            // shortcut: four uniforms' sum stands for a Gaussian, as Casella's, exact on every
-            // platform; upgrade if a test needs its tails
-            let sum: f64 = (self.noise[channel].by_ref().take(4)).map(f64::from).sum();
+            let sum = four_uniforms(&mut self.noise[channel]);
             shared.noise_v[channel] = self.sigmas_v[channel] * 0.75_f64.sqrt() * sum;
         }
         for (after, pressed) in self.after_v.iter_mut().zip(self.pressed_v) {
             *after += (pressed - *after) * self.after_lag;
         }
         shared.after_v = self.after_v;
+        let increment = sub_hz(self.sub_v()) / self.fs;
+        let ([so, po, to], _) = self.sub.tick(&self.table, increment, 0.5);
+        let white = four_uniforms(&mut self.no3);
+        self.no3_v += (white - self.no3_v) * self.no3_pole;
+        shared.sub_v = match self.function {
+            0 => SUB_SINE_PP / SINE_PP * sine_of(to),
+            1 => -SUB_SAW_PP / SAW_PP * so,
+            2 => SUB_SAW_PP / SAW_PP * so,
+            3 => SUB_SQUARE_PP / PULSE_PP * po,
+            _ => self.no3_gain * self.no3_v,
+        };
         shared
     }
 }
@@ -771,12 +890,15 @@ impl Voice {
         self.pulse_v = self.initial_v;
     }
 
-    /// Each channel's VCO frequency: DETUNE CH II and TP on the VIB pin.
-    fn hz(&self, c: &Controls) -> [f64; 2] {
+    /// Each channel's VCO frequency: DETUNE CH II on the VIB pin, and the V line's TP, TV and
+    /// the sub oscillator's VI, as volts through TP's 56k.
+    fn hz(&self, c: &Controls, after_v: f64, sub_v: f64) -> [f64; 2] {
         let detune = [1.0, c.detune];
-        let tp_v = -self.pulse_v * c.pitch_bend;
+        let bend_v = -self.pulse_v * c.pitch_bend;
+        let vibrato_v = sub_v * (after_v * c.touch_vco) / SLIDER_V;
+        let sub_pitch_v = sub_v * c.sub_depths[0] * R_TV / R_VI;
         std::array::from_fn(|ch| {
-            let vib = detune[ch] + PITCH_PER_V * tp_v;
+            let vib = detune[ch] + PITCH_PER_V * (bend_v + vibrato_v + sub_pitch_v);
             HZ_PER_V * c.channels[ch].feet * self.kv * self.spread[ch] * vib
         })
     }
@@ -787,8 +909,9 @@ impl Voice {
         table: &BlepTable,
         c: &Controls,
         s: &Shared,
+        after_v: f64,
     ) -> [(Waves, [f64; OVERSAMPLE]); 2] {
-        let hz = self.hz(c);
+        let hz = self.hz(c, after_v, s.sub_v);
         self.pulse_v *= c.pulse_decay;
         std::array::from_fn(|ch| {
             let cc = &c.channels[ch];
@@ -803,8 +926,9 @@ impl Voice {
         table: &BlepTable,
         c: &Controls,
         s: &Shared,
+        after_v: f64,
     ) -> ([f64; 2], [[f64; OVERSAMPLE]; 2]) {
-        let waves = self.waves(table, c, s);
+        let waves = self.waves(table, c, s, after_v);
         let (mut nodes, mut sines) = ([0.0; 2], [[0.0; OVERSAMPLE]; 2]);
         for (ch, (cc, ([so, po, _], sio))) in c.channels.iter().zip(waves).enumerate() {
             let on = |on: bool, v: f64| if on { v } else { 0.0 };
@@ -815,12 +939,13 @@ impl Voice {
     }
 
     /// Each channel's touch response volts into R51 or R52 from b and `after_v`, a: the brilliance's
-    /// IB and AB, the level's TI and TA.
-    fn touch_v(&self, c: &Controls, after_v: f64) -> [[f64; 2]; 2] {
+    /// IB, AB, TF and the sub oscillator's SUB, the level's TI and TA.
+    fn touch_v(&self, c: &Controls, after_v: f64, sub_v: f64) -> [[f64; 2]; 2] {
+        let tf_v = sub_v * (after_v * c.touch_vcf) / SLIDER_V + sub_v * c.sub_depths[1];
         c.channels.map(|cc| {
             let [ib, ti, ab, ta] = cc.touch;
             [
-                self.initial_v * ib + after_v * ab,
+                self.initial_v * ib + after_v * ab + tf_v,
                 self.initial_v * ti + after_v * ta,
             ]
         })
@@ -828,7 +953,7 @@ impl Voice {
 
     /// Each channel's amplifier gain, IC6 under its envelope one sample on times IC5's; none on a
     /// free voice.
-    fn amplifiers(&mut self, c: &Controls, after_v: f64) -> Option<[f64; 2]> {
+    fn amplifiers(&mut self, c: &Controls, after_v: f64, sub_v: f64) -> Option<[f64; 2]> {
         let envelopes_v =
             [0, 1].map(|ch| self.amplifiers[ch].tick(self.gate, &c.channels[ch].amplifier));
         if (!self.gate) && envelopes_v.iter().all(|&v| v < FREE_V) {
@@ -836,17 +961,19 @@ impl Voice {
         }
         let [low, high] = c.level_keys;
         let kb = kc_v(self.key, low, high);
-        let touch_v = self.touch_v(c, after_v);
+        let touch_v = self.touch_v(c, after_v, sub_v);
+        let am_v = sub_v * c.sub_depths[2];
         Some([0, 1].map(|ch| {
-            envelopes_v[ch] / AMP_V * level_gain(c.channels[ch].level, kb + touch_v[ch][1])
+            let gain = level_gain(c.channels[ch].level, kb + touch_v[ch][1], am_v);
+            envelopes_v[ch] / AMP_V * gain
         }))
     }
 
     /// Each channel's high pass and low pass cutoff, its filter envelope one sample on.
-    fn cutoffs(&mut self, c: &Controls, after_v: f64) -> [[f64; 2]; 2] {
+    fn cutoffs(&mut self, c: &Controls, after_v: f64, sub_v: f64) -> [[f64; 2]; 2] {
         let [low, high] = c.brilliance_keys;
         let kc = kc_v(self.key, low, high);
-        let touch_v = self.touch_v(c, after_v);
+        let touch_v = self.touch_v(c, after_v, sub_v);
         std::array::from_fn(|ch| {
             let cc = &c.channels[ch];
             let envelope_v = self.envelopes[ch].tick(self.gate, &cc.envelope);
@@ -987,10 +1114,10 @@ impl Group {
             let mut gains = [0.0; LANES];
             for (v, voice) in self.voices.iter_mut().enumerate() {
                 let after_v = s.after_v[self.first_voice + v];
-                let cutoffs = voice.cutoffs(c, after_v);
-                let amplifiers = voice.amplifiers(c, after_v);
+                let cutoffs = voice.cutoffs(c, after_v, s.sub_v);
+                let amplifiers = voice.amplifiers(c, after_v, s.sub_v);
                 let (nodes, sio) = match amplifiers {
-                    Some(_) => voice.sources(&self.table, c, s),
+                    Some(_) => voice.sources(&self.table, c, s, after_v),
                     None => ([0.0; 2], [[0.0; OVERSAMPLE]; 2]),
                 };
                 for ch in 0..2 {
@@ -1682,7 +1809,7 @@ mod tests {
 
     #[test]
     fn level_and_keyboard_control_level_set_ic5s_gain() {
-        let gain = |level: f64, low: f64, key: u8| level_gain(level, kc_v(key, low, 0.5));
+        let gain = |level: f64, low: f64, key: u8| level_gain(level, kc_v(key, low, 0.5), 0.0);
         assert_eq!(gain(1.0, 0.5, 36), 1.0);
         assert_eq!(gain(0.5, 0.5, 36), 0.5);
         assert!(
@@ -1762,20 +1889,20 @@ mod tests {
                 voice
             };
             let untouched = pressed(0);
-            let reference = untouched.hz(&c);
+            let reference = untouched.hz(&c, 0.0, 0.0);
             let detuned =
                 HZ_PER_V * key_v(69) * untouched.spread[1] * detune_ratio(f64::from(0.8_f32));
             assert_eq!(
                 reference[1], detuned,
                 "DETUNE CH II unchanged with no touch"
             );
-            let below = |voice: &Voice| cents(voice.hz(&c)[0], reference[0]);
+            let below = |voice: &Voice| cents(voice.hz(&c, 0.0, 0.0)[0], reference[0]);
             assert!((below(&pressed(72)) + 414.0).abs() < 0.5, "velocity 72");
             let mut voice = pressed(127);
             assert!((below(&voice) + 814.0).abs() < 0.5, "{}", below(&voice));
             let n = (1..fs as u32)
                 .find(|_| {
-                    voice.waves(&table, &c, &shared);
+                    voice.waves(&table, &c, &shared, 0.0);
                     below(&voice) > -1.0
                 })
                 .expect("within a second");
@@ -1810,14 +1937,14 @@ mod tests {
                 voice
             };
             let (mut voice, mut reference) = (pressed(), pressed());
-            let [moved, other] = voice.cutoffs(&touched, after_v);
-            let [from, other_from] = reference.cutoffs(&plain, after_v);
+            let [moved, other] = voice.cutoffs(&touched, after_v, 0.0);
+            let [from, other_from] = reference.cutoffs(&plain, after_v, 0.0);
             let octaves = [0, 1].map(|chip| (moved[chip] / from[chip]).log2());
             assert!((octaves[0] - 1.625).abs() < 1e-9, "{octaves:?}");
             assert!((octaves[1] - 5.0).abs() < 1e-9, "{octaves:?}");
             assert_eq!(other, other_from, "channel II untouched");
-            let gain = voice.amplifiers(&touched, after_v).unwrap();
-            let reference = reference.amplifiers(&plain, after_v).unwrap();
+            let gain = voice.amplifiers(&touched, after_v, 0.0).unwrap();
+            let reference = reference.amplifiers(&plain, after_v, 0.0).unwrap();
             let ic5 = 0.5 * gain[0] / reference[0];
             assert!((ic5 - 1.537).abs() < 1e-3, "{ic5}");
             assert_eq!(gain[1], reference[1], "channel II untouched");
@@ -1842,6 +1969,100 @@ mod tests {
         assert!(pressed.iter().any(|&x| x != 0.0));
         let bits = |out: &[f32]| out.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
         assert_eq!(bits(&pressed), bits(&render(20, 0)));
+    }
+
+    #[test]
+    fn sp_is_the_most_pressed_voices_after_touch_through_speed() {
+        let params = state(&[(TOUCH_SPEED, 0.0), (SUB_SPEED, 1.0)]).params;
+        let mut instrument = Instrument::new(&params, 48000.0);
+        instrument.after_v = [0.0, 1.0, TOUCH_V, 2.0, 0.0, 0.0, 0.0, 0.0];
+        let expected = TOUCH_V * LEVER_V / SLIDER_V;
+        assert!((instrument.sub_v() - expected).abs() < 1e-12);
+    }
+
+    /// The sub oscillator's SUO a sample at a time for `seconds`.
+    fn suo(function: usize, speed: f32, fs: f64, seconds: f64) -> Vec<f32> {
+        let params = state(&[(SUB_FUNCTION, function as f32), (SUB_SPEED, speed)]).params;
+        let mut instrument = Instrument::new(&params, fs);
+        let len = (seconds * fs) as usize;
+        (0..len).map(|_| instrument.tick().sub_v as f32).collect()
+    }
+
+    #[test]
+    fn the_sub_oscillator_runs_at_its_speeds_and_its_waves_alias_below_87_db() {
+        for (p, hz) in [(1.0, 0.7), (0.5, 6.481), (0.0, 60.0)] {
+            assert!((sub_hz(lever_v(p)) / hz - 1.0).abs() < 1e-3, "{p}");
+        }
+        for fs in RATES {
+            let sine = suo(0, 0.5, fs, 4.0);
+            let hz = period_frequency(&sine, fs).unwrap();
+            let off = hz / sub_hz(lever_v(0.5)) - 1.0;
+            assert!(off.abs() < 1e-3, "{fs} Hz: the sine at {hz} Hz");
+            for function in 0..4 {
+                let wave = suo(function, 0.0, fs, 1.0);
+                let tail = &wave[wave.len() / 8..];
+                let mean = tail.iter().map(|&x| f64::from(x)).sum::<f64>() / tail.len() as f64;
+                let centred: Vec<f32> = tail.iter().map(|&x| x - mean as f32).collect();
+                let db = alias_db(&centred, SPEED_HIGH_HZ, fs);
+                assert!(db < -87.0, "{fs} Hz, FUNCTION {function}: {db} dB");
+            }
+            let quarter = (fs / 4.0) as usize;
+            let saw_down = suo(1, 1.0, fs, 1.0);
+            assert!(
+                saw_down[2 * quarter] < saw_down[quarter],
+                "{fs} Hz: falling"
+            );
+            let noise = suo(4, 0.5, fs, 8.0);
+            let sum: f64 = noise.iter().map(|&x| f64::from(x).powi(2)).sum();
+            let sigma = (sum / noise.len() as f64).sqrt();
+            assert!((sigma - SUB_NOISE_SIGMA_V).abs() < 0.02, "{fs} Hz: {sigma}");
+        }
+    }
+
+    /// At the sine's peak and trough, the square's high, with the sub oscillator's levers down;
+    /// then the touch response's VCO and VCF down at full pressure, against the sub's VCO and VCF
+    /// levers at the same share.
+    #[test]
+    fn the_depths_and_the_touch_levers_move_the_pitch_the_cutoffs_and_ic5() {
+        let fs = 48000.0;
+        let down = SUB_DEPTHS.map(|index| (index, 0.0));
+        let c = Controls::new(&state(&down).params, fs, false);
+        let pressed = || {
+            let mut voice = Voice::new(0, fs);
+            voice.press(66, 0);
+            voice
+        };
+        let voice = pressed();
+        let peak = SUB_SINE_PP / 2.0;
+        let pitch = |sub_v: f64| cents(voice.hz(&c, 0.0, sub_v)[0], voice.hz(&c, 0.0, 0.0)[0]);
+        assert_eq!(pitch(peak).round(), 106.0, "{}", pitch(peak));
+        assert_eq!(pitch(-peak).round(), -113.0, "{}", pitch(-peak));
+        assert_eq!(pitch(SUB_SQUARE_PP / 2.0).round(), 93.0);
+        let octaves = |c: &Controls, after_v: f64, sub_v: f64| {
+            let [moved, _] = pressed().cutoffs(c, after_v, sub_v);
+            let [from, _] = pressed().cutoffs(c, after_v, 0.0);
+            [0, 1].map(|chip| (moved[chip] / from[chip]).log2())
+        };
+        for sub_v in [peak, -peak] {
+            let [high, low] = octaves(&c, 0.0, sub_v);
+            assert!((high - 0.325 * sub_v).abs() < 1e-9, "{high}");
+            assert!((low - sub_v).abs() < 1e-9, "{low}");
+        }
+        let gain = |sub_v: f64| pressed().amplifiers(&c, 0.0, sub_v).unwrap()[0];
+        let ic5 = gain(peak) / gain(0.0);
+        assert!((ic5 - 1.498).abs() < 1e-3, "{ic5}");
+        // full pressure through a lever down is TOUCH_V · LEVER_V / 10 V of the sub's share
+        let share = TOUCH_V * LEVER_V / SLIDER_V / SLIDER_V;
+        let touched = [(TOUCH_VCO, 0.0), (TOUCH_VCF, 0.0)];
+        let touched = Controls::new(&state(&touched).params, fs, false);
+        let lever = [SUB_DEPTHS[0], SUB_DEPTHS[1]].map(|index| (index, (1.0 - share) as f32));
+        let lever = Controls::new(&state(&lever).params, fs, false);
+        let tv = voice.hz(&touched, TOUCH_V, peak)[0] / voice.hz(&touched, TOUCH_V, 0.0)[0];
+        let vi = voice.hz(&lever, 0.0, peak * R_VI / R_TV)[0] / voice.hz(&lever, 0.0, 0.0)[0];
+        assert!((tv / vi - 1.0).abs() < 1e-6, "TV {tv}, VI {vi}");
+        let tf = octaves(&touched, TOUCH_V, peak);
+        let sub = octaves(&lever, 0.0, peak);
+        assert!((tf[1] - sub[1]).abs() < 1e-6, "TF {tf:?}, SUB {sub:?}");
     }
 
     #[test]
