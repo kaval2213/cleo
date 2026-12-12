@@ -1895,3 +1895,7 @@ francesca-modulation = MODULATION
 francesca-foot-selector = FOOT PEDAL SELECTOR
 francesca-exp = EXP
 francesca-exp-wah = EXP & WAH
+francesca-orchestra = ORCHESTRA EFFECT
+francesca-orchestra-off = OFF
+francesca-chorus = CHORUS
+francesca-tremolo = TREMOLO

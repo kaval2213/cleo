@@ -8,16 +8,21 @@
 //! SUSTAIN lengthening the releases; MIX blending the channels; the touch response, velocity and
 //! pressure moving each voice's brilliance, level and pitch; the ribbon on every voice's key
 //! voltage; portamento and glissando gliding each voice from its last key; the ring modulator's
-//! sine carrier under its envelope, the wah and the pedal's volume. The voices render in
-//! two groups of four. The cited parts are the service manual's (the M board p. 41, its chips p. 42 and p. 52,
-//! R51 and R52 p. 39, KBC1 and KBC2 p. 15, the pitch adjustment p. 43, the SUB board p. 29, TWS
-//! p. 17, TRG1–TRG5 pp. 19–25, PRA p. 53) and the owner's manual's.
+//! sine carrier under its envelope, the wah and the pedal's volume; the orchestra effect, a
+//! bucket brigade's delay moved by two sines and two VCAs swinging the outputs in antiphase. The
+//! voices render in two groups of four. The cited parts are the service manual's (the M board
+//! p. 41, its chips p. 42 and p. 52, R51 and R52 p. 39, KBC1 and KBC2 p. 15, the pitch adjustment
+//! p. 43, the SUB board p. 29, TWS p. 17, TRG1–TRG5 pp. 19–25, PRA p. 53, OE1 p. 55, OE2 p. 57)
+//! and the owner's manual's.
 
 use crate::circuit::{Ramp, comparator_edges, passes};
 use crate::note_block::{NotePattern, NotePlayer, Play};
 use crate::{PATTERNS, Pattern, State};
 use cleo_dsp::math::{exp, tanh};
-use cleo_dsp::{BlepEdges, BlepTable, Ig00156, Noise, Oversampler, ig00156_hz, ig00156_q};
+use cleo_dsp::{
+    BlepEdges, BlepTable, Ig00156, Interpolator, Kernel, Noise, Oversampler, Response, Svf,
+    fixed_point, ig00156_hz, ig00156_q,
+};
 use cleo_module::{
     Block, EventKind, Kind, Midi, Module, ModuleType, ParamDesc, Setup, Steps, Unit, VoiceGroup,
 };
@@ -189,6 +194,18 @@ macro_rules! params {
                 unit: None,
                 ..position("foot-selector", "francesca-foot-selector", 0.0)
             },
+            ParamDesc {
+                max: 2.0,
+                steps: Steps::Labels(&[
+                    "francesca-orchestra-off",
+                    "francesca-chorus",
+                    "francesca-tremolo",
+                ]),
+                unit: None,
+                ..position("oe-mode", "francesca-orchestra", 0.0)
+            },
+            position("oe-speed", "francesca-speed", 0.5),
+            position("oe-depth", "francesca-depth", 0.5),
         ]
     };
 }
@@ -306,7 +323,11 @@ const RM_DECAY: usize = PITCH_BEND + 16;
 const RM_MODULATION: usize = PITCH_BEND + 17;
 /// FOOT PEDAL SELECTOR: EXP, EXP & WAH.
 const FOOT_SELECTOR: usize = PITCH_BEND + 18;
-const PARAMS: usize = PITCH_BEND + 19;
+/// The orchestra effect: OFF, CHORUS, TREMOLO; its SPEED and DEPTH knobs.
+const OE_MODE: usize = PITCH_BEND + 19;
+const OE_SPEED: usize = PITCH_BEND + 20;
+const OE_DEPTH: usize = PITCH_BEND + 21;
+const PARAMS: usize = PITCH_BEND + 22;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -521,6 +542,31 @@ const WAH_GAIN: f64 = 50e3 / 10e3;
 /// The photocells' lag, which also smooths CC 11's steps ("check").
 const PEDAL_S: f64 = 0.02;
 
+// The orchestra effect (OE1 p. 55, OE2 p. 57). IC3's rate, the fast sine's, over SPEED by the
+// owner's ranges, CHORUS then TREMOLO, exponential ("check"); IC5 at IC3's 0.022 µF over its
+// 0.1 µF ("check" the trims).
+const OE_HZ: [[f64; 2]; 2] = [[0.5, 5.0], [5.0, 20.0]];
+const OE_SLOW: f64 = 0.022 / 0.1;
+/// L's peak at DEPTH up: SIO's 3.2 V p-p (p. 52) through IC4's and IC6's gain of 2.
+const OE_L_V: f64 = 2.0 * 1.6;
+/// TREMOLO's DO' through 150k into DEPTH's B500K.
+const OE_TREMOLO_DEPTH: f64 = 500e3 / (150e3 + 500e3);
+/// Each VCA's control at rest in L's volts: +15 V through 330k against L's 100k.
+const OE_VCA_REST_V: f64 = 15.0 * 100e3 / 330e3;
+/// The MN3001's 512 stages at a 50 kHz clock at rest, ±0.5 ms at the clock node's ±3.2 V
+/// ("check" both).
+const OE_STAGES: f64 = 512.0;
+const OE_DELAY_S: f64 = 5.12e-3;
+const OE_DELAY_PER_V: f64 = 0.5e-3 / OE_L_V;
+/// IC3's and IC5's unity-gain Sallen–Keys: 10k, 10k, 0.0018 µF back, 680 pF down.
+const OE_SK: [f64; 4] = [10e3, 10e3, 1.8e-9, 680e-12];
+/// The preamp's 39k with 220 pF.
+const OE_PRE_HZ: f64 = 1.0 / (2.0 * PI * 39e3 * 220e-12);
+/// IC2: O1 through 100k, the wet sum through 68k.
+const OE_DRY: f64 = (1.0 / 100e3) / (1.0 / 100e3 + 1.0 / 68e3);
+/// The FETs' gates through 10k onto 2.2 µF beside 100k ("check").
+const OE_FADE_S: f64 = 0.02;
+
 /// An octave's glide at the P/G slider's `p`.
 fn octave_glide_s(p: f64) -> f64 {
     PG_SHORT_S * exp(p * 2.0 * LN_10)
@@ -559,6 +605,19 @@ fn rm_hz(v: f64) -> f64 {
 fn wah_hz(light: f64) -> f64 {
     let [dark, lit] = WAH_R.map(|r| 1.0 / (2.0 * PI * (r * WAH_C * WAH_TAU).sqrt()));
     dark * exp((lit / dark).ln() * light)
+}
+
+/// IC3's rate, the fast sine's, at SPEED's `s`.
+fn oe_hz(s: f64, tremolo: bool) -> f64 {
+    let [low, high] = OE_HZ[usize::from(tremolo)];
+    low * (high / low).powf(s)
+}
+
+/// The Sallen–Key's corner and Q.
+fn oe_sk() -> (f64, f64) {
+    let [r1, r2, c1, c2] = OE_SK;
+    let root = (r1 * r2 * c1 * c2).sqrt();
+    (1.0 / (2.0 * PI * root), root / ((r1 + r2) * c2))
 }
 
 /// The sum of four uniforms, the Gaussian's stand-in, its σ `1 / √0.75`.
@@ -869,7 +928,7 @@ impl Core {
 
 /// Every voice's sources a sample: each channel's PWM oscillator (±1) and NI's volts; MIX; each
 /// voice's after touch a; the sub oscillator's SUO; and for `end`, MODULATION's wiper as O1's
-/// gain and the pedal's light.
+/// gain, the pedal's light, the orchestra effect's L1 and L2 and its share of the outputs.
 #[derive(Clone, Copy, Default)]
 struct Shared {
     lfo: [f64; 2],
@@ -879,11 +938,13 @@ struct Shared {
     sub_v: f64,
     ring: f64,
     light: f64,
+    oe_l: [f64; 2],
+    oe_on: f64,
 }
 
 /// The SUB board's sources for every voice: the channels' PWM oscillators and noise, the sub
 /// oscillator; TWS's after touch of each voice, whose largest is SP; PRA's carrier with its
-/// envelope E0 and the pedal's light.
+/// envelope E0 and the pedal's light; OE1's two sines and the FETs' gates.
 struct Instrument {
     fs: f64,
     phases: [f64; 2],
@@ -920,6 +981,14 @@ struct Instrument {
     pedal: f64,
     light: f64,
     light_lag: f64,
+    /// IC3's and IC5's phases, IC3's cycles a sample, L's peak.
+    oe_phases: [f64; 2],
+    oe_increment: f64,
+    oe_peak_v: f64,
+    /// ON's share of the outputs, moving toward `oe_target` by `oe_fade` a sample.
+    oe_on: f64,
+    oe_target: bool,
+    oe_fade: f64,
 }
 
 impl Instrument {
@@ -959,6 +1028,12 @@ impl Instrument {
             pedal: 1.0,
             light: 1.0,
             light_lag: 1.0 - exp(-1.0 / (PEDAL_S * fs)),
+            oe_phases: [0.0; 2],
+            oe_increment: 0.0,
+            oe_peak_v: 0.0,
+            oe_on: 0.0,
+            oe_target: false,
+            oe_fade: 1.0 / (OE_FADE_S * fs),
         };
         instrument.set_params(params);
         instrument
@@ -984,6 +1059,12 @@ impl Instrument {
         self.rm_speed_v = lever_v(p(RM_SPEED));
         self.rm_depth = 1.0 - p(RM_DEPTH);
         self.modulation = 1.0 - p(RM_MODULATION);
+        let mode = p(OE_MODE).round();
+        let tremolo = mode >= 2.0;
+        self.oe_increment = oe_hz(p(OE_SPEED), tremolo) / self.fs;
+        let share = if tremolo { OE_TREMOLO_DEPTH } else { 1.0 };
+        self.oe_peak_v = OE_L_V * p(OE_DEPTH) * share;
+        self.oe_target = mode >= 1.0;
     }
 
     /// VI's volts: the SPEED lever's and SP, the largest a through TRG5's SPEED VCA.
@@ -1029,6 +1110,17 @@ impl Instrument {
         shared.ring = 1.0 - self.modulation + self.modulation * carrier;
         self.light += (self.pedal - self.light) * self.light_lag;
         shared.light = self.light;
+        shared.oe_l = self
+            .oe_phases
+            .map(|phase| self.oe_peak_v * (2.0 * PI * phase).sin());
+        let [fast, slow] = self.oe_phases;
+        self.oe_phases = [
+            (fast + self.oe_increment).fract(),
+            (slow + OE_SLOW * self.oe_increment).fract(),
+        ];
+        let toward = if self.oe_target { 1.0 } else { -1.0 };
+        self.oe_on = (self.oe_on + toward * self.oe_fade).clamp(0.0, 1.0);
+        shared.oe_on = self.oe_on;
         shared
     }
 }
@@ -1067,6 +1159,83 @@ impl Wah {
         let lp2 = g2 * (v3 - s2) + s2;
         self.s = [2.0 * lp1 - s1, 2.0 * lp2 - s2];
         -WAH_GAIN * (2.0 * lp2 - v3)
+    }
+}
+
+/// The orchestra effect after WO. OE2's MN3001 between its filters, one delay for both halves:
+/// IC3's Sallen–Key, the hold's `sinc(f / f_clk)` at the clock at rest as `[a, 1 − 2a, a]` (its
+/// second-order term), IC5's Sallen–Key and the preamp's pole, the Sallen–Keys and the pole TPT
+/// filters (Zavalishin 2012) at `fs`; then the delay, read band-limited between the samples.
+struct Orchestra {
+    fs: f64,
+    sallen_keys: [Svf; 2],
+    hold: f64,
+    held: [f64; 2],
+    /// The preamp's integrator gain and state.
+    pre_g: f64,
+    pre: f64,
+    /// The last `len` samples twice over, so any read is one slice; the next to write.
+    ring: Vec<f32>,
+    len: usize,
+    write: usize,
+    kernel: &'static Kernel,
+}
+
+impl Orchestra {
+    fn new(fs: f64) -> Self {
+        let (sk_hz, sk_q) = oe_sk();
+        let kernel = Interpolator::shared().kernel(1.0);
+        let most_delay_s = OE_DELAY_S + OE_DELAY_PER_V * OE_L_V;
+        let len = (most_delay_s * fs).ceil() as usize + kernel.taps();
+        let g = (PI * OE_PRE_HZ / fs).tan();
+        let clock_hz = OE_STAGES / (2.0 * OE_DELAY_S);
+        Self {
+            fs,
+            sallen_keys: [(); 2].map(|()| Svf::new(Response::LowPass, sk_hz, sk_q, fs)),
+            hold: (fs / clock_hz).powi(2) / 24.0,
+            held: [0.0; 2],
+            pre_g: g / (1.0 + g),
+            pre: 0.0,
+            ring: vec![0.0; 2 * len],
+            len,
+            write: 0,
+            kernel,
+        }
+    }
+
+    /// The left and right outputs: the delay moved by `(L2 − L1) / 2`, its VCAs' sums `1 ± m`,
+    /// each with WO by IC2; `on` their share against WO alone, which OFF gives exactly.
+    fn tick(&mut self, wo: f64, [l1, l2]: [f64; 2], on: f64) -> [f64; 2] {
+        let w = self.delay(wo, OE_DELAY_S + OE_DELAY_PER_V * (l2 - l1) / 2.0);
+        if on == 0.0 {
+            return [wo; 2];
+        }
+        let m = (l1 + l2) / (2.0 * OE_VCA_REST_V);
+        [1.0 + m, 1.0 - m].map(|gain| {
+            let effect = OE_DRY * wo + (1.0 - OE_DRY) * w * gain;
+            wo + on * (effect - wo)
+        })
+    }
+
+    fn delay(&mut self, x: f64, delay_s: f64) -> f64 {
+        let y = self.sallen_keys[0].tick(x);
+        let [last, before] = self.held;
+        let held = self.hold * (y + before) + (1.0 - 2.0 * self.hold) * last;
+        self.held = [y, last];
+        let y = self.sallen_keys[1].tick(held);
+        let v = (y - self.pre) * self.pre_g;
+        let y = (v + self.pre) as f32;
+        self.pre += 2.0 * v;
+        self.ring[self.write] = y;
+        self.ring[self.write + self.len] = y;
+        let newest = self.write + self.len;
+        self.write = (self.write + 1) % self.len;
+        // the hold's taps lag a sample
+        let back = delay_s * self.fs - 1.0;
+        f64::from(
+            self.kernel
+                .read(&self.ring, fixed_point(newest as f64 - back)),
+        )
     }
 }
 
@@ -1443,6 +1612,7 @@ struct Francesca {
     /// The groups' sum down to the rate.
     decimator: Oversampler,
     wah: Wah,
+    orchestra: Orchestra,
 }
 
 impl Francesca {
@@ -1467,6 +1637,7 @@ impl Francesca {
             foot: Foot::default(),
             decimator: Oversampler::new(OVERSAMPLE_LOG2, fs),
             wah: Wah::new(fs),
+            orchestra: Orchestra::new(fs),
         }
     }
 
@@ -1637,8 +1808,9 @@ impl Module for Francesca {
         }
     }
 
-    /// The groups' buses summed and decimated, MODULATION's wiper, SW8's choice of it or the wah,
-    /// then the pedal's volume, the square of its light, onto both outputs.
+    /// The groups' buses summed and decimated, MODULATION's wiper, SW8's choice of it or the wah
+    /// (WO), the orchestra effect: WO and its delay's two VCA sums by IC2, crossfaded against WO
+    /// alone; then the pedal's volume, the square of its light, on both outputs.
     fn end(&mut self, block: &mut Block<'_>) {
         let wah_on = self.params[FOOT_SELECTOR] >= 0.5;
         for frame in 0..block.frames() {
@@ -1652,9 +1824,9 @@ impl Module for Francesca {
             let wi = f64::from(self.decimator.down(&high)) * s.ring;
             let wah = self.wah.tick(wi, s.light);
             let wo = if wah_on { wah } else { wi };
-            let y = (wo * s.light * s.light) as f32;
-            for output in &mut block.outputs {
-                output[frame] = y;
+            let outputs = self.orchestra.tick(wo, s.oe_l, s.oe_on);
+            for (output, y) in block.outputs.iter_mut().zip(outputs) {
+                output[frame] = (y * s.light * s.light) as f32;
             }
         }
     }
@@ -1663,7 +1835,7 @@ impl Module for Francesca {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_events::{BLOCK, note, note_off, process};
+    use crate::test_events::{BLOCK, note, note_off, process, process_stereo};
     use cleo_dsp::test_util::{RATES, alias_db, period_frequency, response, thd_n_db};
     use cleo_engine::{Command, Engine, EngineSetup, NodeId};
     use std::time::Instant;
@@ -2708,6 +2880,187 @@ mod tests {
         );
     }
 
+    /// The impulse response at the delay at rest against the TPT filters' own responses, the
+    /// hold's taps and the delay.
+    #[test]
+    fn the_bbd_path_is_its_filters_and_its_delay() {
+        let (sk_hz, sk_q) = oe_sk();
+        assert!((sk_hz - 14386.0).abs() < 1.0 && (sk_q - 0.8135).abs() < 1e-4);
+        for fs in RATES {
+            let mut orchestra = Orchestra::new(fs);
+            let h: Vec<f32> = (0..(0.02 * fs) as usize)
+                .map(|n| orchestra.delay(if n == 0 { 1.0 } else { 0.0 }, OE_DELAY_S) as f32)
+                .collect();
+            for hz in [100.0, 1000.0, 5000.0, 10000.0] {
+                let warped = |corner_hz: f64| (PI * hz / fs).tan() / (PI * corner_hz / fs).tan();
+                let u = warped(sk_hz);
+                let v = warped(OE_PRE_HZ);
+                let omega = 2.0 * PI * hz / fs;
+                let hold = 1.0 - 2.0 * orchestra.hold * (1.0 - omega.cos());
+                let gain = hold / ((1.0 - u * u).powi(2) + (u / sk_q).powi(2)) / v.hypot(1.0);
+                let phase =
+                    -2.0 * (u / sk_q).atan2(1.0 - u * u) - v.atan() - omega * OE_DELAY_S * fs;
+                let (got, got_phase) = response(&h, hz, fs);
+                let db = 20.0 * (got / gain).log10();
+                let degrees = (got_phase - phase + PI).rem_euclid(2.0 * PI) - PI;
+                assert!(db.abs() < 0.1, "{fs} Hz, {hz} Hz: {db} dB");
+                assert!(
+                    degrees.to_degrees().abs() < 0.1,
+                    "{fs} Hz, {hz} Hz: {degrees} rad"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn ic3_runs_at_its_rates_in_both_modes() {
+        for tremolo in [false, true] {
+            assert_eq!(oe_hz(0.0, tremolo), OE_HZ[usize::from(tremolo)][0]);
+            let mode = if tremolo { 2.0 } else { 1.0 };
+            let params = state(&[(OE_MODE, mode), (OE_SPEED, 1.0), (OE_DEPTH, 1.0)]).params;
+            for fs in RATES {
+                let mut instrument = Instrument::new(&params, fs);
+                let l1: Vec<f32> = (0..(2.0 * fs) as usize)
+                    .map(|_| instrument.tick().oe_l[0] as f32)
+                    .collect();
+                let hz = period_frequency(&l1, fs).expect("a sine");
+                let off = hz / oe_hz(1.0, tremolo) - 1.0;
+                assert!(off.abs() < 1e-3, "{fs} Hz, tremolo {tremolo}: {hz}");
+            }
+        }
+    }
+
+    /// Over the sines' common period of 10 s at SPEED up: the delay's and the VCAs' swings.
+    #[test]
+    fn chorus_and_tremolo_at_depth_and_speed_up_swing_the_delay_and_the_vcas() {
+        let fs = 44100.0;
+        for (mode, delay_ms, sums) in [(1.0, [4.620, 5.620], 0.296), (2.0, [4.735, 5.505], 0.459)] {
+            let params = state(&[(OE_MODE, mode), (OE_SPEED, 1.0), (OE_DEPTH, 1.0)]).params;
+            let mut instrument = Instrument::new(&params, fs);
+            let (mut delays, mut most_m) = ([f64::MAX, f64::MIN], 0.0_f64);
+            for _ in 0..(10.0 * fs) as usize {
+                let [l1, l2] = instrument.tick().oe_l;
+                let delay = 1e3 * (OE_DELAY_S + OE_DELAY_PER_V * (l2 - l1) / 2.0);
+                delays = [delays[0].min(delay), delays[1].max(delay)];
+                most_m = most_m.max(((l1 + l2) / (2.0 * OE_VCA_REST_V)).abs());
+            }
+            for (got, stated) in delays.into_iter().zip(delay_ms) {
+                assert!((got - stated).abs() < 1e-3, "mode {mode}: {got} ms");
+            }
+            assert!((1.0 - most_m - sums).abs() < 1e-3, "mode {mode}: {most_m}");
+        }
+    }
+
+    /// DC through the effect with L1 and L2 held, ON: the outputs by IC2 from `1 ± m`.
+    #[test]
+    fn the_vcas_sums_are_1_plus_and_minus_m() {
+        for fs in RATES {
+            let mut orchestra = Orchestra::new(fs);
+            let l = [1.0, 2.0];
+            let m = 3.0 / (2.0 * OE_VCA_REST_V);
+            let mut out = [0.0; 2];
+            for _ in 0..(0.05 * fs) as usize {
+                out = orchestra.tick(1.0, l, 1.0);
+            }
+            for (y, gain) in out.into_iter().zip([1.0 + m, 1.0 - m]) {
+                let sum = (y - OE_DRY) / (1.0 - OE_DRY);
+                assert!((sum - gain).abs() < 1e-4, "{fs} Hz: {sum} for {gain}");
+            }
+        }
+    }
+
+    #[test]
+    fn on_and_off_crossfade_over_20_ms() {
+        for fs in RATES {
+            let mut params = state(&[]).params;
+            let mut instrument = Instrument::new(&params, fs);
+            let fade = OE_FADE_S * fs;
+            for (mode, target) in [(1.0, 1.0), (0.0, 0.0)] {
+                params[OE_MODE] = mode;
+                instrument.set_params(&params);
+                let start = instrument.oe_on;
+                let n = (1..fs as u32)
+                    .find(|&n| {
+                        let on = instrument.tick().oe_on;
+                        let ramp = start + (target - start) * f64::from(n) / fade;
+                        assert!((on - ramp.clamp(0.0, 1.0)).abs() < 1e-9, "{fs} Hz: {n}");
+                        on.to_bits() == target.to_bits()
+                    })
+                    .expect("ends");
+                assert!((f64::from(n) - fade).abs() <= 1.0, "{fs} Hz: {n} samples");
+            }
+        }
+    }
+
+    /// White noise through the effect ON with DEPTH down at the model's rate, against WO: 4.2 dB
+    /// down, where the analog filters give 4.5, since the TPT filters' warping passes more near
+    /// Nyquist (their own responses' power predicts 4.21).
+    #[test]
+    fn the_effect_lowers_white_noise_4_2_db() {
+        let fs = 44100.0;
+        let mut orchestra = Orchestra::new(fs);
+        let x = cleo_dsp::test_util::noise(7, (4.0 * fs) as usize, 0.5);
+        let (mut on, mut off) = (0.0, 0.0);
+        for (n, &x) in x.iter().enumerate() {
+            let [y, right] = orchestra.tick(f64::from(x), [0.0; 2], 1.0);
+            assert_eq!(
+                y.to_bits(),
+                right.to_bits(),
+                "DEPTH down: the outputs equal"
+            );
+            if n >= fs as usize {
+                on += y * y;
+                off += f64::from(x).powi(2);
+            }
+        }
+        let db = 10.0 * (on / off).log10();
+        assert!((db + 4.2).abs() < 0.1, "{db} dB");
+    }
+
+    /// A key at 48 kHz: OFF with SPEED and DEPTH moved, and CHORUS switched off again, against
+    /// the defaults on both outputs; CHORUS with DEPTH down mono, with DEPTH up stereo.
+    #[test]
+    fn off_passes_wo_on_both_outputs_and_depth_down_gives_equal_outputs() {
+        let fs = 48000.0;
+        let len = (0.25 * fs) as usize;
+        let events = [(0, note(60, 100)), (len / 2, note_off(60))];
+        let run = |settings: &[(usize, f32)], extra: &[(usize, EventKind)]| {
+            let mut module = Francesca::new(&state(settings), fs, BLOCK);
+            let mut events = events.to_vec();
+            events.extend_from_slice(extra);
+            events.sort_by_key(|&(frame, _)| frame);
+            process_stereo(&mut module, len, BLOCK, &events)
+        };
+        let [plain, plain_right] = run(&[], &[]);
+        assert!(plain.iter().any(|&x| x != 0.0));
+        assert_eq!(plain, plain_right);
+        let same = |a: &[f32], b: &[f32]| a.iter().zip(b).all(|(a, b)| a.to_bits() == b.to_bits());
+        for [left, right] in [
+            run(&[(OE_SPEED, 1.0), (OE_DEPTH, 1.0)], &[]),
+            run(&[(OE_MODE, 1.0)], &[(len / 8, param(OE_MODE, 0.0))]),
+        ] {
+            let back = len / 8 + (OE_FADE_S * fs) as usize + 1;
+            assert!(same(&plain[back..], &left[back..]) && same(&plain[back..], &right[back..]));
+        }
+        let [left, right] = run(&[(OE_MODE, 1.0), (OE_DEPTH, 0.0)], &[]);
+        assert!(same(&left, &right) && (!same(&left, &plain)));
+        let [left, right] = run(&[(OE_MODE, 1.0), (OE_DEPTH, 1.0)], &[]);
+        assert!(!same(&left, &right));
+    }
+
+    #[test]
+    fn no_nan_with_the_mode_switched_every_sample() {
+        for fs in RATES {
+            let settings = [(OE_SPEED, 1.0), (OE_DEPTH, 1.0)];
+            let mut module = Francesca::new(&state(&settings), fs, BLOCK);
+            let len = (0.1 * fs) as usize;
+            let mut events = vec![(0, note(60, 127))];
+            events.extend((0..len).map(|n| (n, param(OE_MODE, (n % 3) as f32))));
+            let out = process_stereo(&mut module, len, BLOCK, &events);
+            assert!(out.iter().flatten().all(|x| x.is_finite()), "{fs} Hz");
+        }
+    }
+
     #[test]
     fn no_nan_with_every_control_at_its_ends_and_nine_keys() {
         let all: [fn(usize) -> bool; 4] = [|_| false, |_| true, |i| i % 2 == 1, |i| i % 2 == 0];
@@ -2726,8 +3079,11 @@ mod tests {
                     events.extend(keys.map(|key| (0, note(key, 127))));
                     events.push((0, channel_pressure(127)));
                 }
-                let out = process(&mut module, len, BLOCK, &events);
-                let peak = out.iter().fold(0.0_f32, |peak, x| peak.max(x.abs()));
+                let out = process_stereo(&mut module, len, BLOCK, &events);
+                let peak = out
+                    .iter()
+                    .flatten()
+                    .fold(0.0_f32, |peak, x| peak.max(x.abs()));
                 assert!(
                     peak < 15.85,
                     "{fs} Hz, segment {segment}: {peak} (+24 dBFS)"
